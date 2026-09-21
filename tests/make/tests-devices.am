@@ -1,3 +1,9 @@
+check_PROGRAMS += testdxsr8
+TESTS += testdxsr8
+testdxsr8_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testdxsr8_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
+	$(top_builddir)/rigs/alinco/libhamlib-alinco.la $(LDADD)
+
 check_PROGRAMS += testgeministatus
 TESTS += testgeministatus
 testgeministatus_CPPFLAGS = $(AM_CPPFLAGS) \
