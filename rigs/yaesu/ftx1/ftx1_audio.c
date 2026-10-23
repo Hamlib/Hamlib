@@ -37,18 +37,6 @@
 #define FTX1_MIC_GAIN_MAX 100
 #define FTX1_SMETER_MAX 255
 
-/*
- * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
- *   FIELD_12V:     0.5W - 10W (0.5W increments)
- *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
- */
-#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
-#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
-#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
-#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
-#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
-
 /* Set AF Gain (AG P1 P2P3P4;) */
 int ftx1_set_af_gain(RIG *rig, vfo_t vfo, float val)
 {
@@ -314,7 +302,6 @@ int ftx1_set_power(RIG *rig, float val)
     int ret;
     int head_type;
     float watts;
-    float max_power;
     int watts_int;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: val=%f\n", __func__, val);
@@ -355,30 +342,14 @@ int ftx1_set_power(RIG *rig, float val)
     if (head_type == FTX1_HEAD_SPA1)
     {
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
-        watts_int = (int)(val * FTX1_POWER_MAX_SPA1);
+        watts_int = (int)ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1);
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
-        if (watts_int > FTX1_POWER_MAX_SPA1) watts_int = FTX1_POWER_MAX_SPA1;
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC2%03d;", watts_int);
     }
     else
     {
-        /*
-         * Field head power ranges:
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
-        {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
-        }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-
-        watts = val * max_power;
+        watts = ftx1_normalized_to_watts(val, head_type);
         if (watts < FTX1_POWER_MIN_FIELD) watts = FTX1_POWER_MIN_FIELD;
-        if (watts > max_power) watts = max_power;
 
         /* Check if watts is essentially a whole number (within 0.05 tolerance) */
         /* This avoids floating-point precision issues with direct equality */
@@ -418,7 +389,6 @@ int ftx1_get_power(RIG *rig, float *val)
     int p1;
     int head_type;
     float watts;
-    float max_power;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s\n", __func__);
 
@@ -453,29 +423,16 @@ int ftx1_get_power(RIG *rig, float *val)
     if (p1 == 2)
     {
         /* Optima/SPA-1: 5-100W maps to 0.05-1.0 */
-        *val = watts / (float)FTX1_POWER_MAX_SPA1;
+        *val = ftx1_watts_to_normalized(watts, FTX1_HEAD_SPA1);
     }
     else if (p1 == 1)
     {
-        /*
-         * Field head: scale based on detected power source
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
-        {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
-        }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-        *val = watts / max_power;
+        *val = ftx1_watts_to_normalized(watts, head_type);
     }
     else
     {
         rig_debug(RIG_DEBUG_ERR, "%s: unexpected P1=%d\n", __func__, p1);
-        *val = watts / FTX1_POWER_MAX_FIELD_12V;  /* Default to field head 12V */
+        *val = ftx1_watts_to_normalized(watts, FTX1_HEAD_FIELD_12V);  /* Default to field head 12V */
     }
 
     return RIG_OK;
@@ -1023,4 +980,32 @@ int ftx1_get_voice_msg_status(RIG *rig, int *channel)
 int ftx1_stop_voice_msg(RIG *rig)
 {
     return ftx1_play_voice_msg(rig, FTX1_PB_STOP);
+}
+
+int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
+                    rmode_t mode)
+{
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *mwpower = (unsigned int)(ftx1_normalized_to_watts(power, ftx1_get_head_type(rig)) * 1000.0 + 0.5);
+
+    RETURNFUNC(RIG_OK);
+}
+
+
+int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
+                    rmode_t mode)
+{
+
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *power = ftx1_watts_to_normalized(mwpower / 1000.0, ftx1_get_head_type(rig));
+
+    RETURNFUNC(RIG_OK);
 }
