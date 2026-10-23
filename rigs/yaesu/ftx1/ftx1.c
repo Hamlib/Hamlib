@@ -131,6 +131,12 @@ extern int ftx1_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq);
 extern int ftx1_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode, pbwidth_t tx_width);
 extern int ftx1_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode, pbwidth_t *tx_width);
 
+/* Externs from ftx1_audio.c */
+extern int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
+                    rmode_t mode);
+extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
+                    rmode_t mode);
+
 /*
  * Extended parameters (extparms) for Hamlib API access to EX menu items.
  *
@@ -1295,8 +1301,8 @@ struct rig_caps ftx1_caps = {
     .set_split_mode = ftx1_set_split_mode,
     .get_split_mode = ftx1_get_split_mode,
     .get_info = newcat_get_info,
-    .power2mW = newcat_power2mW,
-    .mW2power = newcat_mW2power,
+    .power2mW = ftx1_power2mW,
+    .mW2power = ftx1_mW2power,
     .morse_qsize = 50,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };

@@ -59,6 +59,44 @@
 #define FTX1_HEAD_FIELD FTX1_HEAD_FIELD_12V
 
 /*
+ * Power ranges by head type:
+ *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
+ *   FIELD_12V:     0.5W - 10W (0.5W increments)
+ *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
+ */
+#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
+#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
+#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
+#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
+#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
+
+static inline float ftx1_max_watts(int head_type)
+{
+    if (head_type == FTX1_HEAD_FIELD_BATTERY)
+        return FTX1_POWER_MAX_FIELD_BATTERY;
+    else if (head_type == FTX1_HEAD_FIELD_12V)
+        return FTX1_POWER_MAX_FIELD_12V;
+    else
+        return FTX1_POWER_MAX_SPA1;
+}
+
+static inline float ftx1_watts_to_normalized(float watts, int head_type)
+{
+    float result = watts / ftx1_max_watts(head_type);
+
+    if (result > 1.0f)
+        result = 1.0f;
+
+    return result;
+}
+
+static inline float ftx1_normalized_to_watts(float normalized, int head_type)
+{
+    normalized = (normalized > 1.0f) ? 1.0f : normalized;
+    return normalized * ftx1_max_watts(head_type);
+}
+
+/*
  * FTX1_VFO_TO_P1 - Convert Hamlib VFO to FTX-1 P1 parameter
  *
  * FTX-1 CAT commands use P1=0 for MAIN VFO and P1=1 for SUB VFO.
