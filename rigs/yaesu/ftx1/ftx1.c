@@ -858,6 +858,25 @@ static int ftx1_open(RIG *rig)
                   "%s: PC reports SPA-1 but VE4 detection failed\n", __func__);
     }
 
+    if (priv->ftx1_head_type == FTX1_HEAD_UNKNOWN && priv->ftx1_spa1_detected)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unable to detect head type but SPA-1 was detected, assuming SPA-1\n",
+                  __func__);
+        priv->ftx1_head_type = FTX1_HEAD_SPA1;
+    }
+
+    if (priv->ftx1_head_type != FTX1_HEAD_SPA1) {
+        /* Tx Power range for FTX1 field heads is the same among all the frequency ranges */
+        for (int i = 0; i < HAMLIB_FRQRANGESIZ; i++) {
+            STATE(rig)->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
+            if (priv->ftx1_head_type == FTX1_HEAD_FIELD_BATTERY)
+                STATE(rig)->tx_range_list[i].high_power = FTX1_POWER_MAX_FIELD_BATTERY * 1000;
+            else
+                STATE(rig)->tx_range_list[i].high_power = FTX1_POWER_MAX_FIELD_12V * 1000;
+        }
+    }
+
     return RIG_OK;
 }
 
@@ -880,6 +899,10 @@ static int ftx1_close(RIG *rig)
         priv->ftx1_head_type = FTX1_HEAD_UNKNOWN;
         priv->ftx1_spa1_detected = 0;
         priv->ftx1_detection_done = 0;
+
+        /* Resetting the TX power range list to the default values from the capabilities */
+        memcpy(STATE(rig)->tx_range_list, rig->caps->tx_range_list1,
+               sizeof(struct freq_range_list)*HAMLIB_FRQRANGESIZ);
     }
 
     return newcat_close(rig);
