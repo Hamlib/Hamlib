@@ -107,7 +107,7 @@ struct mock_server
      * answer retransmit requests. Off by default. */
     HAMLIB_ATOMIC int ctrl_tracked;
     uint16_t ctrl_sequence;
-    int ctrl_logged_in;         /* login reply sent: tracked idles may start */
+    int ctrl_logged_in;         /* login accepted: tracked idles may start */
     int64_t ctrl_last_idle_ms;
     struct
     {
@@ -122,6 +122,7 @@ struct mock_server
     HAMLIB_ATOMIC int drop_capabilities_replies;
     /* The same for login replies: the first tracked packet, sequence 0. */
     HAMLIB_ATOMIC int drop_login_replies;
+    HAMLIB_ATOMIC uint32_t login_error; /* login reply error, 0 = accepted */
     /* Ignore a login/token/connection-info request whose sequence was already
      * received, as the radio does with a resent packet. */
     HAMLIB_ATOMIC int ctrl_ignore_resends;

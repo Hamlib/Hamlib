@@ -328,17 +328,18 @@ static void mock_reply_ping(int fd, uint8_t *buf, int n,
 static void mock_reply_login(struct mock_server *m, struct sockaddr_in *from,
                              socklen_t from_length, uint32_t cli)
 {
+    uint32_t error = m->login_error;
     uint8_t lr[0x60];
     memset(lr, 0, sizeof(lr));
     icom_network_packet_build_header(lr, sizeof(lr), 0x60, 0, 0,
                                      MOCK_SERVER_ID, cli);
     icom_network_put_be16(lr + 0x1a, 0x1234);
     icom_network_put_be32(lr + 0x1c, 0x9999); /* token */
-    icom_network_put_le32(lr + 0x30, 0);      /* error=ok */
+    icom_network_put_le32(lr + 0x30, error);
     memcpy(lr + 0x40, "FTTH", 4);
     mock_ctrl_send(m, from, from_length, lr, sizeof(lr),
                    m->drop_login_replies > 0);
-    m->ctrl_logged_in = 1;
+    m->ctrl_logged_in = (error == 0);
 
     if (m->drop_login_replies > 0) { m->drop_login_replies--; }
 }
