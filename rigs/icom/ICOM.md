@@ -592,7 +592,8 @@ and back to `RIG_COMM_STATUS_OK` once the background retry has it again — see
 | Symptom | Error | Cause |
 |---|---|---|
 | Stream read fails mid-session | `-RIG_EIO` | The session was lost; see §7. Check `comm_reason` for which cause. |
-| Rejected at login | `-RIG_ESECURITY` | Wrong username or password. The message mentions crypto, but the radio simply refused them. Run with `-vvvv` to see `login rejected`. |
+| Credentials rejected at login | `-RIG_ESECURITY` | The radio returned `0xfeffffff`. Check the username and password. |
+| Other login rejection | `-RIG_ERJCTED` | Run with `-vvvv` to see the radio's error code in the `login rejected` message. |
 | Nothing answers | `-RIG_ETIMEOUT` | Wrong address, radio's network function off, or the previous session is still held. |
 | Opens, then fails | `-RIG_ECONF` | The named radio is not among those advertised, or the configured sample rate is not one the radio offers. The log names what it does offer. |
 | Malformed reply | `-RIG_EPROTO` | Capabilities response unusable. |

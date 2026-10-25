@@ -1243,6 +1243,50 @@ void test_session_failed_connect_releases_slot(void)
 }
 
 
+static void check_login_rejection(uint32_t error, int expected)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    mock.login_error = error;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == expected);
+
+    for (waited = 0; waited < 100 && !mock.saw_ctrl_disconnect; waited++)
+    {
+        usleep(10 * 1000);
+    }
+
+    TEST_CHECK(mock.saw_ctrl_disconnect >= 1);
+    TEST_CHECK(mock.saw_connection_info == 0);
+    TEST_CHECK(mock.saw_token_remove == 0);
+    icom_network_session_free(s);
+
+    mock.login_error = 0;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
+    TEST_CHECK(mock.saw_connection_info >= 1);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+void test_session_login_credentials_rejected(void)
+{
+    check_login_rejection(0xfeffffffu, -RIG_ESECURITY);
+}
+
+void test_session_login_unknown_rejection(void)
+{
+    check_login_rejection(0xffffffffu, -RIG_ERJCTED);
+    check_login_rejection(0xfffffffeu, -RIG_ERJCTED); /* wire fe ff ff ff */
+}
+
 /* ---- audio ordering and loss (reorder window) ---- */
 
 struct audio_rx_item
@@ -2300,6 +2344,8 @@ TEST_LIST =
     { "async_routing",               test_session_async_routing },
     { "audio_rx",                    test_session_audio_rx },
     { "failed_connect_releases_slot", test_session_failed_connect_releases_slot },
+    { "login_credentials_rejected", test_session_login_credentials_rejected },
+    { "login_unknown_rejection", test_session_login_unknown_rejection },
     { "handshake_recovers_lost_reply", test_session_handshake_recovers_lost_reply },
     { "handshake_recovers_lost_first_reply", test_session_handshake_recovers_lost_first_reply },
     { "audio_window0_gap",           test_session_audio_window0_gap },
