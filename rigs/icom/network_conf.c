@@ -114,8 +114,11 @@ const struct confparams icom_network_config_params[] =
     },
     {
         TOK_NET_IQ_MODE, "net_iq_mode", "I/Q stream mode",
-        "Present the stereo RX audio as an I/Q stream (radio must be set to "
-        "I/Q output)", "0", RIG_CONF_CHECKBUTTON, {}
+        "Use stereo 16-bit LPCM for RX unless net_rx_codec is set explicitly. "
+        "With this codec, models that offer IQ_RX can deliver the two channels "
+        "as I and Q when the radio is set to I/Q output. On models without "
+        "IQ_RX, the channels carry receive audio",
+        "0", RIG_CONF_CHECKBUTTON, {}
     },
     {
         TOK_NET_RX_CODEC, "net_rx_codec", "RX audio codec",
