@@ -133,21 +133,32 @@ void test_session_stale_frame_drain(void)
 }
 
 
-/* test router: classify spectrum (cmd 0x27) frames as async and count them */
-static volatile int test_async_count;
-
+/* test router: classify spectrum (cmd 0x27) frames as async and store the
+ * length of the last one in the atomic_size_t behind ctx */
 static int test_async_router(void *ctx, const unsigned char *frame,
                              size_t length)
 {
-    (void)ctx;
-
     if (length >= 6 && frame[4] == 0x27)
     {
-        test_async_count++;
+        atomic_store((atomic_size_t *)ctx, length);
         return 1; /* consumed */
     }
 
     return 0; /* let the session queue it as a response */
+}
+
+/* The scope frame and the command's reply may come in either order: wait up
+ * to 1 s for the frame's length, 0 if none came. */
+static size_t wait_async_frame(atomic_size_t *length)
+{
+    int i;
+
+    for (i = 0; i < 100 && atomic_load(length) == 0; i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return atomic_load(length);
 }
 
 void test_session_async_routing(void)
@@ -157,9 +168,10 @@ void test_session_async_routing(void)
     struct icom_network_session *s;
     uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
     uint8_t rx[256];
+    atomic_size_t async_length;
     int n;
 
-    test_async_count = 0;
+    atomic_init(&async_length, 0);
     mock_start(&mock);
     mock.send_spectrum = 1; /* emit a spectrum frame before each response */
 
@@ -174,7 +186,7 @@ void test_session_async_routing(void)
 
     s = icom_network_session_alloc(&config);
     TEST_CHECK(s != NULL);
-    icom_network_session_set_async_cb(s, test_async_router, NULL);
+    icom_network_session_set_async_cb(s, test_async_router, &async_length);
 
     TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
     TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
@@ -189,7 +201,7 @@ void test_session_async_routing(void)
     }
 
     /* the spectrum frame was routed to the async callback, not queued */
-    TEST_CHECK(test_async_count >= 1);
+    TEST_CHECK(wait_async_frame(&async_length) > 0);
 
     icom_network_session_free(s);
     mock_stop(&mock);
@@ -561,6 +573,50 @@ void test_session_civ_reply_with_management_length(void)
 
     icom_network_session_free(s);
     mock_stop(&mock);
+}
+
+/* Over the network a radio sends a whole scope line as one CI-V frame (27 00,
+ * division 01 of 01): 704 bytes of data on a 689-point scope (IC-7610), 711
+ * with the frame around them. The backend must get all of it. */
+void test_session_async_long_frame(void)
+{
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int after_reply;
+
+    for (after_reply = 0; after_reply <= 1; after_reply++)
+    {
+        struct mock_server mock;
+        struct icom_network_session_config config;
+        struct icom_network_session *s;
+        atomic_size_t async_length;
+        uint8_t rx[256];
+        size_t length;
+
+        TEST_CASE(after_reply ? "scope line after the reply"
+                  : "scope line before the reply");
+        atomic_init(&async_length, 0);
+        mock_start(&mock);
+        mock.send_spectrum = 1;
+        mock.spectrum_length = 711;
+        mock.spectrum_after_reply = after_reply;
+
+        capability_config(&config, &mock, "IC-7610");
+        s = icom_network_session_alloc(&config);
+        TEST_ASSERT(s != NULL);
+        icom_network_session_set_async_cb(s, test_async_router, &async_length);
+        TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        TEST_CHECK(icom_network_civ_recv(s, rx, sizeof(rx), 1000) > 0);
+
+        length = wait_async_frame(&async_length);
+        TEST_CHECK_(length == 711,
+                    "spectrum frame of %zu bytes reached the backend, 711 sent",
+                    length);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
 }
 
 /* The radio numbers its CI-V-socket idles in the same sequence as its frames.
@@ -2341,6 +2397,7 @@ TEST_LIST =
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
     { "stale_frame_drain",           test_session_stale_frame_drain },
     { "async_routing",               test_session_async_routing },
+    { "async_long_frame",            test_session_async_long_frame },
     { "audio_rx",                    test_session_audio_rx },
     { "failed_connect_releases_slot", test_session_failed_connect_releases_slot },
     { "login_credentials_rejected", test_session_login_credentials_rejected },
