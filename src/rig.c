@@ -8752,6 +8752,13 @@ int rig_async_data_handler_start(RIG *rig,
         RETURNFUNC(RIG_OK);
     }
 
+    /* A backend without read_frame_direct() takes the frames the rig sends on
+     * its own itself (e.g. the Icom network session). */
+    if (rig->caps->read_frame_direct == NULL)
+    {
+        RETURNFUNC(RIG_OK);
+    }
+
     sleep(2);  // give other things a chance to finish opening up the rig
 
     status = port_prepare_async(RIGPORT(rig));

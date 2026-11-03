@@ -1147,6 +1147,9 @@ void icom_network_build_caps(struct rig_caps *out,
     out->status = m->status;
     out->version = m->version;
     out->port_type = RIG_PORT_CUSTOM;
+    /* The session hands transceive and scope frames to icom_process_async_frame()
+     * itself; the serial model's reader would wait on a port with no descriptor. */
+    out->read_frame_direct = NULL;
     out->rig_init = icom_network_init;
     out->rig_open = icom_network_open;
     out->rig_close = icom_network_close;
