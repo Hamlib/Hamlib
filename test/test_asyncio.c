@@ -144,6 +144,39 @@ static RIG *new_test_rig(int async_enabled)
     return rig;
 }
 
+/* A copy of async_caps under its own model number, changed by the caller. */
+static RIG *new_variant_rig(struct rig_caps *variant, rig_model_t model,
+                            rig_port_t port_type,
+                            int (*read_frame_direct)(RIG *, size_t,
+                                    const unsigned char *))
+{
+    RIG *rig;
+
+    if (variant->rig_model == RIG_MODEL_NONE)
+    {
+        *variant = async_caps;
+        variant->rig_model = model;
+        variant->port_type = port_type;
+        variant->read_frame_direct = read_frame_direct;
+
+        if (rig_register(variant) != RIG_OK)
+        {
+            variant->rig_model = RIG_MODEL_NONE;
+            return NULL;
+        }
+    }
+
+    rig = rig_init(model);
+
+    if (rig != NULL)
+    {
+        STATE(rig)->async_data_enabled = 1;
+        STATE(rig)->poll_interval = 0;
+    }
+
+    return rig;
+}
+
 /* Deterministically exercise pthread_create() rollback without interposition. */
 static int fail_thread_start(pthread_t *thread, void *(*routine)(void *),
                              void *arg)
@@ -219,6 +252,55 @@ static void test_reader_owns_port_only_while_running(void)
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
     TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+/* A backend that opens its own transport may still read its frames through
+ * the reader thread. */
+static void test_backend_managed_port_keeps_its_reader(void)
+{
+    static struct rig_caps caps;
+    RIG *rig;
+    unsigned char received = 0;
+
+    frame_sent = 0;
+    rig = new_variant_rig(&caps, RIG_MAKE_MODEL(RIG_DUMMY, 998), RIG_PORT_CUSTOM,
+                          stub_read_frame_direct);
+    TEST_ASSERT(rig != NULL);
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* Without the reader, read_block() would read the port itself. */
+    if (TEST_CHECK_(STATE(rig)->async_data_handler_priv_data != NULL,
+                    "the reader runs on a backend-managed port"))
+    {
+        TEST_CHECK(read_block(RIGPORT(rig), &received, 1) == 1);
+        TEST_CHECK(received == TEST_FRAME_BYTE);
+    }
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+/* A backend with no read_frame_direct() takes the rig's frames itself: no
+ * reader starts, and the async setting stays as it was set. */
+static void test_backend_without_frame_reader_starts_no_reader(void)
+{
+    static struct rig_caps caps;
+    RIG *rig;
+
+    rig = new_variant_rig(&caps, RIG_MAKE_MODEL(RIG_DUMMY, 997), RIG_PORT_NONE,
+                          NULL);
+    TEST_ASSERT(rig != NULL);
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
+    TEST_CHECK(!RIGPORT(rig)->asyncio);
+    TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
+    TEST_CHECK(STATE(rig)->async_data_enabled);
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
@@ -306,6 +388,10 @@ TEST_LIST =
       test_sync_pipe_is_separate_from_active_routing },
     { "reader_owns_port_only_while_running",
       test_reader_owns_port_only_while_running },
+    { "backend_managed_port_keeps_its_reader",
+      test_backend_managed_port_keeps_its_reader },
+    { "backend_without_frame_reader_starts_no_reader",
+      test_backend_without_frame_reader_starts_no_reader },
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },
     { "skip_init_never_prepares_routing",
