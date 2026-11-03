@@ -318,7 +318,8 @@ struct icom_priv_data
     char net_username[24];   /*!< Network protocol login (network models only) */
     char net_password[24];   /*!< Network protocol password (network models only) */
     int  net_control_port;   /*!< Network protocol control port (0 = default) */
-    int  net_iq_mode;        /*!< Present stereo RX audio as an I/Q stream */
+    int  net_iq_mode;        /*!< Default the RX codec to stereo 16-bit LPCM, the I/Q
+                                  pair on a model with IQ_RX */
     int  net_rx_codec;       /*!< RX audio codec wire byte (0 = model default) */
     int  net_tx_codec;       /*!< TX audio codec wire byte (0 = model default) */
     int  net_sample_rate;    /*!< Network audio sample rate in Hz (0 = default) */

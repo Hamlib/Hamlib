@@ -29,12 +29,15 @@ support differ.
 | 3096 | IC-9700 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Beta — hardware tested |
 | 3097 | IC-705 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Beta — hardware tested |
 | 3098 | IC-905 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
-| 3099 | IC-7760 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
+| 3099 | IC-7760 (Network) | AUDIO_RX, AUDIO_TX | Untested over the network |
 | 3100 | IC-7300MK2 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
 
 "Untested" means the model descriptor was written from the shared
 implementation but no one has run it against that radio. It is expected to work;
 it has not been shown to.
+
+The IC-7760 offers no `IQ_RX`: its [LAN] connector carries AF or a 12 kHz IF,
+and its I/Q leaves only through the RF deck's USB port.
 
 ## 2. Connecting
 
@@ -72,7 +75,7 @@ their ranges at runtime.
 | `net_control_port` | Control port | 0–65535, 0 = 50001 | 0 |
 | `net_radio_index` | Which advertised radio to use | −1 = select by name, else 0–7 | −1 |
 | `net_radio_name` | Radio to select by name | empty = this model's own name | empty |
-| `net_iq_mode` | Present stereo RX as I/Q | 0 / 1 | 0 |
+| `net_iq_mode` | Use stereo 16-bit LPCM for RX unless `net_rx_codec` is set explicitly. With this codec, models that offer `IQ_RX` can deliver the two channels as I and Q when the radio is set to I/Q output; on models without `IQ_RX` the channels carry receive audio | 0 / 1 | 0 |
 | `net_rx_codec` | RX wire codec | **index** into the list below | 0 |
 | `net_tx_codec` | TX wire codec | **index** into the list below | 0 |
 | `net_sample_rate` | Wire sample rate | **index**: 0=48000, 1=24000, 2=16000, 3=12000, 4=8000 | 0 |
