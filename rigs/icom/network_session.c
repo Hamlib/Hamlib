@@ -75,6 +75,7 @@ static void icom_network_session_close_fd(int fd)
 }
 
 #include "hamlib/rig.h"
+#include "misc.h"
 #include "network_proto.h"
 #include "network_seqbuf.h"
 #include "network_session.h"
@@ -598,6 +599,7 @@ static enum icom_network_rx_result icom_network_session_track_rx(
     struct icom_network_rxtrack *rt = &sock->rxtrack;
     enum icom_network_rx_result result;
     uint16_t type, sequence;
+    uint32_t digest;
 
     if (n < ICOM_NETWORK_HEADER_LEN) { return ICOM_NETWORK_RX_NEW; }
 
@@ -629,7 +631,9 @@ static enum icom_network_rx_result icom_network_session_track_rx(
         return ICOM_NETWORK_RX_NEW;
     }
 
-    result = icom_network_rxtrack_observe(rt, sequence, icom_network_now_ms());
+    digest = CRC32_function(buf, (uint32_t)n);
+    result = icom_network_rxtrack_observe(rt, sequence, digest,
+                                          icom_network_now_ms());
 
     if (sequence == 0 && result == ICOM_NETWORK_RX_DUPLICATE)
     {
@@ -639,14 +643,11 @@ static enum icom_network_rx_result icom_network_session_track_rx(
     if (result == ICOM_NETWORK_RX_RESYNC)
     {
         /* Too many outstanding gaps, a jump far beyond the replay window, or
-         * the radio numbering from scratch: the missing set can no longer be
-         * recovered by retransmits, so drop it and start again here rather
-         * than asking forever. */
+         * the radio numbering from scratch: the tracker has dropped the gaps
+         * retransmits can no longer recover, rather than asking forever. */
         rig_debug(RIG_DEBUG_WARN, "%s: %s sequence resync at %u\n", __func__,
                   icom_network_session_role_name(sock->role),
                   (unsigned)sequence);
-        icom_network_rxtrack_reset(rt);
-        icom_network_rxtrack_observe(rt, sequence, icom_network_now_ms());
         sock->resyncs++;
     }
     else if (result == ICOM_NETWORK_RX_DUPLICATE)
@@ -745,6 +746,21 @@ static int icom_network_session_await(struct icom_network_session_socket *s,
         else if (k == want_kind)
         {
             return n;
+        }
+
+        /* The CI-V socket waits here only for probe and ready, before the
+         * stream is opened: a CI-V frame is the previous client's, dropped
+         * unread, so the stream's own packet with its number is not a stale
+         * one. */
+        if (k == ICOM_NETWORK_PACKET_KIND_CIV)
+        {
+            uint16_t sequence = icom_network_get_le16(rbuf
+                                + ICOM_NETWORK_OFF_SEQUENCE);
+
+            rig_debug(RIG_DEBUG_TRACE, "%s: CI-V sequence %u before the open "
+                      "dropped unread\n", __func__, (unsigned)sequence);
+            icom_network_rxtrack_discard(&s->rxtrack, sequence,
+                                         CRC32_function(rbuf, (uint32_t)n));
         }
 
         /* idle / ping / unrelated handshake noise — keep reading */

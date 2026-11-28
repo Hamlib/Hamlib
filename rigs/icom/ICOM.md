@@ -320,8 +320,25 @@ arrives twice is delivered once, since a repeated ACK or reply would be taken as
 the answer to the next command. A sender that starts counting again (a reopened
 stream) is recognised and tracking restarts from it. A packet addressed to
 another client is dropped: a radio still holding the previous client's stream
-may send that client's packets, e.g. in answer to a retransmit request. Audio
-and I/Q follow their own rules, below.
+may send that client's packets, e.g. in answer to a retransmit request. It may
+also send one packet of the previous stream, addressed to this client and
+numbered past the start, around the opening of the new one (in the opens
+recorded, mostly during probe and ready). A packet is a copy only when both its
+number and its content (a CRC-32 of the packet) were received before, and never
+when it is numbered 0, which untracked packets carry too; a retransmitted packet
+is a byte-identical copy (measured for CI-V packets on the IC-7760 and IC-9700).
+Another packet with a number received before and other content is dropped as
+stale, since the next command would take a stale reply or NAK for its answer,
+unless the packet received with that number was dropped unread: a CI-V frame
+that comes during probe and ready, before the stream is opened, is the previous
+client's, and the new stream's packet with its number is delivered. One read
+after the open cannot be told from the new stream's packets; the response queue
+is emptied until the stream stays quiet, so it answers no command, but the new
+stream's packet with its number may then be dropped as stale. A restart within
+the numbers received shows only on its fourth packet, and the three before it
+are dropped; nor does it clear what was received, so a packet of the new stream
+byte for byte the same as the old stream's with its number is taken for a copy.
+Audio and I/Q follow their own rules, below.
 
 Packets are classified by the socket they arrive on. Lengths alone are
 ambiguous: a CI-V or audio packet can be exactly as long as a token or status
