@@ -6,7 +6,9 @@
  * requested configuration, the pipes carry the reader's responses, and
  * port.asyncio routes frontend reads through those pipes only while the
  * reader owns the physical port.  Starting the reader or the Morse handler
- * either leaves the thread running or leaves nothing behind.
+ * either leaves the thread running or leaves nothing behind.  Only the
+ * reader's start and stop close the pipes, so closing any other port closes
+ * that port alone.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -27,6 +29,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -36,6 +39,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "hamlib/rotator.h"
 #include "cache.h"
 #include "event.h"
 #include "iofunc.h"
@@ -1400,6 +1404,191 @@ static void test_port_close_closes_a_socket_on_descriptor_0(void)
     restore_fd0(saved);
 }
 
+/* Answers each GRBL command the way a configured controller does. */
+static void *run_fake_grbl(void *arg)
+{
+    static const char configured[] = "$1=255\r\n";
+    /* Ends this thread when the rotator's socket is left open. */
+    struct timeval timeout = { 2, 0 };
+    struct pollfd listener = { .fd = *(int *) arg, .events = POLLIN };
+    /* Linux gives accept() its descriptor when it is called, which could be
+     * descriptor 0.  With the connection there, the rotator has its socket. */
+    int fd = poll(&listener, 1, 5000) > 0
+             ? accept(listener.fd, NULL, NULL) : -1;
+    char request[64];
+
+    if (fd >= 0)
+    {
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    }
+
+    while (fd >= 0 && read(fd, request, sizeof(request)) > 0)
+    {
+        /* The rotator drops what arrives before it has sent its command. */
+        hl_usleep(100 * 1000);
+
+        if (write(fd, configured, sizeof(configured) - 1) < 0)
+        {
+            break;
+        }
+    }
+
+    if (fd >= 0) { close(fd); }
+
+    return NULL;
+}
+
+/* The GRBL rotator opens its network port with network_open(), not
+ * port_open(), so the port has no pipes, and closes it with port_close().
+ * That closes the socket and nothing else, whether descriptor 0 is the
+ * application's or the socket's. */
+static void test_rot_close_closes_only_its_own_socket(void)
+{
+    int app_owns_fd0;
+
+    for (app_owns_fd0 = 1; app_owns_fd0 >= 0; app_owns_fd0--)
+    {
+        int saved = save_fd0();
+        pthread_t grbl;
+        char path[32];
+        int listener;
+        int rot_fd;
+        ROT *rot;
+
+        snprintf(path, sizeof(path), "127.0.0.1:%d",
+                 bind_to_loopback(SOCK_STREAM, &listener));
+        TEST_ASSERT(listen(listener, 1) == 0);
+        TEST_ASSERT(pthread_create(&grbl, NULL, run_fake_grbl, &listener) == 0);
+
+        rot = rot_init(ROT_MODEL_GRBLTRK_NET);
+        TEST_ASSERT(rot != NULL);
+        TEST_ASSERT(rot_set_conf(rot, rot_token_lookup(rot, "rot_pathname"),
+                                 path) == RIG_OK);
+
+        if (!app_owns_fd0) { close(0); }
+
+        TEST_ASSERT(rot_open(rot) == RIG_OK);
+        rot_fd = ROTPORT(rot)->fd;
+        TEST_CHECK_(app_owns_fd0 ? rot_fd > 0 : rot_fd == 0,
+                    "the rotator's socket got descriptor %d", rot_fd);
+
+        TEST_CHECK(rot_close(rot) == RIG_OK);
+
+        if (app_owns_fd0)
+        {
+            TEST_CHECK_(fcntl(0, F_GETFD) != -1,
+                        "the application's descriptor 0 was closed");
+        }
+
+        TEST_CHECK_(fcntl(rot_fd, F_GETFD) == -1 && errno == EBADF,
+                    "the rotator's socket on descriptor %d was left open",
+                    rot_fd);
+
+        TEST_CHECK(rot_cleanup(rot) == RIG_OK);
+        TEST_CHECK(pthread_join(grbl, NULL) == 0);
+        close(listener);
+        restore_fd0(saved);
+    }
+}
+
+/* A pseudo-terminal stands in for a serial port; returns its master side. */
+static int open_pty(const char **slave)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+
+    if (master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0
+            && (*slave = ptsname(master)) != NULL)
+    {
+        return master;
+    }
+
+    if (master >= 0) { close(master); }
+
+    return -1;
+}
+
+/* rig_open() opens a hamlib_settings file it finds for the working directory
+ * and keeps it open, which would take the descriptor the test counts on.  An
+ * empty XDG_CONFIG_HOME has no such file.  Returns the old value, or NULL. */
+static char *use_empty_config_home(char *dir)
+{
+    const char *old = getenv("XDG_CONFIG_HOME");
+    char *saved = old ? strdup(old) : NULL;
+
+    TEST_ASSERT(old == NULL || saved != NULL);
+    strcpy(dir, "test_asyncio_config_XXXXXX");
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    TEST_ASSERT(setenv("XDG_CONFIG_HOME", dir, 1) == 0);
+    return saved;
+}
+
+static void restore_config_home(const char *dir, char *saved)
+{
+    if (saved != NULL)
+    {
+        setenv("XDG_CONFIG_HOME", saved, 1);
+        free(saved);
+    }
+    else
+    {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+
+    rmdir(dir);
+}
+
+/* PTT and DCD on a serial port of their own are opened with ser_open(), not
+ * port_open(), so the port has no pipes.  rig_close() closes that port and
+ * nothing else, whether descriptor 0 is the application's or the port's. */
+static void test_rig_close_closes_only_its_own_dcd_port(void)
+{
+    char config_home[64];
+    char *saved_config_home = use_empty_config_home(config_home);
+    int app_owns_fd0;
+
+    for (app_owns_fd0 = 1; app_owns_fd0 >= 0; app_owns_fd0--)
+    {
+        const char *slave = NULL;
+        int saved = save_fd0();
+        int master;
+        int dcd_fd;
+        RIG *rig;
+
+        master = open_pty(&slave);
+        TEST_ASSERT(master > 0);
+
+        rig = new_test_rig(0);
+        TEST_ASSERT(rig != NULL);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "dcd_type"), "CTS")
+                    == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "dcd_pathname"),
+                                 slave) == RIG_OK);
+
+        if (!app_owns_fd0) { close(0); }
+
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        dcd_fd = DCDPORT(rig)->fd;
+        TEST_CHECK_(app_owns_fd0 ? dcd_fd > 0 : dcd_fd == 0,
+                    "the DCD port got descriptor %d", dcd_fd);
+
+        TEST_CHECK(rig_close(rig) == RIG_OK);
+
+        if (app_owns_fd0)
+        {
+            TEST_CHECK_(fcntl(0, F_GETFD) != -1,
+                        "the application's descriptor 0 was closed");
+        }
+
+        TEST_CHECK_(fcntl(dcd_fd, F_GETFD) == -1 && errno == EBADF,
+                    "the DCD port on descriptor %d was left open", dcd_fd);
+
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+        close(master);
+        restore_fd0(saved);
+    }
+
+    restore_config_home(config_home, saved_config_home);
+}
 #endif
 
 TEST_LIST =
@@ -1451,6 +1640,10 @@ TEST_LIST =
 #endif
     { "port_close_closes_a_socket_on_descriptor_0",
       test_port_close_closes_a_socket_on_descriptor_0 },
+    { "rot_close_closes_only_its_own_socket",
+      test_rot_close_closes_only_its_own_socket },
+    { "rig_close_closes_only_its_own_dcd_port",
+      test_rig_close_closes_only_its_own_dcd_port },
 #endif
     { NULL, NULL }
 };
