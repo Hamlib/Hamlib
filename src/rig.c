@@ -9252,7 +9252,10 @@ static int rig_send_raw_unlocked(RIG *rig, const unsigned char *send,
             else if (*term == 0xfd) // then we want an Icom frame
             {
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: reading icom frame\n", __func__);
-                retval = read_icom_frame(rp, buf, reply_len);
+                /* all of the scratch buffer, so a frame too long for reply
+                 * is read to its end if it has at most 199 bytes */
+                retval = read_icom_frame(rp, buf,
+                                         buffer_allocated ? buf_len : sizeof(stack_buf));
             }
             else // we'll assume the provided terminator works
             {
