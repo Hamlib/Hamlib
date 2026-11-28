@@ -6,7 +6,9 @@
  * requested configuration, the pipes carry the reader's responses, and
  * port.asyncio routes frontend reads through those pipes only while the
  * reader owns the physical port.  Starting the reader or the Morse handler
- * either leaves the thread running or leaves nothing behind.
+ * either leaves the thread running or leaves nothing behind.  Only the
+ * reader's start and stop close the pipes, so closing any other port closes
+ * that port alone.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -24,6 +26,8 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 #include "hamlib/port.h"
@@ -584,6 +588,128 @@ static void test_second_rig_open_stops_the_reader(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
+#ifndef _WIN32
+/* A pseudo-terminal stands in for a serial port; returns its master side. */
+static int open_pty(const char **slave)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+
+    if (master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0
+            && (*slave = ptsname(master)) != NULL)
+    {
+        return master;
+    }
+
+    if (master >= 0) { close(master); }
+
+    return -1;
+}
+
+/* rig_open() opens a hamlib_settings file it finds for the working directory
+ * and keeps it open, which would take the descriptor the test counts on.  An
+ * empty XDG_CONFIG_HOME has no such file.  Returns the old value, or NULL. */
+static char *use_empty_config_home(char *dir)
+{
+    const char *old = getenv("XDG_CONFIG_HOME");
+    char *saved = old ? strdup(old) : NULL;
+
+    TEST_ASSERT(old == NULL || saved != NULL);
+    strcpy(dir, "test_asyncio_config_XXXXXX");
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    TEST_ASSERT(setenv("XDG_CONFIG_HOME", dir, 1) == 0);
+    return saved;
+}
+
+static void restore_config_home(const char *dir, char *saved)
+{
+    if (saved != NULL)
+    {
+        setenv("XDG_CONFIG_HOME", saved, 1);
+        free(saved);
+    }
+    else
+    {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+
+    rmdir(dir);
+}
+
+/* PTT and DCD on a serial port of their own are opened with ser_open(), not
+ * port_open(), so the port has no pipes.  rig_close() closes that port and
+ * nothing else, whether descriptor 0 is the application's or the port's. */
+static void test_rig_close_closes_only_its_own_dcd_port(void)
+{
+    char config_home[64];
+    char *saved_config_home = use_empty_config_home(config_home);
+    int app_owns_fd0;
+
+    for (app_owns_fd0 = 1; app_owns_fd0 >= 0; app_owns_fd0--)
+    {
+        const char *slave = NULL;
+        /* -1 when the test itself was started with descriptor 0 closed. */
+        int saved = dup(0);
+        int null_fd;
+        int master;
+        int dcd_fd;
+        RIG *rig;
+
+        TEST_ASSERT(saved >= 0 || errno == EBADF);
+        null_fd = open("/dev/null", O_RDONLY);
+        TEST_ASSERT(null_fd >= 0);
+
+        if (null_fd != 0)
+        {
+            TEST_ASSERT(dup2(null_fd, 0) == 0);
+            close(null_fd);
+        }
+
+        master = open_pty(&slave);
+        TEST_ASSERT(master > 0);
+
+        rig = new_test_rig(0);
+        TEST_ASSERT(rig != NULL);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "dcd_type"), "CTS")
+                    == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "dcd_pathname"),
+                                 slave) == RIG_OK);
+
+        if (!app_owns_fd0) { close(0); }
+
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        dcd_fd = DCDPORT(rig)->fd;
+        TEST_CHECK_(app_owns_fd0 ? dcd_fd > 0 : dcd_fd == 0,
+                    "the DCD port got descriptor %d", dcd_fd);
+
+        TEST_CHECK(rig_close(rig) == RIG_OK);
+
+        if (app_owns_fd0)
+        {
+            TEST_CHECK_(fcntl(0, F_GETFD) != -1,
+                        "the application's descriptor 0 was closed");
+        }
+
+        TEST_CHECK_(fcntl(dcd_fd, F_GETFD) == -1 && errno == EBADF,
+                    "the DCD port on descriptor %d was left open", dcd_fd);
+
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+        close(master);
+
+        if (saved >= 0)
+        {
+            TEST_ASSERT(dup2(saved, 0) == 0);
+            close(saved);
+        }
+        else
+        {
+            close(0);
+        }
+    }
+
+    restore_config_home(config_home, saved_config_home);
+}
+#endif
+
 TEST_LIST =
 {
     { "sync_pipe_is_separate_from_active_routing",
@@ -608,5 +734,9 @@ TEST_LIST =
       test_failed_morse_thread_start_rolls_back_state },
     { "second_rig_open_stops_the_reader",
       test_second_rig_open_stops_the_reader },
+#ifndef _WIN32
+    { "rig_close_closes_only_its_own_dcd_port",
+      test_rig_close_closes_only_its_own_dcd_port },
+#endif
     { NULL, NULL }
 };
