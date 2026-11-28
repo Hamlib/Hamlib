@@ -1148,7 +1148,12 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
  * \param rig   The #RIG handle of the radio to be opened
  *
  * Opens communication to a radio which \a RIG handle has been passed
- * by argument.
+ * by argument.  On a rig that is already open it stops the asynchronous
+ * reader, closes the port and returns -RIG_EINVAL, so that the next
+ * rig_open() starts over.  It waits for that reader to stop, also while the
+ * reader runs a callback, so the caller must not hold a lock that the
+ * callback needs to finish (on Android, where Hamlib cannot cancel a thread,
+ * the callback has to return).
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -1338,6 +1343,8 @@ int HAMLIB_API rig_open(RIG *rig)
         rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
                   __LINE__, &rs->comm_state,
                   rs->comm_state);
+        /* The reader reads this port, so it stops first, as in rig_close(). */
+        async_data_handler_stop(rig);
         port_close(rp, rp->type.rig);
         rs->comm_state = 0;
         RETURNFUNC2(-RIG_EINVAL);
