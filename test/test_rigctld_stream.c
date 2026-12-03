@@ -1215,6 +1215,124 @@ void test_udp_socket_create_null_port(void)
 }
 
 
+static ssize_t recv_timeout(int fd, unsigned char *buf, size_t len, int ms);
+
+/* On macOS (XNU in6_pcbsetport()), binding a dual-stack AF_INET6 socket to
+ * port 0 checks only IPv6 PCBs when selecting an ephemeral port, so an
+ * existing AF_INET socket on that port receives IPv4 datagrams ahead of the
+ * dual-stack stream socket. Hold AF_INET ephemeral ports across loopback and
+ * wildcard binds and verify every stream socket receives IPv4 loopback
+ * datagrams. */
+void test_udp_socket_create_ipv4_delivery(void)
+{
+    enum { HELD_PER_KIND = 64, ROUNDS = 768 };
+    int held_loopback[HELD_PER_KIND];
+    int held_any[HELD_PER_KIND];
+    int sender = -1;
+    int i;
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        held_loopback[i] = -1;
+        held_any[i] = -1;
+    }
+
+    sender = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (sender < 0)
+    {
+        /* IPv4 unavailable on this host; nothing to collide with. */
+        return;
+    }
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        struct sockaddr_in a4;
+
+        held_loopback[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        held_any[i] = socket(AF_INET, SOCK_DGRAM, 0);
+
+        if (held_loopback[i] < 0 || held_any[i] < 0)
+        {
+            goto cleanup;
+        }
+
+        memset(&a4, 0, sizeof(a4));
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a4.sin_port = 0;
+
+        if (bind(held_loopback[i], (struct sockaddr *)&a4, sizeof(a4)) < 0)
+        {
+            goto cleanup;
+        }
+
+        memset(&a4, 0, sizeof(a4));
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(INADDR_ANY);
+        a4.sin_port = 0;
+
+        if (bind(held_any[i], (struct sockaddr *)&a4, sizeof(a4)) < 0)
+        {
+            goto cleanup;
+        }
+    }
+
+    for (i = 0; i < ROUNDS; i++)
+    {
+        static const unsigned char probe[4] = { 0x48, 0x4c, 0x55, 0x50 };
+        unsigned char got[8];
+        struct sockaddr_in dst;
+        int fd = -1;
+        int port = 0;
+        ssize_t n;
+
+        TEST_ASSERT(rigctld_stream_udp_socket_create(&fd, &port) == 0);
+
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons((uint16_t)port);
+
+        TEST_ASSERT(sendto(sender, (const char *)probe, sizeof(probe), 0,
+                           (struct sockaddr *)&dst, sizeof(dst))
+                    == (ssize_t)sizeof(probe));
+
+        memset(got, 0, sizeof(got));
+        n = recv_timeout(fd, got, sizeof(got), 100);
+        socket_close(fd);
+
+        if (!TEST_CHECK_(n == (ssize_t)sizeof(probe)
+                         && memcmp(got, probe, sizeof(probe)) == 0,
+                         "round %d port %d: IPv4 loopback datagram did not "
+                         "reach stream socket (n=%zd)", i, port, n))
+        {
+            break;
+        }
+    }
+
+cleanup:
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        if (held_loopback[i] >= 0)
+        {
+            socket_close(held_loopback[i]);
+        }
+
+        if (held_any[i] >= 0)
+        {
+            socket_close(held_any[i]);
+        }
+    }
+
+    if (sender >= 0)
+    {
+        socket_close(sender);
+    }
+}
+
+
 /* --- Edge case tests for existing functions --- */
 
 void test_format_bitmask_str_exact_fit(void)
@@ -3022,6 +3140,7 @@ TEST_LIST =
     { "udp_socket_create_unique_ports", test_udp_socket_create_unique_ports },
     { "udp_socket_create_null_fd",  test_udp_socket_create_null_fd },
     { "udp_socket_create_null_port", test_udp_socket_create_null_port },
+    { "udp_socket_create_ipv4_delivery", test_udp_socket_create_ipv4_delivery },
 
     /* Edge cases */
     { "format_bitmask_str_exact_fit", test_format_bitmask_str_exact_fit },
