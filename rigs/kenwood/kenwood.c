@@ -2240,11 +2240,11 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
 
     /* set TX VFO */
     // if turning on split need to do some VFOB setup on Elecraft rigs to avoid SPLIT N/A and ER59 messages
-    if (rig->caps->rig_model ==
-            RIG_MODEL_K4 //  Elecraft needs VFOB to be same band as VFOA
-            || rig->caps->rig_model == RIG_MODEL_K3
-            || rig->caps->rig_model == RIG_MODEL_KX2
-            || rig->caps->rig_model == RIG_MODEL_KX3)
+    if (split == RIG_SPLIT_ON
+            && (rig->caps->rig_model == RIG_MODEL_K4
+                || rig->caps->rig_model == RIG_MODEL_K3
+                || rig->caps->rig_model == RIG_MODEL_KX2
+                || rig->caps->rig_model == RIG_MODEL_KX3))
     {
         freq_t freq_main_a;
         int cache_retval = rig_get_cache_freq(rig, RIG_VFO_A, &freq_main_a, NULL);
