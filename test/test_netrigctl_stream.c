@@ -66,6 +66,7 @@ TEST_LIST =
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <time.h>
 
 
 /* --- Subprocess rigctld management --- */
@@ -2284,6 +2285,7 @@ void test_tx_write_status_e2e(void)
 void test_tx_underrun_e2e(void)
 {
     struct rigctld_proc proc = {0};
+    proc.trace = 1;
 
     if (start_rigctld(&proc) < 0)
     {
@@ -2308,20 +2310,47 @@ void test_tx_underrun_e2e(void)
     int16_t samples[480];
     memset(samples, 0, sizeof(samples));
     size_t written = 0;
-    TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
-                                &written, 1000, NULL) == RIG_OK);
+    int write_rc = rig_stream_write(rig, stream, samples, sizeof(samples),
+                                    &written, 1000, NULL);
+    TEST_CHECK_(write_rc == RIG_OK && written == sizeof(samples),
+                "write rc=%d, sent %zu of %zu bytes", write_rc, written,
+                sizeof(samples));
 
     int got_underrun = 0;
+    int wait_rc = RIG_OK;
+    int events = 0;
+    unsigned int last_event = 0;
+    unsigned int last_flags = 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 5;
 
-    for (int i = 0; i < 6 && !got_underrun; i++)
+    while (!got_underrun)
     {
         struct rig_stream_write_status ev;
-        memset(&ev, 0, sizeof(ev));
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remaining_ms = (deadline.tv_sec - now.tv_sec) * 1000
+                            + (deadline.tv_nsec - now.tv_nsec) / 1000000;
 
-        if (rig_stream_wait_write_status(rig, stream, &ev, 700) != RIG_OK)
+        if (remaining_ms <= 0)
         {
-            continue;
+            wait_rc = -RIG_ETIMEOUT;
+            break;
         }
+
+        memset(&ev, 0, sizeof(ev));
+        wait_rc = rig_stream_wait_write_status(rig, stream, &ev,
+                                               (int)remaining_ms);
+
+        if (wait_rc != RIG_OK)
+        {
+            break;
+        }
+
+        events++;
+        last_event = ev.event;
+        last_flags = ev.flags;
 
         if (ev.event == RIG_STREAM_WRITE_EVENT_UNDERRUN)
         {
@@ -2331,7 +2360,27 @@ void test_tx_underrun_e2e(void)
         }
     }
 
-    TEST_CHECK_(got_underrun, "no UNDERRUN event arrived over the wire");
+    if (!got_underrun)
+    {
+        struct rig_stream_stats stats;
+        int stats_rc = rig_stream_get_stats(rig, stream, &stats);
+
+        TEST_CHECK_(0, "no UNDERRUN: write rc=%d bytes=%zu/%zu, "
+                       "wait rc=%d, events=%d last=%u flags=0x%x",
+                    write_rc, written, sizeof(samples), wait_rc, events,
+                    last_event, last_flags);
+
+        if (stats_rc == RIG_OK)
+        {
+            TEST_MSG("client stats: remote_underruns=%u events_dropped=%u "
+                     "link_loss=%u fail_reason=%u", stats.remote_underruns,
+                     stats.write_events_dropped, stats.link_loss, stats.fail_reason);
+        }
+        else
+        {
+            TEST_MSG("client stats unavailable: rc=%d", stats_rc);
+        }
+    }
 
     rig_stream_close(rig, stream);
     rig_close(rig);
