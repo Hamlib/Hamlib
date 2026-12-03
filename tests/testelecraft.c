@@ -2931,6 +2931,259 @@ static int run_setter_cases(void)
     return run_failed_write_reset_case(0);
 }
 
+struct split_vfo_b_peer
+{
+    int fd;
+    long long fa;
+    long long fb;
+    int fr;
+    int ft;
+    int fb_setters;
+    int status;
+};
+
+static int parse_elecraft_freq_setter(const char *command, char vfo,
+                                      long long *out)
+{
+    char trailing = '\0';
+    long long parsed = 0;
+
+    if (command[0] != 'F' || command[1] != vfo || strlen(command) != 14)
+    {
+        return -1;
+    }
+
+    if (sscanf(command + 2, "%11lld%c", &parsed, &trailing) != 2
+            || trailing != ';')
+    {
+        return -1;
+    }
+
+    *out = parsed;
+    return 0;
+}
+
+static int handle_split_vfo_b_command(struct split_vfo_b_peer *peer,
+                                      const char *command)
+{
+    char reply[48];
+
+    if (strcmp(command, "FA;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "FA%011lld;", peer->fa);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "FB;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "FB%011lld;", peer->fb);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "IF;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "IF%011lld     -000000 0001%c0%c001 ;",
+                 peer->fa, '0' + peer->fr, '0' + peer->ft);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "ID;") == 0)
+    {
+        return write_all(peer->fd, "ID017;", 6);
+    }
+
+    if (strcmp(command, "FR0;") == 0)
+    {
+        peer->fr = 0;
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FR1;") == 0)
+    {
+        peer->fr = 1;
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FT0;") == 0)
+    {
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FT1;") == 0)
+    {
+        peer->ft = 1;
+        return 0;
+    }
+
+    if (strncmp(command, "FA", 2) == 0)
+    {
+        return parse_elecraft_freq_setter(command, 'A', &peer->fa);
+    }
+
+    if (strncmp(command, "FB", 2) == 0)
+    {
+        peer->fb_setters++;
+        return parse_elecraft_freq_setter(command, 'B', &peer->fb);
+    }
+
+    fprintf(stderr, "split-vfo-b peer: unexpected command %s\n", command);
+    return -1;
+}
+
+static void *run_split_vfo_b_peer(void *arg)
+{
+    struct split_vfo_b_peer *peer = arg;
+    char command[64];
+
+    while (read_command(peer->fd, command, sizeof(command)) == 0)
+    {
+        if (handle_split_vfo_b_command(peer, command) != 0)
+        {
+            peer->status = 1;
+            shutdown_test_socket(peer->fd);
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+static int run_elecraft_split_vfo_b_case(rig_model_t model,
+        bool reenable_split)
+{
+    const long long parked_a = 7155390;
+    const long long parked_b = 7236000;
+    const long long expected_b = reenable_split ? parked_a : parked_b;
+    const int expected_ft = reenable_split ? 1 : 0;
+    const int expected_fb_setters = reenable_split ? 1 : 0;
+    struct split_vfo_b_peer peer =
+    {
+        .fd = -1,
+        .fa = parked_a,
+        .fb = parked_b,
+        .fr = 0,
+        .ft = 1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig;
+    freq_t freq_a = 0;
+    freq_t freq_b = 0;
+    split_t split = RIG_SPLIT_OFF;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+    int failed = 1;
+
+    if (open_test_connection(sockets) != 0) { return 1; }
+
+    if (bound_peer_reads(sockets[1]) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+    rig = rig_init(model);
+
+    if (rig == NULL)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    if (pthread_create(&thread, NULL, run_split_vfo_b_peer, &peer) != 0)
+    {
+        rig_cleanup(rig);
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 10000);
+
+    if (rig_get_freq(rig, RIG_VFO_A, &freq_a) != RIG_OK
+            || freq_a != (freq_t)parked_a)
+    {
+        fprintf(stderr, "%s: initial VFO A read failed (%.0f)\n",
+                rig->caps->model_name, freq_a);
+        goto cleanup;
+    }
+
+    if (rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+            || split != RIG_SPLIT_ON || tx_vfo != RIG_VFO_B)
+    {
+        fprintf(stderr, "%s: initial split read returned %d/%s\n",
+                rig->caps->model_name, split, rig_strvfo(tx_vfo));
+        goto cleanup;
+    }
+
+    if (rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_OFF, RIG_VFO_A) != RIG_OK)
+    {
+        fprintf(stderr, "%s: split-off failed\n", rig->caps->model_name);
+        goto cleanup;
+    }
+
+    rig_invalidate_cache(rig);
+
+    if (rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+            || split != RIG_SPLIT_OFF || tx_vfo != RIG_VFO_A
+            || rig_get_freq(rig, RIG_VFO_A, &freq_a) != RIG_OK
+            || rig_get_freq(rig, RIG_VFO_B, &freq_b) != RIG_OK
+            || freq_a != (freq_t)parked_a || freq_b != (freq_t)parked_b)
+    {
+        fprintf(stderr,
+                "%s: split-off state split=%d tx=%s A=%.0f B=%.0f\n",
+                rig->caps->model_name, split, rig_strvfo(tx_vfo), freq_a,
+                freq_b);
+        goto cleanup;
+    }
+
+    if (reenable_split)
+    {
+        if (rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON,
+                              RIG_VFO_B) != RIG_OK)
+        {
+            fprintf(stderr, "%s: split-on failed\n", rig->caps->model_name);
+            goto cleanup;
+        }
+    }
+
+    failed = 0;
+
+cleanup:
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    finish_test_writes(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+
+    if (peer.status != 0 || peer.fr != 0 || peer.ft != expected_ft
+            || peer.fa != parked_a || peer.fb != expected_b
+            || peer.fb_setters != expected_fb_setters)
+    {
+        fprintf(stderr,
+                "model %u (reenable=%d): peer fr=%d ft=%d fa=%lld fb=%lld "
+                "fb_setters=%d status=%d\n",
+                model, reenable_split, peer.fr, peer.ft, peer.fa, peer.fb,
+                peer.fb_setters, peer.status);
+        return 1;
+    }
+
+    return failed;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -2949,6 +3202,8 @@ int main(void)
     rig_register(&k4_caps);
     rig_register(&k3_caps);
     rig_register(&k3s_caps);
+    rig_register(&kx3_caps);
+    rig_register(&kx2_caps);
 
     if (run_case("receive-vfo-a", "FR0;", "FT0;", "TQ0;", RIG_OK,
                  RIG_VFO_A, RIG_VFO_MAIN, RIG_VFO_A) != 0)
@@ -3137,6 +3392,14 @@ int main(void)
     if (!failed) { failed = run_setter_cases(); }
     if (!failed) { failed = run_query_cases(); }
     if (!failed) { failed = run_raw_exchange_cases(); }
+
+    if (!failed)
+    {
+        failed = run_elecraft_split_vfo_b_case(RIG_MODEL_KX3, false)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX2, false)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX3, true)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX2, true);
+    }
 
 cleanup:
 #ifdef _WIN32
