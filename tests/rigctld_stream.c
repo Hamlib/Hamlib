@@ -1328,7 +1328,9 @@ static void poll_and_emit_write_status(struct rigctld_stream *stream)
     while (rig_stream_wait_write_status(stream->rig, stream->backend_stream,
                                         &ev, 0) == RIG_OK)
     {
-        send_write_status_packet(stream, &ev);
+        int ret = send_write_status_packet(stream, &ev);
+        rig_debug(RIG_DEBUG_TRACE, "%s: stream %d status event=%u send=%d\n",
+                  __func__, stream->stream_id, ev.event, ret);
     }
 }
 
@@ -1602,10 +1604,14 @@ static void *rigctld_stream_feeder_tx(void *arg)
 
             if (data_len > 0 || winfo_ptr)
             {
-                size_t bytes_written;
+                size_t bytes_written = 0;
                 int wret = rig_stream_write(stream->rig, stream->backend_stream,
                                             data, data_len, &bytes_written, 0,
                                             winfo_ptr);
+                rig_debug(RIG_DEBUG_TRACE,
+                          "%s: stream %d TX payload=%zu written=%zu rc=%d\n",
+                          __func__, stream->stream_id, data_len, bytes_written,
+                          wret);
 
                 if (wret == -RIG_EIO)
                 {
