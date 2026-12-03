@@ -528,52 +528,142 @@ int rigctld_stream_registry_count(struct rigctld_stream_registry *reg)
 }
 
 
-int rigctld_stream_udp_socket_create(int *sock_fd, int *port)
+static int bind_addr_in_use(void)
 {
-    int fd;
-    struct sockaddr_in6 addr;
-    socklen_t addrlen;
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEADDRINUSE;
+#else
+    return errno == EADDRINUSE;
+#endif
+}
 
-    if (!sock_fd || !port)
+
+/* Reserve an unused IPv4 ephemeral UDP port and return it in network byte
+ * order, or 0 when IPv4 is unavailable.
+ *
+ * On macOS (XNU in6_pcbsetport()), binding an AF_INET6 dual-stack socket
+ * (IPV6_V6ONLY=0) to sin6_port=0 checks only IPv6 PCBs when selecting an
+ * ephemeral port and can assign a port already bound by an AF_INET UDP socket.
+ * IPv4 datagrams sent to that port then match the AF_INET socket instead of
+ * the dual-stack stream socket. Probing INADDR_ANY:0 through the IPv4
+ * allocator selects a port unused by both AF_INET and dual-stack sockets
+ * before the dual-stack socket binds that explicit port. */
+static uint16_t reserve_ipv4_ephemeral_port(void)
+{
+    struct sockaddr_in addr4;
+    socklen_t addrlen = sizeof(addr4);
+    uint16_t port_net = 0;
+    int v4_fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (v4_fd < 0)
     {
-        return -1;
+        return 0;
     }
 
-    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    memset(&addr4, 0, sizeof(addr4));
+    addr4.sin_family = AF_INET;
+    addr4.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr4.sin_port = 0;
+
+    if (bind(v4_fd, (struct sockaddr *)&addr4, sizeof(addr4)) == 0
+            && getsockname(v4_fd, (struct sockaddr *)&addr4, &addrlen) == 0)
+    {
+        port_net = addr4.sin_port;
+    }
+
+    socket_close(v4_fd);
+    return port_net;
+}
+
+
+static int create_ipv4_udp_socket(int *sock_fd, int *port)
+{
+    struct sockaddr_in addr4;
+    socklen_t addrlen = sizeof(addr4);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
     if (fd < 0)
     {
         return -1;
     }
 
-    /* Allow IPv4 connections on IPv6 socket */
-    int off = 0;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
-               (const char *)&off, sizeof(off));
+    memset(&addr4, 0, sizeof(addr4));
+    addr4.sin_family = AF_INET;
+    addr4.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr4.sin_port = 0;
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_addr = in6addr_any;
-    addr.sin6_port = 0;  /* Ephemeral port */
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-    {
-        socket_close(fd);
-        return -1;
-    }
-
-    /* Retrieve the assigned port */
-    addrlen = sizeof(addr);
-
-    if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
+    if (bind(fd, (struct sockaddr *)&addr4, sizeof(addr4)) < 0
+            || getsockname(fd, (struct sockaddr *)&addr4, &addrlen) < 0)
     {
         socket_close(fd);
         return -1;
     }
 
     *sock_fd = fd;
-    *port = ntohs(addr.sin6_port);
+    *port = ntohs(addr4.sin_port);
     return 0;
+}
+
+
+int rigctld_stream_udp_socket_create(int *sock_fd, int *port)
+{
+    int attempt;
+
+    if (!sock_fd || !port)
+    {
+        return -1;
+    }
+
+    for (attempt = 0; attempt < 16; attempt++)
+    {
+        struct sockaddr_in6 addr;
+        socklen_t addrlen;
+        uint16_t candidate_port;
+        int in_use;
+        int off = 0;
+        int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+
+        if (fd < 0)
+        {
+            return create_ipv4_udp_socket(sock_fd, port);
+        }
+
+        /* Allow IPv4 connections on IPv6 socket */
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                   (const char *)&off, sizeof(off));
+
+        candidate_port = reserve_ipv4_ephemeral_port();
+
+        memset(&addr, 0, sizeof(addr));
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_any;
+        addr.sin6_port = candidate_port;
+
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        {
+            addrlen = sizeof(addr);
+
+            if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
+            {
+                socket_close(fd);
+                return -1;
+            }
+
+            *sock_fd = fd;
+            *port = ntohs(addr.sin6_port);
+            return 0;
+        }
+
+        in_use = bind_addr_in_use();
+        socket_close(fd);
+
+        if (candidate_port == 0 || !in_use)
+        {
+            return -1;
+        }
+    }
+
+    return -1;
 }
 
 
