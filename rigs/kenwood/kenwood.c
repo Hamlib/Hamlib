@@ -284,8 +284,7 @@ static int k4_stream_failure(RIG *rig, int error);
 static int k4_prepare_stream(RIG *rig);
 static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize);
 static int k4_drain_marker(RIG *rig, const char *command, char *data,
-                           size_t capacity, struct timespec *started, int budget,
-                           int recovering);
+                           size_t capacity, int64_t deadline, int recovering);
 
 static int kenwood_transaction_retry(RIG *rig, const char *cmdstr, char *data,
                                      size_t datasize)
@@ -467,11 +466,10 @@ transaction_write:
 
         if (RIG_IS_K4 && strcmp(priv->verify_cmd, "ID;") == 0)
         {
-            struct timespec started = {0};
+            int64_t deadline = rig_monotonic_ms() + rp->timeout;
             priv->k4_marker_pending = true;
             k4_verification_accounted = 1;
-            elapsed_ms(&started, HAMLIB_ELAPSED_SET);
-            retval = k4_drain_marker(rig, NULL, NULL, 0, &started, rp->timeout, 0);
+            retval = k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
             goto transaction_quit;
         }
     }
@@ -845,7 +843,7 @@ static int k4_stream_failure(RIG *rig, int error)
     return error;
 }
 
-static int k4_read_frame(RIG *rig, struct timespec *started, int budget)
+static int k4_read_frame(RIG *rig, int64_t deadline)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     hamlib_port_t *port = RIGPORT(rig);
@@ -853,14 +851,14 @@ static int k4_read_frame(RIG *rig, struct timespec *started, int budget)
     for (;;)
     {
         char byte[2];
-        int remaining = budget - elapsed_ms(started, HAMLIB_ELAPSED_GET);
+        int64_t remaining = deadline - rig_monotonic_ms();
         int saved_timeout = port->timeout;
         int saved_timeout_retry = port->timeout_retry;
         int retval;
 
         if (remaining <= 0) { return -RIG_ETIMEOUT; }
 
-        port->timeout = remaining;
+        port->timeout = (int)remaining;
         port->timeout_retry = 0;
         retval = read_string_direct(port, (unsigned char *)byte, sizeof(byte),
                                     ";", 1, 0, 1);
@@ -894,8 +892,7 @@ static int k4_read_frame(RIG *rig, struct timespec *started, int budget)
 }
 
 static int k4_drain_marker(RIG *rig, const char *command, char *data,
-                           size_t capacity, struct timespec *started, int budget,
-                           int recovering)
+                           size_t capacity, int64_t deadline, int recovering)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     int error = RIG_OK;
@@ -904,7 +901,7 @@ static int k4_drain_marker(RIG *rig, const char *command, char *data,
 
     for (int frames = 0; frames < 128; frames++)
     {
-        int retval = k4_read_frame(rig, started, budget);
+        int retval = k4_read_frame(rig, deadline);
         const char *frame = priv->k4_frame;
 
         if (retval != RIG_OK)
@@ -975,7 +972,7 @@ static int k4_drain_marker(RIG *rig, const char *command, char *data,
 /* A raw read (or the caller's flush) may have consumed only the beginning
  * of a frame. The first probe provides a delimiter before the final reply.
  * Only accept the selected final reply at a known frame boundary. */
-static int k4_finish_raw(RIG *rig, struct timespec *started)
+static int k4_finish_raw(RIG *rig, int64_t deadline)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     const char *fence = priv->k4_raw_fence;
@@ -997,7 +994,7 @@ static int k4_finish_raw(RIG *rig, struct timespec *started)
     for (int i = 0; i < 128; i++)
     {
         const char *frame = priv->k4_frame;
-        retval = k4_read_frame(rig, started, RIGPORT(rig)->timeout);
+        retval = k4_read_frame(rig, deadline);
         if (retval == -RIG_ETIMEOUT) { return retval; }
         if (retval != RIG_OK) { return k4_stream_failure(rig, retval); }
         if (!priv->k4_raw_frame_aligned)
@@ -1043,15 +1040,16 @@ static int k4_finish_raw(RIG *rig, struct timespec *started)
 static int k4_prepare_stream(RIG *rig)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    struct timespec started = {0};
+    int64_t deadline;
 
     if (priv->k4_stream_unusable) { return -RIG_EIO; }
     if (!priv->k4_marker_pending && !priv->k4_raw_fence) { return RIG_OK; }
 
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
-    if (priv->k4_raw_fence) { return k4_finish_raw(rig, &started); }
-    return k4_drain_marker(rig, NULL, NULL, 0, &started,
-                           RIGPORT(rig)->timeout, 1);
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+
+    if (priv->k4_raw_fence) { return k4_finish_raw(rig, deadline); }
+
+    return k4_drain_marker(rig, NULL, NULL, 0, deadline, 1);
 }
 
 /* Classify before generic raw I/O writes a potentially overlapping reply.
@@ -1136,22 +1134,22 @@ static int k4_write_command(RIG *rig, const char *command)
 static int k4_set_once(RIG *rig, const char *cmdstr)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    struct timespec started = {0};
-    int budget = RIGPORT(rig)->timeout;
+    int64_t deadline;
     int retval;
 
     if (priv->k4_stream_unusable) { return -RIG_EIO; }
 
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
     retval = k4_write_command(rig, cmdstr);
     if (retval != RIG_OK) { return retval; }
     retval = k4_write_command(rig, "ID");
     if (retval != RIG_OK) { return retval; }
-    return k4_drain_marker(rig, NULL, NULL, 0, &started, budget, 0);
+
+    return k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
 }
 
 static int k4_query_reply(RIG *rig, const char *command, char *reply,
-                          size_t capacity, struct timespec *started, int budget)
+                          size_t capacity, int64_t deadline)
 {
     int retval = k4_write_command(rig, command);
     if (retval != RIG_OK) { return retval; }
@@ -1162,13 +1160,14 @@ static int k4_query_reply(RIG *rig, const char *command, char *reply,
         retval = k4_write_command(rig, "ID");
         if (retval != RIG_OK) { return retval; }
     }
-    return k4_drain_marker(rig, command, reply, capacity, started, budget, 0);
+
+    return k4_drain_marker(rig, command, reply, capacity, deadline, 0);
 }
 
 static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    struct timespec started = {0};
+    int64_t deadline;
     char command[KENWOOD_MAX_BUF_LEN];
     char reply[KENWOOD_MAX_BUF_LEN];
     size_t length;
@@ -1193,9 +1192,9 @@ static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
 
     STATE(rig)->transaction_active = 1;
     if (priv->is_emulation) { RIGPORT(rig)->post_write_delay = 0; }
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
-    retval = k4_query_reply(rig, command, reply, sizeof(reply), &started,
-                            RIGPORT(rig)->timeout);
+
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    retval = k4_query_reply(rig, command, reply, sizeof(reply), deadline);
     STATE(rig)->transaction_active = 0;
 
     if (retval == RIG_OK)
@@ -1216,18 +1215,19 @@ static int k4_read_value(RIG *rig, const char *cmdstr, char *data,
                                 size_t datasize)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    struct timespec started = {0};
-    int budget = RIGPORT(rig)->timeout;
+    int64_t deadline;
     int retval;
 
     if (priv->k4_stream_unusable) { return -RIG_EIO; }
 
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
+    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
     retval = k4_write_command(rig, "ID");
     if (retval != RIG_OK) { return retval; }
-    retval = k4_drain_marker(rig, NULL, NULL, 0, &started, budget, 0);
+
+    retval = k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
     if (retval != RIG_OK) { return retval; }
-    return k4_query_reply(rig, cmdstr, data, datasize, &started, budget);
+
+    return k4_query_reply(rig, cmdstr, data, datasize, deadline);
 }
 
 int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr)

@@ -115,6 +115,8 @@ extern HAMLIB_EXPORT(int) rig_bit2idx(uint64_t v);
 
 extern HAMLIB_EXPORT(int) hl_usleep(rig_useconds_t usec);
 
+int64_t rig_monotonic_ms(void);
+
 extern HAMLIB_EXPORT(double) elapsed_ms(struct timespec *start, int start_flag);
 
 extern HAMLIB_EXPORT(vfo_t) vfo_fixup(RIG *rig, vfo_t vfo, split_t split);

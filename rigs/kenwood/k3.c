@@ -1453,12 +1453,11 @@ static int k4_read_value(RIG *rig, const char *command, freq_t *value)
 static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
                             freq_t *observed, int *confirmed, int matches)
 {
-    struct timespec started = {0};
+    int64_t deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
     freq_t previous = -1;
     int retval;
 
     *confirmed = 0;
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
 
     if (matches) { hl_usleep(50 * 1000); }
 
@@ -1479,7 +1478,7 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
             return RIG_OK;
         }
 
-        if (elapsed_ms(&started, HAMLIB_ELAPSED_GET) >= RIGPORT(rig)->timeout)
+        if (rig_monotonic_ms() >= deadline)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
                       __func__, command, requested, *observed);

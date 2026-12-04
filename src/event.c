@@ -43,10 +43,6 @@
 #  include <sys/time.h>
 #endif
 
-#if defined(__APPLE__)
-#  include <mach/mach_time.h>
-#endif
-
 #include <pthread.h>
 
 #include "hamlib/rig.h"
@@ -76,30 +72,11 @@ typedef struct rig_poll_routine_priv_data_s
 
 static int rig_poll_routine_is_running(const struct rig_state *rs);
 
-static int64_t rig_poll_monotonic_ms(void)
-{
-#if defined(__APPLE__)
-    mach_timebase_info_data_t timebase;
-    uint64_t ticks = mach_absolute_time();
-
-    mach_timebase_info(&timebase);
-    return (int64_t)((long double) ticks * timebase.numer / timebase.denom
-                     / 1000000.0L);
-#elif defined(_WIN32)
-    return (int64_t) GetTickCount64();
-#else
-    struct timespec now;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
-#endif
-}
-
 static void rig_poll_wait_until(rig_poll_routine_priv_data *poll_routine_priv,
                                 struct rig_state *rs,
                                 int64_t deadline_ms)
 {
-    int64_t delay_ms = deadline_ms - rig_poll_monotonic_ms();
+    int64_t delay_ms = deadline_ms - rig_monotonic_ms();
     struct timespec timeout;
     struct timeval now;
 
@@ -177,13 +154,13 @@ static void *rig_poll_routine(void *arg)
               __FILE__, __LINE__);
 
     update_occurred = 0;
-    rig_poll_schedule_init(&schedule, rig_poll_monotonic_ms(),
+    rig_poll_schedule_init(&schedule, rig_monotonic_ms(),
                            rig_get_poll_interval(rig));
 
     while (rig_poll_routine_is_running(rs))
     {
         schedule_result = rig_poll_schedule_advance(
-                              &schedule, rig_poll_monotonic_ms(),
+                              &schedule, rig_monotonic_ms(),
                               rig_get_poll_interval(rig));
 
         if (schedule_result.scan_cache)
@@ -326,7 +303,7 @@ static void *rig_poll_routine(void *arg)
         if (update_occurred || schedule_result.publish)
         {
             network_publish_rig_poll_data(rig);
-            rig_poll_schedule_published(&schedule, rig_poll_monotonic_ms());
+            rig_poll_schedule_published(&schedule, rig_monotonic_ms());
             update_occurred = 0;
         }
 
