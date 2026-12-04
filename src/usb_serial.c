@@ -38,6 +38,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
 #include <pthread.h>
@@ -50,6 +51,14 @@
 #include <unistd.h>
 
 #define USBSER_MAX 4                    /* adapters open at once */
+#define MAX_IF 32                       /* interface numbers we track (bitmask width) */
+#define PUMP_POLL_MS 100                /* how often the TX pump looks at run */
+/* Close waits for the bytes the chip took to go out on the line.  The chip
+ * only takes what its buffer holds, so that wait is short; this bounds it
+ * for a line held by flow control: a CP2102's 640-byte buffer at 300 baud
+ * is 21 s. */
+#define TX_DRAIN_MAX_NS 30000000000ULL
+#define TX_DRAIN_MARGIN_NS 5000000ULL   /* past the last stop bit */
 
 /* What this calls to reach usbfs and sysfs, and to start its threads:
  * tests/testusbserial.c defines these to a fake adapter before including
@@ -65,6 +74,10 @@
 #endif
 
 struct usbser;
+
+/* the flags the pump threads and the caller's thread share */
+#define FLAG_GET(flag) __atomic_load_n(&(flag), __ATOMIC_ACQUIRE)
+#define FLAG_SET(flag, v) __atomic_store_n(&(flag), (v), __ATOMIC_RELEASE)
 
 typedef struct
 {
@@ -98,10 +111,11 @@ struct usbser
     const usbser_chip_t *chip;
     int master, slave;                  /* the pseudo-terminal; Hamlib has slave */
     int rts, dtr;
-    volatile int run;
-    volatile int gone;                  /* the adapter went away */
-    volatile int failed;                /* or stopped taking our output */
+    int run;                            /* these three are shared with the pumps: */
+    int gone;                           /* the adapter went away */
+    int failed;                         /* or stopped taking our output */
     int pumps;                          /* pump threads still running */
+    int closing;                        /* usb_serial_close() is tearing it down */
     pthread_t rx, tx;
 };
 
@@ -119,7 +133,7 @@ static struct usbser *by_fd(int fd)
 
     for (i = 0; i < USBSER_MAX; i++)
     {
-        if (usbser[i].used && usbser[i].slave == fd)
+        if (usbser[i].used && !usbser[i].closing && usbser[i].slave == fd)
         {
             return &usbser[i];
         }
@@ -965,19 +979,20 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
                           unsigned int *pid)
 {
     uint8_t d[4096];
-    uint8_t cls[32];                    /* bInterfaceClass by number */
-    int sub_acm[32];                    /* subclass 2 (ACM) under class 2 */
-    int union_ctl[32];                  /* data interface -> control, from Union */
+    uint8_t cls[MAX_IF];                /* bInterfaceClass by number */
+    int sub_acm[MAX_IF];                /* subclass 2 (ACM) under class 2 */
+    int union_ctl[MAX_IF];              /* data interface -> control, from Union */
+    struct { int ifno; unsigned int in, out, mps, out_mps; } cand[MAX_IF];
+    int ncand = 0;
     int iad_first = -1, iad_count = 0;
     ssize_t n, i;
-    int ifno = -1, cur = -1, best_if = -1, k;
-    unsigned int in = 0, out = 0, mps = 0, best_in = 0, best_out = 0, best_mps = 0;
-    unsigned int out_mps = 0, best_out_mps = 0;
+    int cur = -1, k;
+    unsigned int in = 0, out = 0, mps = 0, out_mps = 0;
 
     memset(cls, 0, sizeof(cls));
     memset(sub_acm, 0, sizeof(sub_acm));
 
-    for (k = 0; k < 32; k++) { union_ctl[k] = -1; }
+    for (k = 0; k < MAX_IF; k++) { union_ctl[k] = -1; }
 
     USBSER_LSEEK(u->usbfd, 0, SEEK_SET);
     n = USBSER_READ(u->usbfd, d, sizeof(d));
@@ -996,22 +1011,33 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
     u->bcd_device = (unsigned int)(d[12] | d[13] << 8);
     u->ninterfaces = 0;
 
-    for (i = d[0]; i + 2 <= n && d[i] >= 2; i += d[i])
+    /* every interface with a bulk IN and OUT is a candidate (the first
+     * alternate setting that has them); which one is the serial function is
+     * decided below, once the Union and IAD descriptors are all known */
+    for (i = d[0]; ; i += d[i])
     {
-        if (d[i] > n - i)
-        {
-            break;                                      /* cut off: stop here */
-        }
+        int end = !(i + 2 <= n && d[i] >= 2) || d[i] > n - i;   /* or cut off */
 
-        if (d[i + 1] == 4 && d[i] >= 9)                 /* interface */
+        if (end || (d[i + 1] == 4 && d[i] >= 9))        /* interface, or the end */
         {
-            if (best_if < 0 && cur >= 0 && in && out && (want < 0 || cur == want))
+            if (cur >= 0 && cur < MAX_IF && in && out && ncand < MAX_IF)
             {
-                best_if = cur;
-                best_in = in;
-                best_out = out;
-                best_mps = mps;
-                best_out_mps = out_mps;
+                for (k = 0; k < ncand && cand[k].ifno != cur; k++) { }
+
+                if (k == ncand)
+                {
+                    cand[ncand].ifno = cur;
+                    cand[ncand].in = in;
+                    cand[ncand].out = out;
+                    cand[ncand].mps = mps;
+                    cand[ncand].out_mps = out_mps;
+                    ncand++;
+                }
+            }
+
+            if (end)
+            {
+                break;
             }
 
             cur = d[i + 2];
@@ -1022,7 +1048,7 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
                 u->ninterfaces++;
             }
 
-            if (cur < 32)
+            if (cur < MAX_IF)
             {
                 cls[cur] = d[i + 5];
                 sub_acm[cur] = d[i + 5] == 2 && d[i + 6] == 2;
@@ -1042,7 +1068,7 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
             /* CDC Union: bMasterInterface, then its bSlaveInterfaces */
             for (k = 4; k < d[i]; k++)
             {
-                if (d[i + k] < 32) { union_ctl[d[i + k]] = d[i + 3]; }
+                if (d[i + k] < MAX_IF) { union_ctl[d[i + k]] = d[i + 3]; }
             }
         }
         else if (d[i + 1] == 5 && d[i] >= 7 && cur >= 0 && (d[i + 3] & 3) == 2)   /* bulk */
@@ -1063,56 +1089,59 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
         }
     }
 
-    if (best_if < 0 && cur >= 0 && in && out && (want < 0 || cur == want))
+    /* The first candidate (or the one asked for) that is a serial port.  A
+     * CDC data interface is one only with an ACM control interface: the
+     * Union's master when there is a Union (a CDC Ethernet function has the
+     * same Union and a data interface with two bulk endpoints, and is not
+     * touched), else the ACM IAD holding it, else an ACM interface just
+     * before it. */
+    for (k = 0; k < ncand; k++)
     {
-        best_if = cur;
-        best_in = in;
-        best_out = out;
-        best_mps = mps;
-        best_out_mps = out_mps;
+        int c = cand[k].ifno, ctl = -1;
+        int cdc = cls[c] == 0x0a || sub_acm[c];
+
+        if (want >= 0 && c != want)
+        {
+            continue;
+        }
+
+        if (sub_acm[c])
+        {
+            ctl = c;                                    /* one interface does both */
+        }
+        else if (cls[c] == 0x0a && union_ctl[c] >= 0)
+        {
+            ctl = union_ctl[c] < MAX_IF && sub_acm[union_ctl[c]] ? union_ctl[c] : -1;
+        }
+        else if (cls[c] == 0x0a && iad_first >= 0 && c >= iad_first && c < iad_first + iad_count)
+        {
+            ctl = iad_first;
+        }
+        else if (cls[c] == 0x0a && c > 0 && sub_acm[c - 1])
+        {
+            ctl = c - 1;
+        }
+
+        if (cdc && ctl < 0)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: interface %d is a CDC data interface of no "
+                      "ACM function: not a serial port\n", __func__, c);
+            continue;
+        }
+
+        u->ifno = c;
+        u->ep_in = cand[k].in;
+        u->ep_out = cand[k].out;
+        u->in_mps = cand[k].mps;
+        u->out_mps = cand[k].out_mps;
+        u->ctl_if = ctl;
+        u->cdc_data = cdc;
+        return RIG_OK;
     }
 
-    if (best_if < 0)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: %04x:%04x has no bulk endpoint pair%s\n",
-                  __func__, *vid, *pid, want >= 0 ? " on that interface" : "");
-        return -RIG_EIO;
-    }
-
-    ifno = best_if;
-    u->ifno = ifno;
-    u->ep_in = best_in;
-    u->ep_out = best_out;
-    u->in_mps = best_mps;
-    u->out_mps = best_out_mps;
-    u->ctl_if = -1;
-    u->cdc_data = ifno < 32 && (cls[ifno] == 0x0a || sub_acm[ifno]);
-
-    if (u->cdc_data)
-    {
-        if (sub_acm[ifno])
-        {
-            u->ctl_if = ifno;                           /* one interface does both */
-        }
-        else if (union_ctl[ifno] >= 0)
-        {
-            u->ctl_if = union_ctl[ifno];
-        }
-        else if (iad_first >= 0 && ifno >= iad_first && ifno < iad_first + iad_count)
-        {
-            u->ctl_if = iad_first;
-        }
-        else if (ifno > 0 && sub_acm[ifno - 1])
-        {
-            u->ctl_if = ifno - 1;
-        }
-        else
-        {
-            u->cdc_data = 0;                            /* a data interface, but no ACM */
-        }
-    }
-
-    return RIG_OK;
+    rig_debug(RIG_DEBUG_ERR, "%s: %04x:%04x has no serial bulk endpoint pair%s\n",
+              __func__, *vid, *pid, want >= 0 ? " on that interface" : "");
+    return -RIG_EIO;
 }
 
 /* ---- the pump ---- */
@@ -1123,7 +1152,7 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
 static void pump_done(struct usbser *u)
 {
     if (__atomic_sub_fetch(&u->pumps, 1, __ATOMIC_ACQ_REL) == 0
-            && (u->gone || u->failed) && u->master >= 0)
+            && (FLAG_GET(u->gone) || FLAG_GET(u->failed)) && u->master >= 0)
     {
         close(u->master);
         u->master = -1;
@@ -1149,7 +1178,7 @@ static void *rx_pump(void *arg)
         want = sizeof(b);
     }
 
-    while (u->run && !u->gone && !u->failed)
+    while (FLAG_GET(u->run) && !FLAG_GET(u->gone) && !FLAG_GET(u->failed))
     {
         int n = bulk(u, u->ep_in, b, want, 100);
         int off = 0;
@@ -1159,7 +1188,7 @@ static void *rx_pump(void *arg)
             if (unplugged(errno))
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: adapter gone\n", __func__);
-                u->gone = 1;
+                FLAG_SET(u->gone, 1);
                 break;
             }
 
@@ -1178,7 +1207,7 @@ static void *rx_pump(void *arg)
 
         /* the master is non-blocking: with nobody reading the port, this
          * waits for room, but never past a close */
-        while (off < n && u->run && !u->gone && !u->failed)
+        while (off < n && FLAG_GET(u->run) && !FLAG_GET(u->gone) && !FLAG_GET(u->failed))
         {
             ssize_t w = write(u->master, b + off, (size_t)(n - off));
 
@@ -1232,7 +1261,7 @@ static int tx_send(struct usbser *u, const uint8_t *b, size_t n)
         if (r < 0 && unplugged(errno))
         {
             rig_debug(RIG_DEBUG_ERR, "%s: adapter gone\n", __func__);
-            u->gone = 1;
+            FLAG_SET(u->gone, 1);
             return -1;
         }
 
@@ -1247,7 +1276,7 @@ static int tx_send(struct usbser *u, const uint8_t *b, size_t n)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: the adapter takes no output: %s\n", __func__,
                       r < 0 ? strerror(errno) : "nothing sent");
-            u->failed = 1;
+            FLAG_SET(u->failed, 1);
             return -1;
         }
 
@@ -1266,8 +1295,9 @@ static void *tx_pump(void *arg)
 {
     struct usbser *u = arg;
     uint8_t b[512];
+    int closing = 0;
 
-    while (!u->gone && !u->failed)
+    while (!FLAG_GET(u->gone) && !FLAG_GET(u->failed))
     {
         struct pollfd p;
         ssize_t n;
@@ -1276,12 +1306,21 @@ static void *tx_pump(void *arg)
         p.events = POLLIN;
         p.revents = 0;
 
-        if (poll(&p, 1, 100) <= 0 || !(p.revents & POLLIN)
+        if (poll(&p, 1, closing ? 0 : PUMP_POLL_MS) <= 0 || !(p.revents & POLLIN)
                 || (n = read(u->master, b, sizeof(b))) <= 0)
         {
-            if (!u->run)
+            /* Seeing the close is not enough: the caller may have written
+             * its last command after this poll timed out and before it
+             * closed.  The queue is empty only when a look made after
+             * seeing the close finds nothing. */
+            if (closing)
             {
-                break;                  /* closing, and nothing left */
+                break;
+            }
+
+            if (!FLAG_GET(u->run))
+            {
+                closing = 1;
             }
 
             continue;
@@ -1324,7 +1363,7 @@ static void give_back(struct usbser *u, int ifno)
 
     /* only what take() claimed: an interface found and then refused (an
      * unsupported chip behind "usbfd:N") is the caller's, left as it is */
-    if (ifno < 0 || ifno >= 32 || u->usbfd < 0 || !(u->claimed & (1U << ifno)))
+    if (ifno < 0 || ifno >= MAX_IF || u->usbfd < 0 || !(u->claimed & (1U << ifno)))
     {
         return;
     }
@@ -1346,45 +1385,55 @@ static int take(struct usbser *u, int ifno)
 
     memset(&dc, 0, sizeof(dc));
     dc.interface = i;
+    /* a kernel driver is detached, but not another program's usbfs claim:
+     * a second open of the same port is refused, the first keeps it */
+    dc.flags = USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER;
+    snprintf(dc.driver, sizeof(dc.driver), "usbfs");
 
-    if (ifno < 0 || ifno >= 32
+    if (ifno < 0 || ifno >= MAX_IF
             || (USBSER_IOCTL(u->usbfd, USBDEVFS_DISCONNECT_CLAIM, &dc) < 0
                 && USBSER_IOCTL(u->usbfd, USBDEVFS_CLAIMINTERFACE, &i) < 0))
     {
+        int busy = errno == EBUSY;
+
         rig_debug(RIG_DEBUG_ERR, "%s: cannot claim interface %d: %s\n", __func__,
-                  ifno, strerror(errno));
-        return -RIG_EIO;
+                  ifno, busy ? "in use by another program" : strerror(errno));
+        return busy ? -RIG_EACCESS : -RIG_EIO;
     }
 
     u->claimed |= 1U << ifno;
     return RIG_OK;
 }
 
+/* Tear a port down and free its slot.  Called without usbser_lock: the
+ * slot is either not yet visible (a failed open) or marked closing, so no
+ * other call reaches it, and the wait for the line and the thread joins
+ * hold up nobody else's PTT. */
 static void release(struct usbser *u)
 {
-    if (u->run)
+    if (FLAG_GET(u->run))
     {
-        u->run = 0;
+        FLAG_SET(u->run, 0);
         pthread_join(u->rx, NULL);
         pthread_join(u->tx, NULL);
     }
 
     /* USB only says the chip took the bytes: they are still going out at the
-     * line's rate, so wait for that (2 s at most) before the chip's fini
-     * disables its UART (CP210x) or purges its queues (PL2303) */
-    if (!u->gone && u->tx_done_ns)
+     * line's rate, so wait for that before the chip's fini disables its UART
+     * (CP210x) or purges its queues (PL2303) */
+    if (!FLAG_GET(u->gone) && u->tx_done_ns)
     {
-        uint64_t t = mono_ns(), end = u->tx_done_ns + 2 * u->char_ns + 5000000ULL;
+        uint64_t t = mono_ns(), end = u->tx_done_ns + 2 * u->char_ns + TX_DRAIN_MARGIN_NS;
 
         if (end > t)
         {
             uint64_t w = end - t;
 
-            hl_usleep((w > 2000000000ULL ? 2000000000ULL : w) / 1000);
+            hl_usleep((w > TX_DRAIN_MAX_NS ? TX_DRAIN_MAX_NS : w) / 1000);
         }
     }
 
-    if (u->chip && u->ifno >= 0 && !u->gone)
+    if (u->chip && u->ifno >= 0 && !FLAG_GET(u->gone))
     {
         u->rts = u->dtr = 0;
         u->chip->set_lines(u);
@@ -1403,7 +1452,9 @@ static void release(struct usbser *u)
     if (u->slave >= 0) { close(u->slave); }
     if (u->master >= 0) { close(u->master); }
 
+    pthread_mutex_lock(&usbser_lock);
     memset(u, 0, sizeof(*u));
+    pthread_mutex_unlock(&usbser_lock);
 }
 
 int usb_serial_open(hamlib_port_t *rp)
@@ -1452,7 +1503,22 @@ int usb_serial_open(hamlib_port_t *rp)
 
     if (!strncmp(a, "usbfd:", 6))
     {
-        u->usbfd = atoi(a + 6);
+        char *end;
+        long fd;
+
+        errno = 0;
+        fd = strtol(a + 6, &end, 10);
+
+        /* the whole of it a descriptor number: "usbfd:typo" is not stdin */
+        if (a[6] < '0' || a[6] > '9' || *end != '\0' || errno || fd > INT_MAX)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: bad descriptor \"%s\" (usbfd:N)\n", __func__,
+                      rp->pathname);
+            err = -RIG_EINVAL;
+            goto fail;
+        }
+
+        u->usbfd = (int)fd;
     }
     else
     {
@@ -1568,19 +1634,19 @@ int usb_serial_open(hamlib_port_t *rp)
         goto fail;
     }
 
-    u->run = 1;
+    FLAG_SET(u->run, 1);
     u->pumps = 2;
 
     if (USBSER_PTHREAD_CREATE(&u->rx, NULL, rx_pump, u))
     {
-        u->run = 0;
+        FLAG_SET(u->run, 0);
         err = -RIG_EIO;
         goto fail;
     }
 
     if (USBSER_PTHREAD_CREATE(&u->tx, NULL, tx_pump, u))
     {
-        u->run = 0;
+        FLAG_SET(u->run, 0);
         pthread_join(u->rx, NULL);
         err = -RIG_EIO;
         goto fail;
@@ -1592,9 +1658,7 @@ int usb_serial_open(hamlib_port_t *rp)
     return u->slave;
 
 fail:
-    pthread_mutex_lock(&usbser_lock);
     release(u);
-    pthread_mutex_unlock(&usbser_lock);
     /* never a descriptor: 0 would hand the caller stdin as the port */
     return err < 0 ? err : -RIG_EIO;
 }
@@ -1605,6 +1669,16 @@ int usb_serial_setup(hamlib_port_t *rp)
 {
     struct usbser *u;
     int r = -RIG_EINVAL;
+
+    /* A PTT or DCD port, which uses only the lines, is opened with no
+     * framing and gets 8N1; this is the CAT port's setup, and as on a tty
+     * zero data or stop bits are refused, not taken for a default. */
+    if (rp->parm.serial.data_bits == 0 || rp->parm.serial.stop_bits == 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %d data bits, %d stop bits: not supported\n",
+                  __func__, rp->parm.serial.data_bits, rp->parm.serial.stop_bits);
+        return -RIG_EINVAL;
+    }
 
     pthread_mutex_lock(&usbser_lock);
     u = by_fd(rp->fd);
@@ -1703,10 +1777,15 @@ void usb_serial_close(int fd)
 
     if (u)
     {
-        release(u);
+        u->closing = 1;                 /* by_fd() no longer finds it */
     }
 
     pthread_mutex_unlock(&usbser_lock);
+
+    if (u)
+    {
+        release(u);
+    }
 }
 
 #else /* not Linux usbfs */
