@@ -33,6 +33,7 @@
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream_proto.h"
+#include "network_proto.h"
 
 #define MOCK_SERVER_ID 0xA1A2A3A4u
 
@@ -164,6 +165,10 @@ struct mock_server
     HAMLIB_ATOMIC int close_civ;
     /* Datagrams received on any socket, silent or not. */
     HAMLIB_ATOMIC int rx_packets;
+
+    /* First two client TX packets, indexed by their audio send sequence. */
+    uint8_t tx_audio[2][ICOM_NETWORK_AUDIO_MAX_PAYLOAD];
+    HAMLIB_ATOMIC size_t tx_audio_length[2];
 
     /* Scripted audio. Setting audio_script_go sends audio_script_count data
      * packets, in the order listed, with the sequence numbers in audio_script;
