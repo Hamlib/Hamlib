@@ -1420,12 +1420,14 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     return RIG_OK;
 }
 
-static int k4_read_value(RIG *rig, const char *command, freq_t *value)
+static int k4_read_value(RIG *rig, const char *command, freq_t *value,
+                         int64_t deadline)
 {
     char reply[KENWOOD_MAX_BUF_LEN];
     size_t length = command[1] == 'T' ? 3 : 13;
     size_t i;
-    int retval = kenwood_transaction_k4_read(rig, command, reply, sizeof(reply));
+    int retval = kenwood_transaction_k4_read_until(rig, command, reply,
+                 sizeof(reply), deadline);
 
     if (retval != RIG_OK) { return retval; }
 
@@ -1454,19 +1456,27 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
                             freq_t *observed, int *confirmed, int matches)
 {
     int64_t deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    const int settle_interval_ms = 50;
     freq_t previous = -1;
-    int retval;
+    int settle_ms = matches ? settle_interval_ms : 0;
+    int retained = 0;
 
     *confirmed = 0;
 
-    if (matches) { hl_usleep(50 * 1000); }
-
-    do
+    while (deadline - rig_monotonic_ms() > settle_ms)
     {
-        retval = k4_read_value(rig, command, observed);
+        freq_t sample;
+        int retval;
 
+        if (settle_ms) { hl_usleep(settle_ms * 1000); }
+        if (rig_monotonic_ms() >= deadline) { break; }
+
+        retval = k4_read_value(rig, command, &sample, deadline);
+        if (retval == -RIG_ETIMEOUT) { break; }
         if (retval != RIG_OK) { return retval; }
+        if (rig_monotonic_ms() >= deadline) { break; }
 
+        *observed = sample;
         matches = *observed == requested ? matches + 1 : 0;
 
         /* CAT replies are untagged: a matching notification can precede rollback.
@@ -1478,24 +1488,21 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
             return RIG_OK;
         }
 
-        if (rig_monotonic_ms() >= deadline)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
-                      __func__, command, requested, *observed);
-
-            if (*observed != requested && *observed == previous)
-            {
-                *confirmed = 1;
-                return -RIG_ERJCTED;
-            }
-
-            return -RIG_ETIMEOUT;
-        }
-
+        retained = *observed != requested && *observed == previous;
         previous = *observed;
-        hl_usleep(50 * 1000);
+        settle_ms = settle_interval_ms;
     }
-    while (1);
+
+    /* Only complete readbacks within the deadline can establish retention. */
+    if (retained)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
+                  __func__, command, requested, *observed);
+        *confirmed = 1;
+        return -RIG_ERJCTED;
+    }
+
+    return -RIG_ETIMEOUT;
 }
 
 static void k4_invalidate_state(RIG *rig)
@@ -1543,7 +1550,7 @@ static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     freq = trunc(freq);
     SNPRINTF(command, sizeof(command), "F%c", vfo == RIG_VFO_A ? 'A' : 'B');
     rig_set_cache_freq(rig, vfo, 0);
-    retval = k4_read_value(rig, command, &observed);
+    retval = k4_read_value(rig, command, &observed, 0);
 
     if (retval != RIG_OK) { return retval; }
 
@@ -1574,7 +1581,7 @@ static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 static int k4_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split, vfo_t *txvfo)
 {
     freq_t observed;
-    int retval = k4_read_value(rig, "FT", &observed);
+    int retval = k4_read_value(rig, "FT", &observed, 0);
 
     if (retval != RIG_OK)
     {
@@ -1627,7 +1634,7 @@ static int k4_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
     { return -RIG_EINVAL; }
 
     k4_invalidate_state(rig);
-    retval = k4_read_value(rig, "FT", &observed);
+    retval = k4_read_value(rig, "FT", &observed, 0);
 
     if (retval != RIG_OK) { return retval; }
 
