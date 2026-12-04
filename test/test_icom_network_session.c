@@ -622,6 +622,347 @@ void test_session_civ_duplicate_dropped(void)
     mock_stop(&mock);
 }
 
+/* A radio still holding the previous client's CI-V stream first sends one
+ * packet of it, numbered past 0, before or just after the stream is opened,
+ * and then numbers the new stream from 0. Asked for the numbers below that
+ * packet, it sends the previous stream's packets, addressed to the previous
+ * client, once the stream is open. The new stream's packets with those
+ * numbers, the reply to the first command among them, must not be taken for
+ * copies. */
+void test_session_civ_reply_after_left_over_packet(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n, after_open;
+
+    for (after_open = 0; after_open <= 1; after_open++)
+    {
+        mock_start(&mock);
+        mock.civ_left_over = 40;
+        mock.civ_left_over_after_open = after_open;
+        s = civ_session(&mock);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == (int)sizeof(mock_freq_resp),
+                    "first reply, left-over packet %s the open: %d",
+                    after_open ? "after" : "before", n);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+/* A packet addressed to the previous client is not this stream's, even with
+ * the number of the reply that follows it: the reply is the frame read. */
+void test_session_civ_reply_after_packet_for_previous_client(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n;
+
+    mock_start(&mock);
+    mock.civ_foreign_before_reply = 1;
+    s = civ_session(&mock);
+
+    TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+    TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                "first frame read: %d bytes", n);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* The left-over packet of the previous client's stream, sent before the open
+ * (in the opens recorded, numbered 22 to 24), is dropped unread while the
+ * stream is set up: the new stream's packet with its number, here the reply
+ * to the second command, is not taken for a stale one. */
+void test_session_civ_reply_numbered_as_left_over_packet(void)
+{
+    static const int left_over[] = { 1, 22 };
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int i, j, n;
+
+    for (j = 0; j < 2; j++)
+    {
+        mock_start(&mock);
+        /* no idles, so that the replies are the new stream's packets 0 and
+         * the left-over packet's number */
+        mock.civ_idle_ms = 0;
+        mock.civ_left_over = left_over[j];
+        s = civ_session(&mock);
+
+        for (i = 1; i <= 2; i++)
+        {
+            if (i == 2) { mock.civ_sequence_jump = left_over[j] - 1; }
+
+            TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd))
+                        == (int)sizeof(cmd));
+            n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+            TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                        && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                        "reply %d, left-over packet %d: %d bytes", i,
+                        left_over[j], n);
+        }
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+/* The same packet sent just after the open: the stream may already be
+ * sending, so it is dropped with the open but its number stays received, and
+ * the new stream's packet with that number, here the reply to the second
+ * command, may be dropped as a stale one. That is the cost of telling such a
+ * packet apart only before the open. What is read is never the left-over
+ * packet, and the next command gets its own reply. */
+void test_session_civ_reply_numbered_as_left_over_packet_after_open(void)
+{
+    static const int left_over[] = { 1, 22 };
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int i, j, n;
+
+    for (j = 0; j < 2; j++)
+    {
+        mock_start(&mock);
+        /* no idles, so that the replies are the new stream's packets 0, the
+         * left-over packet's number and the one after it */
+        mock.civ_idle_ms = 0;
+        mock.civ_left_over = left_over[j];
+        mock.civ_left_over_after_open = 1;
+        s = civ_session(&mock);
+
+        for (i = 1; i <= 3; i++)
+        {
+            int own;
+
+            if (i == 2) { mock.civ_sequence_jump = left_over[j] - 1; }
+
+            TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd))
+                        == (int)sizeof(cmd));
+            n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+            own = n == (int)sizeof(mock_freq_resp)
+                  && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0;
+            TEST_CHECK_(own || (i == 2 && n == -RIG_ETIMEOUT),
+                        "reply %d, left-over packet %d: %d bytes%s", i,
+                        left_over[j], n,
+                        n == 6 && rx[4] == 0xfa ? ", the NAK" : "");
+        }
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+/* A packet of the previous client's stream, addressed to this one, that comes
+ * after the new stream's packet with its number is dropped: the next command
+ * gets its own reply, not that NAK. */
+void test_session_civ_stale_packet_after_reply_with_its_number(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int i, n;
+
+    mock_start(&mock);
+    /* no idles, so that the replies are the new stream's packets 0, 1, 2 */
+    mock.civ_idle_ms = 0;
+    s = civ_session(&mock);
+
+    for (i = 1; i <= 3; i++)
+    {
+        if (i == 2)
+        {
+            /* the NAK numbered 1 follows the reply numbered 1 */
+            mock.civ_left_over_after_reply = 1;
+            mock.civ_left_over = 1;
+        }
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                    && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                    "reply %d: %d bytes%s", i, n,
+                    n == 6 && rx[4] == 0xfa ? ", the NAK" : "");
+    }
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* The new stream's reply numbered 1 can arrive before its first packet, here
+ * lost and sent again on request. A packet of the previous client's stream
+ * with that number, a NAK, that comes after both is no answer either: the
+ * next command gets its own reply. */
+void test_session_civ_stale_packet_after_reply_ahead_of_first(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int i, n;
+
+    mock_start(&mock);
+    /* no idles, so that the replies are the new stream's packets 0, 1, 2 */
+    mock.civ_idle_ms = 0;
+    s = civ_session(&mock);
+    /* the reply numbered 0 is lost, and the NAK numbered 1 follows it when
+     * it is sent again */
+    mock.civ_drop_replies = 1;
+    mock.civ_left_over = 1;
+    mock.civ_left_over_after_resend = 1;
+
+    for (i = 1; i <= 2; i++)
+    {
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    }
+
+    for (i = 1; i <= 3; i++)
+    {
+        if (i == 3)
+        {
+            TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd))
+                        == (int)sizeof(cmd));
+        }
+
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                    && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                    "reply %d: %d bytes%s", i, n,
+                    n == 6 && rx[4] == 0xfa ? ", the NAK" : "");
+    }
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* The new stream's own frames that come with the open, here NAKs numbered 0
+ * and 1, are dropped there, but they are the stream's: a packet of the
+ * previous client's stream with the number of one of them, a NAK, coming
+ * while a command waits, is no answer, and the command gets its own reply. */
+void test_session_civ_stale_packet_numbered_as_drained_frame(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n;
+
+    mock_start(&mock);
+    /* no idles, so that the frames flushed with the open are the new
+     * stream's packets 0 and 1, and the reply its packet 2 */
+    mock.civ_idle_ms = 0;
+    mock.stale_nak = 2;
+    s = civ_session(&mock);
+    /* the NAK numbered 1 comes right before the reply */
+    mock.civ_left_over = 1;
+    mock.civ_left_over_before_reply = 1;
+
+    TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+    TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                "reply: %d bytes%s", n, n == 6 && rx[4] == 0xfa ? ", the NAK" : "");
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* A sender numbering from scratch, with the new stream's first packets out of
+ * order: the restart shows on 3, which came after 4. A copy of 4 is still a
+ * copy, and each frame is read once. */
+void test_session_civ_copy_after_reordered_restart(void)
+{
+    static const uint16_t new_stream[] = { 1, 2, 4, 3, 4 };
+    const uint16_t old_first = 190;
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t rx[256];
+    int i, n, count = 0;
+
+    mock_start(&mock);
+    /* no idles, so that the scripted packets are all the stream carries */
+    mock.civ_idle_ms = 0;
+    s = civ_session(&mock);
+
+    for (i = 0; i <= 10; i++)
+    {
+        mock.civ_script[count] = (uint16_t)(old_first + i);
+        mock.civ_script_tag[count++] = 0xaa;
+    }
+
+    for (i = 0; i < (int)(sizeof(new_stream) / sizeof(new_stream[0])); i++)
+    {
+        mock.civ_script[count] = new_stream[i];
+        mock.civ_script_tag[count++] = 0xbb;
+    }
+
+    mock.civ_script_count = count;
+    mock.civ_script_go = 1;
+
+    for (i = 0; i < count - 1; i++)
+    {
+        uint8_t tag = i <= 10 ? 0xaa : 0xbb;
+        uint16_t seq = i <= 10 ? (uint16_t)(old_first + i) : new_stream[i - 11];
+
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == 8 && rx[5] == seq && rx[6] == tag,
+                    "frame %d: %d bytes, packet %u/%02x, expected %u/%02x", i,
+                    n, n == 8 ? rx[5] : 0, n == 8 ? rx[6] : 0, seq, tag);
+    }
+
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 300);
+    TEST_CHECK_(n == -RIG_ETIMEOUT, "copy of 4 delivered (%d)", n);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* The first packet of a new CI-V stream, here the reply to the first command,
+ * lost on the way: the next packet shows the gap, and the reply is requested
+ * again. */
+void test_session_civ_lost_first_reply_recovered(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n, waited;
+
+    mock_start(&mock);
+    /* no idles before the reply, so that the reply is the stream's first */
+    mock.civ_idle_ms = 0;
+    mock.civ_drop_replies = 1;
+    s = civ_session(&mock);
+
+    TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+
+    for (waited = 0; waited < 100 && !mock.saw_civ_cmd; waited++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    mock.civ_idle_ms = 50;
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+    TEST_CHECK_(n == (int)sizeof(mock_freq_resp), "first reply: %d", n);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 /* A socket error the system would pass on as momentary, and one it would not.
  * The session must tell them apart, and the codes differ per platform. */
 #ifdef __MINGW32__
@@ -2322,6 +2663,15 @@ TEST_LIST =
     { "civ_reply_with_management_length", test_session_civ_reply_with_management_length },
     { "civ_idles_not_requested",     test_session_civ_idles_not_requested },
     { "civ_duplicate_dropped",       test_session_civ_duplicate_dropped },
+    { "civ_reply_after_left_over_packet", test_session_civ_reply_after_left_over_packet },
+    { "civ_reply_after_packet_for_previous_client", test_session_civ_reply_after_packet_for_previous_client },
+    { "civ_reply_numbered_as_left_over_packet", test_session_civ_reply_numbered_as_left_over_packet },
+    { "civ_reply_numbered_as_left_over_packet_after_open", test_session_civ_reply_numbered_as_left_over_packet_after_open },
+    { "civ_stale_packet_after_reply_with_its_number", test_session_civ_stale_packet_after_reply_with_its_number },
+    { "civ_stale_packet_after_reply_ahead_of_first", test_session_civ_stale_packet_after_reply_ahead_of_first },
+    { "civ_stale_packet_numbered_as_drained_frame", test_session_civ_stale_packet_numbered_as_drained_frame },
+    { "civ_copy_after_reordered_restart", test_session_civ_copy_after_reordered_restart },
+    { "civ_lost_first_reply_recovered", test_session_civ_lost_first_reply_recovered },
     { "civ_silence_is_link_timeout", test_session_civ_silence_is_link_timeout },
     { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
     { "civ_port_refusing_is_socket_error", test_session_civ_port_refusing_is_socket_error },
