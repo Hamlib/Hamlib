@@ -424,6 +424,17 @@ static void test_second_open_is_refused_and_the_rig_keeps_working(void)
     rig_cleanup(rig);
 }
 
+static void test_registering_a_model_twice_is_refused(void)
+{
+    /* open_test_rig() has registered morse_caps by now. */
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_register(&morse_caps) == -RIG_EINVAL);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 TEST_LIST =
 {
     { "text_queued_before_the_thread_runs_is_sent",
@@ -440,5 +451,7 @@ TEST_LIST =
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
+    { "registering_a_model_twice_is_refused",
+      test_registering_a_model_twice_is_refused },
     { NULL, NULL }
 };
