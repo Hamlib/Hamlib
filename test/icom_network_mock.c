@@ -750,6 +750,22 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
         return;
     }
 
+    if (k == ICOM_NETWORK_PACKET_KIND_AUDIO)
+    {
+        struct icom_network_packet_audio packet;
+
+        if (icom_network_packet_parse_audio(buf, n, &packet) == RIG_OK
+                && packet.send_sequence < 2
+                && packet.payload_length <= sizeof(m->tx_audio[0])
+                && !m->tx_audio_length[packet.send_sequence])
+        {
+            memcpy(m->tx_audio[packet.send_sequence], packet.data, packet.payload_length);
+            m->tx_audio_length[packet.send_sequence] = packet.payload_length;
+        }
+
+        return;
+    }
+
     /* The radio answers the audio stream's pings like any other. */
     if (k == ICOM_NETWORK_PACKET_KIND_PING && buf[0x10] == 0x00)
     {

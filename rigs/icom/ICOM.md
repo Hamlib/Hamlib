@@ -336,6 +336,22 @@ first reply is recovered when it is lost. A connect that fails part-way hands it
 before returning. Otherwise the radio would keep the half-open session's slot
 and refuse the next attempts for tens of seconds.
 
+### Draining TX audio
+
+After the last write, `rig_stream_drain()` waits for the native TX ring to
+empty and for the worker to finish submitting its last frame, including every
+fragment, to the local UDP socket. A successful drain establishes host-side
+submission. The radio does not acknowledge playout. The ring retains its
+normal overwrite policy.
+
+A partial frame can wait for up to 100 ms for more input. If the wait expires,
+the worker pads the frame with silence and records an underrun. A zero-time
+drain checks progress without forcing the worker to pad.
+
+If the worker cannot encode a frame or send a fragment, subsequent drains
+return `-RIG_EIO` immediately, even if newer audio is pending. The worker
+continues attempting later frames. Reopening the stream clears the error.
+
 ### Packet loss on audio and I/Q
 
 Received audio and I/Q packets are delivered **in sequence order**, never in
