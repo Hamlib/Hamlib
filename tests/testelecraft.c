@@ -1508,9 +1508,7 @@ static int run_setter_case(const struct setter_case *test)
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    /* Confirmation needs time for multiple CAT exchanges and 50 ms polls. */
-    RIGPORT(rig)->timeout = (test->verify_timeout || test->readback_timeout)
-                            ? 160 : 1000;
+    RIGPORT(rig)->timeout = 1000;
     RIGPORT(rig)->retry = test->retry_zero ? 0 : 1;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -1657,15 +1655,20 @@ static int run_setter_case(const struct setter_case *test)
     if (retval != test->expected_retval || peer.status != 0
             || peer.setters != expected_setters
             || (expected_setters && peer.id_queries == 0)
+            || ((test->verify_timeout || test->retry_id)
+                && peer.verification_queries == 0)
+            || (test->verify_timeout && peer.readbacks != 0)
+            || (test->readback_timeout && peer.readbacks == 0)
             || ((test->behavior == SETTER_DELAY
                  || test->behavior == SETTER_READBACK_ROLLBACK)
                 && peer.readbacks < 3)
             || (test->retry_id && retval == RIG_OK))
     {
         fprintf(stderr, "%s: expected result/setters %d/%d, got %d/%d "
-                "(ID=%d, readbacks=%d, peer=%d)\n", test->name,
-                test->expected_retval, expected_setters, retval, peer.setters,
-                peer.id_queries, peer.readbacks, peer.status);
+                "(ID=%d, post-setter ID=%d, readbacks=%d, peer=%d)\n",
+                test->name, test->expected_retval, expected_setters, retval,
+                peer.setters, peer.id_queries, peer.verification_queries,
+                peer.readbacks, peer.status);
         failed = 1;
     }
 
