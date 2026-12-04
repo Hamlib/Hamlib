@@ -454,28 +454,32 @@ void rigctld_socket_close(int socket_fd)
 #endif
 }
 
-int rigctld_socket_set_timeout(int socket_fd, unsigned int seconds)
+int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
+                                unsigned int send_seconds)
 {
 #ifdef _WIN32
-    DWORD timeout = seconds * 1000;
+    DWORD receive_timeout = receive_seconds * 1000;
+    DWORD send_timeout = send_seconds * 1000;
     int retval = setsockopt((SOCKET)socket_fd, SOL_SOCKET, SO_RCVTIMEO,
-                            (const char *)&timeout, sizeof(timeout));
+                            (const char *)&receive_timeout,
+                            sizeof(receive_timeout));
 
     if (retval == 0)
     {
         retval = setsockopt((SOCKET)socket_fd, SOL_SOCKET, SO_SNDTIMEO,
-                            (const char *)&timeout, sizeof(timeout));
+                            (const char *)&send_timeout, sizeof(send_timeout));
     }
 
 #else
-    struct timeval timeout = { .tv_sec = seconds, .tv_usec = 0 };
+    struct timeval receive_timeout = { .tv_sec = receive_seconds, .tv_usec = 0 };
+    struct timeval send_timeout = { .tv_sec = send_seconds, .tv_usec = 0 };
     int retval = setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO,
-                            &timeout, sizeof(timeout));
+                            &receive_timeout, sizeof(receive_timeout));
 
     if (retval == 0)
     {
         retval = setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO,
-                            &timeout, sizeof(timeout));
+                            &send_timeout, sizeof(send_timeout));
     }
 
 #endif

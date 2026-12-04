@@ -1131,14 +1131,25 @@ static int check_socket_timeouts(void)
         return 1;
     }
 
-    failed = rigctld_socket_set_timeout(sockets[0], 1) != RIG_OK
+    failed = rigctld_socket_set_timeouts(sockets[0], 1, 1) != RIG_OK
              || getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
                            &receive_timeout, &receive_length) != 0
              || getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO,
                            &send_timeout, &send_length) != 0
              || (receive_timeout.tv_sec == 0 && receive_timeout.tv_usec == 0)
-             || (send_timeout.tv_sec == 0 && send_timeout.tv_usec == 0)
-             || rigctld_socket_set_timeout(sockets[0], 0) != RIG_OK;
+             || (send_timeout.tv_sec == 0 && send_timeout.tv_usec == 0);
+
+    /* After authentication reads wait forever, but writes stay bounded so a
+     * client that stops reading cannot hold the rig lock indefinitely. */
+    failed = failed
+             || rigctld_socket_set_timeouts(sockets[0], 0,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK
+             || getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
+                           &receive_timeout, &receive_length) != 0
+             || getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO,
+                           &send_timeout, &send_length) != 0
+             || receive_timeout.tv_sec != 0 || receive_timeout.tv_usec != 0
+             || send_timeout.tv_sec != RIGCTLD_SEND_TIMEOUT_SECONDS;
     rigctld_socket_close(sockets[0]);
     rigctld_socket_close(sockets[1]);
 

@@ -1421,9 +1421,10 @@ void *handle_socket(void *arg)
     int my_client_slot = handle_data_arg->client_slot;
     unsigned int clients;
 
-    if (auth_timeout_active
-            && rigctld_socket_set_timeout(handle_data_arg->sock,
-                                          RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+    if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                    auth_timeout_active
+                                    ? RIGCTLD_AUTH_TIMEOUT_SECONDS : 0,
+                                    RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
     {
         goto handle_exit;
     }
@@ -1486,9 +1487,19 @@ void *handle_socket(void *arg)
                       retcode);
         }
 
+        /* A send timed out or failed: the client stopped reading, and its
+         * replies can no longer be delivered in order. */
+        if (ferror(fsockout))
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: write to client failed, closing connection\n",
+                      __func__);
+            break;
+        }
+
         if (auth_timeout_active && handle_data_arg->is_passwordOK)
         {
-            if (rigctld_socket_set_timeout(handle_data_arg->sock, 0) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock, 0,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }
@@ -1508,8 +1519,9 @@ void *handle_socket(void *arg)
         {
             powerstat_refreshed = 0;
 
-            if (rigctld_socket_set_timeout(handle_data_arg->sock,
-                                           RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                            RIGCTLD_AUTH_TIMEOUT_SECONDS,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }

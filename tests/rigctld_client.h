@@ -9,6 +9,9 @@
 
 #define RIGCTLD_AUTH_TIMEOUT_SECONDS 30
 #define RIGCTLD_MAX_AUTH_FAILURES 5
+/* Bounds how long a write to a client that has stopped reading may block
+ * while the rig lock is held. */
+#define RIGCTLD_SEND_TIMEOUT_SECONDS 2
 
 struct daemon_client_tracker;
 
@@ -58,7 +61,8 @@ void rigctld_client_set_authenticated(struct rigctld_client_pool *pool,
 void rigctld_client_detach_socket(struct rigctld_client_pool *pool,
                                   int client_slot);
 void rigctld_socket_close(int socket_fd);
-int rigctld_socket_set_timeout(int socket_fd, unsigned int seconds);
+int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
+                                unsigned int send_seconds);
 
 /* Nonzero when retcode means the link to the rig failed, so closing and
  * reopening the rig may recover it. */
