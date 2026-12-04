@@ -137,6 +137,9 @@ struct test_table
 
 #define CHKSCN1ARG(a) if ((a) != 1) return -RIG_EINVAL; else do {} while(0)
 
+/* Antenna and input numbers on the command line are 1-based bits of ant_t. */
+#define AMPCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
+
 #define ACTION(f) ampctl_##f
 #define declare_proto_amp(f) static int (ACTION(f))(AMP *amp,           \
                                                     FILE *fout,         \
@@ -2253,11 +2256,18 @@ declare_proto_amp(amp_op)
 /* 'I' */
 declare_proto_amp(set_input)
 {
-    ant_t input;
+    int input;
 
     ENTERFUNC2;
 
     CHKSCN1ARG(sscanf(arg1, "%d", &input));
+
+    if (input < 1 || input > AMPCTL_ANT_MAX)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: input %d is outside 1..%d\n", __func__, input,
+                  AMPCTL_ANT_MAX);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     RETURNFUNC2(amp_set_input(amp, rig_idx2setting(input - 1)));
 }
@@ -2295,11 +2305,18 @@ declare_proto_amp(get_input)
 /* 'Y' */
 declare_proto_amp(set_ant)
 {
-    ant_t ant;
+    int ant;
 
     ENTERFUNC2;
 
     CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+
+    if (ant < 1 || ant > AMPCTL_ANT_MAX)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 1..%d\n", __func__, ant,
+                  AMPCTL_ANT_MAX);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     RETURNFUNC2(amp_set_ant(amp, rig_idx2setting(ant - 1)));
 }

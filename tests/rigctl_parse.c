@@ -180,6 +180,9 @@ struct test_table
 };
 
 
+/* Antenna numbers on the command line are 1-based bits of ant_t. */
+#define RIGCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
+
 #define CHKSCN1ARG(a) if ((a) != 1) { rig_debug(RIG_DEBUG_ERR,"%s: chkarg err\n", __func__);RETURNFUNC2(-RIG_EINVAL);} else do {} while(0)
 
 #define ACTION(f) rigctl_##f
@@ -5517,13 +5520,20 @@ declare_proto_rig(dump_conf)
 /* 'Y' */
 declare_proto_rig(set_ant)
 {
-    ant_t ant;
+    int ant;
     value_t option; // some rigs have a another option for the antenna
 
     ENTERFUNC2;
 
     CHKSCN1ARG(sscanf(arg1, "%d", &ant));
     CHKSCN1ARG(sscanf(arg2, "%d", &option.i)); // assuming they are integer values
+
+    if (ant < 1 || ant > RIGCTL_ANT_MAX)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 1..%d\n", __func__, ant,
+                  RIGCTL_ANT_MAX);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     RETURNFUNC2(rig_set_ant(rig, vfo, rig_idx2setting(ant - 1), option));
 }
@@ -5533,13 +5543,21 @@ declare_proto_rig(set_ant)
 declare_proto_rig(get_ant)
 {
     int status;
-    ant_t ant, ant_curr, ant_tx, ant_rx;
+    int ant;
+    ant_t ant_curr, ant_tx, ant_rx;
     value_t option;
     char antbuf[64];
 
     ENTERFUNC2;
 
     CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+
+    if (ant < 0 || ant > RIGCTL_ANT_MAX)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 0..%d\n", __func__, ant,
+                  RIGCTL_ANT_MAX);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     if (ant == 0) // then we want the current antenna info
     {

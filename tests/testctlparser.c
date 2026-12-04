@@ -1979,6 +1979,59 @@ static int check_decimal_command(RIG *rig, char *argv[], int argc,
     return 0;
 }
 
+static ant_t captured_ant = RIG_ANT_NONE;
+
+static int capture_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
+{
+    (void)rig;
+    (void)vfo;
+    (void)option;
+    captured_ant = ant;
+    return RIG_OK;
+}
+
+static int check_antenna_range(RIG *rig, struct rig_caps *caps)
+{
+    int (*saved_set_ant)(RIG *, vfo_t, ant_t, value_t) = caps->set_ant;
+    char *ant_zero[] = { "testctlparser", "Y", "0", "0" };
+    char *ant_negative[] = { "testctlparser", "Y", "-5", "0" };
+    char *ant_too_high[] = { "testctlparser", "Y", "33", "0" };
+    char *ant_first[] = { "testctlparser", "Y", "1", "0" };
+    char *ant_last[] = { "testctlparser", "Y", "32", "0" };
+    char *get_ant_negative[] = { "testctlparser", "y", "-1" };
+    char *get_ant_too_high[] = { "testctlparser", "y", "33" };
+    int failed;
+
+    caps->set_ant = capture_ant;
+    failed = check_decimal_command(rig, ant_zero, 4, -RIG_EINVAL,
+                                   "antenna 0") != 0
+             || check_decimal_command(rig, ant_negative, 4, -RIG_EINVAL,
+                                      "negative antenna") != 0
+             || check_decimal_command(rig, ant_too_high, 4, -RIG_EINVAL,
+                                      "antenna past ant_t") != 0
+             || check_decimal_command(rig, get_ant_negative, 3, -RIG_EINVAL,
+                                      "negative get_ant") != 0
+             || check_decimal_command(rig, get_ant_too_high, 3, -RIG_EINVAL,
+                                      "get_ant past ant_t") != 0
+             || captured_ant != RIG_ANT_NONE
+             || check_decimal_command(rig, ant_first, 4, RIG_OK,
+                                      "antenna 1") != 0
+             || captured_ant != RIG_ANT_1
+             || check_decimal_command(rig, ant_last, 4, RIG_OK,
+                                      "antenna 32") != 0
+             || captured_ant != RIG_ANT_N(31);
+    caps->set_ant = saved_set_ant;
+
+    if (failed)
+    {
+        fprintf(stderr, "antenna range check failed, captured 0x%x\n",
+                captured_ant);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int check_get_clock_failure_response(RIG *rig, struct rig_caps *caps)
 {
     static const unsigned char expected[] = "RPRT -4\n";
@@ -2382,6 +2435,7 @@ int main(void)
                                          -RIG_EINVAL,
                                          "clock timestamp without decimal separator") != 0
                 || check_get_clock_failure_response(rig, &caps) != 0
+                || check_antenna_range(rig, &caps) != 0
                 || check_locale_decimal_output(rig) != 0)
         {
             rig_cleanup(rig);
