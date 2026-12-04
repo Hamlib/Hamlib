@@ -4670,9 +4670,66 @@ void test_stream_source_id_cli_and_derived(void)
 }
 
 
+/* dump_state carries the server rig's CTCSS and DCS lists.  netrigctl keeps
+ * one copy of each in its (shared) caps, refilled on every open, and each
+ * list matches the server's and ends with its 0 terminator. */
+static int tone_list_matches(const tone_t *got, const tone_t *want,
+                             int max_len)
+{
+    int i;
+
+    for (i = 0; i < max_len && want[i] != 0; i++)
+    {
+        if (got[i] != want[i])
+        {
+            TEST_MSG("tone %d: got %u, want %u", i, got[i], want[i]);
+            return 0;
+        }
+    }
+
+    return got[i] == 0;
+}
+
+void test_tone_lists_are_refilled_on_reopen(void)
+{
+    struct rigctld_proc proc = {0};
+    const struct rig_caps *server_caps;
+    const tone_t *ctcss;
+    const tone_t *dcs;
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_ASSERT(rig != NULL);
+    /* netrigctl lives in the dummy backend, so it is loaded by now. */
+    server_caps = rig_get_caps(RIG_MODEL_DUMMY);
+    TEST_ASSERT(server_caps != NULL);
+    ctcss = rig->caps->ctcss_list;
+    dcs = rig->caps->dcs_list;
+    TEST_ASSERT(ctcss != NULL && dcs != NULL);
+    TEST_CHECK(tone_list_matches(ctcss, server_caps->ctcss_list, CTCSS_LIST_SIZE));
+    TEST_CHECK(tone_list_matches(dcs, server_caps->dcs_list, DCS_LIST_SIZE));
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK_(rig->caps->ctcss_list == ctcss, "CTCSS list reused, not leaked");
+    TEST_CHECK_(rig->caps->dcs_list == dcs, "DCS list reused, not leaked");
+    TEST_CHECK(tone_list_matches(rig->caps->dcs_list, server_caps->dcs_list,
+                                 DCS_LIST_SIZE));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
+    { "tone_lists_are_refilled_on_reopen", test_tone_lists_are_refilled_on_reopen },
     { "rx_metadata_no_false_link_loss", test_rx_metadata_no_false_link_loss },
     { "source_ip_equal_decision",       test_source_ip_equal_decision },
     { "rx_wrong_token_rejected",        test_rx_wrong_token_rejected },

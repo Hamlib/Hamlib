@@ -897,13 +897,30 @@ static int quisk_open(RIG *rig)
             else if (strcmp(setting, "dcs_list") == 0)
             {
                 int n;
-                int dcs[DCS_LIST_SIZE + 1];
-                rig->caps->dcs_list = calloc(DCS_LIST_SIZE, sizeof(tone_t));
+                int dcs[DCS_LIST_SIZE];
+
+                /* The caps are shared and this list is only ever set here,
+                 * so allocate it once and refill it on later opens. */
+                if (rig->caps->dcs_list == NULL)
+                {
+                    rig->caps->dcs_list = calloc(DCS_LIST_SIZE + 1, sizeof(tone_t));
+
+                    if (rig->caps->dcs_list == NULL)
+                    {
+                        RETURNFUNC(-RIG_ENOMEM);
+                    }
+                }
+
                 n = parse_array_int(value, " \n\r", dcs, DCS_LIST_SIZE);
 
-                for (i = 0; i < DCS_LIST_SIZE && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+                if (n < 0)
+                {
+                    RETURNFUNC(-RIG_EPROTO);
+                }
 
-                if (n < DCS_LIST_SIZE) { rig->caps->dcs_list[n] = 0; }
+                for (i = 0; i < n && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+
+                rig->caps->dcs_list[i] = 0;
             }
             else if (strcmp(setting, "agc_levels") == 0)
             {
