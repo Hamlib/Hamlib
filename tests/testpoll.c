@@ -8,10 +8,249 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#include "hamlib/config.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "event.h"
+#include "testpoll_hooks.h"
+
+enum poll_test
+{
+    NORMAL_WAIT,
+    OVERDUE_REALTIME_WAIT
+};
+
+static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t test_progress = PTHREAD_COND_INITIALIZER;
+static int worker_started;
+static int worker_waiting;
+static int worker_stopped;
+static enum poll_test scenario;
+static int64_t now_ms;
+static int publications;
+static int wait_calls;
+
+static void require(int condition, const char *message)
+{
+    if (!condition)
+    {
+        fprintf(stderr, "%s\n", message);
+        exit(EXIT_FAILURE);
+    }
+}
+
+int64_t testpoll_monotonic_ms(void)
+{
+    return now_ms;
+}
+
+int testpoll_publish(RIG *rig)
+{
+    (void)rig;
+    publications++;
+
+    if (scenario == OVERDUE_REALTIME_WAIT && publications == 1)
+    {
+        now_ms += RIG_POLL_CHANGE_INTERVAL_MS;
+    }
+
+    return RIG_OK;
+}
+
+static int test_wait_entered(pthread_mutex_t *mutex)
+{
+    if (wait_calls++ == 0)
+    {
+        // Wait for the startup broadcast before testing the shutdown wakeup.
+        pthread_mutex_unlock(mutex);
+        pthread_mutex_lock(&test_lock);
+
+        while (!worker_started)
+        {
+            pthread_cond_wait(&test_progress, &test_lock);
+        }
+
+        pthread_mutex_unlock(&test_lock);
+        pthread_mutex_lock(mutex);
+        now_ms += RIG_POLL_CHANGE_INTERVAL_MS;
+        return 0;
+    }
+
+    require(publications == 2, "Missing poll heartbeat after wait expiry");
+    pthread_mutex_lock(&test_lock);
+    worker_waiting = 1;
+    pthread_cond_signal(&test_progress);
+    pthread_mutex_unlock(&test_lock);
+    return 1;
+}
+
+#if defined(__APPLE__) || defined(_WIN32)
+int testpoll_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                       const struct timespec *deadline)
+{
+    (void)cond;
+    (void)mutex;
+    (void)deadline;
+    require(0, "Poller used an absolute wait on a relative-wait platform");
+    return EINVAL;
+}
+
+int testpoll_timedwait_relative(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                                const struct timespec *duration)
+{
+    require(duration->tv_sec == 0 &&
+            duration->tv_nsec == RIG_POLL_CHANGE_INTERVAL_MS * 1000000L,
+            "Incorrect relative poll wait duration");
+
+    if (!test_wait_entered(mutex))
+    {
+        return ETIMEDOUT;
+    }
+
+    // Give the shutdown broadcast time to wake a real condition wait.
+    const struct timespec shutdown_wait = {60, 0};
+    int result = pthread_cond_timedwait_relative_np(cond, mutex, &shutdown_wait);
+    require(result == 0, "Relative poll wait did not wake for shutdown");
+    return result;
+}
+#else
+static const struct timespec realtime_sample = {1000, 980000000L};
+static int realtime_reads;
+static int use_monotonic;
+
+#ifdef HAVE_PTHREAD_CONDATTR_SETCLOCK
+static const pthread_condattr_t *monotonic_attr;
+static int setclock_attempted;
+
+int testpoll_setclock(pthread_condattr_t *attr, clockid_t clock)
+{
+    require(clock == CLOCK_MONOTONIC, "Poller selected the wrong clock");
+    setclock_attempted = 1;
+    int result = scenario == OVERDUE_REALTIME_WAIT
+                 ? EINVAL : pthread_condattr_setclock(attr, clock);
+    use_monotonic = result == 0;
+    monotonic_attr = use_monotonic ? attr : NULL;
+    return result;
+}
+
+int testpoll_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr)
+{
+    require(setclock_attempted && attr == monotonic_attr,
+            "Poller initialized the condition variable with the wrong clock");
+    return pthread_cond_init(cond, attr);
+}
+#endif
+
+int testpoll_clock_gettime(clockid_t clock, struct timespec *now)
+{
+    require(!use_monotonic && clock == CLOCK_REALTIME,
+            "Poller read the wrong clock for a timed wait");
+    realtime_reads++;
+    *now = realtime_sample;
+    return 0;
+}
+
+int testpoll_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
+                       const struct timespec *deadline)
+{
+    if (use_monotonic)
+    {
+        int64_t expected_ms = now_ms + RIG_POLL_CHANGE_INTERVAL_MS;
+        require(deadline->tv_sec == expected_ms / 1000 &&
+                deadline->tv_nsec == (expected_ms % 1000) * 1000000L,
+                "Incorrect monotonic poll deadline");
+    }
+    else
+    {
+        long expected_ns = realtime_sample.tv_nsec +
+                           RIG_POLL_CHANGE_INTERVAL_MS * 1000000L;
+        time_t expected_sec = realtime_sample.tv_sec + expected_ns / 1000000000L;
+        require(realtime_reads == wait_calls + 1 &&
+                deadline->tv_sec == expected_sec &&
+                deadline->tv_nsec == expected_ns % 1000000000L,
+                "Incorrect realtime poll deadline or an overdue wait");
+    }
+
+    if (!test_wait_entered(mutex))
+    {
+        return ETIMEDOUT;
+    }
+
+    struct timespec shutdown_wait;
+
+    require(clock_gettime(use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME,
+                          &shutdown_wait) == 0, "Unable to read shutdown clock");
+    shutdown_wait.tv_sec += 60;
+    int result = pthread_cond_timedwait(cond, mutex, &shutdown_wait);
+    require(result == 0, "Absolute poll wait did not wake for shutdown");
+    return result;
+}
+#endif
+
+static void await_progress(const int *reached, const char *message)
+{
+    struct timespec watchdog = {time(NULL) + 10, 0};
+    pthread_mutex_lock(&test_lock);
+
+    while (!*reached &&
+            pthread_cond_timedwait(&test_progress, &test_lock, &watchdog) == 0)
+    {
+    }
+
+    require(*reached, message);
+    pthread_mutex_unlock(&test_lock);
+}
+
+static void *stop_worker(void *arg)
+{
+    require(rig_poll_routine_stop(arg) == RIG_OK, "Unable to stop the poller");
+    pthread_mutex_lock(&test_lock);
+    worker_stopped = 1;
+    pthread_cond_signal(&test_progress);
+    pthread_mutex_unlock(&test_lock);
+    return NULL;
+}
+
+static void test_worker_wait(enum poll_test test)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+    require(rig != NULL, "Unable to initialize the dummy rig");
+
+    scenario = test;
+    now_ms = 1234;
+    publications = 0;
+    wait_calls = 0;
+    worker_started = 0;
+    worker_waiting = 0;
+    worker_stopped = 0;
+#if !defined(__APPLE__) && !defined(_WIN32)
+    use_monotonic = 0;
+    realtime_reads = 0;
+#ifdef HAVE_PTHREAD_CONDATTR_SETCLOCK
+    monotonic_attr = NULL;
+    setclock_attempted = 0;
+#endif
+#endif
+
+    rig_set_poll_interval(rig, RIG_POLL_CHANGE_INTERVAL_MS);
+    require(rig_poll_routine_start(rig) == RIG_OK, "Unable to start the poller");
+    pthread_mutex_lock(&test_lock);
+    worker_started = 1;
+    pthread_cond_signal(&test_progress);
+    pthread_mutex_unlock(&test_lock);
+    await_progress(&worker_waiting, "Poller did not reach the shutdown wait");
+
+    // The worker holds its mutex until its condition wait starts.
+    pthread_t stopper;
+    require(pthread_create(&stopper, NULL, stop_worker, rig) == 0,
+            "Unable to start the poll shutdown thread");
+    await_progress(&worker_stopped, "Poller did not stop before the watchdog");
+    require(pthread_join(stopper, NULL) == 0,
+            "Unable to join the shutdown thread");
+    rig_cleanup(rig);
+}
 
 static void expect_result(const char *name,
                           struct rig_poll_schedule_result result,
@@ -130,5 +369,9 @@ int main(void)
     test_no_catchup_burst();
     test_runtime_disable_and_enable();
     test_change_publish_restarts_heartbeat();
+    test_worker_wait(NORMAL_WAIT);
+#if !defined(__APPLE__) && !defined(_WIN32)
+    test_worker_wait(OVERDUE_REALTIME_WAIT);
+#endif
     return EXIT_SUCCESS;
 }
