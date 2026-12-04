@@ -8,7 +8,7 @@
  * Text emptied from the queue before the thread takes it is never sent, and
  * rig_stop_morse() empties the queue only while the thread is not using it.
  * Closing the rig lets a send in progress finish instead of cancelling the
- * thread.
+ * thread, and a rig opened with skip_init sends without a queue.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -387,6 +387,25 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     rig_cleanup(rig);
 }
 
+static void test_skip_init_sends_without_a_queue(void)
+{
+    RIG *rig;
+
+    /* skip_init: rig_open() starts no Morse thread and makes no queue. */
+    skip_init = 1;
+    rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_stop_morse(rig, RIG_VFO_CURR) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    skip_init = 0;
+    rig_cleanup(rig);
+}
+
 static void test_second_open_is_refused_and_the_rig_keeps_working(void)
 {
     RIG *rig = open_test_rig();
@@ -418,6 +437,7 @@ TEST_LIST =
       test_stop_waits_until_the_queue_is_free },
     { "close_while_sending_releases_the_rig_lock",
       test_close_while_sending_releases_the_rig_lock },
+    { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
     { NULL, NULL }

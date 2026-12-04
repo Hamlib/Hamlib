@@ -7785,13 +7785,19 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
-#if 0
-        LOCK(1);
-        retcode = caps->send_morse(rig, vfo, msg);
-        LOCK(0);
-#else
-        retcode = hl_push(rs->fifo_morse, msg);
-#endif
+        // Without a Morse thread (rig opened with skip_init) there is no
+        // queue, so send directly.
+        if (rs->fifo_morse == NULL)
+        {
+            LOCK(1);
+            retcode = caps->send_morse(rig, vfo, msg);
+            LOCK(0);
+        }
+        else
+        {
+            retcode = hl_push(rs->fifo_morse, msg);
+        }
+
         RETURNFUNC(retcode);
     }
 
@@ -7857,7 +7863,10 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    resetFIFO(rs->fifo_morse); // clear out the CW queue
+    if (rs->fifo_morse != NULL)
+    {
+        resetFIFO(rs->fifo_morse); // clear out the CW queue
+    }
 
     LOCK(1);
     if (vfo == RIG_VFO_CURR
