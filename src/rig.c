@@ -1168,30 +1168,42 @@ int HAMLIB_API rig_open(RIG *rig)
     else
     {
         //rig_debug(RIG_DEBUG_VERBOSE, "%s: cwd=%s\n", __func__, cwd);
-        char *path = calloc(1, 8192);
+        const size_t path_size = 8192;
+        char *path = calloc(1, path_size);
         extern char settings_file[4096];
         const char *xdgpath = getenv("XDG_CONFIG_HOME");
 
         strcpy(settings_file, "hamlib_settings");
 
-        if (xdgpath)
+        int len = -1;
+
+        if (path == NULL)
         {
-            sprintf(path, "%s/%s/%s", xdgpath, cwd, settings_file);
+            rig_debug(RIG_DEBUG_ERR, "%s: out of memory for settings path\n", __func__);
+        }
+        else if (xdgpath)
+        {
+            len = snprintf(path, path_size, "%s/%s/%s", xdgpath, cwd, settings_file);
         }
         else
         {
-            sprintf(path, "%s/%s", cwd, settings_file);
+            len = snprintf(path, path_size, "%s/%s", cwd, settings_file);
         }
 
-        const FILE *fp = fopen(path, "r");
-
-        if (fp == NULL)
+        if (len < 0 || (size_t) len >= path_size)
         {
-            //rig_debug(RIG_DEBUG_VERBOSE, "%s: %s %s\n", __func__, path, strerror(errno));
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: no usable settings path\n", __func__);
         }
         else
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: reading settings from %s\n", __func__, path);
+            FILE *fp = fopen(path, "r");
+
+            if (fp != NULL)
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: reading settings from %s\n", __func__,
+                          path);
+                fclose(fp);
+            }
         }
 
         free(path);

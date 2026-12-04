@@ -117,11 +117,42 @@ static void test_ptt_bitnum_outside_cm108_gpio_is_refused(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
+/* mingw has no setenv()/unsetenv(); an empty value removes the variable. */
+static int set_environment(const char *name, const char *value)
+{
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "");
+#else
+    return value ? setenv(name, value, 1) : unsetenv(name);
+#endif
+}
+
+static void test_open_with_overlong_settings_path(void)
+{
+    static char long_path[9000];
+    const char *saved = getenv("XDG_CONFIG_HOME");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+
+    TEST_ASSERT(rig != NULL);
+    /* Longer than the 8 KiB buffer rig_open() builds the settings path in. */
+    memset(long_path, 'x', sizeof(long_path) - 1);
+    long_path[0] = '/';
+    TEST_ASSERT(set_environment("XDG_CONFIG_HOME", long_path) == 0);
+    TEST_CHECK(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+
+    set_environment("XDG_CONFIG_HOME", saved_copy);
+    free(saved_copy);
+}
+
 TEST_LIST =
 {
     { "ptt_overrides_are_instance_local", test_ptt_overrides_are_instance_local },
     { "ptt_none_then_cat", test_ptt_none_then_cat },
     { "ptt_bitnum_outside_cm108_gpio_is_refused",
       test_ptt_bitnum_outside_cm108_gpio_is_refused },
+    { "open_with_overlong_settings_path", test_open_with_overlong_settings_path },
     { NULL, NULL }
 };
