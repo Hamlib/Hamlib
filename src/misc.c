@@ -2078,7 +2078,7 @@ double HAMLIB_API elapsed_ms(struct timespec *start, int option)
     switch (option)
     {
     case HAMLIB_ELAPSED_GET:
-        if (start->tv_nsec == 0)   // if we haven't done SET yet
+        if (start->tv_sec == 0 && start->tv_nsec == 0)
         {
             clock_gettime(CLOCK_REALTIME, start);
             return 1000 * 1000;
