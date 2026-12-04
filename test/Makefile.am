@@ -42,6 +42,9 @@ test_morse_SOURCES = test_morse.c
 test_morse_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_morse_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
+check_PROGRAMS += test_bandselect
+test_bandselect_SOURCES = test_bandselect.c
+
 check_PROGRAMS += test_network_flush
 test_network_flush_SOURCES = test_network_flush.c
 test_network_flush_LDADD = $(LDADD) $(NET_LIBS)

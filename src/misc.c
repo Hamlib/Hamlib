@@ -3257,10 +3257,46 @@ hamlib_band_t rig_get_band(RIG *rig, freq_t freq, int band)
 }
 
 // Gets the rig's band index from the hamlib_band_t
+/* Position of band in the rig's BANDSELECT list (e.g.
+ * "BAND160M,BAND80M,BANDUNUSED,BAND40M"), which is the value the rig uses. */
+static int rig_band_index(RIG *rig, const char *band)
+{
+    const char *bands =
+        rig->caps->parm_gran[rig_setting2idx(RIG_PARM_BANDSELECT)].step.s;
+    char bandlist[512];
+    char *saveptr = NULL;
+    const char *token;
+    int n = 0;
+
+    if (bands == NULL || bands[0] == '\0')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig does not have bandlist\n", __func__);
+        return RIG_BAND_GEN;
+    }
+
+    if (strlen(bands) >= sizeof(bandlist))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: bandlist too long\n", __func__);
+        return RIG_BAND_GEN;
+    }
+
+    strcpy(bandlist, bands);
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
+
+    for (token = strtok_r(bandlist, ",", &saveptr); token != NULL;
+            token = strtok_r(NULL, ",", &saveptr))
+    {
+        if (strcmp(token, band) == 0) { return n; }
+
+        n++;
+    }
+
+    rig_debug(RIG_DEBUG_ERR, "%s: unknown band %s\n", __func__, band);
+    return 0;
+}
+
 int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 {
-    char bandlist[512];
-
     if (freq == 0 && band == NULL)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: bad combo of freq==0 && band==NULL\n", __func__);
@@ -3269,53 +3305,19 @@ int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 
     if (freq == 0)
     {
-        bandlist[0] = 0;
-        rig_sprintf_parm_gran(bandlist, sizeof(bandlist) - 1, RIG_PARM_BANDSELECT,
-                              rig->caps->parm_gran);
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
-
-        // e.g. BANDSELECT(BAND160M,BAND80M,BANDUNUSED,BAND40M)
-        if (strlen(bandlist) == 0)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: rig does not have bandlist\n", __func__);
-            return RIG_BAND_GEN;
-        }
-
-        char *p = strchr(bandlist, '(') + 1;
-        const char *token;
-
-        if (p == NULL)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: unable to find open paren in '%s'\n", __func__,
-                      bandlist);
-            return 0;
-        }
-
-        int n = 0;
-
-        while ((token = strtok_r(p, ",", &p)))
-        {
-            if (strcmp(token, band) == 0) { return n; }
-
-            n++;
-        }
-
-        rig_debug(RIG_DEBUG_ERR, "%s: unknown band %s\n", __func__, band);
-        return 0;
+        return rig_band_index(rig, band);
     }
 
     for (int i = 0 ; rig_bandselect_str[i].str != NULL; i++)
     {
         if (freq >= rig_bandselect_str[i].start && freq <= rig_bandselect_str[i].stop)
         {
-            // now we know the hamlib_band_t so we can look it up now
-            // this is 1-time recursive
-            return rig_get_band_rig(rig, 0.0, rig_bandselect_str[i].str);
+            return rig_band_index(rig, rig_bandselect_str[i].str);
         }
     }
 
     rig_debug(RIG_DEBUG_ERR, "%s: unable to find band=%s, freq=%f\n", __func__,
-              band, freq);
+              band ? band : "(none)", freq);
     return 0; // just give a value for now of the 1st band -- this should be an error
 }
 
