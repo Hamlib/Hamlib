@@ -64,6 +64,7 @@ static char sysfs_root[256];
 #include "../src/usb_serial.c"
 #include "misc.h"
 #include "serial.h"
+#include "iofunc.h"
 
 /* ---- the fake adapter ---- */
 
@@ -79,7 +80,7 @@ static struct
     int claim_fail;                     /* interface whose claim fails, or -1 */
     int thread_fail;                    /* fail the Nth thread start (1, 2), or 0 */
     int threads;
-    volatile int gone;                  /* unplugged: everything ENODEV */
+    int gone;                           /* unplugged: everything ENODEV */
     int slow_out_ms;                    /* each bulk OUT takes this long */
     int out_fail;                       /* fail the next N bulk OUTs */
     int out_errno;                      /* with this (ETIMEDOUT, EPIPE) */
@@ -94,11 +95,47 @@ static struct
     uint8_t tx[1 << 16];
     size_t tx_len;
     int claimed[8];
+    int claim_fd[8];                    /* the usbfs file holding each claim */
+    int stolen;                         /* claims taken from another usbfs file */
+    int rts_on_fail;                    /* CP210x: fail SET_MHS that raises RTS */
+    int reads;                          /* descriptor reads */
     int reconnected[8];
     int opened, closed;
     struct { uint8_t type, req; uint16_t value, index; uint8_t data[8]; double t; } ctl[64];
     int nctl;
 } F;
+
+/* the fake's knobs the pump threads read while the test sets them */
+#define FAKE_GET(field) __atomic_load_n(&F.field, __ATOMIC_ACQUIRE)
+#define FAKE_SET(field, v) __atomic_store_n(&F.field, (v), __ATOMIC_RELEASE)
+
+/* the next n bulk OUTs fail with err */
+static void fail_out(int n, int err)
+{
+    pthread_mutex_lock(&F.lock);
+    F.out_errno = err;
+    F.out_fail = n;
+    pthread_mutex_unlock(&F.lock);
+}
+
+/* the adapter takes half of the next n bulk OUTs */
+static void short_out(int n)
+{
+    pthread_mutex_lock(&F.lock);
+    F.out_short = n;
+    pthread_mutex_unlock(&F.lock);
+}
+
+/* what the adapter has received */
+static size_t tx_len(void)
+{
+    size_t n;
+
+    pthread_mutex_lock(&F.lock);
+    n = F.tx_len;
+    pthread_mutex_unlock(&F.lock);
+    return n;
+}
 
 static double fake_now(void)
 {
@@ -127,9 +164,7 @@ static void rx_queue(const uint8_t *p, int len)
 
 static int fake_ioctl(int fd, unsigned long req, void *arg)
 {
-    (void)fd;
-
-    if (F.gone)
+    if (FAKE_GET(gone))
     {
         errno = ENODEV;
         return -1;
@@ -139,7 +174,8 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
     {
         struct usbdevfs_ctrltransfer *c = arg;
 
-        if (F.ctl_fail)
+        if (F.ctl_fail || (F.rts_on_fail && c->bRequestType == CP_OUT
+                           && c->bRequest == CP_SET_MHS && (c->wValue & 0x02)))
         {
             errno = EPIPE;
             return -1;
@@ -185,15 +221,17 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
         {
             unsigned int len = b->len;
 
-            if (F.slow_out_ms) { usleep((useconds_t)F.slow_out_ms * 1000); }
+            if (FAKE_GET(slow_out_ms)) { usleep((useconds_t)FAKE_GET(slow_out_ms) * 1000); }
 
             pthread_mutex_lock(&F.lock);
 
             if (F.out_fail > 0)
             {
+                int err = F.out_errno;
+
                 F.out_fail--;
                 pthread_mutex_unlock(&F.lock);
-                errno = F.out_errno;
+                errno = err;
                 return -1;
             }
 
@@ -239,7 +277,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
             pthread_mutex_unlock(&F.lock);
 
-            if (F.gone)
+            if (FAKE_GET(gone))
             {
                 errno = ENODEV;
                 return -1;
@@ -254,8 +292,10 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
     if (req == USBDEVFS_DISCONNECT_CLAIM || req == USBDEVFS_CLAIMINTERFACE)
     {
+        struct usbdevfs_disconnect_claim *dc = arg;
         int ifno = req == USBDEVFS_CLAIMINTERFACE ? (int) * (unsigned int *)arg
-                   : (int)((struct usbdevfs_disconnect_claim *)arg)->interface;
+                   : (int)dc->interface;
+        int other = F.claimed[ifno & 7] && F.claim_fd[ifno & 7] != fd;
 
         if (ifno == F.claim_fail)
         {
@@ -263,13 +303,30 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
             return -1;
         }
 
+        /* another usbfs file has it: as on Linux, "usbfs" is then the driver
+         * bound, which DISCONNECT_CLAIM detaches unless told not to */
+        if (other && (req == USBDEVFS_CLAIMINTERFACE
+                      || ((dc->flags & USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER)
+                          && !strcmp(dc->driver, "usbfs"))))
+        {
+            errno = EBUSY;
+            return -1;
+        }
+
+        if (other) { F.stolen++; }
+
         F.claimed[ifno & 7] = 1;
+        F.claim_fd[ifno & 7] = fd;
         return 0;
     }
 
     if (req == USBDEVFS_RELEASEINTERFACE)
     {
-        F.claimed[*(unsigned int *)arg & 7] = 0;
+        if (F.claim_fd[*(unsigned int *)arg & 7] == fd)
+        {
+            F.claimed[*(unsigned int *)arg & 7] = 0;
+        }
+
         F.released++;
         return 0;
     }
@@ -293,6 +350,7 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 static ssize_t fake_read(int fd, void *buf, size_t len)
 {
     (void)fd;
+    F.reads++;
 
     if (len > F.desc_len) { len = F.desc_len; }
 
@@ -422,6 +480,30 @@ static void cdc_acm_dev(void)
     F.desc_len = n;
 }
 
+/* a composite device listing a CDC Ethernet function (control 0 with a
+ * Union naming data 1, which has two bulk endpoints) before a CDC-ACM one
+ * (control 2, data 3) */
+static void ecm_then_acm(void)
+{
+    const uint8_t ecm_union[5] = { 5, 0x24, 0x06, 0, 1 };
+    const uint8_t acm_union[5] = { 5, 0x24, 0x06, 2, 3 };
+    size_t n = device(F.desc, 0x1209, 0x4322, 0xef);
+
+    n = interface(F.desc, n, 0, 1, 2, 6);               /* CDC ECM control */
+    n = put(F.desc, n, ecm_union, 5);
+    n = endpoint(F.desc, n, 0x83, 3);
+    n = interface(F.desc, n, 1, 2, 0x0a, 0);            /* its data */
+    n = endpoint(F.desc, n, 0x81, 2);
+    n = endpoint(F.desc, n, 0x01, 2);
+    n = interface(F.desc, n, 2, 1, 2, 2);               /* CDC ACM control */
+    n = put(F.desc, n, acm_union, 5);
+    n = endpoint(F.desc, n, 0x84, 3);
+    n = interface(F.desc, n, 3, 2, 0x0a, 0);            /* its data */
+    n = endpoint(F.desc, n, 0x82, 2);
+    n = endpoint(F.desc, n, 0x02, 2);
+    F.desc_len = n;
+}
+
 /* sysfs for one device, 1-1: vid:pid, serial ABC123, at /dev/bus/usb/001/005 */
 static void sysfs(unsigned vid, unsigned pid)
 {
@@ -518,6 +600,9 @@ static int read_all(int fd, uint8_t *b, size_t n, double secs)
 
     return (int)got;
 }
+
+/* wait until the adapter has n bytes, up to secs */
+static int tx_has(size_t n, double secs);
 
 static int slots_free(void)
 {
@@ -715,7 +800,7 @@ static void test_no_lost_bytes(void)
 
     /* output queued just before close reaches the adapter: the adapter is
      * slow, so close comes while most of it still waits */
-    F.slow_out_ms = 20;
+    FAKE_SET(slow_out_ms, 20);
     memset(out, 'x', sizeof(out));
 
     while (sent < sizeof(out))
@@ -756,7 +841,7 @@ static void test_shutdown_and_unplug(void)
     cp2105();
     sysfs(0x10c4, 0xea70);
     fd = open_port("usb:10c4:ea70");
-    F.gone = 1;
+    FAKE_SET(gone, 1);
     t = now();
 
     while (now() - t < 2.0 && !failed)
@@ -786,7 +871,7 @@ static void test_replug(void)
     sysfs(0x10c4, 0xea70);
     fd = open_port("usb:10c4:ea70:ABC123");
     CHECK(fd > 0, "first open failed");
-    F.gone = 1;
+    FAKE_SET(gone, 1);
     t = now();
 
     while (now() - t < 2.0 && !failed)
@@ -822,7 +907,7 @@ static void test_replug(void)
     CHECK(read_all(fd, b, sizeof(b), 2) == (int)sizeof(b), "no reply after a replug");
     t = now();
 
-    while (now() - t < 2.0 && F.tx_len < 3) { usleep(1000); }
+    tx_has(3, 2.0);
 
     CHECK(F.tx_len == 3 && !memcmp(F.tx, "FA;", 3), "the command did not reach the adapter");
     usb_serial_close(fd);
@@ -932,9 +1017,9 @@ static int tx_has(size_t n, double secs)
 {
     double end = now() + secs;
 
-    while (F.tx_len < n && now() < end) { usleep(1000); }
+    while (tx_len() < n && now() < end) { usleep(1000); }
 
-    return F.tx_len >= n;
+    return tx_len() >= n;
 }
 
 /* A bulk OUT that times out, stalls or takes part of a packet: what the
@@ -953,8 +1038,7 @@ static void test_tx_retries(void)
     fd = open_port("usb:10c4:ea70");
     CHECK(fd >= 0, "open = %d", fd);
 
-    F.out_errno = ETIMEDOUT;
-    F.out_fail = 2;
+    fail_out(2, ETIMEDOUT);
     CHECK(write(fd, "ABCD", 4) == 4, "write");
     CHECK(tx_has(4, 3) && !memcmp(F.tx, "ABCD", 4), "timed-out packets lost: %zu sent",
           F.tx_len);
@@ -962,15 +1046,14 @@ static void test_tx_retries(void)
     CHECK(tx_has(8, 3) && !memcmp(F.tx, "ABCDEFGH", 8),
           "the write after a timeout: %zu sent", F.tx_len);
 
-    F.out_errno = EPIPE;
-    F.out_fail = 1;
+    fail_out(1, EPIPE);
     CHECK(write(fd, "IJKL", 4) == 4, "write");
     CHECK(tx_has(12, 3) && !memcmp(F.tx + 8, "IJKL", 4), "stalled packet lost");
     CHECK(F.halts >= 1, "the stall was not cleared");
 
     for (i = 0; i < (int)sizeof(big); i++) { big[i] = (uint8_t)i; }
 
-    F.out_short = 2;
+    short_out(2);
     CHECK(write(fd, big, sizeof(big)) == (int)sizeof(big), "write");
     CHECK(tx_has(12 + sizeof(big), 3) && !memcmp(F.tx + 12, big, sizeof(big)),
           "short writes lost bytes: %zu of %zu sent", F.tx_len - 12, sizeof(big));
@@ -981,8 +1064,7 @@ static void test_tx_retries(void)
     cp2105();
     sysfs(0x10c4, 0xea70);
     fd = open_port("usb:10c4:ea70");
-    F.out_errno = ETIMEDOUT;
-    F.out_fail = 1 << 30;
+    fail_out(1 << 30, ETIMEDOUT);
     CHECK(write(fd, "x", 1) == 1, "write");
     t = now();
 
@@ -998,11 +1080,12 @@ static void test_tx_retries(void)
 }
 
 /* Close waits for what the chip took to go out on the line before it
- * disables the UART: 60 bytes at 1200 baud are half a second. */
+ * disables the UART: 400 bytes at 1200 baud (they fit in a CP2102's
+ * 640-byte buffer) are 3.33 s. */
 static void test_close_drains(void)
 {
     hamlib_port_t rp;
-    uint8_t out[60];
+    uint8_t out[400];
     double off = 0, t;
     int fd, i;
 
@@ -1031,7 +1114,7 @@ static void test_close_drains(void)
     CHECK(off - F.first_out >= 0.95 * sizeof(out) * 10 / 1200.0,
           "the UART went off %.3f s after the bytes, before they were on the line",
           off - F.first_out);
-    CHECK(now() - t < 2.5, "close took %.1f s", now() - t);
+    CHECK(now() - t < 5.0, "close took %.1f s", now() - t);
 }
 
 /* "usbfd:N" to a chip no driver here knows: the interface found was never
@@ -1110,6 +1193,212 @@ static void test_ftdi_rates(void)
     }
 }
 
+/* Unplugged with a Hamlib read waiting: the read fails (-RIG_EIO) instead
+ * of retrying the hung-up port's end of file for ever. */
+static void test_unplug_read(void)
+{
+    hamlib_port_t rp;
+    unsigned char b[1];
+    int r = -RIG_ETIMEOUT;
+    double t;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.fd = usb_serial_open(&rp);
+    CHECK(rp.fd >= 0, "open = %d", rp.fd);
+    rp.timeout = 100;
+    rp.timeout_retry = 0;
+    FAKE_SET(gone, 1);
+    t = now();
+
+    while (r == -RIG_ETIMEOUT && now() - t < 3.0)
+    {
+        r = read_block_direct(&rp, b, 1);
+    }
+
+    CHECK(r == -RIG_EIO, "a one-byte read after unplug returned %d, not -RIG_EIO", r);
+    usb_serial_close(rp.fd);
+    CHECK(slots_free() == USBSER_MAX, "unplugged port: slot not freed");
+}
+
+/* Zero data or stop bits: refused on the CAT port, as on a tty; a PTT or
+ * DCD port, which uses only the lines, opens with no framing given. */
+static void test_zero_framing(void)
+{
+    hamlib_port_t rp;
+    int k;
+
+    for (k = 0; k < 2; k++)
+    {
+        fake_reset();
+        cp2105();
+        sysfs(0x10c4, 0xea70);
+        port(&rp, "usb:10c4:ea70");
+
+        if (k == 0) { rp.parm.serial.data_bits = 0; }
+        else { rp.parm.serial.stop_bits = 0; }
+
+        CHECK(serial_open(&rp) < 0, "%s bits = 0: the CAT port opened", k ? "stop" : "data");
+        CHECK(slots_free() == USBSER_MAX && !F.claimed[0], "refused CAT port not released");
+    }
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    memset(&rp, 0, sizeof(rp));
+    snprintf(rp.pathname, sizeof(rp.pathname), "usb:10c4:ea70@1");
+    CHECK(ser_open(&rp) >= 0, "a line-only port with no framing did not open");
+    ser_close(&rp);
+    CHECK(slots_free() == USBSER_MAX, "line-only port: slot not freed");
+}
+
+/* A second program opening the same port is refused; the first keeps it. */
+static void test_second_open_busy(void)
+{
+    int a, b;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    a = open_port("usb:10c4:ea70@0");
+    CHECK(a >= 0, "first open = %d", a);
+    b = open_port("usb:10c4:ea70@0");
+    CHECK(b == -RIG_EACCESS, "second open of the same interface = %d", b);
+    CHECK(F.stolen == 0, "the second open took the first one's claim");
+    CHECK(F.claimed[0], "the first open lost its interface");
+    CHECK(write(a, "ID;", 3) == 3 && tx_has(3, 2) && !memcmp(F.tx, "ID;", 3),
+          "the first port stopped working");
+    usb_serial_close(a);
+    CHECK(slots_free() == USBSER_MAX, "slots not freed");
+}
+
+/* A CDC Ethernet function listed first, with the same Union shape: "usb:"
+ * passes it by and opens the ACM function; asking for its data interface
+ * fails, touching nothing. */
+static void test_cdc_ethernet_skipped(void)
+{
+    int fd, i, k, coded = 0;
+
+    fake_reset();
+    ecm_then_acm();
+    sysfs(0x1209, 0x4322);
+    fd = open_port("usb:1209:4322");
+    CHECK(fd >= 0, "open = %d", fd);
+    CHECK(!F.claimed[0] && !F.claimed[1], "the Ethernet function was taken");
+    CHECK(F.claimed[2] && F.claimed[3], "the ACM function not claimed");
+
+    for (i = 0; i < F.nctl; i++)
+    {
+        if (F.ctl[i].req == ACM_SET_LINE_CODING)
+        {
+            coded = 1;
+            CHECK(F.ctl[i].index == 2, "SET_LINE_CODING to interface %d", F.ctl[i].index);
+        }
+    }
+
+    CHECK(coded, "SET_LINE_CODING not sent");
+    usb_serial_close(fd);
+
+    fake_reset();
+    ecm_then_acm();
+    sysfs(0x1209, 0x4322);
+    fd = open_port("usb:1209:4322@1");
+    CHECK(fd < 0, "the Ethernet data interface opened as a serial port");
+
+    for (k = 0; k < 4; k++) { CHECK(!F.claimed[k], "interface %d claimed", k); }
+
+    CHECK(F.nctl == 0, "%d control requests sent", F.nctl);
+    CHECK(slots_free() == USBSER_MAX, "slot not freed");
+}
+
+/* "usbfd:" takes a whole descriptor number, or nothing is opened: never
+ * descriptor discovery on stdin. */
+static void test_usbfd_parse(void)
+{
+    const char *bad[] = { "usbfd:", "usbfd:typo", "usbfd:12x", "usbfd:-1",
+                          "usbfd:99999999999", "usbfd: 3"
+                        };
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+    {
+        fake_reset();
+        CHECK(open_port(bad[i]) == -RIG_EINVAL, "%s opened", bad[i]);
+        CHECK(F.reads == 0, "%s: descriptors read from a descriptor", bad[i]);
+        CHECK(slots_free() == USBSER_MAX, "%s: slot not freed", bad[i]);
+    }
+}
+
+struct closer { int fd; int done; };
+
+static void *close_in_thread(void *arg)
+{
+    struct closer *c = arg;
+
+    usb_serial_close(c->fd);
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* One port draining at close does not hold up another port's PTT. */
+static void test_close_does_not_block_others(void)
+{
+    hamlib_port_t rp;
+    uint8_t out[400];
+    struct closer c;
+    pthread_t th;
+    int ptt;
+    double t;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70@0");
+    rp.parm.serial.rate = 1200;
+    c.fd = usb_serial_open(&rp);
+    ptt = open_port("usb:10c4:ea70@1");
+    CHECK(c.fd >= 0 && ptt >= 0, "opens = %d, %d", c.fd, ptt);
+    memset(out, 'q', sizeof(out));
+    CHECK(write(c.fd, out, sizeof(out)) == (int)sizeof(out), "write");
+    CHECK(tx_has(sizeof(out), 2), "the adapter did not get the bytes");
+    c.done = 0;
+    pthread_create(&th, NULL, close_in_thread, &c);
+    usleep(200 * 1000);                 /* the close is waiting for the line */
+    t = now();
+    CHECK(usb_serial_set_rts(ptt, 1) == RIG_OK, "RTS on the other port");
+    CHECK(now() - t < 0.5, "RTS on the other port waited %.1f s for the close", now() - t);
+    CHECK(!__atomic_load_n(&c.done, __ATOMIC_ACQUIRE), "the close did not wait for the line (test setup)");
+    pthread_join(th, NULL);
+    usb_serial_close(ptt);
+    CHECK(slots_free() == USBSER_MAX, "slots not freed");
+}
+
+/* A failure after the claim, in the normal open path: port_open() setting
+ * the configured RTS fails.  The interface is released, the slot freed, and
+ * opening again works. */
+static void test_open_failure_after_claim(void)
+{
+    hamlib_port_t rp;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.type.rig = RIG_PORT_SERIAL;
+    rp.parm.serial.rts_state = RIG_SIGNAL_ON;
+    rp.parm.serial.handshake = RIG_HANDSHAKE_NONE;
+    F.rts_on_fail = 1;
+    CHECK(port_open(&rp) < 0, "port_open succeeded with RTS failing");
+    CHECK(!F.claimed[0] && F.opened == F.closed, "interface not released");
+    CHECK(slots_free() == USBSER_MAX, "slot not freed");
+    F.rts_on_fail = 0;
+    CHECK(port_open(&rp) == RIG_OK, "retry failed");
+    port_close(&rp, RIG_PORT_SERIAL);
+    CHECK(slots_free() == USBSER_MAX && !F.claimed[0], "not released after the retry");
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/testusbserial.XXXXXX";
@@ -1139,6 +1428,13 @@ int main(void)
     RUN(test_close_drains);
     RUN(test_usbfd_unsupported);
     RUN(test_ftdi_rates);
+    RUN(test_unplug_read);
+    RUN(test_zero_framing);
+    RUN(test_second_open_busy);
+    RUN(test_cdc_ethernet_skipped);
+    RUN(test_usbfd_parse);
+    RUN(test_close_does_not_block_others);
+    RUN(test_open_failure_after_claim);
 
     {
         char cmd[300];
