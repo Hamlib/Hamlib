@@ -421,11 +421,12 @@ int network_flush2(hamlib_port_t *rp, unsigned char *stopset, char *buf,
         return 0;
     }
 
-    if (len > 0)
+    if (len > 0 && buf_len > 0)
     {
         buf[0] = 0;
 
-        if (len > buf_len) { len = buf_len - 1; }
+        // read_string() needs room for the terminating NUL
+        if (len >= (unsigned int) buf_len) { len = buf_len - 1; }
 
         read_string(rp, (unsigned char *)buf, len + 1, (char *)stopset, 1, 0, 1);
     }
