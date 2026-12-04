@@ -32,6 +32,7 @@
 #include "network_proto.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -761,6 +762,61 @@ void test_session_civ_pings_alone_are_link_timeout(void)
     icom_network_session_free(s);
     mock_stop(&mock);
 }
+
+#ifndef __MINGW32__
+static void test_session_civ_send_after_shutdown(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    const uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    struct sigaction action = { 0 }, previous, observed;
+    int fd;
+
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    TEST_ASSERT(sigaction(SIGPIPE, &action, &previous) == 0);
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+
+    if (!TEST_CHECK(s != NULL)
+            || !TEST_CHECK(icom_network_session_connect(s) == RIG_OK))
+    {
+        goto cleanup;
+    }
+
+    /* The session owns its descriptors. Identify the client socket by the
+     * mock's unique loopback endpoint to induce EPIPE on the real send. */
+    for (fd = 0; fd < FD_SETSIZE; ++fd)
+    {
+        struct sockaddr_in peer;
+        socklen_t length = sizeof(peer);
+
+        if (getpeername(fd, (struct sockaddr *)&peer, &length) == 0
+                && peer.sin_family == AF_INET
+                && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+                && peer.sin_port == htons(mock.civ_port))
+        {
+            break;
+        }
+    }
+
+    if (TEST_CHECK(fd < FD_SETSIZE) && TEST_CHECK(shutdown(fd, SHUT_WR) == 0))
+    {
+        TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == -RIG_EIO);
+    }
+
+cleanup:
+    icom_network_session_free(s);
+    mock_stop(&mock);
+
+    if (TEST_CHECK(sigaction(SIGPIPE, &previous, &observed) == 0))
+    {
+        TEST_CHECK(observed.sa_handler == SIG_DFL);
+    }
+}
+#endif
 
 /* The radio's CI-V port refuses packets. Where the system reports that (an
  * ICMP port-unreachable reaching a connected UDP socket), it shows up as a
@@ -2426,6 +2482,9 @@ TEST_LIST =
     { "civ_duplicate_dropped",       test_session_civ_duplicate_dropped },
     { "civ_silence_is_link_timeout", test_session_civ_silence_is_link_timeout },
     { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
+#ifndef __MINGW32__
+    { "civ_send_after_shutdown", test_session_civ_send_after_shutdown },
+#endif
     { "civ_port_refusing_is_socket_error", test_session_civ_port_refusing_is_socket_error },
     { "injected_socket_error_is_socket_error", test_session_injected_socket_error_is_socket_error },
     { "socket_error_wins_over_a_silent_link", test_session_socket_error_wins_over_a_silent_link },
