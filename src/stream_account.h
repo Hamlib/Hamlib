@@ -71,6 +71,10 @@ void stream_consume_account_locked(struct rig_stream *stream,
 int stream_push_tx_target(struct rig_stream *stream,
                           const struct rig_stream_tx_target *target);
 
+/* Same as stream_push_tx_target(), caller already holds ringbuf.lock. */
+void stream_push_tx_target_locked(struct rig_stream *stream,
+                                  const struct rig_stream_tx_target *target);
+
 /* Backend-facing: return 1 when a bound burst target is queued.
  * Caller holds stream->ringbuf.lock. */
 int stream_has_tx_target_locked(const struct rig_stream *stream);
