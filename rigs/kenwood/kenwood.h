@@ -216,6 +216,9 @@ int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr);
 void kenwood_k4_reset(RIG *rig);
 int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
                                 size_t datasize);
+/* A zero deadline gives stream recovery and the read their own port timeouts. */
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline);
 int kenwood_transaction(RIG *rig, const char *cmdstr, char *data, size_t datasize);
 int kenwood_safe_transaction(RIG *rig, const char *cmd, char *buf,
                              size_t buf_size, size_t expected);

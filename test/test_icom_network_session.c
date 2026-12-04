@@ -81,10 +81,9 @@ void test_session_handshake_and_civ_roundtrip(void)
         TEST_CHECK(memcmp(rx, mock_freq_resp, n) == 0);
     }
 
-    TEST_CHECK(mock.saw_civ_cmd == 1);
-
     icom_network_session_free(s);
     mock_stop(&mock);
+    TEST_CHECK(mock.saw_civ_cmd == 1);
 }
 
 

@@ -8,6 +8,8 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#undef rig_monotonic_ms
+#undef read_string_direct
 #include <math.h>
 #include <pthread.h>
 #include <math.h>
@@ -26,6 +28,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "iofunc.h"
 #include "misc.h"
 #include "../rigs/kenwood/kenwood.h"
 
@@ -1225,9 +1228,10 @@ struct setter_case
     const char *readback_error;
     const char *queued_error;
     int verify_timeout;
-    int readback_timeout;
+    int timeout_readback;
     int partial_readback;
     int readback_delay_ms;
+    int confirmation_deadline;
     int trailing_id_delay_ms;
     int queued_notifications;
     int post_marker_notification;
@@ -1251,14 +1255,67 @@ struct setter_peer
     int status;
 };
 
+enum
+{
+    SETTER_TIMEOUT_MS = 1000,
+    PEER_WATCHDOG_MS = 3000,
+    CONFIRMATION_CLOCK_START_MS = 1,
+    CONFIRMATION_READBACK_MS = 600
+};
+
+static int confirmation_clock_ms;
+static int second_confirmation_readback;
+static int confirmation_read_timeout_ms;
+static int confirmation_read_past_deadline;
+
+int64_t testelecraft_monotonic_ms(void)
+{
+    int now = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
+    return now ? now : rig_monotonic_ms();
+}
+
+int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
+                                    size_t size, const char *stopset,
+                                    int stopset_len, int flush, int expected_len)
+{
+    int timeout = port->timeout;
+    int controlled_clock = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
+
+    if (controlled_clock)
+    {
+        if (controlled_clock >= CONFIRMATION_CLOCK_START_MS + SETTER_TIMEOUT_MS)
+        {
+            confirmation_read_past_deadline = 1;
+        }
+
+        /* Give the real socket a watchdog independent of the test clock. */
+        port->timeout = PEER_WATCHDOG_MS;
+    }
+
+    int retval = read_string_direct(port, buffer, size, stopset, stopset_len,
+                                    flush, expected_len);
+    port->timeout = timeout;
+
+    /* Let the second FA reply start in time and expire before it finishes. */
+    if (controlled_clock && retval == 1 && buffer[0] == 'F'
+            && __atomic_load_n(&second_confirmation_readback, __ATOMIC_ACQUIRE))
+    {
+        confirmation_read_timeout_ms = timeout;
+        __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS
+                         + 2 * CONFIRMATION_READBACK_MS, __ATOMIC_RELAXED);
+    }
+
+    return retval;
+}
+
 static int bound_peer_reads(int fd)
 {
 #ifdef _WIN32
-    DWORD timeout = 3000;
+    DWORD timeout = PEER_WATCHDOG_MS;
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
                       (const char *)&timeout, sizeof(timeout));
 #else
-    struct timeval timeout = { 3, 0 };
+    struct timeval timeout = { PEER_WATCHDOG_MS / 1000, 0 };
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
@@ -1355,7 +1412,8 @@ static int handle_setter_command(struct setter_peer *peer, const char *command)
 
             if (test->verify_timeout) { return 0; }
 
-            if (test->readback_timeout && peer->readbacks != 0) { return 0; }
+            if (test->timeout_readback > 0
+                    && peer->readbacks >= test->timeout_readback) { return 0; }
 
             if (test->retry_id && peer->verification_queries == 1) { return 0; }
 
@@ -1392,12 +1450,27 @@ static int handle_setter_command(struct setter_peer *peer, const char *command)
         {
             peer->readbacks++;
 
+            if (test->confirmation_deadline)
+            {
+                if (peer->readbacks == 2)
+                {
+                    __atomic_store_n(&second_confirmation_readback, 1,
+                                     __ATOMIC_RELEASE);
+                }
+                else if (peer->readbacks == 1)
+                {
+                    __atomic_store_n(&confirmation_clock_ms,
+                                     CONFIRMATION_CLOCK_START_MS + CONFIRMATION_READBACK_MS,
+                                     __ATOMIC_RELAXED);
+                }
+            }
+
             if (test->readback_delay_ms)
             {
                 hl_usleep(test->readback_delay_ms * 1000);
             }
 
-            if (test->readback_timeout)
+            if (peer->readbacks == test->timeout_readback)
             {
                 return test->partial_readback
                        ? write_all(peer->fd, "FA000", 5) : 0;
@@ -1508,7 +1581,7 @@ static int run_setter_case(const struct setter_case *test)
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = SETTER_TIMEOUT_MS;
     RIGPORT(rig)->retry = test->retry_zero ? 0 : 1;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -1540,6 +1613,15 @@ static int run_setter_case(const struct setter_case *test)
         close_test_socket(sockets[0]);
         close_test_socket(sockets[1]);
         return 1;
+    }
+
+    if (test->confirmation_deadline)
+    {
+        confirmation_read_timeout_ms = 0;
+        confirmation_read_past_deadline = 0;
+        __atomic_store_n(&second_confirmation_readback, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS,
+                         __ATOMIC_RELAXED);
     }
 
     if (test->vfo == RIG_VFO_NONE)
@@ -1613,7 +1695,8 @@ static int run_setter_case(const struct setter_case *test)
     if (retval != RIG_OK
             && (test->verify_error != NULL || test->readback_error != NULL
                 || test->queued_error != NULL
-                || test->verify_timeout || test->readback_timeout)
+                || test->verify_timeout
+                || (test->timeout_readback && test->expected_retval == -RIG_ETIMEOUT))
             && cache_age < cache_timeout)
     {
         fprintf(stderr, "%s: failed operation left a fresh cache (%d ms)\n",
@@ -1649,6 +1732,7 @@ static int run_setter_case(const struct setter_case *test)
     rig_cleanup(rig);
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
+    __atomic_store_n(&confirmation_clock_ms, 0, __ATOMIC_RELAXED);
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
 
@@ -1658,7 +1742,8 @@ static int run_setter_case(const struct setter_case *test)
             || ((test->verify_timeout || test->retry_id)
                 && peer.verification_queries == 0)
             || (test->verify_timeout && peer.readbacks != 0)
-            || (test->readback_timeout && peer.readbacks == 0)
+            || peer.readbacks < test->timeout_readback
+            || (test->confirmation_deadline && peer.readbacks != 2)
             || ((test->behavior == SETTER_DELAY
                  || test->behavior == SETTER_READBACK_ROLLBACK)
                 && peer.readbacks < 3)
@@ -1669,6 +1754,21 @@ static int run_setter_case(const struct setter_case *test)
                 test->name, test->expected_retval, expected_setters, retval,
                 peer.setters, peer.id_queries, peer.verification_queries,
                 peer.readbacks, peer.status);
+        failed = 1;
+    }
+
+    if (test->confirmation_deadline
+            && confirmation_read_timeout_ms != SETTER_TIMEOUT_MS - CONFIRMATION_READBACK_MS)
+    {
+        fprintf(stderr, "%s: second readback got %d ms of the confirmation budget\n",
+                test->name, confirmation_read_timeout_ms);
+        failed = 1;
+    }
+
+    if (test->confirmation_deadline && confirmation_read_past_deadline)
+    {
+        fprintf(stderr, "%s: read continued past the confirmation deadline\n",
+                test->name);
         failed = 1;
     }
 
@@ -2724,17 +2824,20 @@ static int run_setter_cases(void)
           .behavior = SETTER_REJECT, .queued_error = "ER04;",
           .trailing_id_delay_ms = 100, .getter_after_error = 1,
           .expected_retval = -RIG_ERJCTED },
+        { .name = "frequency-confirmation-deadline", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 28075000,
+          .confirmation_deadline = 1, .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-readback-timeout", .vfo = RIG_VFO_A,
-          .initial = 28074000, .requested = 28075000, .readback_timeout = 1,
+          .initial = 28074000, .requested = 28075000, .timeout_readback = 1,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-partial-readback-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000,
-          .readback_timeout = 1, .partial_readback = 1,
+          .timeout_readback = 1, .partial_readback = 1,
           .getter_after_error = 1, .getter_expected_retval = -RIG_ETIMEOUT,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-notification-then-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000,
-          .behavior = SETTER_NOTIFICATION_ROLLBACK, .readback_timeout = 1,
+          .behavior = SETTER_NOTIFICATION_ROLLBACK, .timeout_readback = 1,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-verification-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000, .verify_timeout = 1,
@@ -2774,6 +2877,9 @@ static int run_setter_cases(void)
         { .name = "split-readback-match-rollback", .vfo = RIG_VFO_NONE,
           .requested = 1, .behavior = SETTER_READBACK_ROLLBACK,
           .readback_delay_ms = 60, .expected_retval = -RIG_ERJCTED },
+        { .name = "split-retained-at-confirmation-deadline", .vfo = RIG_VFO_NONE,
+          .requested = 1, .behavior = SETTER_REJECT, .timeout_readback = 3,
+          .expected_retval = -RIG_ERJCTED },
         { .name = "split-second-match-rollback-before-barrier", .vfo = RIG_VFO_NONE,
           .requested = 1, .behavior = SETTER_BARRIER_ROLLBACK,
           .expected_retval = -RIG_ERJCTED },
@@ -2790,7 +2896,7 @@ static int run_setter_cases(void)
           .requested = 1, .queued_error = "ER23: SPLIT unavailable;",
           .expected_retval = -RIG_ERJCTED },
         { .name = "split-readback-timeout", .vfo = RIG_VFO_NONE,
-          .requested = 1, .readback_timeout = 1, .expected_retval = -RIG_ETIMEOUT },
+          .requested = 1, .timeout_readback = 1, .expected_retval = -RIG_ETIMEOUT },
         { .name = "split-malformed-readback", .vfo = RIG_VFO_NONE,
           .requested = 1, .readback_error = "FTX;", .expected_retval = -RIG_EPROTO }
     };

@@ -1037,19 +1037,24 @@ static int k4_finish_raw(RIG *rig, int64_t deadline)
     return -RIG_EPROTO;
 }
 
-static int k4_prepare_stream(RIG *rig)
+static int k4_prepare_stream_until(RIG *rig, int64_t deadline)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    int64_t deadline;
 
     if (priv->k4_stream_unusable) { return -RIG_EIO; }
     if (!priv->k4_marker_pending && !priv->k4_raw_fence) { return RIG_OK; }
 
-    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    if (!deadline) { deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
 
     if (priv->k4_raw_fence) { return k4_finish_raw(rig, deadline); }
 
     return k4_drain_marker(rig, NULL, NULL, 0, deadline, 1);
+}
+
+static int k4_prepare_stream(RIG *rig)
+{
+    return k4_prepare_stream_until(rig, 0);
 }
 
 /* Classify before generic raw I/O writes a potentially overlapping reply.
@@ -1212,20 +1217,22 @@ static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
 }
 
 static int k4_read_value(RIG *rig, const char *cmdstr, char *data,
-                                size_t datasize)
+                         size_t datasize, int64_t deadline)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    int64_t deadline;
     int retval;
 
     if (priv->k4_stream_unusable) { return -RIG_EIO; }
 
-    deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    if (!deadline) { deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
+
     retval = k4_write_command(rig, "ID");
     if (retval != RIG_OK) { return retval; }
 
     retval = k4_drain_marker(rig, NULL, NULL, 0, deadline, 0);
     if (retval != RIG_OK) { return retval; }
+    if (rig_monotonic_ms() >= deadline) { return -RIG_ETIMEOUT; }
 
     return k4_query_reply(rig, cmdstr, data, datasize, deadline);
 }
@@ -1244,10 +1251,19 @@ int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr)
 int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
                                 size_t datasize)
 {
+    return kenwood_transaction_k4_read_until(rig, cmdstr, data, datasize, 0);
+}
+
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline)
+{
     int retval;
     rig_lock(rig, 1);
-    retval = k4_prepare_stream(rig);
-    if (retval == RIG_OK) { retval = k4_read_value(rig, cmdstr, data, datasize); }
+    retval = k4_prepare_stream_until(rig, deadline);
+    if (retval == RIG_OK)
+    {
+        retval = k4_read_value(rig, cmdstr, data, datasize, deadline);
+    }
     rig_lock(rig, 0);
     return retval;
 }
