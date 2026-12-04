@@ -167,6 +167,56 @@ size_t stream_ringbuf_write(struct rig_stream_ringbuf *rb,
 }
 
 
+size_t stream_ringbuf_write_bounded(struct rig_stream_ringbuf *rb,
+                                    const void *data, size_t len,
+                                    size_t frame_bytes)
+{
+    if (!rb || !data || len == 0 || frame_bytes == 0)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&rb->lock);
+
+    size_t room = rb->capacity - rb->count;
+
+    if (len > room)
+    {
+        len = room;
+    }
+
+    len -= len % frame_bytes;
+
+    if (rb->closing || rb->failed || len == 0)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
+    }
+
+    const unsigned char *src = (const unsigned char *)data;
+    size_t first = rb->capacity - rb->write_pos;
+
+    if (first >= len)
+    {
+        memcpy(rb->buffer + rb->write_pos, src, len);
+    }
+    else
+    {
+        memcpy(rb->buffer + rb->write_pos, src, first);
+        memcpy(rb->buffer, src + first, len - first);
+    }
+
+    rb->write_pos = (rb->write_pos + len) & (rb->capacity - 1);
+    rb->count += len;
+    rb->write_total += len;
+
+    pthread_cond_signal(&rb->data_available);
+    pthread_mutex_unlock(&rb->lock);
+
+    return len;
+}
+
+
 size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
                                    const void *hdr, size_t hdr_len,
                                    const void *payload, size_t len)

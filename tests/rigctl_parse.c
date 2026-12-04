@@ -7805,7 +7805,9 @@ declare_proto_rig(stream_drain)
 
     if (!stream) { RETURNFUNC2(err); }
 
-    retval = rig_stream_drain(rig, stream->backend_stream, 1000);
+    /* The TCP command can arrive before the last UDP audio packet. It
+     * cannot declare a boundary in the feeder's conversion segment. */
+    retval = stream_drain_passive(rig, stream->backend_stream, 1000);
     rigctld_stream_registry_unlock(&g_stream_registry);
     RETURNFUNC2(retval);
 }

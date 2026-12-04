@@ -560,8 +560,14 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  If Hamlib resamples TX locally, the first drain call ends the current
+  segment, even with a zero timeout. Hamlib places the resampler tail
+  into the ring in order as space becomes available. On `-RIG_ETIMEOUT`,
+  retry drain with the same handle or close it to discard pending data.
+  Once drain succeeds, the next write starts a fresh resampler segment.
+  Native PCM and format- or channel-only conversion use the ordinary
+  ring or backend drain.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -997,8 +1003,10 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — block until the TX ring has been
-  played out, bounded at 1 second.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):

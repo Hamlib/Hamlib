@@ -3781,12 +3781,21 @@ rig_stream_write(RIG *rig,
                  const struct rig_stream_write_info *info);
 
 /*!
- * \brief Block until the TX ring drains or \a timeout_ms elapses.
+ * \brief Wait for buffered TX data to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 returns immediately. Default
- * implementation polls the ring; a backend may flush a hardware FIFO instead.
+ * For a local TX rate converter, calling drain ends the current segment,
+ * including when \a timeout_ms is zero. Hamlib submits the filter tail to
+ * the native TX ring before waiting for the ring or backend to drain.
+ * After a timeout, retry drain or close the stream. A write after a
+ * successful drain starts a fresh segment.
  *
- * \return RIG_OK when drained, -RIG_ETIMEOUT otherwise, -RIG_EINVAL on bad args.
+ * For local resampler and default ring drains, a positive timeout bounds
+ * the wait in milliseconds, zero polls, and a negative value waits
+ * indefinitely. With netrigctl, the daemon applies its own timeout and
+ * drains the backend while keeping the segment open for incoming UDP audio.
+ *
+ * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
+ *         when closing, -RIG_EIO on a failed stream, or -RIG_EINVAL on bad args.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,
