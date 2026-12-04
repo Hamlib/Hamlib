@@ -258,6 +258,22 @@ static void mock_send_unsolicited(struct mock_server *m)
         }
     }
 
+    if (m->audio_peer_length > 0 && m->ask_audio_retransmit)
+    {
+        uint16_t want = (uint16_t)m->audio_retransmit_sequence;
+
+        pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
+            &want, 1, MOCK_SERVER_ID, m->audio_client_id);
+        m->ask_audio_retransmit = 0;
+
+        if (pl > 0)
+        {
+            mock_sendto(m->audio_fd, packet, pl, 0,
+                        (struct sockaddr *)&m->audio_peer,
+                        m->audio_peer_length);
+        }
+    }
+
     if (m->announce_disconnect && m->ctrl_peer_length > 0)
     {
         uint8_t st[0x50];
@@ -782,15 +798,37 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
     {
         struct icom_network_packet_audio packet;
 
-        if (icom_network_packet_parse_audio(buf, n, &packet) == RIG_OK
-                && packet.send_sequence < 2
-                && packet.payload_length <= sizeof(m->tx_audio[0])
-                && !m->tx_audio_length[packet.send_sequence])
+        if (icom_network_packet_parse_audio(buf, (size_t)n, &packet) == RIG_OK)
         {
-            memcpy(m->tx_audio[packet.send_sequence], packet.data, packet.payload_length);
-            m->tx_audio_length[packet.send_sequence] = packet.payload_length;
+            int idx = m->audio_tx_packets;
+
+            if (packet.send_sequence < 4
+                    && packet.payload_length <= sizeof(m->tx_audio[0])
+                    && !m->tx_audio_length[packet.send_sequence])
+            {
+                memcpy(m->tx_audio[packet.send_sequence], packet.data,
+                       packet.payload_length);
+                m->tx_audio_length[packet.send_sequence] = packet.payload_length;
+            }
+
+            if (idx >= 0 && idx < 16)
+            {
+                m->audio_tx_sequences[idx] = icom_network_get_le16(
+                                                 buf + ICOM_NETWORK_OFF_SEQUENCE);
+            }
+
+            m->audio_tx_packets = idx + 1;
+            m->audio_tx_bytes += (int)packet.payload_length;
         }
 
+        return;
+    }
+
+    if (k == ICOM_NETWORK_PACKET_KIND_CONTROL && type == ICOM_NETWORK_CTL_IDLE)
+    {
+        m->audio_idle_sequence = icom_network_get_le16(
+                                     buf + ICOM_NETWORK_OFF_SEQUENCE);
+        m->audio_idle_count++;
         return;
     }
 
@@ -944,4 +982,12 @@ void mock_stop(struct mock_server *m)
     if (m->civ_fd >= 0) { socket_close(m->civ_fd); }
 
     socket_close(m->audio_fd);
+}
+
+void mock_request_audio_replay(struct mock_server *m, uint16_t sequence)
+{
+    for (int i = 0; i < 200 && m->ask_audio_retransmit; i++) { usleep(1000); }
+
+    m->audio_retransmit_sequence = (int)sequence;
+    m->ask_audio_retransmit = 1;
 }
