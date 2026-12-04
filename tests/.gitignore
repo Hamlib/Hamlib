@@ -37,6 +37,7 @@ testcookie.sh
 testctlparser
 testdebug
 testdummyparm
+testelapsed
 testelecraft
 testfreq
 testfreq.sh
