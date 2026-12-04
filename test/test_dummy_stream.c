@@ -3851,6 +3851,86 @@ static void test_tx_partial_frame_drains_without_spinning(void)
     close_dummy(rig);
 }
 
+#ifdef HAVE_SAMPLERATE
+static void test_resampled_bursts_flush_and_release_ptt(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 12000;
+    cfg->channels = 1;
+    cfg->buffer_bytes = 16384;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_ASSERT(rig_stream_get_conversions(stream) & RIG_STREAM_CONV_RATE);
+
+    struct dummy_burst_ptt_watch watch;
+    memset(&watch, 0, sizeof(watch));
+    watch.stream = stream;
+    watch.avail_at_release = (size_t)-1;
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+
+    struct rig_stream_write_info info = { 0 };
+    info.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
+    int16_t input[600];
+
+    for (size_t i = 0; i < 600; i++)
+    {
+        input[i] = 16000;
+    }
+
+    for (int i = 0; i < 2; i++)
+    {
+        size_t written = 0;
+        TEST_ASSERT(rig_stream_write(rig, stream, input, sizeof(input),
+                                     &written, 3000, &info) == RIG_OK);
+        TEST_ASSERT(written == sizeof(input));
+    }
+
+    int releases = 0;
+    size_t avail_at_release = (size_t)-1;
+    ptt_t ptt = RIG_PTT_ON;
+
+    for (int i = 0; i < 300; i++)
+    {
+        pthread_mutex_lock(&watch.lock);
+        releases = watch.releases;
+        avail_at_release = watch.avail_at_release;
+        pthread_mutex_unlock(&watch.lock);
+
+        if (releases == 2
+                && rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK
+                && ptt == RIG_PTT_OFF)
+        {
+            break;
+        }
+
+        struct timespec ts = { 0, 10000000L }; /* 10 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    /* Dummy AUDIO_TX picks 16 kHz for 12 kHz input: 2 * 600 * (16/12) = 1600. */
+    TEST_CHECK(rig_stream_get_samples_written(stream) == 1600);
+    TEST_CHECK(releases == 2);
+    TEST_CHECK(watch.keys == 2);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+    TEST_CHECK(avail_at_release == 0);
+
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+#endif
+
 
 TEST_LIST =
 {
@@ -3872,6 +3952,7 @@ TEST_LIST =
 #ifdef HAVE_SAMPLERATE
     { "resample_quality_open",        test_resample_quality_open },
     { "audio_rx_tone_resampled",      test_audio_rx_tone_resampled },
+    { "resampled_bursts_flush_and_release_ptt", test_resampled_bursts_flush_and_release_ptt },
 #endif
     { "iq_upsample_rejected",         test_iq_upsample_rejected },
     { "audio_rx_tone_u8",             test_audio_rx_tone_u8 },

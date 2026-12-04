@@ -119,16 +119,9 @@ void stream_consume_account(struct rig_stream *stream, uint64_t first_index,
 /* TX burst targets and producer position                              */
 /* ------------------------------------------------------------------ */
 
-int stream_push_tx_target(struct rig_stream *stream,
-                          const struct rig_stream_tx_target *target)
+void stream_push_tx_target_locked(struct rig_stream *stream,
+                                  const struct rig_stream_tx_target *target)
 {
-    if (!stream || !target)
-    {
-        return -RIG_EINVAL;
-    }
-
-    pthread_mutex_lock(&stream->ringbuf.lock);
-
     stream->tx_targets[stream->tx_target_head] = *target;
     stream->tx_target_head = (stream->tx_target_head + 1)
                              % RIG_STREAM_TX_TARGET_DEPTH;
@@ -138,7 +131,25 @@ int stream_push_tx_target(struct rig_stream *stream,
         stream->tx_target_count++;
     }
 
+    if (stream->ringbuf.refill && stream->unbound_tx_targets < stream->tx_target_count)
+    {
+        stream->unbound_tx_targets++;
+    }
+
     pthread_cond_signal(&stream->ringbuf.data_available);
+}
+
+
+int stream_push_tx_target(struct rig_stream *stream,
+                          const struct rig_stream_tx_target *target)
+{
+    if (!stream || !target)
+    {
+        return -RIG_EINVAL;
+    }
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    stream_push_tx_target_locked(stream, target);
     pthread_mutex_unlock(&stream->ringbuf.lock);
 
     return RIG_OK;
@@ -147,14 +158,15 @@ int stream_push_tx_target(struct rig_stream *stream,
 
 int stream_has_tx_target_locked(const struct rig_stream *stream)
 {
-    return stream && stream->tx_target_count > 0;
+    return stream && stream->tx_target_count > stream->unbound_tx_targets;
 }
 
 
 int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
                                 struct rig_stream_tx_target *target)
 {
-    if (!stream || !target || stream->tx_target_count == 0)
+    if (!stream || !target
+            || stream->tx_target_count == stream->unbound_tx_targets)
     {
         return 0;
     }

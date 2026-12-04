@@ -105,11 +105,20 @@ int stream_conv_init(struct stream_conv **out,
 
 /* Feed whole source-side frames through the pipeline; converted output is
  * delivered to sink in chunks. Returns the number of source bytes
- * consumed (all of len unless the sink stopped early — then a
- * proportional count), or -1 on error. */
+ * consumed (a proportional count when the sink stops early), or -1 on
+ * error. A short sink result ends the call without retaining output. */
 ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
                             size_t len, stream_conv_sink_fn sink,
                             void *ctx);
+
+/* Finish a segment by delivering the resampler's filter tail. The sink
+ * returns the length of the prefix it accepted. Returns 0 when complete,
+ * 1 if the remaining tail needs another call, or -1 on error. */
+int stream_conv_finish(struct stream_conv *c,
+                       stream_conv_sink_fn sink, void *ctx);
+
+/* Non-zero while stream_conv_finish() is in progress. */
+int stream_conv_is_finishing(const struct stream_conv *c);
 
 void stream_conv_free(struct stream_conv *c);
 
