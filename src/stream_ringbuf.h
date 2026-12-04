@@ -70,6 +70,13 @@ void stream_ringbuf_destroy(struct rig_stream_ringbuf *rb);
 size_t stream_ringbuf_write(struct rig_stream_ringbuf *rb,
                             const void *data, size_t len);
 
+/* Write a whole-frame prefix without overwriting unread data.
+ * Returns bytes stored (0 when full, closing, or failed); never bumps
+ * overrun_count. */
+size_t stream_ringbuf_write_bounded(struct rig_stream_ringbuf *rb,
+                                    const void *data, size_t len,
+                                    size_t frame_bytes);
+
 /* Read data from ring buffer.
  * Blocks up to timeout_ms waiting for data_available.
  * Returns bytes read (may be less than requested).

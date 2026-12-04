@@ -29,6 +29,7 @@
 #include "acutest.h"
 #include "test_debug.h"
 #include "stream.h"
+#include "stream_convert.h"
 #include "cache.h"
 #include <limits.h>
 #include <string.h>
@@ -2675,6 +2676,99 @@ static rig_stream_t *open_audio_rx_stub(RIG *rig)
     return stream;
 }
 
+struct drain_call
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int result;
+    HAMLIB_ATOMIC int done;
+};
+
+static void *blocking_drain(void *arg)
+{
+    struct drain_call *call = arg;
+    call->result = rig_stream_drain(call->rig, call->stream, -1);
+    call->done = 1;
+    return NULL;
+}
+
+static void *close_stream(void *arg)
+{
+    struct drain_call *call = arg;
+    call->result = rig_stream_close(call->rig, call->stream);
+    return NULL;
+}
+
+static void check_close_releases_drain(RIG *rig, rig_stream_t *stream)
+{
+    struct rig_stream_state *ss = STATE(rig)->stream_state;
+    struct drain_call drain = { .rig = rig, .stream = stream };
+    struct drain_call close_call = { .rig = rig, .stream = stream };
+    pthread_t drainer, closer;
+    TEST_ASSERT(pthread_create(&drainer, NULL, blocking_drain, &drain) == 0);
+
+    int64_t deadline = api_now_ms() + 5000;
+    int referenced;
+
+    do
+    {
+        pthread_mutex_lock(&ss->stream_mutex);
+        referenced = stream->in_use > 0;
+        pthread_mutex_unlock(&ss->stream_mutex);
+
+        if (referenced && stream->type == RIG_STREAM_TYPE_AUDIO_TX)
+        {
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            referenced = stream->tx_draining;
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+        }
+
+        if (referenced || drain.done)
+        {
+            break;
+        }
+
+        usleep(1000);
+    }
+    while (api_now_ms() < deadline);
+
+    if (!TEST_CHECK_(referenced, "drain did not hold a reference to the stream"))
+    {
+        exit(EXIT_FAILURE);
+    }
+
+    TEST_ASSERT(pthread_create(&closer, NULL, close_stream, &close_call) == 0);
+    deadline = api_now_ms() + 5000;
+
+    while (!drain.done && api_now_ms() < deadline)
+    {
+        usleep(1000);
+    }
+
+    if (!TEST_CHECK_(drain.done, "close did not release the blocked drain"))
+    {
+        /* Both calls may still own the fixture. */
+        exit(EXIT_FAILURE);
+    }
+
+    pthread_join(drainer, NULL);
+    pthread_join(closer, NULL);
+    TEST_CHECK(drain.result == -RIG_ENAVAIL);
+    TEST_CHECK(close_call.result == RIG_OK);
+}
+
+static void test_rx_drain_close(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *rx = open_audio_rx_stub(rig);
+    int16_t sample = 1200;
+    TEST_ASSERT(stream_backend_write(rx, &sample,
+                                     sizeof(sample)) == sizeof(sample));
+    check_close_releases_drain(rig, rx);
+    teardown_rig(rig);
+}
+
 static long ms_since(const struct timespec *t0)
 {
     struct timespec t1;
@@ -3225,6 +3319,556 @@ void test_session_caps_narrow_only_the_served_view(void)
     teardown_rig(rig);
 }
 
+#ifdef HAVE_SAMPLERATE
+static const struct rig_stream_caps stub_tx_conv_stream_caps[] =
+{
+    {
+        .type = RIG_STREAM_TYPE_AUDIO_TX,
+        .formats = RIG_STREAM_FORMAT_PCM_S16,
+        .sample_rates = { 48000, 0 },
+        .channels = { 1, 0 },
+        .max_streams = 1,
+    },
+    { 0 }
+};
+
+struct tx_drain_hook
+{
+    HAMLIB_ATOMIC int calls;
+    HAMLIB_ATOMIC int hold_first;
+    HAMLIB_ATOMIC int last_timeout;
+    int fail_first;
+};
+
+static int stub_tx_stream_drain(RIG *rig, struct rig_stream *stream,
+                                int timeout_ms)
+{
+    (void)rig;
+    struct tx_drain_hook *hook = stream->backend_priv;
+    hook->last_timeout = timeout_ms;
+    int call = ++hook->calls;
+
+    if (call == 1)
+    {
+        int64_t deadline = api_now_ms() + 5000;
+
+        while (hook->hold_first && api_now_ms() < deadline)
+        {
+            usleep(1000);
+        }
+
+        if (hook->hold_first)
+        {
+            return -RIG_EINTERNAL;
+        }
+
+        if (hook->fail_first)
+        {
+            return -RIG_ETIMEOUT;
+        }
+    }
+
+    return stream_ringbuf_available(&stream->ringbuf) == 0
+           ? RIG_OK : -RIG_ETIMEOUT;
+}
+
+static RIG *setup_tx_conv_rig(int with_drain_hook, struct rig_caps *caps_out)
+{
+    *caps_out = stub_caps_with_stream;
+    caps_out->model_name = "Stub TX Conv";
+    caps_out->stream_caps = stub_tx_conv_stream_caps;
+    caps_out->stream_drain = with_drain_hook ? stub_tx_stream_drain : NULL;
+    return setup_rig(caps_out);
+}
+
+static rig_stream_t *open_test_tx(RIG *rig, rig_stream_format_t format,
+                                  int rate, size_t buffer_bytes)
+{
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = format;
+    cfg->channels = 1;
+    cfg->sample_rate = rate;
+    cfg->buffer_bytes = buffer_bytes;
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
+    rig_stream_config_free(cfg);
+    return tx;
+}
+
+static void test_tx_conv_drain_minimum_frame(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 1);
+    int16_t sample = 12000;
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                 0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(sample));
+    int16_t output[4];
+    size_t bytes = 0;
+
+    while (bytes < sizeof(output))
+    {
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+        size_t n = stream_ringbuf_read(&tx->ringbuf, (uint8_t *)output + bytes,
+                                       sizeof(output) - bytes, 0);
+
+        if (!TEST_CHECK(n > 0 && n % sizeof(int16_t) == 0))
+        {
+            break;
+        }
+
+        bytes += n;
+    }
+
+    TEST_CHECK(bytes == sizeof(output));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_format_drain_keeps_writes_open(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_F32, 48000, 32);
+    TEST_ASSERT(rig_stream_get_conversions(tx) == RIG_STREAM_CONV_FORMAT);
+    float sample = 0.5f;
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(sample));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 2 * sizeof(int16_t));
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_conv_drain_overlapping_calls(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(1, &caps);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 32);
+    struct tx_drain_hook hook = { .hold_first = 1 };
+    tx->backend_priv = &hook;
+    int16_t sample = 12000;
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                 0, NULL) == RIG_OK);
+    struct drain_call drain = { .rig = rig, .stream = tx };
+    pthread_t drainer;
+    TEST_ASSERT(pthread_create(&drainer, NULL, blocking_drain, &drain) == 0);
+    int64_t deadline = api_now_ms() + 5000;
+
+    while (!hook.calls && api_now_ms() < deadline)
+    {
+        usleep(1000);
+    }
+
+    if (TEST_CHECK(hook.calls == 1))
+    {
+        int16_t output[4];
+        TEST_CHECK(stream_ringbuf_read(&tx->ringbuf, output, sizeof(output), 0)
+                   == sizeof(output));
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+        TEST_CHECK(rig_stream_drain(rig, tx, 5) == -RIG_ETIMEOUT);
+        TEST_CHECK(hook.calls == 1);
+        TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                    0, NULL) == -RIG_EINVAL);
+        TEST_CHECK(written == 0);
+    }
+
+    hook.hold_first = 0;
+    pthread_join(drainer, NULL);
+    TEST_CHECK(drain.result == RIG_OK);
+    TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(sample));
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static size_t drain_ring_into(struct rig_stream_ringbuf *rb,
+                              unsigned char *dst, size_t cap,
+                              size_t *offset, size_t max_chunk)
+{
+    size_t total = 0;
+
+    while (*offset < cap)
+    {
+        size_t avail = stream_ringbuf_available(rb);
+
+        if (avail == 0)
+        {
+            break;
+        }
+
+        size_t want = avail;
+
+        if (max_chunk > 0 && want > max_chunk)
+        {
+            want = max_chunk;
+        }
+
+        if (want > cap - *offset)
+        {
+            want = cap - *offset;
+        }
+
+        size_t n = stream_ringbuf_read(rb, dst + *offset, want, 0);
+
+        if (n == 0)
+        {
+            break;
+        }
+
+        *offset += n;
+        total += n;
+
+        if (max_chunk > 0)
+        {
+            break;
+        }
+    }
+
+    return total;
+}
+
+static void test_tx_conv_drain_flushes_tail_and_resets(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 16384);
+    TEST_ASSERT(tx != NULL && tx->conv != NULL);
+
+    int16_t input[1200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = 16000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+
+    /* Before drain, the resampler holds its filter tail inside stream->conv. */
+    size_t before_drain = stream_ringbuf_available(&tx->ringbuf);
+    TEST_CHECK(before_drain < 4800 * sizeof(int16_t));
+
+    /* Zero-timeout drain flushes the tail into the ring without sleeping,
+     * then reports timeout because the ring still has unread samples. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 4800 * sizeof(int16_t));
+
+    /* Writes remain rejected until drain returns RIG_OK. */
+    written = 99;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(int16_t), &written,
+                                0, NULL) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+
+    int16_t seg1[4800];
+    size_t seg1_bytes = 0;
+    drain_ring_into(&tx->ringbuf, (unsigned char *)seg1, sizeof(seg1),
+                    &seg1_bytes, 0);
+    TEST_CHECK(seg1_bytes == sizeof(seg1));
+    TEST_CHECK(seg1[4795] > 14000);
+    TEST_CHECK(seg1[4799] > 0);
+
+    /* Retry drain: ring is empty and no duplicate tail is emitted. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+
+    /* Second transmission starts with a clean resampler and matches segment 1. */
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+
+    int16_t seg2[4800];
+    size_t seg2_bytes = 0;
+    drain_ring_into(&tx->ringbuf, (unsigned char *)seg2, sizeof(seg2),
+                    &seg2_bytes, 0);
+    TEST_CHECK(seg2_bytes == sizeof(seg2));
+    TEST_CHECK(memcmp(seg1, seg2, sizeof(seg1)) == 0);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_conv_drain_backpressure_preserves_unread(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    int16_t input[1200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = (int16_t)((i % 64) * 300 - 9600);
+    }
+
+    /* Capture unconstrained reference output first. */
+    rig_stream_t *ref_tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000,
+                                        16384);
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, ref_tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, ref_tx, 0) == -RIG_ETIMEOUT);
+
+    int16_t ref_out[4800];
+    size_t ref_bytes = 0;
+    drain_ring_into(&ref_tx->ringbuf, (unsigned char *)ref_out, sizeof(ref_out),
+                    &ref_bytes, 0);
+    TEST_CHECK(ref_bytes == sizeof(ref_out));
+    TEST_CHECK(rig_stream_drain(rig, ref_tx, 0) == RIG_OK);
+    rig_stream_close(rig, ref_tx);
+
+    /* Now use a 4096-byte ring and leave it nearly full when drain begins. */
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 4096);
+    TEST_ASSERT(tx->ringbuf.capacity == 4096);
+
+    int16_t bp_out[4800];
+    size_t bp_bytes = 0;
+
+    for (size_t off = 0; off < 1200; off += 200)
+    {
+        /* Keep enough headroom for each 200-sample (~1600-byte) write so
+         * ordinary writes never overrun, while leaving the ring almost full
+         * on the final chunk. */
+        while (stream_ringbuf_available(&tx->ringbuf) > 2048)
+        {
+            drain_ring_into(&tx->ringbuf, (unsigned char *)bp_out,
+                            sizeof(bp_out), &bp_bytes, 256);
+        }
+
+        TEST_CHECK(rig_stream_write(rig, tx, input + off,
+                                    200 * sizeof(int16_t), &written,
+                                    0, NULL) == RIG_OK);
+        TEST_CHECK(written == 200 * sizeof(int16_t));
+    }
+
+    TEST_CHECK(tx->ringbuf.overrun_count == 0);
+
+    /* Drain with 0 timeout while reading in 32-byte slices between retries
+     * until drain succeeds. */
+    int ret = -RIG_ETIMEOUT;
+
+    for (int tries = 0; tries < 500 && ret == -RIG_ETIMEOUT; tries++)
+    {
+        ret = rig_stream_drain(rig, tx, 0);
+
+        if (ret == -RIG_ETIMEOUT)
+        {
+            /* Writes must stay rejected across every timeout retry. */
+            size_t rej = 1;
+            TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(int16_t), &rej,
+                                        0, NULL) == -RIG_EINVAL);
+            TEST_CHECK(rej == 0);
+            drain_ring_into(&tx->ringbuf, (unsigned char *)bp_out,
+                            sizeof(bp_out), &bp_bytes, 32);
+        }
+    }
+
+    TEST_CHECK(ret == RIG_OK);
+    TEST_CHECK(tx->ringbuf.overrun_count == 0);
+    TEST_CHECK(bp_bytes == ref_bytes);
+
+    if (bp_bytes == ref_bytes)
+    {
+        TEST_CHECK(memcmp(bp_out, ref_out, ref_bytes) == 0);
+    }
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_conv_drain_full_ring_no_overwrite(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 2048);
+    TEST_ASSERT(tx->ringbuf.capacity == 2048);
+
+    /* Write 256 samples (1024 output samples = 2048 bytes exact capacity).
+     * Before finish, the filter holds its tail, leaving free space in the ring;
+     * fill the remaining room with a sentinel so the ring is 100% full before
+     * drain starts, forcing stream_conv_finish() to hit backpressure immediately. */
+    int16_t input[256];
+
+    for (size_t i = 0; i < 256; i++)
+    {
+        input[i] = 12000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+
+    size_t pre_bytes = stream_ringbuf_available(&tx->ringbuf);
+    TEST_ASSERT(pre_bytes > 0 && pre_bytes < 2048);
+
+    size_t pad_bytes = 2048 - pre_bytes;
+    uint8_t pad[2048];
+    memset(pad, 0x3A, pad_bytes);
+    TEST_CHECK(stream_ringbuf_write_bounded(&tx->ringbuf, pad, pad_bytes,
+                                            sizeof(int16_t)) == pad_bytes);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 2048);
+
+    /* Ring is 100% full: drain(0) must time out without overwriting anything. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(tx->ringbuf.overrun_count == 0);
+    TEST_CHECK(stream_conv_is_finishing(tx->conv));
+
+    /* Drain out the pre-drain audio and sentinel, then finish the retained tail. */
+    uint8_t captured[4096];
+    size_t cap_len = 0;
+    int ret = -RIG_ETIMEOUT;
+
+    for (int tries = 0; tries < 200 && ret == -RIG_ETIMEOUT; tries++)
+    {
+        drain_ring_into(&tx->ringbuf, captured, sizeof(captured), &cap_len, 64);
+        ret = rig_stream_drain(rig, tx, 0);
+    }
+
+    TEST_CHECK(ret == RIG_OK);
+    TEST_CHECK(tx->ringbuf.overrun_count == 0);
+    TEST_CHECK(cap_len == 2048 + pad_bytes);
+    /* Verify the sentinel bytes remained intact right after pre_bytes. */
+    TEST_CHECK(memcmp(captured + pre_bytes, pad, pad_bytes) == 0);
+
+    /* Verify the flushed tail arrived intact right after the sentinel. */
+    int16_t tail_mid = 0;
+    int16_t tail_last = 0;
+    memcpy(&tail_mid, captured + cap_len - 5 * sizeof(int16_t),
+           sizeof(int16_t));
+    memcpy(&tail_last, captured + cap_len - sizeof(int16_t), sizeof(int16_t));
+    TEST_CHECK(tail_mid > 10000);
+    TEST_CHECK(tail_last > 0);
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_conv_drain_backend_timeout_retry(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(1, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    struct tx_drain_hook hook = { .fail_first = 1 };
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 16384);
+    tx->backend_priv = &hook;
+
+    int16_t input[1200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = 16000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+
+    /* First drain finishes the converter (state == FINISHED), passes remaining
+     * budget to the backend hook, and the backend times out. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 50) == -RIG_ETIMEOUT);
+    TEST_CHECK(hook.calls == 1);
+    TEST_CHECK(hook.last_timeout >= 0 && hook.last_timeout <= 50);
+    TEST_CHECK(!stream_conv_is_finishing(tx->conv));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 4800 * sizeof(int16_t));
+
+    /* Even though the converter already reached FINISHED, drain has not
+     * succeeded yet: a new write must still be rejected. */
+    written = 42;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(int16_t), &written,
+                                0, NULL) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+
+    int16_t seg1[4800];
+    size_t seg1_bytes = 0;
+    drain_ring_into(&tx->ringbuf, (unsigned char *)seg1, sizeof(seg1),
+                    &seg1_bytes, 0);
+    TEST_CHECK(seg1_bytes == sizeof(seg1));
+
+    /* Retry drain: no duplicate tail is emitted and backend succeeds. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 50) == RIG_OK);
+    TEST_CHECK(hook.calls == 2);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+
+    /* Now a second segment is accepted and reproduces segment 1 cleanly. */
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+
+    int16_t seg2[4800];
+    size_t seg2_bytes = 0;
+    drain_ring_into(&tx->ringbuf, (unsigned char *)seg2, sizeof(seg2),
+                    &seg2_bytes, 0);
+    TEST_CHECK(seg2_bytes == sizeof(seg2));
+    TEST_CHECK(memcmp(seg1, seg2, sizeof(seg1)) == 0);
+    /* An indefinite drain outlasts the first timeout of a bounded backend. */
+    hook.calls = 0;
+    TEST_CHECK(rig_stream_drain(rig, tx, -1) == RIG_OK);
+    TEST_CHECK(hook.calls == 2);
+    TEST_CHECK(hook.last_timeout > 0);
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
+static void test_tx_conv_drain_close_and_failed(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 2048);
+
+    int16_t input[256];
+    memset(input, 0, sizeof(input));
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    stream_mark_failed(tx, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_CHECK(rig_stream_drain(rig, tx, 500) == -RIG_EIO);
+    rig_stream_close(rig, tx);
+
+    /* Leave no space for the resampler tail while close interrupts drain. */
+    tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 2048);
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == RIG_OK);
+    size_t pad_bytes = 2048 - stream_ringbuf_available(&tx->ringbuf);
+    uint8_t pad[2048];
+    memset(pad, 0, pad_bytes);
+    TEST_CHECK(stream_ringbuf_write_bounded(&tx->ringbuf, pad, pad_bytes,
+                                            sizeof(int16_t)) == pad_bytes);
+
+    check_close_releases_drain(rig, tx);
+
+    teardown_rig(rig);
+}
+#endif
+
 
 TEST_LIST =
 {
@@ -3280,6 +3924,7 @@ TEST_LIST =
     { "fill_gap_scaled_under_rate_conversion", test_fill_gap_scaled_under_rate_conversion },
     { "failed_codec_read_drains_then_eio", test_failed_codec_read_drains_then_eio },
     { "close_waits_for_inflight_call", test_close_waits_for_inflight_call },
+    { "rx_drain_close", test_rx_drain_close },
     { "read_block_forever_until_close", test_read_block_forever_until_close },
     { "caps_struct_layout",       test_caps_struct_layout },
     { "struct_size_gate",         test_struct_size_gate },
@@ -3290,5 +3935,16 @@ TEST_LIST =
     { "metadata_field_mask",      test_metadata_field_mask },
     /* Session caps */
     { "session_caps_narrow_only_the_served_view", test_session_caps_narrow_only_the_served_view },
+#ifdef HAVE_SAMPLERATE
+    /* TX conversion drain */
+    { "tx_conv_drain_minimum_frame", test_tx_conv_drain_minimum_frame },
+    { "tx_format_drain_keeps_writes_open", test_tx_format_drain_keeps_writes_open },
+    { "tx_conv_drain_overlapping_calls", test_tx_conv_drain_overlapping_calls },
+    { "tx_conv_drain_flushes_tail_and_resets", test_tx_conv_drain_flushes_tail_and_resets },
+    { "tx_conv_drain_backpressure_preserves_unread", test_tx_conv_drain_backpressure_preserves_unread },
+    { "tx_conv_drain_full_ring_no_overwrite", test_tx_conv_drain_full_ring_no_overwrite },
+    { "tx_conv_drain_backend_timeout_retry", test_tx_conv_drain_backend_timeout_retry },
+    { "tx_conv_drain_close_and_failed", test_tx_conv_drain_close_and_failed },
+#endif
     { NULL, NULL }
 };
