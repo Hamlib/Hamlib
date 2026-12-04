@@ -997,8 +997,9 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — block until the TX ring has been
-  played out, bounded at 1 second.
+- `\stream_drain <stream_id>` — the daemon calls the backend stream's drain
+  with a 1-second timeout. The backend determines what completion establishes
+  about radio playout.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):

@@ -274,6 +274,7 @@ struct icom_network_stream_state
     struct rig_audio_codec_state *codec;
     pthread_t thread;
     HAMLIB_ATOMIC int running;  /* thread stop flag; read by the stream thread */
+    int tx_dispatch_status;   /* ring lock: OK idle, ETIMEOUT pending, EIO failed */
     unsigned tx_send_errors;  /* failed wire sends; first one is logged */
     int thread_started;
     enum icom_network_audio_user audio_user;
@@ -595,17 +596,25 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
                                          size_t frame_bytes)
 {
     struct rig_stream *stream = st->stream;
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
     size_t got = 0;
 
-    while (got < frame_bytes && st->running)
+    /* Drain must see each byte either in the ring or owned by the worker. */
+    pthread_mutex_lock(&rb->lock);
+
+    while (got < frame_bytes && st->running
+            && stream_ringbuf_wait_data_locked(rb, 100) == 0)
     {
-        size_t n = stream_ringbuf_read(&stream->ringbuf, st->pcm_buffer + got,
-                                       frame_bytes - got, 100);
+        got += stream_ringbuf_consume_locked(rb, st->pcm_buffer + got,
+                                             frame_bytes - got);
 
-        if (n == 0) { break; }   /* underrun: no data within the timeout */
-
-        got += n;
+        if (st->tx_dispatch_status == RIG_OK)
+        {
+            st->tx_dispatch_status = -RIG_ETIMEOUT;
+        }
     }
+
+    pthread_mutex_unlock(&rb->lock);
 
     /* A partial frame because the stream is closing is not an underrun: the
      * producer did not stall, the loop was told to stop. Padding and warning
@@ -717,6 +726,16 @@ static void *icom_network_tx_thread(void *arg)
         {
             icom_network_tx_send_fragments(st, wire, enc_bytes);
         }
+
+        pthread_mutex_lock(&st->stream->ringbuf.lock);
+
+        if (st->tx_dispatch_status == -RIG_ETIMEOUT)
+        {
+            st->tx_dispatch_status = enc_bytes && !st->tx_send_errors
+                                     ? RIG_OK : -RIG_EIO;
+        }
+
+        pthread_mutex_unlock(&st->stream->ringbuf.lock);
     }
 
     return NULL;
@@ -966,6 +985,16 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     return RIG_OK;
 }
 
+static int icom_network_stream_drain(RIG *rig, struct rig_stream *stream,
+                                     int timeout_ms)
+{
+    struct icom_network_stream_state *st = stream->backend_priv;
+    (void)rig;
+
+    return stream_drain_ring(stream, timeout_ms,
+                             st ? &st->tx_dispatch_status : NULL);
+}
+
 static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
 {
     struct icom_network_stream_state *st =
@@ -1158,6 +1187,7 @@ void icom_network_build_caps(struct rig_caps *out,
     out->get_conf = icom_network_get_conf;
     out->stream_open = icom_network_stream_open;
     out->stream_close = icom_network_stream_close;
+    out->stream_drain = icom_network_stream_drain;
 
     {
         /* rig_caps.stream_caps is a pointer; fill the caller's per-model buffer

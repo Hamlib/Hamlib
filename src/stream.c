@@ -2270,6 +2270,51 @@ out:
 /* rig_stream_drain                                                    */
 /* ------------------------------------------------------------------ */
 
+int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
+                      const int *dispatch_status)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    int tx = stream_type_is_tx(stream->type);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    for (;;)
+    {
+        pthread_mutex_lock(&rb->lock);
+        int ret = dispatch_status ? *dispatch_status : RIG_OK;
+
+        if (tx && rb->closing)
+        {
+            ret = -RIG_ENAVAIL;
+        }
+        else if (tx && rb->failed)
+        {
+            ret = -RIG_EIO;
+        }
+        else if (ret == RIG_OK && rb->count)
+        {
+            ret = -RIG_ETIMEOUT;
+        }
+
+        pthread_mutex_unlock(&rb->lock);
+
+        if (ret != -RIG_ETIMEOUT) { return ret; }
+
+        struct timespec now;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t elapsed_ns = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000
+                             + now.tv_nsec - start.tv_nsec;
+
+        if (elapsed_ns / 1000000 >= timeout_ms)
+        {
+            return -RIG_ETIMEOUT;
+        }
+
+        usleep(1000);
+    }
+}
+
 int HAMLIB_API rig_stream_drain(RIG *rig,
                                 rig_stream_t *stream,
                                 int timeout_ms)
@@ -2286,36 +2331,10 @@ int HAMLIB_API rig_stream_drain(RIG *rig,
         return -RIG_EINVAL;
     }
 
-    int ret = RIG_OK;
+    int ret = rig->caps->stream_drain
+              ? rig->caps->stream_drain(rig, stream, timeout_ms)
+              : stream_drain_ring(stream, timeout_ms, NULL);
 
-    /* Use backend hook if available */
-    if (rig->caps->stream_drain)
-    {
-        ret = rig->caps->stream_drain(rig, stream, timeout_ms);
-        goto out;
-    }
-
-    /* Poll until ring buffer is empty or timeout expires */
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-
-    while (stream_ringbuf_available(&stream->ringbuf) > 0)
-    {
-        usleep(1000);  /* 1ms poll interval */
-
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
-                          + (now.tv_nsec - start.tv_nsec) / 1000000;
-
-        if (elapsed_ms >= timeout_ms)
-        {
-            ret = -RIG_ETIMEOUT;
-            goto out;
-        }
-    }
-
-out:
     stream_guard_leave(rig, stream);
     return ret;
 }
