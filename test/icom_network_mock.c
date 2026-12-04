@@ -258,6 +258,22 @@ static void mock_send_unsolicited(struct mock_server *m)
         }
     }
 
+    if (m->audio_peer_length > 0 && m->ask_audio_retransmit)
+    {
+        uint16_t want = (uint16_t)m->audio_retransmit_sequence;
+
+        pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
+            &want, 1, MOCK_SERVER_ID, m->audio_client_id);
+        m->ask_audio_retransmit = 0;
+
+        if (pl > 0)
+        {
+            mock_sendto(m->audio_fd, packet, pl, 0,
+                        (struct sockaddr *)&m->audio_peer,
+                        m->audio_peer_length);
+        }
+    }
+
     if (m->announce_disconnect && m->ctrl_peer_length > 0)
     {
         uint8_t st[0x50];
@@ -750,6 +766,35 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
         return;
     }
 
+    if (k == ICOM_NETWORK_PACKET_KIND_AUDIO)
+    {
+        struct icom_network_packet_audio audio;
+
+        if (icom_network_packet_parse_audio(buf, (size_t)n, &audio) == RIG_OK)
+        {
+            int idx = m->audio_tx_packets;
+
+            if (idx >= 0 && idx < 16)
+            {
+                m->audio_tx_sequences[idx] = icom_network_get_le16(
+                                                 buf + ICOM_NETWORK_OFF_SEQUENCE);
+            }
+
+            m->audio_tx_packets = idx + 1;
+            m->audio_tx_bytes += (int)audio.payload_length;
+        }
+
+        return;
+    }
+
+    if (k == ICOM_NETWORK_PACKET_KIND_CONTROL && type == ICOM_NETWORK_CTL_IDLE)
+    {
+        m->audio_idle_sequence = icom_network_get_le16(
+                                     buf + ICOM_NETWORK_OFF_SEQUENCE);
+        m->audio_idle_count++;
+        return;
+    }
+
     /* The radio answers the audio stream's pings like any other. */
     if (k == ICOM_NETWORK_PACKET_KIND_PING && buf[0x10] == 0x00)
     {
@@ -900,4 +945,12 @@ void mock_stop(struct mock_server *m)
     if (m->civ_fd >= 0) { socket_close(m->civ_fd); }
 
     socket_close(m->audio_fd);
+}
+
+void mock_request_audio_replay(struct mock_server *m, uint16_t sequence)
+{
+    for (int i = 0; i < 200 && m->ask_audio_retransmit; i++) { usleep(1000); }
+
+    m->audio_retransmit_sequence = (int)sequence;
+    m->ask_audio_retransmit = 1;
 }
