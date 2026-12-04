@@ -40,6 +40,10 @@ testmodecompat_LDADD = $(top_builddir)/rigs/dummy/libhamlib-dummy.la $(LDADD)
 
 check_PROGRAMS += testpoll
 TESTS += testpoll
+testpoll_SOURCES = testpoll.c testpoll_hooks.h ../src/event.c
+testpoll_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir) -DHAMLIB_TEST_POLL
+testpoll_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testpoll_LDADD = $(PTHREAD_LIBS) $(LDADD)
 
 check_PROGRAMS += testtunercontrol
 TESTS += testtunercontrol

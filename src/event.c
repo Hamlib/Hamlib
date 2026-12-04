@@ -39,10 +39,6 @@
 #include <stdio.h>
 #include <time.h>
 
-#ifdef HAVE_SYS_TIME_H
-#  include <sys/time.h>
-#endif
-
 #include <pthread.h>
 
 #include "hamlib/rig.h"
@@ -51,6 +47,29 @@
 #include "misc.h"
 #include "cache.h"
 #include "network.h"
+
+#ifdef HAMLIB_TEST_POLL
+#include "testpoll_hooks.h"
+
+/* libc headers may redirect the clock and wait symbols. */
+#define rig_monotonic_ms testpoll_monotonic_ms
+#define network_publish_rig_poll_data testpoll_publish
+#undef pthread_cond_timedwait
+#define pthread_cond_timedwait testpoll_timedwait
+#if defined(__APPLE__) || defined(_WIN32)
+#undef pthread_cond_timedwait_relative_np
+#define pthread_cond_timedwait_relative_np testpoll_timedwait_relative
+#else
+#undef clock_gettime
+#define clock_gettime testpoll_clock_gettime
+#ifdef HAVE_PTHREAD_CONDATTR_SETCLOCK
+#undef pthread_condattr_setclock
+#define pthread_condattr_setclock testpoll_setclock
+#undef pthread_cond_init
+#define pthread_cond_init testpoll_cond_init
+#endif
+#endif
+#endif
 
 #define CHECK_RIG_ARG(r) (!(r) || !(r)->caps || !STATE(r)->comm_state)
 
@@ -64,6 +83,7 @@ typedef struct rig_poll_routine_priv_data_s
     pthread_t thread_id;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
+    int use_monotonic;
     int ready;
     int start_waiting;
     int stopped;
@@ -72,36 +92,75 @@ typedef struct rig_poll_routine_priv_data_s
 
 static int rig_poll_routine_is_running(const struct rig_state *rs);
 
+static int rig_poll_cond_init(rig_poll_routine_priv_data *priv)
+{
+#if !defined(__APPLE__) && !defined(_WIN32) && \
+    defined(HAVE_PTHREAD_CONDATTR_SETCLOCK)
+    pthread_condattr_t attr;
+
+    if (pthread_condattr_init(&attr) == 0)
+    {
+        priv->use_monotonic =
+            pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0;
+        int err = pthread_cond_init(&priv->cond,
+                                    priv->use_monotonic ? &attr : NULL);
+        pthread_condattr_destroy(&attr);
+        return err;
+    }
+
+#endif
+    return pthread_cond_init(&priv->cond, NULL);
+}
+
 static void rig_poll_wait_until(rig_poll_routine_priv_data *poll_routine_priv,
                                 struct rig_state *rs,
                                 int64_t deadline_ms)
 {
-    int64_t delay_ms = deadline_ms - rig_monotonic_ms();
-    struct timespec timeout;
-    struct timeval now;
-
-    if (delay_ms <= 0)
-    {
-        return;
-    }
-
-    gettimeofday(&now, NULL);
-    timeout.tv_sec = now.tv_sec + delay_ms / 1000;
-    timeout.tv_nsec = now.tv_usec * 1000
-                      + (delay_ms % 1000) * 1000000;
-
-    if (timeout.tv_nsec >= 1000000000)
-    {
-        timeout.tv_sec++;
-        timeout.tv_nsec -= 1000000000;
-    }
-
     pthread_mutex_lock(&poll_routine_priv->mutex);
 
     if (rig_poll_routine_is_running(rs))
     {
+#if defined(__APPLE__) || defined(_WIN32)
+        int64_t remaining_ms = deadline_ms - rig_monotonic_ms();
+
+        if (remaining_ms > 0)
+        {
+            struct timespec timeout = { remaining_ms / 1000,
+                (remaining_ms % 1000) * 1000000
+            };
+            pthread_cond_timedwait_relative_np(&poll_routine_priv->cond,
+                                               &poll_routine_priv->mutex,
+                                               &timeout);
+        }
+
+#else
+        struct timespec timeout = {0};
+
+        if (!poll_routine_priv->use_monotonic)
+        {
+            int64_t remaining_ms = deadline_ms - rig_monotonic_ms();
+
+            if (remaining_ms <= 0 || clock_gettime(CLOCK_REALTIME, &timeout) != 0)
+            {
+                pthread_mutex_unlock(&poll_routine_priv->mutex);
+                return;
+            }
+
+            deadline_ms = remaining_ms;
+        }
+
+        timeout.tv_sec += deadline_ms / 1000;
+        timeout.tv_nsec += (deadline_ms % 1000) * 1000000;
+
+        if (timeout.tv_nsec >= 1000000000L)
+        {
+            timeout.tv_sec++;
+            timeout.tv_nsec -= 1000000000L;
+        }
+
         pthread_cond_timedwait(&poll_routine_priv->cond,
                                &poll_routine_priv->mutex, &timeout);
+#endif
     }
 
     pthread_mutex_unlock(&poll_routine_priv->mutex);
@@ -382,7 +441,7 @@ int rig_poll_routine_start(RIG *rig)
         RETURNFUNC(-RIG_EINTERNAL);
     }
 
-    err = pthread_cond_init(&poll_routine_priv->cond, NULL);
+    err = rig_poll_cond_init(poll_routine_priv);
 
     if (err)
     {
