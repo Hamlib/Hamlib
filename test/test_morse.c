@@ -308,6 +308,24 @@ static void test_stop_waits_until_the_queue_is_free(void)
     rig_cleanup(rig);
 }
 
+static void test_second_open_is_refused_and_the_rig_keeps_working(void)
+{
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
+    TEST_CHECK_(STATE(rig)->comm_state != 0,
+                "the refused open leaves the rig open");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+    /* rig_close() must still stop the handler threads the first open
+     * started, before rig_cleanup() frees the state they use. */
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 TEST_LIST =
 {
     { "text_queued_before_the_thread_runs_is_sent",
@@ -319,5 +337,7 @@ TEST_LIST =
       test_text_emptied_before_it_is_taken_is_not_sent },
     { "stop_waits_until_the_queue_is_free",
       test_stop_waits_until_the_queue_is_free },
+    { "second_open_is_refused_and_the_rig_keeps_working",
+      test_second_open_is_refused_and_the_rig_keeps_working },
     { NULL, NULL }
 };

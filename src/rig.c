@@ -1148,6 +1148,16 @@ int HAMLIB_API rig_open(RIG *rig)
     rp = RIGPORT(rig);
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
+
+    /* Refuse without touching anything: the rig's port and its handler
+     * threads belong to the earlier open until rig_close() stops them. */
+    if (rs->comm_state)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig is already open; call rig_close() first\n",
+                  __func__);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
+
     rp->rig = rig;
 
     if (strcmp(rp->pathname, "USB") == 0)
@@ -1286,16 +1296,6 @@ int HAMLIB_API rig_open(RIG *rig)
 
 #endif
         }
-    }
-
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
-                  __LINE__, &rs->comm_state,
-                  rs->comm_state);
-        port_close(rp, rp->type.rig);
-        rs->comm_state = 0;
-        RETURNFUNC2(-RIG_EINVAL);
     }
 
     rs->comm_status = RIG_COMM_STATUS_CONNECTING;
