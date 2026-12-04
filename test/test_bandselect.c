@@ -54,6 +54,9 @@ static void test_frequency_maps_to_its_band(void)
 
     TEST_ASSERT(rig != NULL);
     TEST_CHECK(rig_get_band_rig(rig, 435e6, NULL) == 1);
+    /* Medium wave is 530-1700 kHz; 33 cm and 23 cm are not medium wave. */
+    TEST_CHECK(rig_get_band_rig(rig, 915e6, NULL) == 2);
+    TEST_CHECK(rig_get_band_rig(rig, 1296e6, NULL) == 3);
     rig_cleanup(rig);
 }
 
