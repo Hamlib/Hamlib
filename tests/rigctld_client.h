@@ -60,6 +60,10 @@ void rigctld_client_detach_socket(struct rigctld_client_pool *pool,
 void rigctld_socket_close(int socket_fd);
 int rigctld_socket_set_timeout(int socket_fd, unsigned int seconds);
 
+/* Nonzero when retcode means the link to the rig failed, so closing and
+ * reopening the rig may recover it. */
+int rigctld_is_link_error(int retcode);
+
 /* Initialize client ID subsystem.  Call once at rigctld startup. */
 void rigctld_client_id_init(void);
 

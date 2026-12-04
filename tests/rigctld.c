@@ -1563,10 +1563,21 @@ void *handle_socket(void *arg)
             }
         }
 
-        // if we get a hard error we try to reopen the rig again
+        // A hard error that is not a link failure came from this request
+        // (bad arguments, a stream setup failure, ...); the rig is fine, so
+        // keep it open for the other clients and keep serving this one.
+        if (retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode)
+                && !rigctld_is_link_error(retcode))
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: request failed: %s; rig stays open\n",
+                      __func__, rigerror2(retcode));
+            retcode = RIG_OK;
+        }
+
+        // if we lose the link to the rig we try to reopen it
         // this should cover short dropouts that can occur
         if ((!handle_data_arg->use_password || handle_data_arg->is_passwordOK)
-                && retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode))
+                && rigctld_is_link_error(retcode))
         {
             int retry = 3;
             int rig_opened;

@@ -495,6 +495,14 @@ int rigctld_socket_set_timeout(int socket_fd, unsigned int seconds)
     return RIG_OK;
 }
 
+int rigctld_is_link_error(int retcode)
+{
+    return retcode == -RIG_EIO
+           || retcode == -RIG_ETIMEOUT
+           || retcode == -RIG_BUSERROR
+           || retcode == -RIG_BUSBUSY;
+}
+
 void rigctld_client_id_init(void)
 {
     pthread_key_create(&client_id_key, NULL);

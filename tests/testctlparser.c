@@ -1153,6 +1153,42 @@ static int check_socket_timeouts(void)
     return 0;
 }
 
+static int check_link_error_classification(void)
+{
+    static const int link_errors[] =
+    {
+        -RIG_EIO, -RIG_ETIMEOUT, -RIG_BUSERROR, -RIG_BUSBUSY
+    };
+    /* Hard errors a client can cause with its own request; reopening the rig
+     * for all clients would not help. */
+    static const int request_errors[] =
+    {
+        RIG_OK, -RIG_EPROTO, -RIG_ECONF, -RIG_ENOMEM, -RIG_EINTERNAL,
+        -RIG_EARG, -RIG_ELIMIT, -RIG_EACCESS, -RIG_EINVAL
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(link_errors) / sizeof(link_errors[0]); i++)
+    {
+        if (!rigctld_is_link_error(link_errors[i]))
+        {
+            fprintf(stderr, "%d not treated as a link error\n", link_errors[i]);
+            return 1;
+        }
+    }
+
+    for (i = 0; i < sizeof(request_errors) / sizeof(request_errors[0]); i++)
+    {
+        if (rigctld_is_link_error(request_errors[i]))
+        {
+            fprintf(stderr, "%d treated as a link error\n", request_errors[i]);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 static int check_powerstat_refresh(RIG *rig)
 {
     static const powerstat_t stale_states[] =
@@ -2436,6 +2472,7 @@ int main(void)
                                          "clock timestamp without decimal separator") != 0
                 || check_get_clock_failure_response(rig, &caps) != 0
                 || check_antenna_range(rig, &caps) != 0
+                || check_link_error_classification() != 0
                 || check_locale_decimal_output(rig) != 0)
         {
             rig_cleanup(rig);
