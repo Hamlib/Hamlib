@@ -7022,7 +7022,16 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
     {
         if (strcmp(kv[i].key, "multicast") == 0)
         {
+            /* A repeated key replaces the earlier value. */
+            free(opts->multicast_spec);
             opts->multicast_spec = strdup(kv[i].value);
+
+            if (opts->multicast_spec == NULL)
+            {
+                rig_debug(RIG_DEBUG_ERR, "%s: out of memory copying multicast '%s'\n",
+                          __func__, kv[i].value);
+                err = -1;
+            }
         }
         else if (strcmp(kv[i].key, "require_native") == 0)
         {
