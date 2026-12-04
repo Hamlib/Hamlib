@@ -7,6 +7,8 @@
  * does not fit in the queue is refused whole, and the queue keeps working.
  * Text emptied from the queue before the thread takes it is never sent, and
  * rig_stop_morse() empties the queue only while the thread is not using it.
+ * Closing the rig lets a send in progress finish instead of cancelling the
+ * thread.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -43,11 +45,22 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     return RIG_OK;
 }
 
+/* Set by a test to make each send take this long, like a slow radio. */
+static int send_delay_ms;
+static int sending;
+
 /* Runs on the Morse thread: records what the backend was asked to send. */
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     (void) rig;
     (void) vfo;
+
+    if (send_delay_ms > 0)
+    {
+        __atomic_store_n(&sending, 1, __ATOMIC_RELEASE);
+        hl_usleep(send_delay_ms * 1000);
+    }
+
     pthread_mutex_lock(&sent_lock);
     strncat(sent, msg, sizeof(sent) - strlen(sent) - 1);
     pthread_mutex_unlock(&sent_lock);
@@ -308,6 +321,72 @@ static void test_stop_waits_until_the_queue_is_free(void)
     rig_cleanup(rig);
 }
 
+struct close_run
+{
+    RIG *rig;
+    int close_rc;
+    int done;
+};
+
+static void *close_rig(void *arg)
+{
+    struct close_run *run = arg;
+
+    run->close_rc = rig_close(run->rig);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_close_while_sending_releases_the_rig_lock(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+    int i;
+
+    TEST_ASSERT(rig != NULL);
+    send_delay_ms = 500;
+    __atomic_store_n(&sending, 0, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+
+    for (i = 0; i < 300 && !__atomic_load_n(&sending, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    TEST_ASSERT_(__atomic_load_n(&sending, __ATOMIC_ACQUIRE),
+                 "the Morse thread is inside send_morse()");
+
+    /* The thread holds the rig lock while it sends; closing now must let the
+     * send finish rather than leave the lock held. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+
+    for (i = 0; i < 1000 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    send_delay_ms = 0;
+    TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                 "rig_close() finishes within 10 s");
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
+}
+
 static void test_second_open_is_refused_and_the_rig_keeps_working(void)
 {
     RIG *rig = open_test_rig();
@@ -337,6 +416,8 @@ TEST_LIST =
       test_text_emptied_before_it_is_taken_is_not_sent },
     { "stop_waits_until_the_queue_is_free",
       test_stop_waits_until_the_queue_is_free },
+    { "close_while_sending_releases_the_rig_lock",
+      test_close_while_sending_releases_the_rig_lock },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
     { NULL, NULL }

@@ -8904,29 +8904,13 @@ static int morse_data_handler_stop(RIG *rig)
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
 
-    // wait until fifo queue is flushed
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
-    while (hl_peek(rs->fifo_morse) >= 0)
-    {
-        HAMLIB_TRACE;
-        rig_debug(RIG_DEBUG_TRACE, "%s: waiting for fifo queue to flush\n", __func__);
-        hl_usleep(100 * 1000);
-    }
-
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
     if (morse_data_handler_priv != NULL)
     {
         if (morse_data_handler_priv->thread_id != 0)
         {
-            // all cleanup is done in this function so we can kill thread
-            // Windows was taking 30 seconds to stop without this
-            pthread_cancel(morse_data_handler_priv->thread_id);
+            // The thread sends what is still queued, frees the queue and
+            // exits.  It must not be cancelled: it may be inside send_morse()
+            // holding the rig lock, which would then never be released.
             int err = pthread_join(morse_data_handler_priv->thread_id, NULL);
 
             if (err)
