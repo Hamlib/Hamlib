@@ -7742,6 +7742,49 @@ int HAMLIB_API rig_recv_dtmf(RIG *rig, vfo_t vfo, char *digits, int *length)
 }
 
 
+/* The most text a backend takes in one send_morse() call. */
+static int morse_chunk_size(const RIG *rig)
+{
+    // 20 is the shortest length any rig's CW command accepts
+    return rig->caps->morse_qsize > 0 ? rig->caps->morse_qsize : 20;
+}
+
+/*
+ * Hands msg to the backend in pieces it can take, under the rig lock.
+ * A backend sends at most morse_chunk_size() characters per call and
+ * reports success for them, so a longer text would lose its tail.
+ */
+static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
+{
+    struct rig_state *rs = STATE(rig);
+    const int chunk = morse_chunk_size(rig);
+    int len = strlen(msg);
+    int retcode = RIG_OK;
+    char *piece = calloc(1, chunk + 1);
+
+    if (piece == NULL)
+    {
+        return -RIG_ENOMEM;
+    }
+
+    LOCK(1);
+
+    while (len > 0 && retcode == RIG_OK && !rs->morse_abort)
+    {
+        int n = len > chunk ? chunk : len;
+
+        memcpy(piece, msg, n);
+        piece[n] = '\0';
+        retcode = rig->caps->send_morse(rig, vfo, piece);
+        msg += n;
+        len -= n;
+    }
+
+    LOCK(0);
+    free(piece);
+    return retcode;
+}
+
 /**
  * \brief send morse code
  * \param rig   The rig handle
@@ -7810,9 +7853,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         // queue, so send directly.
         if (rs->fifo_morse == NULL)
         {
-            LOCK(1);
-            retcode = caps->send_morse(rig, vfo, msg);
-            LOCK(0);
+            retcode = morse_send_direct(rig, vfo, msg);
         }
         else
         {
@@ -9079,9 +9120,7 @@ static void *morse_data_handler(void *arg)
               __func__);
 
     char *c;
-    int qsize = rig->caps->morse_qsize; // if backend overrides qsize
-
-    if (qsize == 0) { qsize = 20; } // shortest length of any rig's CW morse capability
+    int qsize = morse_chunk_size(rig);
 
     c = calloc(1, qsize + 1);
 

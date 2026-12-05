@@ -56,6 +56,10 @@ static int sending;
 static int stub_waits_for_abort;
 static int stub_waiting;
 
+/* How the text arrived: number of send_morse() calls and the longest one. */
+static int send_calls;
+static int longest_send;
+
 static int wait_for_abort(RIG *rig)
 {
     int i;
@@ -102,6 +106,13 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
     pthread_mutex_lock(&sent_lock);
     strncat(sent, msg, sizeof(sent) - strlen(sent) - 1);
+    send_calls++;
+
+    if ((int) strlen(msg) > longest_send)
+    {
+        longest_send = (int) strlen(msg);
+    }
+
     pthread_mutex_unlock(&sent_lock);
     return RIG_OK;
 }
@@ -148,6 +159,8 @@ static RIG *open_test_rig(void)
 
     pthread_mutex_lock(&sent_lock);
     sent[0] = '\0';
+    send_calls = 0;
+    longest_send = 0;
     pthread_mutex_unlock(&sent_lock);
 
     rig = rig_init(TEST_MORSE_MODEL);
@@ -483,6 +496,29 @@ static void *send_direct(void *arg)
     return NULL;
 }
 
+/* A backend takes at most morse_qsize characters per call and reports
+ * success for them (the IC-7300 takes 30), so the rest would be lost. */
+static void test_direct_send_honors_the_backend_chunk_size(void)
+{
+    RIG *rig;
+
+    morse_caps.morse_qsize = 3;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "ABCDEFG") == RIG_OK);
+    TEST_CHECK(sent_equals("ABCDEFG"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
+    TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
+                longest_send);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    morse_caps.morse_qsize = 0;
+    rig_cleanup(rig);
+}
+
 static void test_stop_reaches_a_direct_send_without_a_queue(void)
 {
     struct direct_send run = { 0 };
@@ -624,6 +660,8 @@ TEST_LIST =
     { "close_returns_when_the_radio_takes_no_more_text",
       test_close_returns_when_the_radio_takes_no_more_text },
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
+    { "direct_send_honors_the_backend_chunk_size",
+      test_direct_send_honors_the_backend_chunk_size },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "second_open_is_refused_and_the_rig_keeps_working",
