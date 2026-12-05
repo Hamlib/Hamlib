@@ -53,6 +53,10 @@ struct netrigctl_priv_data
     vfo_t rx_vfo;
     vfo_t tx_vfo;
     char parm_value[BUF_MAX];
+    /* The server rig's tones, with room for the 0 terminator.  Each handle
+     * keeps its own; the caps are shared between handles. */
+    tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
+    tone_t dcs_list[DCS_LIST_SIZE + 1];
 };
 
 static int parse_rprt_status(const char *response)
@@ -308,6 +312,9 @@ static int netrigctl_open(RIG *rig)
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
+    /* until dump_state says otherwise */
+    rs->ctcss_list = rig->caps->ctcss_list;
+    rs->dcs_list = rig->caps->dcs_list;
 
     SNPRINTF(cmd, sizeof(cmd), "\\chk_vfo\n");
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
@@ -818,18 +825,6 @@ static int netrigctl_open(RIG *rig)
                 int n;
                 double ctcss[CTCSS_LIST_SIZE];
 
-                /* The caps are shared and this list is only ever set here,
-                 * so allocate it once and refill it on later opens. */
-                if (rig->caps->ctcss_list == NULL)
-                {
-                    rig->caps->ctcss_list = calloc(CTCSS_LIST_SIZE + 1, sizeof(tone_t));
-
-                    if (rig->caps->ctcss_list == NULL)
-                    {
-                        RETURNFUNC(-RIG_ENOMEM);
-                    }
-                }
-
                 n = parse_array_double(value, " \n\r", ctcss, CTCSS_LIST_SIZE);
 
                 if (n < 0)
@@ -837,25 +832,15 @@ static int netrigctl_open(RIG *rig)
                     RETURNFUNC(-RIG_EPROTO);
                 }
 
-                for (i = 0; i < n && ctcss[i] != 0; ++i) { rig->caps->ctcss_list[i] = ctcss[i] * 10; }
+                for (i = 0; i < n && ctcss[i] != 0; ++i) { priv->ctcss_list[i] = ctcss[i] * 10; }
 
-                rig->caps->ctcss_list[i] = 0;
+                priv->ctcss_list[i] = 0;
+                rs->ctcss_list = priv->ctcss_list;
             }
             else if (strcmp(setting, "dcs_list") == 0)
             {
                 int n;
                 int dcs[DCS_LIST_SIZE];
-
-                /* Allocated once, as ctcss_list above. */
-                if (rig->caps->dcs_list == NULL)
-                {
-                    rig->caps->dcs_list = calloc(DCS_LIST_SIZE + 1, sizeof(tone_t));
-
-                    if (rig->caps->dcs_list == NULL)
-                    {
-                        RETURNFUNC(-RIG_ENOMEM);
-                    }
-                }
 
                 n = parse_array_int(value, " \n\r", dcs, DCS_LIST_SIZE);
 
@@ -864,9 +849,10 @@ static int netrigctl_open(RIG *rig)
                     RETURNFUNC(-RIG_EPROTO);
                 }
 
-                for (i = 0; i < n && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+                for (i = 0; i < n && dcs[i] != 0; i++) { priv->dcs_list[i] = dcs[i]; }
 
-                rig->caps->dcs_list[i] = 0;
+                priv->dcs_list[i] = 0;
+                rs->dcs_list = priv->dcs_list;
             }
             else if (strcmp(setting, "agc_levels") == 0)
             {

@@ -50,6 +50,7 @@ TEST_LIST =
 #else
 
 #include <hamlib/rig.h>
+#include <hamlib/rig_state.h>
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream.h"
@@ -4670,9 +4671,10 @@ void test_stream_source_id_cli_and_derived(void)
 }
 
 
-/* dump_state carries the server rig's CTCSS and DCS lists.  netrigctl keeps
- * one copy of each in its (shared) caps, refilled on every open, and each
- * list matches the server's and ends with its 0 terminator. */
+/* dump_state carries the server rig's CTCSS and DCS lists.  Each netrigctl
+ * handle keeps its own copy, reached through its rig_state, matching the
+ * server's and ending with its 0 terminator; the caps, shared between
+ * handles, are left alone. */
 static int tone_list_matches(const tone_t *got, const tone_t *want,
                              int max_len)
 {
@@ -4690,12 +4692,27 @@ static int tone_list_matches(const tone_t *got, const tone_t *want,
     return got[i] == 0;
 }
 
-void test_tone_lists_are_refilled_on_reopen(void)
+static int handle_has_server_tones(RIG *rig, const struct rig_caps *server_caps)
+{
+    const struct rig_state *rs = STATE(rig);
+
+    return rs->ctcss_list != NULL && rs->dcs_list != NULL
+           && tone_list_matches(rs->ctcss_list, server_caps->ctcss_list,
+                                CTCSS_LIST_SIZE)
+           && tone_list_matches(rs->dcs_list, server_caps->dcs_list,
+                                DCS_LIST_SIZE);
+}
+
+void test_each_handle_has_its_own_tone_lists(void)
 {
     struct rigctld_proc proc = {0};
     const struct rig_caps *server_caps;
+    tone_t first_ctcss[CTCSS_LIST_SIZE + 1];
+    tone_t first_dcs[DCS_LIST_SIZE + 1];
     const tone_t *ctcss;
     const tone_t *dcs;
+    RIG *first;
+    RIG *second;
 
     if (start_rigctld(&proc) < 0)
     {
@@ -4703,33 +4720,53 @@ void test_tone_lists_are_refilled_on_reopen(void)
         return;
     }
 
-    RIG *rig = open_netrigctl(proc.port);
-    TEST_ASSERT(rig != NULL);
+    first = open_netrigctl(proc.port);
+    TEST_ASSERT(first != NULL);
     /* netrigctl lives in the dummy backend, so it is loaded by now. */
     server_caps = rig_get_caps(RIG_MODEL_DUMMY);
     TEST_ASSERT(server_caps != NULL);
-    ctcss = rig->caps->ctcss_list;
-    dcs = rig->caps->dcs_list;
-    TEST_ASSERT(ctcss != NULL && dcs != NULL);
-    TEST_CHECK(tone_list_matches(ctcss, server_caps->ctcss_list, CTCSS_LIST_SIZE));
-    TEST_CHECK(tone_list_matches(dcs, server_caps->dcs_list, DCS_LIST_SIZE));
+    TEST_ASSERT(handle_has_server_tones(first, server_caps));
+    TEST_CHECK_(first->caps->ctcss_list == NULL && first->caps->dcs_list == NULL,
+                "the shared caps were written");
 
-    TEST_CHECK(rig_close(rig) == RIG_OK);
-    TEST_ASSERT(rig_open(rig) == RIG_OK);
-    TEST_CHECK_(rig->caps->ctcss_list == ctcss, "CTCSS list reused, not leaked");
-    TEST_CHECK_(rig->caps->dcs_list == dcs, "DCS list reused, not leaked");
-    TEST_CHECK(tone_list_matches(rig->caps->dcs_list, server_caps->dcs_list,
-                                 DCS_LIST_SIZE));
+    ctcss = STATE(first)->ctcss_list;
+    dcs = STATE(first)->dcs_list;
+    memcpy(first_ctcss, ctcss, sizeof(first_ctcss));
+    memcpy(first_dcs, dcs, sizeof(first_dcs));
 
-    rig_close(rig);
-    rig_cleanup(rig);
+    second = open_netrigctl(proc.port);
+    TEST_ASSERT(second != NULL);
+    TEST_CHECK(handle_has_server_tones(second, server_caps));
+    TEST_CHECK_(STATE(second)->ctcss_list != ctcss
+                && STATE(second)->dcs_list != dcs,
+                "the second handle shares the first handle's lists");
+    TEST_CHECK_(STATE(first)->ctcss_list == ctcss && STATE(first)->dcs_list == dcs,
+                "the first handle's lists moved");
+    TEST_CHECK_(memcmp(ctcss, first_ctcss, sizeof(first_ctcss)) == 0
+                && memcmp(dcs, first_dcs, sizeof(first_dcs)) == 0,
+                "the first handle's tones changed");
+
+    TEST_CHECK(rig_close(second) == RIG_OK);
+    rig_cleanup(second);
+    TEST_CHECK_(memcmp(ctcss, first_ctcss, sizeof(first_ctcss)) == 0
+                && memcmp(dcs, first_dcs, sizeof(first_dcs)) == 0,
+                "the first handle's tones changed when the second was freed");
+
+    TEST_CHECK(rig_close(first) == RIG_OK);
+    TEST_ASSERT(rig_open(first) == RIG_OK);
+    TEST_CHECK_(STATE(first)->ctcss_list == ctcss && STATE(first)->dcs_list == dcs,
+                "lists reallocated on reopen");
+    TEST_CHECK(handle_has_server_tones(first, server_caps));
+
+    rig_close(first);
+    rig_cleanup(first);
     stop_rigctld(&proc);
 }
 
 TEST_LIST =
 {
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
-    { "tone_lists_are_refilled_on_reopen", test_tone_lists_are_refilled_on_reopen },
+    { "each_handle_has_its_own_tone_lists", test_each_handle_has_its_own_tone_lists },
     { "rx_metadata_no_false_link_loss", test_rx_metadata_no_false_link_loss },
     { "source_ip_equal_decision",       test_source_ip_equal_decision },
     { "rx_wrong_token_rejected",        test_rx_wrong_token_rejected },

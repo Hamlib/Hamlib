@@ -917,6 +917,11 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
         memcpy(rs->level_gran, rig->caps->level_gran, sizeof(rs->level_gran));
     }
 
+    /* A backend that learns its tones when it opens (netrigctl, quisk)
+     * points these at its own storage; the caps are shared between rigs. */
+    rs->ctcss_list = rig->caps->ctcss_list;
+    rs->dcs_list = rig->caps->dcs_list;
+
 #if 0 // this is no longer applicable -- replace it with something?
 
 // we need to be able to figure out what model radio we have
