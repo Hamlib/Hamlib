@@ -161,9 +161,43 @@ static int qrplabs_qmx_read_width(RIG *rig, rmode_t mode, pbwidth_t *width)
     return RIG_OK;
 }
 
-static int qrplabs_qmx_set_mode(RIG *rig, vfo_t vfo, rmode_t mode,
-                               pbwidth_t width)
+static int qrplabs_qmx_read_mode(RIG *rig, rmode_t *mode)
 {
+    char buf[16];
+    int retval = kenwood_safe_transaction(rig, "MD", buf, sizeof(buf), 3);
+
+    if (retval != RIG_OK) { return retval; }
+    if (buf[2] == '8') { return -RIG_ENAVAIL; } /* SWR tune */
+    if (buf[2] < '0' || buf[2] > '9'
+            || qrplabs_qmx_modes[buf[2] - '0'] == RIG_MODE_NONE)
+    { return -RIG_EPROTO; }
+
+    *mode = qrplabs_qmx_modes[buf[2] - '0'];
+    return RIG_OK;
+}
+
+static int qrplabs_qmx_read_mm_width(RIG *rig, const char *cmd,
+                                     pbwidth_t *width)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    char buf[16];
+    int retval;
+
+    priv->question_mark_response_means_rejected = 1;
+    retval = kenwood_safe_transaction(rig, cmd, buf, sizeof(buf), 6);
+    priv->question_mark_response_means_rejected = 0;
+    if (retval != RIG_OK) { return retval; }
+    if (strspn(buf + 2, "0123456789") != 4 || atoi(buf + 2) == 0)
+    { return -RIG_EPROTO; }
+
+    *width = atoi(buf + 2);
+    return RIG_OK;
+}
+
+static int qrplabs_qmx_apply_mode(RIG *rig, rmode_t mode, pbwidth_t width,
+                                  int split_tx)
+{
+    const char *filter_cmd = split_tx ? "MMSSB|Filter TX" : "MMSSB|Filter RX";
     char cmd[64], buf[16];
     int kmode, retval;
     int ssb = mode == RIG_MODE_USB || mode == RIG_MODE_LSB;
@@ -183,10 +217,10 @@ static int qrplabs_qmx_set_mode(RIG *rig, vfo_t vfo, rmode_t mode,
             { return -RIG_EINVAL; }
 
             /* MM writes persist. Avoid rewriting an unchanged setting. */
-            retval = kenwood_safe_transaction(rig, "MMSSB|Filter RX", buf, sizeof(buf), 6);
-            if (retval != RIG_OK) { return retval; }
-            if (strspn(buf + 2, "0123456789") != 4) { return -RIG_EPROTO; }
-            write_filter = atoi(buf + 2) != width;
+            retval = qrplabs_qmx_read_mm_width(rig, filter_cmd, &actual_width);
+            if (retval != RIG_OK)
+            { return retval == -RIG_ERJCTED ? -RIG_ENAVAIL : retval; }
+            write_filter = actual_width != width;
         }
         else if (width != rig_passband_normal(rig, mode))
         { return -RIG_ENAVAIL; }
@@ -199,9 +233,16 @@ static int qrplabs_qmx_set_mode(RIG *rig, vfo_t vfo, rmode_t mode,
     /* Mode is shared by both VFOs, including on subsequent command failure. */
     rig_invalidate_cache_mode(rig, RIG_VFO_ALL);
 
+    /* Firmware without AM replies ?; to MD5 while ID020; still completes the
+     * setter transaction. Confirm MD before accepting width or writing filters.
+     */
+    retval = kenwood_safe_transaction(rig, "MD", buf, sizeof(buf), 3);
+    if (retval != RIG_OK) { return retval; }
+    if (buf[2] != '0' + kmode) { return -RIG_ERJCTED; }
+
     if (write_filter)
     {
-        SNPRINTF(cmd, sizeof(cmd), "MMSSB|Filter RX=%d", (int)width);
+        SNPRINTF(cmd, sizeof(cmd), "%s=%d", filter_cmd, (int)width);
         retval = kenwood_transaction(rig, cmd, NULL, 0);
         if (retval != RIG_OK) { return retval; }
     }
@@ -210,33 +251,73 @@ static int qrplabs_qmx_set_mode(RIG *rig, vfo_t vfo, rmode_t mode,
     {
         /* Apply also when the stored value was already correct but MM Effect
          * is On demand and the active configuration has not been reloaded.
-         * Filter TX is independent and is deliberately not changed here.
+         * Filter RX and Filter TX are independent settings.
          */
         retval = kenwood_transaction(rig, "MU", NULL, 0);
         if (retval != RIG_OK) { return retval; }
     }
 
-    retval = qrplabs_qmx_read_width(rig, mode, &actual_width);
+    if (split_tx && ssb)
+    {
+        if (!set_width) { return RIG_OK; }
+        retval = qrplabs_qmx_read_mm_width(rig, filter_cmd, &actual_width);
+    }
+    else
+    {
+        retval = qrplabs_qmx_read_width(rig, mode, &actual_width);
+    }
     if (retval != RIG_OK) { return retval; }
     if (set_width && actual_width != width) { return -RIG_ENAVAIL; }
     return RIG_OK;
 }
 
+static int qrplabs_qmx_set_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                               pbwidth_t width)
+{
+    (void)vfo;
+    return qrplabs_qmx_apply_mode(rig, mode, width, 0);
+}
+
 static int qrplabs_qmx_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
                                pbwidth_t *width)
 {
-    char buf[16];
     int retval;
 
-    retval = kenwood_safe_transaction(rig, "MD", buf, sizeof(buf), 3);
+    (void)vfo;
+    retval = qrplabs_qmx_read_mode(rig, mode);
     if (retval != RIG_OK) { return retval; }
-    if (buf[2] == '8') { return -RIG_ENAVAIL; } /* SWR tune */
-    if (buf[2] < '0' || buf[2] > '9'
-            || qrplabs_qmx_modes[buf[2] - '0'] == RIG_MODE_NONE)
-    { return -RIG_EPROTO; }
-    *mode = qrplabs_qmx_modes[buf[2] - '0'];
 
     return qrplabs_qmx_read_width(rig, *mode, width);
+}
+
+static int qrplabs_qmx_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
+                                     pbwidth_t tx_width)
+{
+    (void)vfo;
+    return qrplabs_qmx_apply_mode(rig, tx_mode, tx_width, 1);
+}
+
+static int qrplabs_qmx_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
+                                     pbwidth_t *tx_width)
+{
+    int retval;
+
+    (void)vfo;
+    retval = qrplabs_qmx_read_mode(rig, tx_mode);
+    if (retval != RIG_OK) { return retval; }
+
+    if (*tx_mode == RIG_MODE_USB || *tx_mode == RIG_MODE_LSB)
+    {
+        retval = qrplabs_qmx_read_mm_width(rig, "MMSSB|Filter TX", tx_width);
+        if (retval == -RIG_ERJCTED)
+        {
+            *tx_width = RIG_PASSBAND_NORMAL;
+            return RIG_OK;
+        }
+        return retval;
+    }
+
+    return qrplabs_qmx_read_width(rig, *tx_mode, tx_width);
 }
 
 static const char *qrplabs_qmx_get_info(RIG *rig)
@@ -260,6 +341,8 @@ static int qrplabs_qmx_get_vfo(RIG *rig, vfo_t *vfo)
     if (buf[2] != '0' && buf[2] != '1') { return -RIG_EPROTO; }
 
     *vfo = buf[2] == '0' ? RIG_VFO_A : RIG_VFO_B;
+    rig_observe_current_vfo(rig, *vfo);
+    rig_set_rx_vfo_state(rig, *vfo);
     return RIG_OK;
 }
 
@@ -275,9 +358,13 @@ static int qrplabs_qmx_set_vfo(RIG *rig, vfo_t vfo)
                                  NULL, 0);
     if (retval != RIG_OK) { return retval; }
 
+    if (priv->split != RIG_SPLIT_OFF)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_B);
+    }
     priv->split = RIG_SPLIT_OFF;
     priv->tx_vfo = vfo;
-    rig_set_current_vfo_state(rig, vfo);
+    rig_observe_current_vfo(rig, vfo);
     rig_set_split_routing_state(rig, RIG_SPLIT_OFF, vfo, vfo);
     return RIG_OK;
 }
@@ -303,9 +390,13 @@ static int qrplabs_qmx_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
     retval = kenwood_transaction(rig, "FR2", NULL, 0);
     if (retval != RIG_OK) { return retval; }
 
+    if (priv->split != RIG_SPLIT_ON)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_B);
+    }
     priv->split = RIG_SPLIT_ON;
     priv->tx_vfo = RIG_VFO_B;
-    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_observe_current_vfo(rig, RIG_VFO_A);
     rig_set_split_routing_state(rig, RIG_SPLIT_ON, RIG_VFO_A, RIG_VFO_B);
     return RIG_OK;
 }
@@ -314,20 +405,49 @@ static int qrplabs_qmx_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
                                     vfo_t *txvfo)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    char buf[8];
-    int retval = kenwood_safe_transaction(rig, "SP", buf, sizeof(buf), 3);
+    char sp_buf[8], fr_buf[8], ft_buf[8];
+    int attempt, retval;
 
-    if (retval != RIG_OK) { return retval; }
-    if (buf[2] != '0' && buf[2] != '1') { return -RIG_EPROTO; }
-    *split = buf[2] == '1' ? RIG_SPLIT_ON : RIG_SPLIT_OFF;
+    (void)vfo;
+    for (attempt = 0; attempt < 3; attempt++)
+    {
+        retval = kenwood_safe_transaction(rig, "SP", sp_buf, sizeof(sp_buf), 3);
+        if (retval != RIG_OK) { return retval; }
+        if (sp_buf[2] != '0' && sp_buf[2] != '1') { return -RIG_EPROTO; }
 
-    retval = kenwood_safe_transaction(rig, "FT", buf, sizeof(buf), 3);
-    if (retval != RIG_OK) { return retval; }
-    if (buf[2] != '0' && buf[2] != '1') { return -RIG_EPROTO; }
-    *txvfo = buf[2] == '0' ? RIG_VFO_A : RIG_VFO_B;
-    priv->split = *split;
-    priv->tx_vfo = *txvfo;
-    return RIG_OK;
+        retval = kenwood_safe_transaction(rig, "FR", fr_buf, sizeof(fr_buf), 3);
+        if (retval != RIG_OK) { return retval; }
+        if (fr_buf[2] != '0' && fr_buf[2] != '1') { return -RIG_EPROTO; }
+
+        retval = kenwood_safe_transaction(rig, "FT", ft_buf, sizeof(ft_buf), 3);
+        if (retval != RIG_OK) { return retval; }
+        if (ft_buf[2] != '0' && ft_buf[2] != '1') { return -RIG_EPROTO; }
+
+        /* QMX only has simplex A (0/0/0), simplex B (0/1/1), or split A/B (1/0/1).
+         * Retry if a front-panel change raced between the three queries.
+         */
+        if ((sp_buf[2] == '0' && fr_buf[2] == ft_buf[2])
+                || (sp_buf[2] == '1' && fr_buf[2] == '0' && ft_buf[2] == '1'))
+        {
+            vfo_t rxvfo = fr_buf[2] == '0' ? RIG_VFO_A : RIG_VFO_B;
+            split_t local_split = sp_buf[2] == '1' ? RIG_SPLIT_ON : RIG_SPLIT_OFF;
+            vfo_t local_tx = ft_buf[2] == '0' ? RIG_VFO_A : RIG_VFO_B;
+
+            if (priv->split != local_split)
+            {
+                rig_invalidate_cache_mode(rig, RIG_VFO_B);
+            }
+            *split = local_split;
+            *txvfo = local_tx;
+            priv->split = local_split;
+            priv->tx_vfo = local_tx;
+            rig_observe_current_vfo(rig, rxvfo);
+            rig_set_split_routing_state(rig, local_split, rxvfo, local_tx);
+            return RIG_OK;
+        }
+    }
+
+    return -RIG_EPROTO;
 }
 
 /*
@@ -504,8 +624,8 @@ struct rig_caps qrplabs_qmx_caps =
     .retry = 3,
     .has_get_level = QMX_LEVEL_GET,
     .has_set_level = RIG_LEVEL_NONE,
-    /* MD is global: addressing either VFO must not switch out of split. */
-    .targetable_vfo = RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE,
+    /* MD, SW, and PC are global: addressing either VFO must not leave split. */
+    .targetable_vfo = RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE | RIG_TARGETABLE_LEVEL,
     .transceive = RIG_TRN_OFF,
 
     .rx_range_list1 = {
@@ -551,6 +671,8 @@ struct rig_caps qrplabs_qmx_caps =
     .get_mode = qrplabs_qmx_get_mode,
     .set_vfo = qrplabs_qmx_set_vfo,
     .get_vfo = qrplabs_qmx_get_vfo,
+    .set_split_mode = qrplabs_qmx_set_split_mode,
+    .get_split_mode = qrplabs_qmx_get_split_mode,
     .set_split_vfo = qrplabs_qmx_set_split_vfo,
     .get_split_vfo = qrplabs_qmx_get_split_vfo,
     .get_ptt = kenwood_get_ptt,
