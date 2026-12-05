@@ -409,6 +409,12 @@ int network_flush2(hamlib_port_t *rp, unsigned char *stopset, char *buf,
     uint len;
 #endif
 
+    // nothing can be stored, so nothing is consumed
+    if (buf_len <= 0)
+    {
+        return 0;
+    }
+
 #ifdef __MINGW32__
     int ret = ioctlsocket(rp->fd, FIONREAD, &len);
 #else
@@ -421,7 +427,7 @@ int network_flush2(hamlib_port_t *rp, unsigned char *stopset, char *buf,
         return 0;
     }
 
-    if (len > 0 && buf_len > 0)
+    if (len > 0)
     {
         buf[0] = 0;
 
