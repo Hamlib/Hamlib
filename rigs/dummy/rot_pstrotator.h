@@ -23,6 +23,7 @@
 #define _ROT_PSTROTATOR_H 1
 
 #include <pthread.h>
+#include <sys/time.h>
 
 #include "rotator.h"
 #include "token.h"
@@ -41,6 +42,26 @@
 
 extern struct rot_caps pstrotator_caps;
 extern struct rot_caps netrotctl_caps;
+
+struct pstrotator_rot_priv_data
+{
+    azimuth_t az;
+    elevation_t el;
+
+    struct timeval tv;  /* time last az/el update */
+    azimuth_t target_az;
+    elevation_t target_el;
+    rot_status_t status;
+
+    int sockfd2; // the reply port for PSTRotator which is port+1
+    struct in_addr peer; // PSTRotator's address; replies from elsewhere are dropped
+    int have_peer;
+    volatile unsigned long dropped_reports; // replies from other hosts, not applied
+
+    pthread_t threadid;
+
+    int receiving; // true if we are receiving az/el data
+};
 
 typedef struct pstrotator_handler_args_sw
 {
