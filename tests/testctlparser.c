@@ -21,6 +21,9 @@
 #ifdef HAVE_SYS_SOCKET_H
 #  include <sys/socket.h>
 #endif
+#ifdef HAVE_NETINET_IN_H
+#  include <netinet/in.h>
+#endif
 #ifdef HAVE_SYS_TIME_H
 #  include <sys/time.h>
 #endif
@@ -30,6 +33,7 @@
 #include "hamlib/port.h"
 
 #include "iofunc.h"
+#include "misc.h"
 #include "daemon_client.h"
 #include "rigctl_parse.h"
 #include "rigctld_client.h"
@@ -525,6 +529,80 @@ static int check_client_wait_lock_scope(RIG *rig)
     rigctld_stream_registry_destroy(&g_stream_registry);
 
 done:
+    is_rigctld = saved_is_rigctld;
+    return result;
+}
+#endif
+
+#ifdef HAVE_SOCKETPAIR
+static int parse_secure_network_command_output(RIG *rig, const char *command,
+        struct handle_data *connection, char *response, size_t response_size);
+
+/* stream_open records the client's address for subscribe validation. It
+ * comes from the connection, not from the output stream, which rigctld now
+ * buffers rather than writing to the socket. */
+static int check_stream_client_address(RIG *rig)
+{
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    struct sockaddr_in *client = (struct sockaddr_in *)&connection.cli_addr;
+    struct rigctld_stream *stream;
+    int saved_is_rigctld = is_rigctld;
+    char response[512];
+    char *id_text;
+    int result = 1;
+    int stream_id = 0;
+    int ret;
+
+    client->sin_family = AF_INET;
+    client->sin_port = htons(54321);
+    client->sin_addr.s_addr = htonl(0x7f000005);  /* 127.0.0.5 */
+    connection.clilen = sizeof(*client);
+
+    is_rigctld = 1;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
+    rig_powerstat = RIG_POWER_ON;
+
+    if ((HAMLIB_STATE(rig)->comm_state == 0 && rig_open(rig) != RIG_OK)
+            || rigctld_stream_registry_init(&g_stream_registry) != 0)
+    {
+        is_rigctld = saved_is_rigctld;
+        return 1;
+    }
+
+    ret = parse_secure_network_command_output(rig,
+            "+\\stream_open AUDIO_RX PCM_S16 48000\n", &connection,
+            response, sizeof(response));
+    id_text = strstr(response, "stream_id: ");
+
+    if (ret != RIG_OK || id_text == NULL
+            || sscanf(id_text, "stream_id: %d", &stream_id) != 1)
+    {
+        fprintf(stderr, "stream_open failed: %d '%s'\n", ret, response);
+        goto done;
+    }
+
+    stream = rigctld_stream_registry_find_by_id(&g_stream_registry, stream_id);
+
+    if (stream == NULL)
+    {
+        fprintf(stderr, "stream %d not registered\n", stream_id);
+        goto done;
+    }
+
+    if (stream->tcp_client_addr.ss_family != AF_INET
+            || memcmp(&((struct sockaddr_in *)&stream->tcp_client_addr)->sin_addr,
+                      &client->sin_addr, sizeof(client->sin_addr)) != 0)
+    {
+        fprintf(stderr, "stream %d did not record the client's address\n",
+                stream_id);
+        goto done;
+    }
+
+    result = 0;
+
+done:
+    rigctld_stream_registry_close_all(&g_stream_registry);
+    rigctld_stream_registry_destroy(&g_stream_registry);
     is_rigctld = saved_is_rigctld;
     return result;
 }
@@ -1114,6 +1192,125 @@ static int check_batch_password_redaction(RIG *rig)
     }
 
     return 0;
+}
+
+#ifdef HAVE_SOCKETPAIR
+static int peer_has_data(int sock)
+{
+    char byte;
+
+    return recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1;
+}
+
+static int read_reply(int sock, char *buffer, size_t size)
+{
+    ssize_t length = recv(sock, buffer, size - 1, 0);
+
+    if (length < 0)
+    {
+        return -1;
+    }
+
+    buffer[length] = '\0';
+    return 0;
+}
+#endif
+
+/* A reply is prepared in a buffer and reaches the client only when it is
+ * sent, which rigctld does after releasing the rig lock. A client that no
+ * longer reads makes the send fail instead of blocking the daemon. */
+static int check_reply_buffering(void)
+{
+#ifdef HAVE_SOCKETPAIR
+    struct rigctld_reply reply;
+    FILE *fsockout;
+    int sockets[2];
+    char received[64];
+    char filler[4096];
+    int send_buffer = sizeof(filler);
+    struct timespec started;
+    int failed = 0;
+    int status;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+    {
+        return 1;
+    }
+
+    fsockout = fdopen(sockets[0], "w");
+
+    if (fsockout == NULL)
+    {
+        close(sockets[0]);
+        close(sockets[1]);
+        return 1;
+    }
+
+    if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        fprintf(stderr, "reply buffer could not be opened\n");
+        failed = 1;
+    }
+    else
+    {
+        fputs("RPRT 0\n", reply.stream);
+        fflush(reply.stream);
+#ifdef HAVE_OPEN_MEMSTREAM
+
+        if (peer_has_data(sockets[1]))
+        {
+            fprintf(stderr, "reply reached the client before it was sent\n");
+            failed = 1;
+        }
+
+#endif
+        status = rigctld_reply_send(&reply, fsockout);
+
+        if (status != RIG_OK || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "RPRT 0\n") != 0)
+        {
+            fprintf(stderr, "reply send returned %d, client got '%s'\n", status,
+                    received);
+            failed = 1;
+        }
+    }
+
+    /* The client stops reading: the send times out rather than blocking. */
+    memset(filler, 'x', sizeof(filler));
+    setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &send_buffer,
+               sizeof(send_buffer));
+    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
+
+    if (rigctld_socket_set_timeouts(sockets[0], 0, 1) != RIG_OK
+            || rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        failed = 1;
+    }
+    else
+    {
+        int i;
+
+        for (i = 0; i < 256; i++)
+        {
+            fwrite(filler, 1, sizeof(filler), reply.stream);
+        }
+
+        status = rigctld_reply_send(&reply, fsockout);
+
+        if (status != -RIG_EIO || elapsed_ms(&started, HAMLIB_ELAPSED_GET) > 10000)
+        {
+            fprintf(stderr, "stalled reply: send returned %d after %f ms\n",
+                    status, elapsed_ms(&started, HAMLIB_ELAPSED_GET));
+            failed = 1;
+        }
+    }
+
+    fclose(fsockout);
+    close(sockets[1]);
+    return failed;
+#else
+    return 0;
+#endif
 }
 
 static int check_socket_timeouts(void)
@@ -2477,11 +2674,13 @@ int main(void)
             || check_startup_argument_redaction() != 0
             || check_batch_password_redaction(rig) != 0
             || check_socket_timeouts() != 0
+            || check_reply_buffering() != 0
             || check_powerstat_refresh(rig) != 0
             || check_password_authorization(rig) != 0
             || check_invalid_vfo_line_recovery(rig) != 0
 #ifdef HAVE_SOCKETPAIR
             || check_client_wait_lock_scope(rig) != 0
+            || check_stream_client_address(rig) != 0
 #endif
        )
     {

@@ -7389,15 +7389,18 @@ declare_proto_rig(stream_open)
      * factor where the client address is known. */
     stream->subscribe_token = rigctld_stream_generate_token();
 
-    /* Capture TCP client IP for subscribe validation */
+    /* The TCP client's address, for subscribe validation. fout may be a
+     * buffer rather than the socket, so take it from the connection. */
     {
-        socklen_t addr_len = sizeof(stream->tcp_client_addr);
+        struct handle_data *connection = pthread_getspecific(thread_data_key);
 
-        if (getpeername(fileno(fout),
-                        (struct sockaddr *)&stream->tcp_client_addr,
-                        &addr_len) < 0)
+        if (connection && connection->clilen > 0)
         {
-            /* Not a socket (e.g. test harness) — leave zeroed, skip IP check */
+            stream->tcp_client_addr = connection->cli_addr;
+        }
+        else
+        {
+            /* No connection (e.g. test harness): leave zeroed, skip IP check */
             memset(&stream->tcp_client_addr, 0, sizeof(stream->tcp_client_addr));
         }
     }

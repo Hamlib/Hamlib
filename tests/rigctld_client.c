@@ -7,6 +7,7 @@
 #include "hamlib/config.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -497,6 +498,72 @@ int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
     }
 
     return RIG_OK;
+}
+
+int rigctld_reply_open(struct rigctld_reply *reply, FILE *fsockout)
+{
+    reply->text = NULL;
+    reply->length = 0;
+#ifdef HAVE_OPEN_MEMSTREAM
+    reply->stream = open_memstream(&reply->text, &reply->length);
+
+    if (reply->stream == NULL)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: open_memstream: %s\n", __func__,
+                  strerror(errno));
+        return -RIG_ENOMEM;
+    }
+
+#else
+    reply->stream = fsockout;
+#endif
+    return RIG_OK;
+}
+
+#ifdef HAVE_OPEN_MEMSTREAM
+/* write(2) the whole reply. The socket's send timeout bounds each call that
+ * has to wait, and the first one that fails ends the reply, so a client that
+ * has stopped reading costs at most one timeout. */
+static int write_reply(int fd, const char *text, size_t length)
+{
+    while (length > 0)
+    {
+        ssize_t written = write(fd, text, length);
+
+        if (written < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        if (written <= 0)
+        {
+            return -1;
+        }
+
+        text += written;
+        length -= (size_t)written;
+    }
+
+    return 0;
+}
+#endif
+
+int rigctld_reply_send(struct rigctld_reply *reply, FILE *fsockout)
+{
+    int failed;
+
+#ifdef HAVE_OPEN_MEMSTREAM
+    fclose(reply->stream);
+    failed = fflush(fsockout) != 0
+             || write_reply(fileno(fsockout), reply->text, reply->length) != 0;
+#else
+    failed = fflush(fsockout) != 0 || ferror(fsockout);
+#endif
+    free(reply->text);
+    reply->stream = NULL;
+    reply->text = NULL;
+    reply->length = 0;
+    return failed ? -RIG_EIO : RIG_OK;
 }
 
 int rigctld_rig_failed(int retcode, int request_failed)

@@ -1472,28 +1472,32 @@ void *handle_socket(void *arg)
 
     do
     {
+        struct rigctld_reply reply;
+        int reply_status;
+
         rig_debug(RIG_DEBUG_TRACE, "%s: doing rigctl_parse vfo_mode=%d, secure=%d\n",
                   __func__, handle_data_arg->vfo_mode,
                   handle_data_arg->use_password);
-        retcode = rigctl_parse(handle_data_arg->rig, fsockin, fsockout, NULL, 0,
+
+        if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+        {
+            break;
+        }
+
+        /* The reply is prepared while rigctl_parse() holds the rig lock and
+         * sent once it has released it, so a client that has stopped reading
+         * stalls only its own thread. */
+        retcode = rigctl_parse(handle_data_arg->rig, fsockin, reply.stream, NULL, 0,
                                mutex_rigctld, 1, 0,
                                &handle_data_arg->vfo_mode, send_cmd_term,
                                &ext_resp, &my_resp_sep,
                                handle_data_arg->use_password);
+        reply_status = rigctld_reply_send(&reply, fsockout);
 
         if (retcode != 0)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s: rigctl_parse retcode=%d\n", __func__,
                       retcode);
-        }
-
-        /* A send timed out or failed: the client stopped reading, and its
-         * replies can no longer be delivered in order. */
-        if (ferror(fsockout))
-        {
-            rig_debug(RIG_DEBUG_WARN, "%s: write to client failed, closing connection\n",
-                      __func__);
-            break;
         }
 
         if (auth_timeout_active && handle_data_arg->is_passwordOK)
@@ -1632,6 +1636,15 @@ void *handle_socket(void *arg)
             }
             while (!ctrl_c && !rig_opened && retry-- > 0
                     && retcode != RIG_OK);
+        }
+
+        /* The client stopped reading or went away. Its command's result has
+         * been handled above for the shared rig; now close this connection. */
+        if (reply_status != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: write to client failed, closing connection\n",
+                      __func__);
+            break;
         }
     }
     while (!ctrl_c && (retcode == RIG_OK || RIG_IS_SOFT_ERRCODE(retcode)));
