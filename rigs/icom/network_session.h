@@ -229,6 +229,14 @@ enum icom_network_audio_user
 int icom_network_audio_start(struct icom_network_session *s,
                              enum icom_network_audio_user user,
                              unsigned *generation);
+/* Start a TX audio lifetime, clearing any previous TX replay history and
+ * returning a fresh per-lifetime epoch in *tx_epoch (when not NULL). */
+int icom_network_audio_tx_start(struct icom_network_session *s,
+                                unsigned *generation, uint64_t *tx_epoch);
+/* Clear TX replay history and invalidate tx_epoch if it is still current.
+ * Does not disturb a replacement TX stream that already claimed a newer epoch. */
+void icom_network_audio_tx_fence(struct icom_network_session *s,
+                                 unsigned generation, uint64_t tx_epoch);
 /* Leave the flow; the last user stops it. A user of an earlier connection has
  * nothing to leave, as that connection's flow is already gone. */
 void icom_network_audio_stop(struct icom_network_session *s,
@@ -244,5 +252,12 @@ int icom_network_audio_recv(struct icom_network_session *s,
 int icom_network_audio_send(struct icom_network_session *s,
                             unsigned generation, const unsigned char *buf,
                             size_t length);
+/* Send one TX audio fragment while verifying tx_epoch and optional allow_send()
+ * under the audio socket lock, before assigning a sequence or caching replay
+ * state. Returns -RIG_ENAVAIL when fenced or disallowed. */
+int icom_network_audio_tx_send(struct icom_network_session *s,
+                               unsigned generation, uint64_t tx_epoch,
+                               const unsigned char *buf, size_t length,
+                               int (*allow_send)(void *ctx), void *ctx);
 
 #endif /* _ICOM_NETWORK_SESSION_H */

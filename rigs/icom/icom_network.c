@@ -278,6 +278,7 @@ struct icom_network_stream_state
     int thread_started;
     enum icom_network_audio_user audio_user;
     unsigned generation;     /* the session connection this stream runs on */
+    uint64_t tx_epoch;       /* TX audio lifetime token for replay fencing */
     int wire_channels;       /* negotiated wire codec channel count */
     int passthrough;         /* the wire payload already is this stream's own
                                 bytes, so it crosses the ring untouched */
@@ -589,6 +590,15 @@ static void *icom_network_rx_thread(void *arg)
     return NULL;
 }
 
+static int icom_network_tx_stopped(struct icom_network_stream_state *st)
+{
+    pthread_mutex_lock(&st->stream->ringbuf.lock);
+    int stopped = !st->running || st->stream->ringbuf.closing
+                  || st->stream->ringbuf.failed;
+    pthread_mutex_unlock(&st->stream->ringbuf.lock);
+    return stopped;
+}
+
 /* Fill one wire frame from the ring, padding a genuine underrun with silence.
  * Returns the bytes gathered, which is 0 when the producer had nothing at all. */
 static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
@@ -597,7 +607,8 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
     struct rig_stream *stream = st->stream;
     size_t got = 0;
 
-    while (got < frame_bytes && st->running)
+    while (got < frame_bytes && !icom_network_tx_stopped(st)
+            && !icom_network_stream_ended(st))
     {
         size_t n = stream_ringbuf_read(&stream->ringbuf, st->pcm_buffer + got,
                                        frame_bytes - got, 100);
@@ -607,10 +618,16 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
         got += n;
     }
 
-    /* A partial frame because the stream is closing is not an underrun: the
-     * producer did not stall, the loop was told to stop. Padding and warning
-     * about it would report a fault on every clean close. */
-    if (got == 0 || got >= frame_bytes || !st->running) { return got; }
+    /* A partial frame because the stream is closing or failed is not an
+     * underrun: the producer did not stall, the stream was stopped. Padding
+     * and warning about it would emit canceled audio and report a fault on
+     * abort or clean close. */
+    if (icom_network_tx_stopped(st) || icom_network_stream_ended(st))
+    {
+        return 0;
+    }
+
+    if (got == 0 || got >= frame_bytes) { return got; }
 
     rig_debug(RIG_DEBUG_WARN,
               "%s: TX underrun, padded %zu of %zu bytes with silence\n",
@@ -651,6 +668,11 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
     return enc_bytes;
 }
 
+static int icom_network_tx_allow_send(void *ctx)
+{
+    return !icom_network_tx_stopped(ctx);
+}
+
 /* Send one wire frame as max-payload packets (a 1920-byte LPCM16 frame travels
  * as 1364 + 556). */
 static void icom_network_tx_send_fragments(struct icom_network_stream_state *st,
@@ -667,8 +689,16 @@ static void icom_network_tx_send_fragments(struct icom_network_stream_state *st,
             chunk = ICOM_NETWORK_AUDIO_MAX_PAYLOAD;
         }
 
-        if (icom_network_audio_send(st->sess, st->generation, wire + off,
-                                    chunk) < 0)
+        int sent = icom_network_audio_tx_send(st->sess, st->generation,
+                                              st->tx_epoch, wire + off, chunk,
+                                              icom_network_tx_allow_send, st);
+
+        if (sent == -RIG_ENAVAIL)
+        {
+            return;
+        }
+
+        if (sent < 0)
         {
             /* Logged once: this runs per wire frame, so a persistent fault
              * would otherwise flood the log. The total is reported when the
@@ -693,7 +723,7 @@ static void *icom_network_tx_thread(void *arg)
     struct icom_network_stream_state *st = arg;
     size_t frame_bytes = st->frame_bytes;
 
-    while (st->running)
+    while (!icom_network_tx_stopped(st))
     {
         const uint8_t *wire = NULL;
         size_t got, enc_bytes;
@@ -707,7 +737,7 @@ static void *icom_network_tx_thread(void *arg)
 
         got = icom_network_tx_fill_frame(st, frame_bytes);
 
-        if (!st->running) { break; }
+        if (icom_network_tx_stopped(st)) { break; }
 
         if (got == 0) { continue; }  /* nothing produced; the ping keeps it up */
 
@@ -719,6 +749,9 @@ static void *icom_network_tx_thread(void *arg)
         }
     }
 
+    /* Fence replay history immediately when the worker exits on close or
+     * terminal failure, rather than waiting for rig_stream_close(). */
+    icom_network_audio_tx_fence(st->sess, st->generation, st->tx_epoch);
     return NULL;
 }
 
@@ -940,7 +973,9 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
      * session takes one reader of either kind and refuses a second. */
     st->audio_user = stream_type_is_rx(stream->type) ? ICOM_NETWORK_AUDIO_RX
                      : ICOM_NETWORK_AUDIO_TX;
-    ret = icom_network_audio_start(sess, st->audio_user, &st->generation);
+    ret = st->audio_user == ICOM_NETWORK_AUDIO_TX
+          ? icom_network_audio_tx_start(sess, &st->generation, &st->tx_epoch)
+          : icom_network_audio_start(sess, st->audio_user, &st->generation);
 
     if (ret != RIG_OK)
     {
@@ -955,6 +990,12 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     if (pthread_create(&st->thread, NULL, thread_fn, st) != 0)
     {
         st->running = 0;
+
+        if (st->audio_user == ICOM_NETWORK_AUDIO_TX)
+        {
+            icom_network_audio_tx_fence(sess, st->generation, st->tx_epoch);
+        }
+
         icom_network_audio_stop(sess, st->audio_user, st->generation);
         icom_network_stream_state_free(st);
         return -RIG_EIO;
@@ -994,6 +1035,11 @@ static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
     /* Leave the audio flow. It keeps running for another open stream and stops
      * with the last one, so a later RX stream never reads audio that queued
      * up while nothing was open. */
+    if (st->audio_user == ICOM_NETWORK_AUDIO_TX)
+    {
+        icom_network_audio_tx_fence(st->sess, st->generation, st->tx_epoch);
+    }
+
     icom_network_audio_stop(st->sess, st->audio_user, st->generation);
 
     stream->backend_priv = NULL;
