@@ -308,6 +308,7 @@ typedef struct async_data_handler_priv_data_s
 } async_data_handler_priv_data;
 
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg);
+static hamlib_thread_start_t rig_thread_start = start_pthread;
 static int async_data_handler_stop(RIG *rig);
 static void *async_data_handler(void *arg);
 
@@ -1123,6 +1124,28 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
     }
 }
 
+/*
+ * Undo an open that failed after the port came up: close the backend and
+ * the port, and clear comm_state so the caller may retry rig_open().
+ */
+static void rig_open_unwind(RIG *rig, int status)
+{
+    struct rig_state *rs = STATE(rig);
+    hamlib_port_t *rp = RIGPORT(rig);
+
+    rig_debug(RIG_DEBUG_ERR, "%s: open failed after the port was opened: %s\n",
+              __func__, rigerror2(status));
+
+    if (rig->caps->rig_close)
+    {
+        rig->caps->rig_close(rig);
+    }
+
+    port_close(rp, rp->type.rig);
+    rs->comm_state = 0;
+    rs->comm_status = RIG_COMM_STATUS_ERROR;
+}
+
 int HAMLIB_API rig_open(RIG *rig)
 {
     struct rig_caps *caps;
@@ -1662,27 +1685,23 @@ int HAMLIB_API rig_open(RIG *rig)
         RETURNFUNC2(RIG_OK);
     }
 
-    status = rig_async_data_handler_start(rig, start_pthread);
+    status = rig_async_data_handler_start(rig, rig_thread_start);
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_open_unwind(rig, status);
         RETURNFUNC2(status);
     }
 
     // Some models don't support CW so don't need morse handler
     if (rig->caps->send_morse)
     {
-        status = rig_morse_data_handler_start(rig, start_pthread);
+        status = rig_morse_data_handler_start(rig, rig_thread_start);
 
         if (status < 0)
         {
-            rig_debug(RIG_DEBUG_ERR, "%s: cw_data_handler_start failed: %.23000s\n", __func__,
-                      rigerror(status));
             async_data_handler_stop(rig);
-            port_close(rp, rp->type.rig);
-            rs->comm_status = RIG_COMM_STATUS_ERROR;
+            rig_open_unwind(rig, status);
             RETURNFUNC2(status);
         }
     }
@@ -8742,6 +8761,11 @@ void rig_lock(RIG *rig, int lock)
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg)
 {
     return pthread_create(thread, NULL, routine, arg);
+}
+
+void rig_set_thread_start(hamlib_thread_start_t thread_start)
+{
+    rig_thread_start = thread_start ? thread_start : start_pthread;
 }
 
 int rig_async_data_handler_start(RIG *rig,

@@ -20,6 +20,7 @@
 #include "acutest.h"
 #include "test_debug.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -424,6 +425,43 @@ static void test_second_open_is_refused_and_the_rig_keeps_working(void)
     rig_cleanup(rig);
 }
 
+static int failing_thread_start(pthread_t *thread, void *(*routine)(void *),
+                                void *arg)
+{
+    (void) thread;
+    (void) routine;
+    (void) arg;
+    return EAGAIN;
+}
+
+/* Async data is off for this model, so the Morse thread is the only handler
+ * rig_open() starts, well after the port is open. */
+static void test_open_that_fails_late_can_be_retried(void)
+{
+    RIG *rig = open_test_rig();
+
+    /* Registers the model. */
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+
+    rig = rig_init(TEST_MORSE_MODEL);
+    TEST_ASSERT(rig != NULL);
+    STATE(rig)->poll_interval = 0;
+    rig_set_thread_start(failing_thread_start);
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    rig_set_thread_start(NULL);
+    TEST_CHECK_(STATE(rig)->comm_state == 0,
+                "a failed open leaves the rig closed");
+    /* The same handle must be usable again without a rig_close(). */
+    TEST_CHECK_(rig_open(rig) == RIG_OK, "the open can be retried");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_registering_a_model_twice_is_refused(void)
 {
     /* open_test_rig() has registered morse_caps by now. */
@@ -451,6 +489,8 @@ TEST_LIST =
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
+    { "open_that_fails_late_can_be_retried",
+      test_open_that_fails_late_can_be_retried },
     { "registering_a_model_twice_is_refused",
       test_registering_a_model_twice_is_refused },
     { NULL, NULL }
