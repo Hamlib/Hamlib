@@ -180,6 +180,47 @@ struct test_table
 };
 
 
+/* Antenna numbers on the command line are 1-based bits of ant_t. */
+#define RIGCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
+
+/* Parse a whole decimal number and check it against [min, max] before it is
+ * narrowed to a smaller type; returns -1 for anything else. */
+static int parse_long_in_range(const char *text, long min, long max,
+                               long *out)
+{
+    char *endptr;
+    long value;
+
+    errno = 0;
+    value = strtol(text, &endptr, 10);
+
+    if (endptr == text || *endptr != '\0' || errno != 0
+            || value < min || value > max)
+    {
+        return -1;
+    }
+
+    *out = value;
+    return 0;
+}
+
+/* Antenna argument: a 1-based number, or 0 for the current antenna when
+ * `lowest` is 0. */
+static int parse_antenna_number(const char *arg, int lowest, int *ant)
+{
+    long value;
+
+    if (parse_long_in_range(arg, lowest, RIGCTL_ANT_MAX, &value) < 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna '%s' is not a number in %d..%d\n",
+                  __func__, arg, lowest, RIGCTL_ANT_MAX);
+        return -RIG_EINVAL;
+    }
+
+    *ant = (int)value;
+    return RIG_OK;
+}
+
 #define CHKSCN1ARG(a) if ((a) != 1) { rig_debug(RIG_DEBUG_ERR,"%s: chkarg err\n", __func__);RETURNFUNC2(-RIG_EINVAL);} else do {} while(0)
 
 #define ACTION(f) rigctl_##f
@@ -1019,6 +1060,21 @@ static int next_word(char *buffer, int argc, char *argv[], int newline,
     })
 
 
+/* Return `retcode` after marking it as a failure of the request or of the
+ * daemon's own setup, so rigctld reports it without reopening the rig. */
+static int request_failure(int retcode)
+{
+    struct handle_data *connection = pthread_getspecific(thread_data_key);
+
+    if (connection)
+    {
+        connection->request_failed = 1;
+    }
+
+    return retcode;
+}
+
+
 void rigctl_parse_init(/* int threaded */)
 {
     int retval;
@@ -1145,7 +1201,7 @@ static int rigctl_dispatch_ready(RIG *rig, const struct test_table *cmd_entry,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: streaming command 0x%02x requires ext_resp (+)\n",
                   __func__, cmd);
-        return -RIG_EPROTO;
+        return request_failure(-RIG_EPROTO);
     }
 
     if (cmd > 0xb0 && cmd <= 0xba && !g_stream_registry.initialized)
@@ -2548,6 +2604,12 @@ readline_repeat:
 #endif // HAVE_LIBREADLINE
 
     connection = pthread_getspecific(thread_data_key);
+
+    if (connection)
+    {
+        connection->request_failed = 0;
+    }
+
     password_authenticated = !use_password
                              || (connection && connection->is_passwordOK);
     preauth_command = use_password && (cmd_entry->flags & CMD_PREAUTH);
@@ -2718,8 +2780,10 @@ readline_repeat:
     }
 
 
-    /* A completed stream close must report its backend error to the client. */
-    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2)
+    /* A completed stream close must report its backend error to the client,
+     * and so must a failure in the daemon's own stream setup. */
+    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2
+            && !(connection && connection->request_failed))
     {
         rig_debug(RIG_DEBUG_ERR, "%s: RIG_EIO?\n", __func__);
 
@@ -5517,12 +5581,16 @@ declare_proto_rig(dump_conf)
 /* 'Y' */
 declare_proto_rig(set_ant)
 {
-    ant_t ant;
+    int ant;
     value_t option; // some rigs have a another option for the antenna
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+    if (parse_antenna_number(arg1, 1, &ant) != RIG_OK)
+    {
+        RETURNFUNC2(-RIG_EINVAL);
+    }
+
     CHKSCN1ARG(sscanf(arg2, "%d", &option.i)); // assuming they are integer values
 
     RETURNFUNC2(rig_set_ant(rig, vfo, rig_idx2setting(ant - 1), option));
@@ -5533,13 +5601,17 @@ declare_proto_rig(set_ant)
 declare_proto_rig(get_ant)
 {
     int status;
-    ant_t ant, ant_curr, ant_tx, ant_rx;
+    int ant;
+    ant_t ant_curr, ant_tx, ant_rx;
     value_t option;
     char antbuf[64];
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+    if (parse_antenna_number(arg1, 0, &ant) != RIG_OK)
+    {
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     if (ant == 0) // then we want the current antenna info
     {
@@ -6956,21 +7028,13 @@ declare_proto_rig(stream_caps)
 static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
                                long min, long max, long *out)
 {
-    char *endptr;
-    long val;
-
-    errno = 0;
-    val = strtol(kv->value, &endptr, 10);
-
-    if (endptr == kv->value || *endptr != '\0' || errno != 0
-            || val < min || val > max)
+    if (parse_long_in_range(kv->value, min, max, out) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: invalid %s '%s'\n",
                   __func__, kv->key, kv->value);
         return -1;
     }
 
-    *out = val;
     return 0;
 }
 
@@ -6981,7 +7045,7 @@ static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
  * itself are written straight into cfg. */
 struct stream_open_opts
 {
-    char *multicast_spec;
+    const char *multicast_spec;
     int ttl;
     int meta_interval;
     int meta_refresh;
@@ -7004,7 +7068,9 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
     {
         if (strcmp(kv[i].key, "multicast") == 0)
         {
-            opts->multicast_spec = strdup(kv[i].value);
+            /* A repeated key replaces the earlier value. The pairs outlive
+             * address parsing, and the stream keeps only the parsed address. */
+            opts->multicast_spec = kv[i].value;
         }
         else if (strcmp(kv[i].key, "require_native") == 0)
         {
@@ -7164,7 +7230,6 @@ declare_proto_rig(stream_open)
                                    prepared->stream_open.count,
                                    &cfg, &opts) < 0)
         {
-            free(opts.multicast_spec);
             RETURNFUNC2(-RIG_EINVAL);
         }
     }
@@ -7176,7 +7241,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: multicast not supported for TX streams\n",
                   __func__);
-        free(opts.multicast_spec);
         RETURNFUNC2(-RIG_EINVAL);
     }
 
@@ -7186,8 +7250,7 @@ declare_proto_rig(stream_open)
     if (stream_id < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: stream ID allocation failed\n", __func__);
-        free(opts.multicast_spec);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Open backend stream */
@@ -7197,7 +7260,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: rig_stream_open failed: %s\n",
                   __func__, rigerror(retval));
-        free(opts.multicast_spec);
         RETURNFUNC2(retval);
     }
 
@@ -7213,7 +7275,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: invalid multicast address '%s'\n",
                       __func__, opts.multicast_spec);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7223,7 +7284,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast group:port already in use\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7235,9 +7295,8 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast socket creation failed\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Allocate and populate registry entry */
@@ -7247,17 +7306,14 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
 
         stream->multicast = 1;
         stream->multicast_addr = mcast_addr;
         stream->multicast_addr_len = mcast_addrlen;
         stream->multicast_ttl = mcast_ttl;
-        free(opts.multicast_spec);
-        opts.multicast_spec = NULL;
     }
     else
     {
@@ -7267,7 +7323,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: UDP socket creation failed\n",
                       __func__);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Size the send buffer (RX: server sends) or receive buffer (TX:
@@ -7299,7 +7355,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
     }
 
@@ -7333,15 +7389,18 @@ declare_proto_rig(stream_open)
      * factor where the client address is known. */
     stream->subscribe_token = rigctld_stream_generate_token();
 
-    /* Capture TCP client IP for subscribe validation */
+    /* The TCP client's address, for subscribe validation. fout may be a
+     * buffer rather than the socket, so take it from the connection. */
     {
-        socklen_t addr_len = sizeof(stream->tcp_client_addr);
+        struct handle_data *connection = pthread_getspecific(thread_data_key);
 
-        if (getpeername(fileno(fout),
-                        (struct sockaddr *)&stream->tcp_client_addr,
-                        &addr_len) < 0)
+        if (connection && connection->clilen > 0)
         {
-            /* Not a socket (e.g. test harness) — leave zeroed, skip IP check */
+            stream->tcp_client_addr = connection->cli_addr;
+        }
+        else
+        {
+            /* No connection (e.g. test harness): leave zeroed, skip IP check */
             memset(&stream->tcp_client_addr, 0, sizeof(stream->tcp_client_addr));
         }
     }
@@ -7352,7 +7411,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Start feeder thread for RX streams */
@@ -7364,7 +7423,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_EIO);
+        RETURNFUNC2(request_failure(-RIG_EIO));
     }
 
     /* Effective, frame-aligned payload the server will packetize with (after

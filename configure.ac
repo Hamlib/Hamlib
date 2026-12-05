@@ -327,7 +327,7 @@ dnl Checks for library functions.
 AC_CHECK_FUNCS([cfmakeraw floor getpagesize getpagesize gettimeofday inet_ntoa \
 ioctl memchr memmove memset pow rint select setitimer setlocale sigaction signal \
 snprintf socket sqrt strchr strdup strerror strncasecmp strrchr strstr strtol \
-glob socketpair ])
+glob socketpair open_memstream ])
 AC_FUNC_ALLOCA
 
 dnl AC_LIBOBJ replacement functions directory

@@ -72,6 +72,7 @@ TEST_LIST =
 #else
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +81,7 @@ TEST_LIST =
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -531,9 +533,191 @@ void test_ampctld_sessions_survive_churn(void)
 }
 
 
+/* How long a query from a well-behaved client may take while another client
+ * has stopped reading its replies. The dummy backend answers in well under a
+ * millisecond; a reply that waits on the stalled client's send timeout
+ * (RIGCTLD_SEND_TIMEOUT_SECONDS, 2 s, once per blocked write) misses this. */
+#define STALLED_NEIGHBOUR_BUDGET_MS 1000
+
+/* At most this much command text is queued to the stalled client before
+ * giving up on filling its buffers. */
+#define STALL_FILL_LIMIT (32 * 1024 * 1024)
+
+/* The stalled client's unread replies must stop growing for this long, and
+ * must do so within the limit. */
+#define STALL_SETTLED_MS      300
+#define STALL_SETTLE_LIMIT_MS 10000
+
+static long now_ms(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000L + tv.tv_usec / 1000;
+}
+
+/* Unread reply bytes queued at this end of the socket. */
+static int unread_bytes(int sock)
+{
+    int count = 0;
+
+    if (ioctl(sock, FIONREAD, &count) != 0)
+    {
+        return -1;
+    }
+
+    return count;
+}
+
+/* Connect a client that never reads, and queue \\dump_caps requests to it
+ * until no more fit. Each reply is about 10 KB, so the daemon's writes to
+ * this client back up within a few dozen requests: once this end's receive
+ * buffer has stopped filling, the daemon can only be filling its own send
+ * buffer, which takes it a fraction of a second at most, and then it is
+ * blocked on the write. Returns the socket, or -1 if that state could not be
+ * reached. */
+static int connect_stalled_client(int port)
+{
+    char block[4096];
+    const char *request = "\\dump_caps\n";
+    size_t request_len = strlen(request);
+    size_t filled = 0;
+    long queued = 0;
+    int unread = 0;
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    long settled_since;
+    long started;
+
+    if (sock < 0)
+    {
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0
+            || fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK) != 0)
+    {
+        close(sock);
+        return -1;
+    }
+
+    while (filled + request_len <= sizeof(block))
+    {
+        memcpy(block + filled, request, request_len);
+        filled += request_len;
+    }
+
+    while (queued < STALL_FILL_LIMIT)
+    {
+        ssize_t n = send(sock, block, filled, 0);
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            break;
+        }
+
+        if (n < 0)
+        {
+            TEST_MSG("stalled client was disconnected after %ld bytes: %s",
+                     queued, strerror(errno));
+            close(sock);
+            return -1;
+        }
+
+        queued += n;
+    }
+
+    started = now_ms();
+    settled_since = started;
+
+    while (now_ms() - started < STALL_SETTLE_LIMIT_MS)
+    {
+        int now_unread = unread_bytes(sock);
+
+        if (now_unread < 0)
+        {
+            break;
+        }
+
+        if (now_unread != unread)
+        {
+            unread = now_unread;
+            settled_since = now_ms();
+        }
+        else if (unread > 0 && now_ms() - settled_since >= STALL_SETTLED_MS)
+        {
+            return sock;
+        }
+
+        usleep(10 * 1000);
+    }
+
+    TEST_MSG("replies to the stalled client did not settle: %d bytes unread",
+             unread);
+    close(sock);
+    return -1;
+}
+
+/* A client that sends requests but never reads its replies must not hold up
+ * other clients: rigctld prepares each reply under the rig lock and sends it
+ * after releasing it, so only the stalled client's own thread blocks. */
+void test_rigctld_stalled_client_does_not_block_others(void)
+{
+    struct daemon_proc proc;
+    int stalled;
+    long started;
+    long elapsed;
+    enum session_result result;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    stalled = connect_stalled_client(proc.port);
+
+    if (!TEST_CHECK_(stalled >= 0, "could not stall a client"))
+    {
+        dump_log(&proc);
+        stop_daemon(&proc);
+        return;
+    }
+
+    started = now_ms();
+    result = session(proc.port, rigctld_spec.query);
+    elapsed = now_ms() - started;
+
+    TEST_CHECK_(result == SESSION_ANSWERED,
+                "the other client's query was not answered (%d)", result);
+    TEST_CHECK_(elapsed <= STALLED_NEIGHBOUR_BUDGET_MS,
+                "the other client waited %ld ms behind the stalled client",
+                elapsed);
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
+
+    if (result != SESSION_ANSWERED || elapsed > STALLED_NEIGHBOUR_BUDGET_MS)
+    {
+        dump_log(&proc);
+    }
+
+    close(stalled);
+    stop_daemon(&proc);
+}
+
+
 TEST_LIST =
 {
     { "rigctld_sessions_survive_churn", test_rigctld_sessions_survive_churn },
+    { "rigctld_stalled_client_does_not_block_others",
+      test_rigctld_stalled_client_does_not_block_others },
     { "rotctld_sessions_survive_churn", test_rotctld_sessions_survive_churn },
     { "ampctld_sessions_survive_churn", test_ampctld_sessions_survive_churn },
     { NULL, NULL }

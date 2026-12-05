@@ -4,11 +4,29 @@
 #ifndef RIGCTLD_CLIENT_H
 #define RIGCTLD_CLIENT_H
 
+#include <stdio.h>
 #include <pthread.h>
 #include <time.h>
 
 #define RIGCTLD_AUTH_TIMEOUT_SECONDS 30
 #define RIGCTLD_MAX_AUTH_FAILURES 5
+/* Bounds how long a write to a client that has stopped reading may block.
+ * Replies are sent after the rig lock is released, so the stall costs only
+ * that client. Windows: the daemons create non-overlapped sockets through
+ * SO_OPENTYPE, on which Winsock ignores SO_SNDTIMEO; there the write blocks
+ * until the client reads or disconnects. */
+#define RIGCTLD_SEND_TIMEOUT_SECONDS 2
+
+/* One command's reply. rigctl_parse() writes it to `stream` while it holds
+ * the rig lock; rigctld_reply_send() delivers it afterwards. Without
+ * open_memstream() (MinGW) `stream` is the client socket itself and the
+ * reply goes out as it is written. */
+struct rigctld_reply
+{
+    FILE *stream;
+    char *text;
+    size_t length;
+};
 
 struct daemon_client_tracker;
 
@@ -58,7 +76,22 @@ void rigctld_client_set_authenticated(struct rigctld_client_pool *pool,
 void rigctld_client_detach_socket(struct rigctld_client_pool *pool,
                                   int client_slot);
 void rigctld_socket_close(int socket_fd);
-int rigctld_socket_set_timeout(int socket_fd, unsigned int seconds);
+int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
+                                unsigned int send_seconds);
+
+/* Start a reply that will be sent to `fsockout`. -RIG_ENOMEM if the buffer
+ * cannot be created. */
+int rigctld_reply_open(struct rigctld_reply *reply, FILE *fsockout);
+
+/* Finish the reply and write it to `fsockout`; releases the buffer either
+ * way. -RIG_EIO when the write failed or timed out: the client has stopped
+ * reading, and its later replies could no longer be delivered in order. */
+int rigctld_reply_send(struct rigctld_reply *reply, FILE *fsockout);
+
+/* Nonzero when a command's retcode is a hard error that rigctl_parse() did
+ * not trace to the request itself (handle_data.request_failed), so closing
+ * and reopening the rig may recover it. */
+int rigctld_rig_failed(int retcode, int request_failed);
 
 /* Initialize client ID subsystem.  Call once at rigctld startup. */
 void rigctld_client_id_init(void);
