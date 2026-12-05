@@ -2561,7 +2561,7 @@ declare_proto_rig(test)
 /* '\get_modes' */
 declare_proto_rig(get_modes)
 {
-    static char prntbuf[1024];
+    char prntbuf[1024] = "";
     char freqbuf[32];
 
     ENTERFUNC2;
@@ -2575,7 +2575,7 @@ declare_proto_rig(get_modes)
 
     fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", ext_resp);
 
-    fprintf(fout, "\nBandwidths:");
+    fprintf(fout, "\nBandwidths:\n");
 
     for (rmode_t mode = 1; mode < RIG_MODE_TESTS_MAX; mode <<= 1)
     {
@@ -2587,13 +2587,13 @@ declare_proto_rig(get_modes)
         }
 
         sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        fprintf(fout, "\n\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
+        fprintf(fout, "\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
 
         sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, mode));
         fprintf(fout, "Narrow: %s,\t", freqbuf);
 
         sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, mode));
-        fprintf(fout, "Wide: %s", freqbuf);
+        fprintf(fout, "Wide: %s\n", freqbuf);
     }
 
 
