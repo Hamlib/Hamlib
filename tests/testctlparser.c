@@ -2026,57 +2026,126 @@ static int check_decimal_command(RIG *rig, char *argv[], int argc,
     return 0;
 }
 
-static ant_t captured_ant = RIG_ANT_NONE;
+static ant_t captured_set_ant = RIG_ANT_NONE;
+static ant_t captured_get_ant = RIG_ANT_NONE;
 
-static int capture_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
+static int capture_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 {
     (void)rig;
     (void)vfo;
     (void)option;
-    captured_ant = ant;
+    captured_set_ant = ant;
     return RIG_OK;
 }
 
-static int check_antenna_range(RIG *rig, struct rig_caps *caps)
+static int capture_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
+                           ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
 {
-    int (*saved_set_ant)(RIG *, vfo_t, ant_t, value_t) = caps->set_ant;
-    char *ant_zero[] = { "testctlparser", "Y", "0", "0" };
-    char *ant_negative[] = { "testctlparser", "Y", "-5", "0" };
-    char *ant_too_high[] = { "testctlparser", "Y", "33", "0" };
-    char *ant_first[] = { "testctlparser", "Y", "1", "0" };
-    char *ant_last[] = { "testctlparser", "Y", "32", "0" };
-    char *get_ant_negative[] = { "testctlparser", "y", "-1" };
-    char *get_ant_too_high[] = { "testctlparser", "y", "33" };
-    int failed;
+    (void)rig;
+    (void)vfo;
+    captured_get_ant = ant;
+    option->i = 0;
+    *ant_curr = *ant_tx = *ant_rx = RIG_ANT_1;
+    return RIG_OK;
+}
 
-    caps->set_ant = capture_ant;
-    failed = check_decimal_command(rig, ant_zero, 4, -RIG_EINVAL,
-                                   "antenna 0") != 0
-             || check_decimal_command(rig, ant_negative, 4, -RIG_EINVAL,
-                                      "negative antenna") != 0
-             || check_decimal_command(rig, ant_too_high, 4, -RIG_EINVAL,
-                                      "antenna past ant_t") != 0
-             || check_decimal_command(rig, get_ant_negative, 3, -RIG_EINVAL,
-                                      "negative get_ant") != 0
-             || check_decimal_command(rig, get_ant_too_high, 3, -RIG_EINVAL,
-                                      "get_ant past ant_t") != 0
-             || captured_ant != RIG_ANT_NONE
-             || check_decimal_command(rig, ant_first, 4, RIG_OK,
-                                      "antenna 1") != 0
-             || captured_ant != RIG_ANT_1
-             || check_decimal_command(rig, ant_last, 4, RIG_OK,
-                                      "antenna 32") != 0
-             || captured_ant != RIG_ANT_N(31);
-    caps->set_ant = saved_set_ant;
+/* Every number outside 1..32 (0..32 for get_ant) must be rejected before it
+ * reaches the backend: the backend stubs accept anything, so a number that
+ * slips through shows up in the captured argument. */
+static int check_antenna_rejected(RIG *rig, const char *number)
+{
+    char *set_argv[] = { "testctlparser", "Y", (char *)number, "0" };
+    char *get_argv[] = { "testctlparser", "y", (char *)number };
 
-    if (failed)
+    captured_set_ant = RIG_ANT_NONE;
+    captured_get_ant = RIG_ANT_NONE;
+
+    if (check_decimal_command(rig, set_argv, 4, -RIG_EINVAL, "set_ant") != 0
+            || check_decimal_command(rig, get_argv, 3, -RIG_EINVAL, "get_ant") != 0)
     {
-        fprintf(stderr, "antenna range check failed, captured 0x%x\n",
-                captured_ant);
+        fprintf(stderr, "antenna '%s' was not rejected\n", number);
+        return 1;
+    }
+
+    if (captured_set_ant != RIG_ANT_NONE || captured_get_ant != RIG_ANT_NONE)
+    {
+        fprintf(stderr, "antenna '%s' reached the backend as set 0x%x get 0x%x\n",
+                number, captured_set_ant, captured_get_ant);
         return 1;
     }
 
     return 0;
+}
+
+static int check_antenna_passed(RIG *rig, const char *number, ant_t expected)
+{
+    char *set_argv[] = { "testctlparser", "Y", (char *)number, "0" };
+    char *get_argv[] = { "testctlparser", "y", (char *)number };
+    int rejected;
+
+    captured_set_ant = RIG_ANT_NONE;
+    captured_get_ant = RIG_ANT_NONE;
+    rejected = check_decimal_command(rig, get_argv, 3, RIG_OK, "get_ant") != 0;
+
+    /* set_ant has no "current antenna" form. */
+    if (expected != RIG_ANT_CURR)
+    {
+        rejected = rejected
+                   || check_decimal_command(rig, set_argv, 4, RIG_OK, "set_ant") != 0;
+    }
+
+    if (rejected)
+    {
+        fprintf(stderr, "antenna '%s' was rejected\n", number);
+        return 1;
+    }
+
+    if (captured_get_ant != expected
+            || (expected != RIG_ANT_CURR && captured_set_ant != expected))
+    {
+        fprintf(stderr, "antenna '%s' reached the backend as set 0x%x get 0x%x, "
+                "expected 0x%x\n", number, captured_set_ant, captured_get_ant,
+                expected);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_antenna_range(RIG *rig, struct rig_caps *caps)
+{
+    /* 2147483648 does not fit an int; the last one does not fit a long. */
+    static const char *const rejected[] =
+    {
+        "-5", "-1", "33", "2147483648", "99999999999999999999", "1x", "", "x"
+    };
+    int (*saved_set_ant)(RIG *, vfo_t, ant_t, value_t) = caps->set_ant;
+    int (*saved_get_ant)(RIG *, vfo_t, ant_t, value_t *, ant_t *, ant_t *,
+                         ant_t *) = caps->get_ant;
+    char *set_ant_zero[] = { "testctlparser", "Y", "0", "0" };
+    int failed = 0;
+    size_t i;
+
+    caps->set_ant = capture_set_ant;
+    caps->get_ant = capture_get_ant;
+
+    for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]) && !failed; i++)
+    {
+        failed = check_antenna_rejected(rig, rejected[i]) != 0;
+    }
+
+    captured_set_ant = RIG_ANT_NONE;
+    failed = failed
+             || check_decimal_command(rig, set_ant_zero, 4, -RIG_EINVAL,
+                                      "set_ant 0") != 0
+             || captured_set_ant != RIG_ANT_NONE
+             || check_antenna_passed(rig, "0", RIG_ANT_CURR) != 0
+             || check_antenna_passed(rig, "1", RIG_ANT_1) != 0
+             || check_antenna_passed(rig, "32", RIG_ANT_N(31)) != 0;
+
+    caps->set_ant = saved_set_ant;
+    caps->get_ant = saved_get_ant;
+    return failed ? 1 : 0;
 }
 
 static int check_get_clock_failure_response(RIG *rig, struct rig_caps *caps)

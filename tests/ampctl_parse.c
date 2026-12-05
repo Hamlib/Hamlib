@@ -140,6 +140,28 @@ struct test_table
 /* Antenna and input numbers on the command line are 1-based bits of ant_t. */
 #define AMPCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
 
+/* Parse a 1-based antenna or input number, checking the range before the
+ * value is narrowed to an int. */
+static int parse_ant_number(const char *arg, const char *what, int *number)
+{
+    char *endptr;
+    long value;
+
+    errno = 0;
+    value = strtol(arg, &endptr, 10);
+
+    if (endptr == arg || *endptr != '\0' || errno != 0
+            || value < 1 || value > AMPCTL_ANT_MAX)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s '%s' is not a number in 1..%d\n",
+                  __func__, what, arg, AMPCTL_ANT_MAX);
+        return -RIG_EINVAL;
+    }
+
+    *number = (int)value;
+    return RIG_OK;
+}
+
 #define ACTION(f) ampctl_##f
 #define declare_proto_amp(f) static int (ACTION(f))(AMP *amp,           \
                                                     FILE *fout,         \
@@ -2260,12 +2282,8 @@ declare_proto_amp(set_input)
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &input));
-
-    if (input < 1 || input > AMPCTL_ANT_MAX)
+    if (parse_ant_number(arg1, "input", &input) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: input %d is outside 1..%d\n", __func__, input,
-                  AMPCTL_ANT_MAX);
         RETURNFUNC2(-RIG_EINVAL);
     }
 
@@ -2309,12 +2327,8 @@ declare_proto_amp(set_ant)
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
-
-    if (ant < 1 || ant > AMPCTL_ANT_MAX)
+    if (parse_ant_number(arg1, "antenna", &ant) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 1..%d\n", __func__, ant,
-                  AMPCTL_ANT_MAX);
         RETURNFUNC2(-RIG_EINVAL);
     }
 

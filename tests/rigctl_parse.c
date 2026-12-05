@@ -183,6 +183,44 @@ struct test_table
 /* Antenna numbers on the command line are 1-based bits of ant_t. */
 #define RIGCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
 
+/* Parse a whole decimal number and check it against [min, max] before it is
+ * narrowed to a smaller type; returns -1 for anything else. */
+static int parse_long_in_range(const char *text, long min, long max,
+                               long *out)
+{
+    char *endptr;
+    long value;
+
+    errno = 0;
+    value = strtol(text, &endptr, 10);
+
+    if (endptr == text || *endptr != '\0' || errno != 0
+            || value < min || value > max)
+    {
+        return -1;
+    }
+
+    *out = value;
+    return 0;
+}
+
+/* Antenna argument: a 1-based number, or 0 for the current antenna when
+ * `lowest` is 0. */
+static int parse_antenna_number(const char *arg, int lowest, int *ant)
+{
+    long value;
+
+    if (parse_long_in_range(arg, lowest, RIGCTL_ANT_MAX, &value) < 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna '%s' is not a number in %d..%d\n",
+                  __func__, arg, lowest, RIGCTL_ANT_MAX);
+        return -RIG_EINVAL;
+    }
+
+    *ant = (int)value;
+    return RIG_OK;
+}
+
 #define CHKSCN1ARG(a) if ((a) != 1) { rig_debug(RIG_DEBUG_ERR,"%s: chkarg err\n", __func__);RETURNFUNC2(-RIG_EINVAL);} else do {} while(0)
 
 #define ACTION(f) rigctl_##f
@@ -5525,15 +5563,12 @@ declare_proto_rig(set_ant)
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
-    CHKSCN1ARG(sscanf(arg2, "%d", &option.i)); // assuming they are integer values
-
-    if (ant < 1 || ant > RIGCTL_ANT_MAX)
+    if (parse_antenna_number(arg1, 1, &ant) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 1..%d\n", __func__, ant,
-                  RIGCTL_ANT_MAX);
         RETURNFUNC2(-RIG_EINVAL);
     }
+
+    CHKSCN1ARG(sscanf(arg2, "%d", &option.i)); // assuming they are integer values
 
     RETURNFUNC2(rig_set_ant(rig, vfo, rig_idx2setting(ant - 1), option));
 }
@@ -5550,12 +5585,8 @@ declare_proto_rig(get_ant)
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
-
-    if (ant < 0 || ant > RIGCTL_ANT_MAX)
+    if (parse_antenna_number(arg1, 0, &ant) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: antenna %d is outside 0..%d\n", __func__, ant,
-                  RIGCTL_ANT_MAX);
         RETURNFUNC2(-RIG_EINVAL);
     }
 
@@ -6974,21 +7005,13 @@ declare_proto_rig(stream_caps)
 static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
                                long min, long max, long *out)
 {
-    char *endptr;
-    long val;
-
-    errno = 0;
-    val = strtol(kv->value, &endptr, 10);
-
-    if (endptr == kv->value || *endptr != '\0' || errno != 0
-            || val < min || val > max)
+    if (parse_long_in_range(kv->value, min, max, out) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: invalid %s '%s'\n",
                   __func__, kv->key, kv->value);
         return -1;
     }
 
-    *out = val;
     return 0;
 }
 
