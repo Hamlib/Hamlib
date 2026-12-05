@@ -9,6 +9,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
+#include "cache.h"
 #include "kenwood.h"
 
 extern struct rig_caps qrplabs_qmx_caps;
@@ -24,7 +25,19 @@ struct peer
     int rx_filter;
     int active_filter;
     int filter_writes;
+    int tx_filter;
+    int active_tx_filter;
+    int tx_filter_writes;
     int reloads;
+    int swr;
+    int power;
+    int fa;
+    int fb;
+    int no_mm;
+    int no_am;
+    char reject_md;
+    int race_to_simplex_a;
+    int force_bad_split;
 };
 
 static void *serve(void *arg)
@@ -46,7 +59,7 @@ static void *serve(void *arg)
         if (!strcmp(cmd, "ID;")) { strcpy(reply, "ID020;"); }
         else if (!strcmp(cmd, "AI0;")) { p->auto_info_off = 1; }
         else if (!strcmp(cmd, "MMDisplay/controls|Pwr/SWR display|Power fullscale;"))
-        { strcpy(reply, "MM6W;"); }
+        { strcpy(reply, p->no_mm ? "?;" : "MM6W;"); }
         else if (!strcmp(cmd, "VN;")) { strcpy(reply, "VN1_04_004QMX;"); }
         else if (!strcmp(cmd, "MD;"))
         { snprintf(reply, sizeof(reply), "MD%c;", p->mode); }
@@ -54,23 +67,61 @@ static void *serve(void *arg)
         { snprintf(reply, sizeof(reply), "FW%04d;",
                    p->mode == '3' || p->mode == '7' ? 300 :
                    p->mode == '1' || p->mode == '2' ? p->active_filter : 3200); }
+        else if (p->no_mm && !strncmp(cmd, "MM", 2))
+        { strcpy(reply, "?;"); }
         else if (!strcmp(cmd, "MMSSB|Filter RX;"))
         { snprintf(reply, sizeof(reply), "MM%d;", p->rx_filter); }
         else if (sscanf(cmd, "MMSSB|Filter RX=%d;", &p->rx_filter) == 1)
         { p->filter_writes++; }
+        else if (!strcmp(cmd, "MMSSB|Filter TX;"))
+        { snprintf(reply, sizeof(reply), "MM%d;", p->tx_filter); }
+        else if (sscanf(cmd, "MMSSB|Filter TX=%d;", &p->tx_filter) == 1)
+        { p->tx_filter_writes++; }
         else if (!strcmp(cmd, "MU;"))
-        { p->active_filter = p->rx_filter; p->reloads++; }
+        {
+            p->active_filter = p->rx_filter;
+            p->active_tx_filter = p->tx_filter;
+            p->reloads++;
+        }
         else if (strlen(cmd) == 4 && !strncmp(cmd, "MD", 2)
                  && strchr("1235679", cmd[2]))
-        { p->mode = cmd[2]; p->writes++; }
-        else if (!strcmp(cmd, "FA;") || !strcmp(cmd, "FB;"))
-        { snprintf(reply, sizeof(reply), "%c%c00014074000;", cmd[0], cmd[1]); }
+        {
+            if ((p->no_am && cmd[2] == '5') || p->reject_md == cmd[2])
+            { strcpy(reply, "?;"); }
+            else
+            { p->mode = cmd[2]; p->writes++; }
+        }
+        else if (!strcmp(cmd, "SW;"))
+        {
+            if (p->swr > 0) { snprintf(reply, sizeof(reply), "SW%d;", p->swr); }
+            else { strcpy(reply, "SW;"); }
+        }
+        else if (!strcmp(cmd, "PC;"))
+        {
+            if (p->power > 0) { snprintf(reply, sizeof(reply), "PC%d;", p->power); }
+            else { strcpy(reply, "PC;"); }
+        }
+        else if (!strcmp(cmd, "FA;"))
+        { snprintf(reply, sizeof(reply), "FA%011d;", p->fa); }
+        else if (!strcmp(cmd, "FB;"))
+        { snprintf(reply, sizeof(reply), "FB%011d;", p->fb); }
         else if (!strcmp(cmd, "FR;"))
         { snprintf(reply, sizeof(reply), "FR%d;", p->selection == 1); }
         else if (!strcmp(cmd, "FT;"))
-        { snprintf(reply, sizeof(reply), "FT%d;", p->selection != 0); }
+        {
+            snprintf(reply, sizeof(reply), "FT%d;",
+                     p->force_bad_split ? 0 : p->selection != 0);
+        }
         else if (!strcmp(cmd, "SP;"))
-        { snprintf(reply, sizeof(reply), "SP%d;", p->selection == 2); }
+        {
+            snprintf(reply, sizeof(reply), "SP%d;",
+                     p->force_bad_split ? 1 : p->selection == 2);
+            if (p->race_to_simplex_a)
+            {
+                p->selection = 0;
+                p->race_to_simplex_a = 0;
+            }
+        }
         else if (!strcmp(cmd, "FR0;") || !strcmp(cmd, "FR1;") || !strcmp(cmd, "FR2;"))
         { p->selection = cmd[2] - '0'; p->writes++; }
         else
@@ -97,12 +148,18 @@ int main(void)
 #else
     int sockets[2], failed = 0, writes;
     pthread_t thread;
-    struct peer peer = {.rx_filter = 2500, .active_filter = 2500};
+    struct peer peer = {
+        .rx_filter = 2500, .active_filter = 2500,
+        .tx_filter = 2700, .active_tx_filter = 2700,
+        .fa = 14074000, .fb = 14076000
+    };
     RIG *rig;
     vfo_t vfo;
     split_t split;
     rmode_t mode;
     pbwidth_t width;
+    freq_t freq;
+    value_t val;
     const char *info;
     struct kenwood_priv_data *priv;
 
@@ -227,6 +284,145 @@ int main(void)
         CHECK(rig_set_mode(rig, RIG_VFO_A, RIG_MODE_USB, 2800) == -RIG_EINVAL);
         CHECK(peer.filter_writes == filter_writes);
         CHECK(peer.reloads > 0);
+    }
+
+    /* Global SWR/power meters on VFO B must not switch out of split. */
+    CHECK(rig->caps->targetable_vfo & RIG_TARGETABLE_LEVEL);
+    CHECK(rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B) == RIG_OK);
+    peer.swr = 121;
+    peer.power = 45;
+    writes = peer.writes;
+    CHECK(rig_get_level(rig, RIG_VFO_B, RIG_LEVEL_SWR, &val) == RIG_OK
+          && val.f > 1.209f && val.f < 1.211f);
+    CHECK(rig_get_level(rig, RIG_VFO_B, RIG_LEVEL_RFPOWER_METER_WATTS, &val) == RIG_OK
+          && val.f > 4.49f && val.f < 4.51f);
+    CHECK(rig_get_level(rig, RIG_VFO_B, RIG_LEVEL_RFPOWER_METER, &val) == RIG_OK
+          && val.f > 0.749f && val.f < 0.751f);
+    CHECK(peer.writes == writes && peer.selection == 2);
+    CHECK(rig->caps->get_split_vfo(rig, RIG_VFO_CURR, &split, &vfo) == RIG_OK
+          && split == RIG_SPLIT_ON && vfo == RIG_VFO_B);
+
+    /* Split TX bandwidth uses Filter TX without altering Filter RX. */
+    {
+        int rx_writes, tx_writes, reloads;
+
+        CHECK(rig_set_mode(rig, RIG_VFO_A, RIG_MODE_USB, 2500) == RIG_OK);
+        rx_writes = peer.filter_writes;
+        CHECK(rig_get_split_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+              && mode == RIG_MODE_USB && width == 2700);
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_USB, 2900) == RIG_OK);
+        CHECK(peer.filter_writes == rx_writes);
+        CHECK(peer.rx_filter == 2500 && peer.active_filter == 2500);
+        CHECK(peer.tx_filter == 2900 && peer.active_tx_filter == 2900);
+        CHECK(rig_get_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+              && mode == RIG_MODE_USB && width == 2500);
+        CHECK(rig_get_split_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+              && mode == RIG_MODE_USB && width == 2900);
+
+        /* Stored TX width already matches, but On demand reload still runs. */
+        peer.active_tx_filter = 2500;
+        tx_writes = peer.tx_filter_writes;
+        reloads = peer.reloads;
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_USB, 2900) == RIG_OK);
+        CHECK(peer.tx_filter_writes == tx_writes && peer.reloads == reloads + 1);
+        CHECK(peer.active_tx_filter == 2900);
+
+        /* NORMAL and NOCHANGE split-mode requests avoid persistent MM writes. */
+        tx_writes = peer.tx_filter_writes;
+        reloads = peer.reloads;
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_LSB, RIG_PASSBAND_NORMAL) == RIG_OK);
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_USB, RIG_PASSBAND_NOCHANGE) == RIG_OK);
+        CHECK(peer.tx_filter_writes == tx_writes && peer.reloads == reloads);
+        CHECK(rig_get_split_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+              && mode == RIG_MODE_USB && width == 2900);
+
+        /* Unsupported TX widths fail without touching RX or TX filters. */
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_USB, 2800) == -RIG_EINVAL);
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_CW, 500) == -RIG_ENAVAIL);
+        CHECK(peer.filter_writes == rx_writes && peer.tx_filter_writes == tx_writes);
+
+        /* Pre-MM firmware rejects explicit SSB TX widths and reports NORMAL. */
+        peer.no_mm = 1;
+        writes = peer.writes;
+        CHECK(rig_set_split_mode(rig, RIG_VFO_A, RIG_MODE_USB, 3200) == -RIG_ENAVAIL);
+        CHECK(peer.writes == writes && peer.rx_filter == 2500);
+        CHECK(rig_get_split_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+              && mode == RIG_MODE_USB && width == RIG_PASSBAND_NORMAL);
+        peer.no_mm = 0;
+    }
+
+    /* Observed VFO cache updates when switching between simplex B and split. */
+    CHECK(rig_set_vfo(rig, RIG_VFO_B) == RIG_OK);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_B);
+    CHECK(rig_get_mode(rig, RIG_VFO_B, &mode, &width) == RIG_OK
+          && mode == RIG_MODE_USB && width == 2500);
+    CHECK(rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B) == RIG_OK);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_A);
+    CHECK(rig_set_vfo(rig, RIG_VFO_B) == RIG_OK && peer.selection == 1);
+    CHECK(rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B) == RIG_OK);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_A);
+    CHECK(rig_set_split_vfo(rig, RIG_VFO_B, RIG_SPLIT_OFF, RIG_VFO_B) == RIG_OK);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_B);
+    CHECK(rig_set_vfo(rig, RIG_VFO_A) == RIG_OK && peer.selection == 0);
+
+    /* Front-panel split changes publish coherent RX, TX, and split state. */
+    CHECK(rig_set_vfo(rig, RIG_VFO_B) == RIG_OK);
+    CHECK(rig_get_freq(rig, RIG_VFO_RX, &freq) == RIG_OK && freq == 14076000);
+    peer.selection = 2;
+    rig_invalidate_cache(rig);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_A);
+    CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &vfo) == RIG_OK
+          && split == RIG_SPLIT_ON && vfo == RIG_VFO_B);
+    CHECK(rig_get_freq(rig, RIG_VFO_RX, &freq) == RIG_OK && freq == 14074000);
+    CHECK(rig_get_freq(rig, RIG_VFO_TX, &freq) == RIG_OK && freq == 14076000);
+
+    /* Refreshing split alone from simplex B also updates RX and observed VFO. */
+    CHECK(rig_set_vfo(rig, RIG_VFO_B) == RIG_OK);
+    peer.selection = 2;
+    rig_invalidate_cache(rig);
+    CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &vfo) == RIG_OK
+          && split == RIG_SPLIT_ON && vfo == RIG_VFO_B);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_A);
+    CHECK(rig_get_freq(rig, RIG_VFO_RX, &freq) == RIG_OK && freq == 14074000);
+
+    /* A front-panel change between SP and FT retries until coherent; persistent
+     * SP1+FT0 fails rather than publishing an impossible route.
+     */
+    peer.selection = 2;
+    peer.race_to_simplex_a = 1;
+    rig_invalidate_cache(rig);
+    CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &vfo) == RIG_OK
+          && split == RIG_SPLIT_OFF && vfo == RIG_VFO_A);
+    CHECK(rig_get_vfo(rig, &vfo) == RIG_OK && vfo == RIG_VFO_A);
+
+    peer.force_bad_split = 1;
+    rig_invalidate_cache(rig);
+    CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &vfo) == -RIG_EPROTO);
+    peer.force_bad_split = 0;
+
+    /* Firmware without AM rejects MD5 even though ID020; succeeds; neither mode
+     * cache nor filter tables may adopt the unchanged CW mode's width.
+     */
+    CHECK(rig_set_mode(rig, RIG_VFO_A, RIG_MODE_CW, RIG_PASSBAND_NORMAL) == RIG_OK);
+    CHECK(rig_get_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+          && mode == RIG_MODE_CW && width == 300);
+    peer.no_am = 1;
+    CHECK(rig_set_mode(rig, RIG_VFO_A, RIG_MODE_AM, RIG_PASSBAND_NORMAL) == -RIG_ERJCTED);
+    CHECK(rig_get_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+          && mode == RIG_MODE_CW && width == 300);
+    CHECK(rig_passband_normal(rig, RIG_MODE_AM) == 3200);
+    CHECK(rig_passband_normal(rig, RIG_MODE_PKTUSB) == 3200);
+    peer.no_am = 0;
+
+    /* Rejected MD writes must not persist filter changes or send MU. */
+    {
+        int rx_writes = peer.filter_writes;
+        int reloads = peer.reloads;
+
+        peer.reject_md = '2';
+        CHECK(rig_set_mode(rig, RIG_VFO_A, RIG_MODE_USB, 3200) == -RIG_ERJCTED);
+        CHECK(peer.filter_writes == rx_writes && peer.reloads == reloads);
+        peer.reject_md = 0;
     }
 
     RIGPORT(rig)->fd = -1;
