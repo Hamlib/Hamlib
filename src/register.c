@@ -199,7 +199,7 @@ static int rig_lookup_backend(rig_model_t rig_model);
 
 
 /*
- * Basically, this is a hash insert function that doesn't check for dup!
+ * Hash insert; registering a model number twice fails with -RIG_EINVAL.
  */
 //! @cond Doxygen_Suppress
 int HAMLIB_API rig_register(struct rig_caps *caps)
@@ -221,19 +221,25 @@ int HAMLIB_API rig_register(struct rig_caps *caps)
               caps->rig_model);
 #endif
 
+    hval = HASH_FUNC(caps->rig_model);
+
+    /* Buckets are chained, so only a second registration of the same model
+     * is a problem. */
+    for (p = rig_hash_table[hval]; p; p = p->next)
+    {
+        if (p->caps->rig_model == caps->rig_model)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: rig model %u is already registered\n",
+                      __func__, caps->rig_model);
+            return -RIG_EINVAL;
+        }
+    }
+
     p = (struct rig_list *)calloc(1, sizeof(struct rig_list));
 
     if (!p)
     {
         return -RIG_ENOMEM;
-    }
-
-    hval = HASH_FUNC(caps->rig_model);
-
-    if (rig_hash_table[hval])
-    {
-        printf("Hash collision!!! Fatal error!!\n");
-        exit(1);
     }
 
     p->caps = caps;

@@ -263,6 +263,10 @@ struct rig_state {
                                                     RIG_RESAMPLE_* + 1, so 0 =
                                                     built-in default (medium) */
     rig_comm_reason_t comm_reason;          /*!< Why comm_status last changed */
+    volatile int morse_abort;   /*!< Set by rig_stop_morse() and rig_close(); a
+                                     backend waiting on the radio inside
+                                     send_morse() returns when it sees this.
+                                     Cleared by the next rig_send_morse(). */
 // New rig_state items go before this line ============================================
 };
 

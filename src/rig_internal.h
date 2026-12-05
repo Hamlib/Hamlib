@@ -23,6 +23,11 @@ rig_async_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_morse_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 
+/* The thread starter rig_open() uses for its handler threads; NULL restores
+ * pthread_create().  Lets a test make a late startup step fail. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_thread_start(hamlib_thread_start_t thread_start);
+
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
 

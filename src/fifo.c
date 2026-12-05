@@ -41,7 +41,6 @@ void resetFIFO(FIFO_RIG *fifo)
     rig_debug(RIG_DEBUG_TRACE, "%s: fifo flushed\n", __func__);
     pthread_mutex_lock(&fifo->mutex);
     fifo->head = fifo->tail;
-    fifo->flush = 1;
     pthread_mutex_unlock(&fifo->mutex);
 }
 
