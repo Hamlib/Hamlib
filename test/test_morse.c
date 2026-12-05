@@ -654,12 +654,52 @@ static void test_open_that_fails_late_can_be_retried(void)
     rig_cleanup(rig);
 }
 
+/* rig_register() hashes the model number modulo 65535 (RIGLSTHASHSZ in
+ * register.c), so these two land in one bucket. */
+#define TEST_BUCKET_MODEL_A RIG_MAKE_MODEL(RIG_DUMMY, 996)
+#define TEST_BUCKET_MODEL_B (TEST_BUCKET_MODEL_A + 65535)
+
+static struct rig_caps bucket_caps_a =
+{
+    .rig_model = TEST_BUCKET_MODEL_A,
+    .model_name = "Bucket A",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_OTHER,
+    .port_type = RIG_PORT_NONE,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
+static struct rig_caps bucket_caps_b =
+{
+    .rig_model = TEST_BUCKET_MODEL_B,
+    .model_name = "Bucket B",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_OTHER,
+    .port_type = RIG_PORT_NONE,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
 static void test_registering_a_model_twice_is_refused(void)
 {
     /* open_test_rig() has registered morse_caps by now. */
     RIG *rig = open_test_rig();
 
     TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_A) == NULL);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_B) == NULL);
+    /* Two models in one bucket are both registered and both found. */
+    TEST_CHECK(rig_register(&bucket_caps_a) == RIG_OK);
+    TEST_CHECK(rig_register(&bucket_caps_b) == RIG_OK);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_A) == &bucket_caps_a);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_B) == &bucket_caps_b);
+    /* Only an exact repeat is refused. */
+    TEST_CHECK(rig_register(&bucket_caps_b) == -RIG_EINVAL);
     TEST_CHECK(rig_register(&morse_caps) == -RIG_EINVAL);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
