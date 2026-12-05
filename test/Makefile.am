@@ -51,6 +51,7 @@ test_network_flush_LDADD = $(LDADD) $(NET_LIBS)
 
 check_PROGRAMS += test_pstrotator
 test_pstrotator_SOURCES = test_pstrotator.c
+test_pstrotator_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/dummy
 test_pstrotator_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_pstrotator_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
