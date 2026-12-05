@@ -46,34 +46,53 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     return RIG_OK;
 }
 
-/* Set by a test to make each send take this long, like a slow radio. */
-static int send_delay_ms;
-static int sending;
-
-/* With stub_waits_for_abort set, the stub waits for the core to abandon
- * the send, as a backend does while the radio reports its keyer buffer
- * full (Kenwood KY1) or a memory still playing (FTX-1). */
+/* The stub can hold at a checkpoint inside send_morse(), like a backend
+ * that is talking to a slow radio.  With stub_waits_for_abort it goes on
+ * only once the core abandons the send, as a backend does while the radio
+ * reports its keyer buffer full (Kenwood KY1) or a memory still playing
+ * (FTX-1).  With stub_holds_until_released it goes on only when the test
+ * sets stub_release, whatever the core asks. */
 static int stub_waits_for_abort;
+static int stub_holds_until_released;
+static int stub_release;
 static int stub_waiting;
 
 /* How the text arrived: number of send_morse() calls and the longest one. */
 static int send_calls;
 static int longest_send;
 
-static int wait_for_abort(RIG *rig)
+static int released(void)
 {
+    return __atomic_load_n(&stub_release, __ATOMIC_ACQUIRE);
+}
+
+/* Returns whether the send was abandoned. */
+static int hold_at_checkpoint(RIG *rig)
+{
+    int abandoned = 0;
     int i;
 
     __atomic_store_n(&stub_waiting, 1, __ATOMIC_RELEASE);
 
     /* 10 s is far beyond what a stop or close should take. */
-    for (i = 0; i < 1000 && !STATE(rig)->morse_abort; i++)
+    for (i = 0; i < 1000; i++)
     {
+        if (stub_waits_for_abort && STATE(rig)->morse_abort)
+        {
+            abandoned = 1;
+            break;
+        }
+
+        if (stub_holds_until_released && released())
+        {
+            break;
+        }
+
         hl_usleep(10 * 1000);
     }
 
     __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
-    return STATE(rig)->morse_abort;
+    return abandoned;
 }
 
 static int stub_is_waiting(void)
@@ -93,13 +112,8 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     (void) vfo;
 
-    if (send_delay_ms > 0)
-    {
-        __atomic_store_n(&sending, 1, __ATOMIC_RELEASE);
-        hl_usleep(send_delay_ms * 1000);
-    }
-
-    if (stub_waits_for_abort && wait_for_abort(rig))
+    if ((stub_waits_for_abort || stub_holds_until_released)
+            && hold_at_checkpoint(rig))
     {
         return RIG_OK;  /* abandoned, as the backends do */
     }
@@ -398,34 +412,41 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     int i;
 
     TEST_ASSERT(rig != NULL);
-    send_delay_ms = 500;
-    __atomic_store_n(&sending, 0, __ATOMIC_RELEASE);
+    stub_holds_until_released = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
     TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the Morse thread is inside send_morse()");
 
-    for (i = 0; i < 300 && !__atomic_load_n(&sending, __ATOMIC_ACQUIRE); i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-
-    TEST_ASSERT_(__atomic_load_n(&sending, __ATOMIC_ACQUIRE),
-                 "the Morse thread is inside send_morse()");
-
-    /* The thread holds the rig lock while it sends; closing now must let the
-     * send finish rather than leave the lock held. */
+    /* The thread holds the rig lock while it sends.  The stub is held
+     * until the close has reached the Morse thread stop and beyond the
+     * point where the old code cancelled the thread, so a cancel there
+     * would cut the send short and leave the lock held. */
     run.rig = rig;
     TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
 
-    for (i = 0; i < 1000 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
+    for (i = 0; i < 300 && STATE(rig)->morse_data_handler_thread_run; i++)
     {
         hl_usleep(10 * 1000);
     }
 
-    send_delay_ms = 0;
+    TEST_ASSERT_(!STATE(rig)->morse_data_handler_thread_run,
+                 "rig_close() has told the Morse thread to stop");
+    hl_usleep(500 * 1000);
+    TEST_CHECK_(!__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                "rig_close() waits for the send in progress");
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 500 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    stub_holds_until_released = 0;
     TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
-                 "rig_close() finishes within 10 s");
+                 "rig_close() finishes within 5 s of the send");
     pthread_join(thread, NULL);
     TEST_CHECK(run.close_rc == RIG_OK);
-    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK_(sent_equals("E"), "the send in progress finished");
     TEST_MSG("sent: \"%s\"", sent);
 
     lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
