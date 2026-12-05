@@ -1060,6 +1060,21 @@ static int next_word(char *buffer, int argc, char *argv[], int newline,
     })
 
 
+/* Return `retcode` after marking it as a failure of the request or of the
+ * daemon's own setup, so rigctld reports it without reopening the rig. */
+static int request_failure(int retcode)
+{
+    struct handle_data *connection = pthread_getspecific(thread_data_key);
+
+    if (connection)
+    {
+        connection->request_failed = 1;
+    }
+
+    return retcode;
+}
+
+
 void rigctl_parse_init(/* int threaded */)
 {
     int retval;
@@ -1186,7 +1201,7 @@ static int rigctl_dispatch_ready(RIG *rig, const struct test_table *cmd_entry,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: streaming command 0x%02x requires ext_resp (+)\n",
                   __func__, cmd);
-        return -RIG_EPROTO;
+        return request_failure(-RIG_EPROTO);
     }
 
     if (cmd > 0xb0 && cmd <= 0xba && !g_stream_registry.initialized)
@@ -2589,6 +2604,12 @@ readline_repeat:
 #endif // HAVE_LIBREADLINE
 
     connection = pthread_getspecific(thread_data_key);
+
+    if (connection)
+    {
+        connection->request_failed = 0;
+    }
+
     password_authenticated = !use_password
                              || (connection && connection->is_passwordOK);
     preauth_command = use_password && (cmd_entry->flags & CMD_PREAUTH);
@@ -2759,8 +2780,10 @@ readline_repeat:
     }
 
 
-    /* A completed stream close must report its backend error to the client. */
-    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2)
+    /* A completed stream close must report its backend error to the client,
+     * and so must a failure in the daemon's own stream setup. */
+    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2
+            && !(connection && connection->request_failed))
     {
         rig_debug(RIG_DEBUG_ERR, "%s: RIG_EIO?\n", __func__);
 
@@ -7227,7 +7250,7 @@ declare_proto_rig(stream_open)
     if (stream_id < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: stream ID allocation failed\n", __func__);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Open backend stream */
@@ -7273,7 +7296,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: multicast socket creation failed\n",
                       __func__);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Allocate and populate registry entry */
@@ -7284,7 +7307,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
 
         stream->multicast = 1;
@@ -7300,7 +7323,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: UDP socket creation failed\n",
                       __func__);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Size the send buffer (RX: server sends) or receive buffer (TX:
@@ -7332,7 +7355,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
     }
 
@@ -7385,7 +7408,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Start feeder thread for RX streams */
@@ -7397,7 +7420,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_EIO);
+        RETURNFUNC2(request_failure(-RIG_EIO));
     }
 
     /* Effective, frame-aligned payload the server will packetize with (after

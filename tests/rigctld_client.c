@@ -499,12 +499,9 @@ int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
     return RIG_OK;
 }
 
-int rigctld_is_link_error(int retcode)
+int rigctld_rig_failed(int retcode, int request_failed)
 {
-    return retcode == -RIG_EIO
-           || retcode == -RIG_ETIMEOUT
-           || retcode == -RIG_BUSERROR
-           || retcode == -RIG_BUSBUSY;
+    return retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode) && !request_failed;
 }
 
 void rigctld_client_id_init(void)

@@ -1575,21 +1575,21 @@ void *handle_socket(void *arg)
             }
         }
 
-        // A hard error that is not a link failure came from this request
-        // (bad arguments, a stream setup failure, ...); the rig is fine, so
-        // keep it open for the other clients and keep serving this one.
+        // A hard error that rigctl_parse() traced to the request or to its
+        // own stream setup has been reported to the client; the rig is fine,
+        // so keep it open for the other clients and keep serving this one.
         if (retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode)
-                && !rigctld_is_link_error(retcode))
+                && handle_data_arg->request_failed)
         {
-            rig_debug(RIG_DEBUG_WARN, "%s: request failed: %s; rig stays open\n",
-                      __func__, rigerror2(retcode));
+            rig_debug(RIG_DEBUG_WARN, "%s: request failed with %d; rig stays open\n",
+                      __func__, retcode);
             retcode = RIG_OK;
         }
 
-        // if we lose the link to the rig we try to reopen it
+        // if we get a hard error from the rig we try to reopen it
         // this should cover short dropouts that can occur
         if ((!handle_data_arg->use_password || handle_data_arg->is_passwordOK)
-                && rigctld_is_link_error(retcode))
+                && rigctld_rig_failed(retcode, handle_data_arg->request_failed))
         {
             int retry = 3;
             int rig_opened;

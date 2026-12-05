@@ -1164,40 +1164,110 @@ static int check_socket_timeouts(void)
     return 0;
 }
 
-static int check_link_error_classification(void)
+static int failing_get_ant_status = RIG_OK;
+
+/* get_ant has no cache in front of it, so every call reaches the backend. */
+static int failing_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
+                           ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
 {
-    static const int link_errors[] =
+    (void)rig;
+    (void)vfo;
+    (void)ant;
+    option->i = 0;
+    *ant_curr = *ant_tx = *ant_rx = RIG_ANT_1;
+    return failing_get_ant_status;
+}
+
+static int check_reopen_policy(void)
+{
+    static const struct
     {
-        -RIG_EIO, -RIG_ETIMEOUT, -RIG_BUSERROR, -RIG_BUSBUSY
-    };
-    /* Hard errors a client can cause with its own request; reopening the rig
-     * for all clients would not help. */
-    static const int request_errors[] =
+        int retcode;
+        int request_failed;
+        int reopen;
+    } cases[] =
     {
-        RIG_OK, -RIG_EPROTO, -RIG_ECONF, -RIG_ENOMEM, -RIG_EINTERNAL,
-        -RIG_EARG, -RIG_ELIMIT, -RIG_EACCESS, -RIG_EINVAL
+        { RIG_OK, 0, 0 },
+        { -RIG_EINVAL, 0, 0 },
+        /* A garbled reply or a dead link: only the rig can explain it. */
+        { -RIG_EPROTO, 0, 1 },
+        { -RIG_EIO, 0, 1 },
+        { -RIG_ETIMEOUT, 0, 1 },
+        /* The same codes caused by the request leave the rig alone. */
+        { -RIG_EPROTO, 1, 0 },
+        { -RIG_EIO, 1, 0 },
+        { -RIG_ENOMEM, 1, 0 },
     };
     size_t i;
 
-    for (i = 0; i < sizeof(link_errors) / sizeof(link_errors[0]); i++)
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
-        if (!rigctld_is_link_error(link_errors[i]))
+        if (rigctld_rig_failed(cases[i].retcode, cases[i].request_failed)
+                != cases[i].reopen)
         {
-            fprintf(stderr, "%d not treated as a link error\n", link_errors[i]);
-            return 1;
-        }
-    }
-
-    for (i = 0; i < sizeof(request_errors) / sizeof(request_errors[0]); i++)
-    {
-        if (rigctld_is_link_error(request_errors[i]))
-        {
-            fprintf(stderr, "%d treated as a link error\n", request_errors[i]);
+            fprintf(stderr, "retcode %d request_failed=%d: reopen should be %d\n",
+                    cases[i].retcode, cases[i].request_failed, cases[i].reopen);
             return 1;
         }
     }
 
     return 0;
+}
+
+/* rigctl_parse() tells the daemon, through handle_data.request_failed,
+ * whether a hard error came from the request or from the rig, so the daemon
+ * can report the same status either way and reopen the rig only for the
+ * latter. */
+static int check_request_failure_flag(RIG *rig, struct rig_caps *caps)
+{
+    extern int is_rigctld;
+    int (*saved_get_ant)(RIG *, vfo_t, ant_t, value_t *, ant_t *, ant_t *,
+                         ant_t *) = caps->get_ant;
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    char response[64];
+    int failed = 0;
+    int ret;
+
+    is_rigctld = 1;
+
+    /* A streaming command without '+' fails before it reaches the rig. */
+    ret = parse_secure_network_command_output(rig, "\\stream_caps\n",
+            &connection, response, sizeof(response));
+
+    if (ret != -RIG_EPROTO || !connection.request_failed
+            || strcmp(response, "RPRT -8\n") != 0)
+    {
+        fprintf(stderr, "stream_caps without '+': ret %d, request_failed %d, "
+                "response '%s'\n", ret, connection.request_failed, response);
+        failed = 1;
+    }
+
+    /* The same status from the rig is not a request failure, and the flag
+     * from the previous command does not linger. */
+    caps->get_ant = failing_get_ant;
+    failing_get_ant_status = -RIG_EPROTO;
+    ret = parse_secure_network_command(rig, "y 0\n", &connection);
+
+    if (ret != -RIG_EPROTO || connection.request_failed)
+    {
+        fprintf(stderr, "get_ant -RIG_EPROTO: ret %d, request_failed %d\n",
+                ret, connection.request_failed);
+        failed = 1;
+    }
+
+    failing_get_ant_status = -RIG_EIO;
+    ret = parse_secure_network_command(rig, "y 0\n", &connection);
+
+    if (ret != -RIG_EIO || connection.request_failed)
+    {
+        fprintf(stderr, "get_ant -RIG_EIO: ret %d, request_failed %d\n",
+                ret, connection.request_failed);
+        failed = 1;
+    }
+
+    caps->get_ant = saved_get_ant;
+    is_rigctld = 0;
+    return failed;
 }
 
 static int check_powerstat_refresh(RIG *rig)
@@ -2552,7 +2622,8 @@ int main(void)
                                          "clock timestamp without decimal separator") != 0
                 || check_get_clock_failure_response(rig, &caps) != 0
                 || check_antenna_range(rig, &caps) != 0
-                || check_link_error_classification() != 0
+                || check_reopen_policy() != 0
+                || check_request_failure_flag(rig, &caps) != 0
                 || check_locale_decimal_output(rig) != 0)
         {
             rig_cleanup(rig);

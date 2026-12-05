@@ -64,9 +64,10 @@ void rigctld_socket_close(int socket_fd);
 int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
                                 unsigned int send_seconds);
 
-/* Nonzero when retcode means the link to the rig failed, so closing and
- * reopening the rig may recover it. */
-int rigctld_is_link_error(int retcode);
+/* Nonzero when a command's retcode is a hard error that rigctl_parse() did
+ * not trace to the request itself (handle_data.request_failed), so closing
+ * and reopening the rig may recover it. */
+int rigctld_rig_failed(int retcode, int request_failed);
 
 /* Initialize client ID subsystem.  Call once at rigctld startup. */
 void rigctld_client_id_init(void);

@@ -51,6 +51,10 @@ struct handle_data
     struct rigctld_client_pool *client_pool;
     int client_slot;
     int client_id;      /* Identifies the connection owning a stream */
+    /* Set by rigctl_parse() when the last command's error came from the
+     * request or from the daemon's own setup, not from the rig. The daemon
+     * reports such an error without reopening the rig. */
+    int request_failed;
 };
 
 extern pthread_key_t thread_data_key;
