@@ -7022,7 +7022,7 @@ static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
  * itself are written straight into cfg. */
 struct stream_open_opts
 {
-    char *multicast_spec;
+    const char *multicast_spec;
     int ttl;
     int meta_interval;
     int meta_refresh;
@@ -7045,16 +7045,9 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
     {
         if (strcmp(kv[i].key, "multicast") == 0)
         {
-            /* A repeated key replaces the earlier value. */
-            free(opts->multicast_spec);
-            opts->multicast_spec = strdup(kv[i].value);
-
-            if (opts->multicast_spec == NULL)
-            {
-                rig_debug(RIG_DEBUG_ERR, "%s: out of memory copying multicast '%s'\n",
-                          __func__, kv[i].value);
-                err = -1;
-            }
+            /* A repeated key replaces the earlier value. The pairs outlive
+             * address parsing, and the stream keeps only the parsed address. */
+            opts->multicast_spec = kv[i].value;
         }
         else if (strcmp(kv[i].key, "require_native") == 0)
         {
@@ -7214,7 +7207,6 @@ declare_proto_rig(stream_open)
                                    prepared->stream_open.count,
                                    &cfg, &opts) < 0)
         {
-            free(opts.multicast_spec);
             RETURNFUNC2(-RIG_EINVAL);
         }
     }
@@ -7226,7 +7218,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: multicast not supported for TX streams\n",
                   __func__);
-        free(opts.multicast_spec);
         RETURNFUNC2(-RIG_EINVAL);
     }
 
@@ -7236,7 +7227,6 @@ declare_proto_rig(stream_open)
     if (stream_id < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: stream ID allocation failed\n", __func__);
-        free(opts.multicast_spec);
         RETURNFUNC2(-RIG_ENOMEM);
     }
 
@@ -7247,7 +7237,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: rig_stream_open failed: %s\n",
                   __func__, rigerror(retval));
-        free(opts.multicast_spec);
         RETURNFUNC2(retval);
     }
 
@@ -7263,7 +7252,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: invalid multicast address '%s'\n",
                       __func__, opts.multicast_spec);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7273,7 +7261,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast group:port already in use\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7285,7 +7272,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast socket creation failed\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EIO);
         }
@@ -7297,7 +7283,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_ENOMEM);
         }
@@ -7306,8 +7291,6 @@ declare_proto_rig(stream_open)
         stream->multicast_addr = mcast_addr;
         stream->multicast_addr_len = mcast_addrlen;
         stream->multicast_ttl = mcast_ttl;
-        free(opts.multicast_spec);
-        opts.multicast_spec = NULL;
     }
     else
     {
