@@ -26,7 +26,6 @@
 #include "misc.h"
 #include "yaesu.h"
 #include "newcat.h"
-#include "fifo.h"
 
 #define FTX1_CW_SPEED_MIN 4
 #define FTX1_CW_SPEED_MAX 60
@@ -180,16 +179,16 @@ int ftx1_get_keyer(RIG *rig, int *enable)
 /*
  * Poll TX; every 100 ms until the transmitter is keyed (want_keyed=1) or
  * unkeyed (want_keyed=0), for at most timeout_ms.  Gives up early once
- * stop_morse() has flushed the CW queue.  Returns 1 if the state was reached.
+ * rig_stop_morse() or rig_close() asks for the send to be abandoned.
+ * Returns 1 if the state was reached.
  */
 static int ftx1_wait_tx(RIG *rig, int want_keyed, int timeout_ms)
 {
-    const FIFO_RIG *fifo = STATE(rig)->fifo_morse;
     ptt_t ptt;
 
     for (int waited = 0; waited <= timeout_ms; waited += 100)
     {
-        if (fifo && fifo->flush)
+        if (STATE(rig)->morse_abort)
         {
             return 0;
         }
@@ -226,7 +225,6 @@ static int ftx1_wait_tx(RIG *rig, int want_keyed, int timeout_ms)
 int ftx1_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
-    const FIFO_RIG *fifo = STATE(rig)->fifo_morse;
     int slot;
     int err;
     int wpm;
@@ -244,9 +242,10 @@ int ftx1_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         wpm = FTX1_CW_SPEED_MIN;
     }
 
-    if (!ftx1_wait_tx(rig, 0, 50 * 22 * 1200 / wpm + 4000) && fifo && fifo->flush)
+    if (!ftx1_wait_tx(rig, 0, 50 * 22 * 1200 / wpm + 4000)
+            && STATE(rig)->morse_abort)
     {
-        return RIG_OK;  /* stop_morse() was called while we waited */
+        return RIG_OK;  /* stop_morse() or close was called while we waited */
     }
 
     if (msg[1] == '\0' && msg[0] >= '1' && msg[0] <= '5')

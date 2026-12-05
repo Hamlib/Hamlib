@@ -50,16 +50,54 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 static int send_delay_ms;
 static int sending;
 
+/* With stub_waits_for_abort set, the stub waits for the core to abandon
+ * the send, as a backend does while the radio reports its keyer buffer
+ * full (Kenwood KY1) or a memory still playing (FTX-1). */
+static int stub_waits_for_abort;
+static int stub_waiting;
+
+static int wait_for_abort(RIG *rig)
+{
+    int i;
+
+    __atomic_store_n(&stub_waiting, 1, __ATOMIC_RELEASE);
+
+    /* 10 s is far beyond what a stop or close should take. */
+    for (i = 0; i < 1000 && !STATE(rig)->morse_abort; i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
+    return STATE(rig)->morse_abort;
+}
+
+static int stub_is_waiting(void)
+{
+    int i;
+
+    for (i = 0; i < 300 && !__atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE);
+}
+
 /* Runs on the Morse thread: records what the backend was asked to send. */
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
-    (void) rig;
     (void) vfo;
 
     if (send_delay_ms > 0)
     {
         __atomic_store_n(&sending, 1, __ATOMIC_RELEASE);
         hl_usleep(send_delay_ms * 1000);
+    }
+
+    if (stub_waits_for_abort && wait_for_abort(rig))
+    {
+        return RIG_OK;  /* abandoned, as the backends do */
     }
 
     pthread_mutex_lock(&sent_lock);
@@ -388,6 +426,103 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     rig_cleanup(rig);
 }
 
+static void test_close_returns_when_the_radio_takes_no_more_text(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+    int i;
+
+    TEST_ASSERT(rig != NULL);
+    stub_waits_for_abort = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+
+    /* The thread holds the rig lock while the backend waits; a close must
+     * make that wait give up rather than block behind it. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+
+    for (i = 0; i < 500 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    stub_waits_for_abort = 0;
+    TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                 "rig_close() finishes within 5 s");
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
+}
+
+struct direct_send
+{
+    RIG *rig;
+    int send_rc;
+    int done;
+};
+
+static void *send_direct(void *arg)
+{
+    struct direct_send *run = arg;
+
+    run->send_rc = rig_send_morse(run->rig, RIG_VFO_CURR, "E");
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_stop_reaches_a_direct_send_without_a_queue(void)
+{
+    struct direct_send run = { 0 };
+    pthread_t thread;
+    RIG *rig;
+    int i;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+
+    /* A direct send holds the rig lock while the backend waits on the
+     * radio; rig_stop_morse() needs that lock, so the wait must see the
+     * stop without a queue to carry it. */
+    stub_waits_for_abort = 1;
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+    TEST_CHECK(rig_stop_morse(rig, RIG_VFO_CURR) == RIG_OK);
+
+    for (i = 0; i < 500 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    stub_waits_for_abort = 0;
+    TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                 "the send returns within 5 s of the stop");
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.send_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+    /* The next send supersedes the stop. */
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "T") == RIG_OK);
+    TEST_CHECK(sent_equals("T"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_skip_init_sends_without_a_queue(void)
 {
     RIG *rig;
@@ -486,7 +621,11 @@ TEST_LIST =
       test_stop_waits_until_the_queue_is_free },
     { "close_while_sending_releases_the_rig_lock",
       test_close_while_sending_releases_the_rig_lock },
+    { "close_returns_when_the_radio_takes_no_more_text",
+      test_close_returns_when_the_radio_takes_no_more_text },
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
+    { "stop_reaches_a_direct_send_without_a_queue",
+      test_stop_reaches_a_direct_send_without_a_queue },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
     { "open_that_fails_late_can_be_retried",

@@ -7801,6 +7801,8 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_EINVAL);
     }
 
+    rs->morse_abort = 0;
+
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -7881,6 +7883,10 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     {
         RETURNFUNC(-RIG_ENAVAIL);
     }
+
+    // A send in progress holds the rig lock, maybe while it waits for the
+    // radio; this tells it to give up so the stop can get through.
+    rs->morse_abort = 1;
 
     if (rs->fifo_morse != NULL)
     {
@@ -8941,9 +8947,13 @@ static int morse_data_handler_stop(RIG *rig)
     {
         if (morse_data_handler_priv->thread_id != 0)
         {
-            // The thread sends what is still queued, frees the queue and
-            // exits.  It must not be cancelled: it may be inside send_morse()
-            // holding the rig lock, which would then never be released.
+            // The thread sends what the radio still accepts, frees the queue
+            // and exits.  It must not be cancelled: it may be inside
+            // send_morse() holding the rig lock, which would then never be
+            // released.  morse_abort makes a backend that is waiting for
+            // the radio return instead, so the join cannot hang on a radio
+            // that never takes more text.
+            rs->morse_abort = 1;
             int err = pthread_join(morse_data_handler_priv->thread_id, NULL);
 
             if (err)
@@ -9176,7 +9186,7 @@ static void *morse_data_handler(void *arg)
                     //wait_morse_ptt(rig, RIG_VFO_CURR);
 
                 }
-                while (result != RIG_OK && rs->fifo_morse->flush == 0 && --nloops > 0);
+                while (result != RIG_OK && !rs->morse_abort && --nloops > 0);
 
                 rig_lock(rig, 0);
                 morse_busy_store(rs, false);
@@ -9188,7 +9198,6 @@ static void *morse_data_handler(void *arg)
             }
         }
 
-        rs->fifo_morse->flush = 0; // reset flush flag
         hl_usleep(100 * 1000);
     }
 
