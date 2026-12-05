@@ -3,7 +3,8 @@
  *
  * rig_get_band_rig() turns a band name, or a frequency, into the position of
  * that band in the rig's BANDSELECT list; that position is the value the rig
- * expects.  Every entry of the list is found, the last one included.
+ * expects.  Every entry of the list is found, the last one included, and a
+ * band the rig does not have is an error rather than the first position.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -60,12 +61,30 @@ static void test_frequency_maps_to_its_band(void)
     rig_cleanup(rig);
 }
 
-static void test_unknown_band_gives_the_first_position(void)
+static void test_band_the_rig_does_not_have_is_refused(void)
 {
     RIG *rig = rig_init(RIG_MODEL_DUMMY);
 
     TEST_ASSERT(rig != NULL);
-    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND2M") == 0);
+    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND2M") == -RIG_EINVAL);
+    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BANDNOSUCH") == -RIG_EINVAL);
+    /* 2200 m is in no band range at all */
+    TEST_CHECK(rig_get_band_rig(rig, 136e3, NULL) == -RIG_EINVAL);
+    rig_cleanup(rig);
+}
+
+/* The FT-991 selects 144 MHz with BS15 and 430 MHz with BS16, so those are
+ * the positions of its 2 m and 70 cm bands; it has no 33 cm band. */
+static void test_ft991_vhf_and_uhf_positions(void)
+{
+    RIG *rig = rig_init(RIG_MODEL_FT991);
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND2M") == 15);
+    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND70CM") == 16);
+    TEST_CHECK(rig_get_band_rig(rig, 145e6, NULL) == 15);
+    TEST_CHECK(rig_get_band_rig(rig, 435e6, NULL) == 16);
+    TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND33CM") == -RIG_EINVAL);
     rig_cleanup(rig);
 }
 
@@ -84,8 +103,9 @@ TEST_LIST =
 {
     { "every_band_name_is_found", test_every_band_name_is_found },
     { "frequency_maps_to_its_band", test_frequency_maps_to_its_band },
-    { "unknown_band_gives_the_first_position",
-      test_unknown_band_gives_the_first_position },
+    { "band_the_rig_does_not_have_is_refused",
+      test_band_the_rig_does_not_have_is_refused },
+    { "ft991_vhf_and_uhf_positions", test_ft991_vhf_and_uhf_positions },
     { "rig_without_a_band_list", test_rig_without_a_band_list },
     { NULL, NULL }
 };

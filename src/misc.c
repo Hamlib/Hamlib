@@ -3256,9 +3256,9 @@ hamlib_band_t rig_get_band(RIG *rig, freq_t freq, int band)
     return RIG_BAND_UNUSED;
 }
 
-// Gets the rig's band index from the hamlib_band_t
 /* Position of band in the rig's BANDSELECT list (e.g.
- * "BAND160M,BAND80M,BANDUNUSED,BAND40M"), which is the value the rig uses. */
+ * "BAND160M,BAND80M,BANDUNUSED,BAND40M"), which is the value the rig uses,
+ * or -RIG_EINVAL when the rig's list does not have it. */
 static int rig_band_index(RIG *rig, const char *band)
 {
     const char *bands =
@@ -3292,9 +3292,11 @@ static int rig_band_index(RIG *rig, const char *band)
     }
 
     rig_debug(RIG_DEBUG_ERR, "%s: unknown band %s\n", __func__, band);
-    return 0;
+    return -RIG_EINVAL;
 }
 
+/* Gets the rig's band index for a band name, or for the band freq is in
+ * when freq is not 0.  Returns -RIG_EINVAL for a band the rig does not have. */
 int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 {
     if (freq == 0 && band == NULL)
@@ -3318,7 +3320,7 @@ int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 
     rig_debug(RIG_DEBUG_ERR, "%s: unable to find band=%s, freq=%f\n", __func__,
               band ? band : "(none)", freq);
-    return 0; // just give a value for now of the 1st band -- this should be an error
+    return -RIG_EINVAL;
 }
 
 // Returns RIG_OK if 2038 time routines pass tests
