@@ -99,6 +99,8 @@ static struct
     int stolen;                         /* claims taken from another usbfs file */
     int rts_on_fail;                    /* CP210x: fail SET_MHS that raises RTS */
     int reads;                          /* descriptor reads */
+    int ch_version;                     /* what CH_READ_VERSION answers */
+    int early_visible;                  /* a port was found before its open ended */
     int reconnected[8];
     int opened, closed;
     struct { uint8_t type, req; uint16_t value, index; uint8_t data[8]; double t; } ctl[64];
@@ -205,7 +207,14 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
         {
             memset(c->data, 0, c->wLength);
 
-            if (c->wLength) { ((uint8_t *)c->data)[0] = 0x10; }    /* CP210x: CTS */
+            if (c->wLength && c->bRequestType == CH_IN && c->bRequest == CH_READ_VERSION)
+            {
+                ((uint8_t *)c->data)[0] = (uint8_t)F.ch_version;
+            }
+            else if (c->wLength)
+            {
+                ((uint8_t *)c->data)[0] = 0x10;                     /* CP210x: CTS */
+            }
         }
 
         return c->wLength;
@@ -295,7 +304,8 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
         struct usbdevfs_disconnect_claim *dc = arg;
         int ifno = req == USBDEVFS_CLAIMINTERFACE ? (int) * (unsigned int *)arg
                    : (int)dc->interface;
-        int other = F.claimed[ifno & 7] && F.claim_fd[ifno & 7] != fd;
+        int held = F.claimed[ifno & 7];
+        int other = held && F.claim_fd[ifno & 7] != fd;
 
         if (ifno == F.claim_fail)
         {
@@ -303,11 +313,13 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
             return -1;
         }
 
-        /* another usbfs file has it: as on Linux, "usbfs" is then the driver
-         * bound, which DISCONNECT_CLAIM detaches unless told not to */
-        if (other && (req == USBDEVFS_CLAIMINTERFACE
-                      || ((dc->flags & USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER)
-                          && !strcmp(dc->driver, "usbfs"))))
+        /* a usbfs file has it, this one or another: as on Linux, "usbfs" is
+         * then the driver bound, which DISCONNECT_CLAIM detaches unless told
+         * not to; CLAIMINTERFACE succeeds on the file holding it */
+        if ((req == USBDEVFS_CLAIMINTERFACE && other)
+                || (req == USBDEVFS_DISCONNECT_CLAIM && held
+                    && (dc->flags & USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER)
+                    && !strcmp(dc->driver, "usbfs")))
         {
             errno = EBUSY;
             return -1;
@@ -387,6 +399,12 @@ static int fake_close(int fd)
 static int fake_pthread_create(pthread_t *t, const pthread_attr_t *a,
                                void *(*fn)(void *), void *arg)
 {
+    /* the port being opened must not be found by another call yet */
+    if (usb_serial_is_fd(((struct usbser *)arg)->slave))
+    {
+        F.early_visible = 1;
+    }
+
     if (++F.threads == F.thread_fail)
     {
         return EAGAIN;
@@ -500,6 +518,47 @@ static void ecm_then_acm(void)
     n = endpoint(F.desc, n, 0x84, 3);
     n = interface(F.desc, n, 3, 2, 0x0a, 0);            /* its data */
     n = endpoint(F.desc, n, 0x82, 2);
+    n = endpoint(F.desc, n, 0x02, 2);
+    F.desc_len = n;
+}
+
+/* a CH340: one vendor interface, bulk 0x82/0x02 */
+static void ch340(void)
+{
+    size_t n = device(F.desc, 0x1a86, 0x7523, 0xff);
+
+    n = interface(F.desc, n, 0, 2, 0xff, 1);
+    n = endpoint(F.desc, n, 0x82, 2);
+    n = endpoint(F.desc, n, 0x02, 2);
+    F.desc_len = n;
+}
+
+/* a PL2303 (HXN by its descriptors): one vendor interface */
+static void pl2303_dev(void)
+{
+    size_t n = device(F.desc, 0x067b, 0x23a3, 0);
+
+    n = interface(F.desc, n, 0, 2, 0xff, 0);
+    n = endpoint(F.desc, n, 0x83, 2);
+    n = endpoint(F.desc, n, 0x02, 2);
+    F.desc_len = n;
+}
+
+/* the Raspberry Pi Debug Probe's layout: a vendor (CMSIS-DAP) interface
+ * with a bulk pair, then a CDC-ACM UART (control 1, data 2) */
+static void debug_probe(void)
+{
+    const uint8_t uni[5] = { 5, 0x24, 0x06, 1, 2 };
+    size_t n = device(F.desc, 0x2e8a, 0x000c, 0xef);
+
+    n = interface(F.desc, n, 0, 2, 0xff, 0);
+    n = endpoint(F.desc, n, 0x04, 2);
+    n = endpoint(F.desc, n, 0x85, 2);
+    n = interface(F.desc, n, 1, 1, 2, 2);
+    n = put(F.desc, n, uni, 5);
+    n = endpoint(F.desc, n, 0x81, 3);
+    n = interface(F.desc, n, 2, 2, 0x0a, 0);
+    n = endpoint(F.desc, n, 0x83, 2);
     n = endpoint(F.desc, n, 0x02, 2);
     F.desc_len = n;
 }
@@ -1223,24 +1282,28 @@ static void test_unplug_read(void)
     CHECK(slots_free() == USBSER_MAX, "unplugged port: slot not freed");
 }
 
-/* Zero data or stop bits: refused on the CAT port, as on a tty; a PTT or
- * DCD port, which uses only the lines, opens with no framing given. */
+/* Zero (or negative) data or stop bits: refused on the CAT port, as on a
+ * tty; a PTT or DCD port, which uses only the lines, opens with no framing
+ * given. */
 static void test_zero_framing(void)
 {
     hamlib_port_t rp;
     int k;
 
-    for (k = 0; k < 2; k++)
+    for (k = 0; k < 4; k++)
     {
+        int v = k < 2 ? 0 : -1;
+
         fake_reset();
         cp2105();
         sysfs(0x10c4, 0xea70);
         port(&rp, "usb:10c4:ea70");
 
-        if (k == 0) { rp.parm.serial.data_bits = 0; }
-        else { rp.parm.serial.stop_bits = 0; }
+        if (k % 2 == 0) { rp.parm.serial.data_bits = v; }
+        else { rp.parm.serial.stop_bits = v; }
 
-        CHECK(serial_open(&rp) < 0, "%s bits = 0: the CAT port opened", k ? "stop" : "data");
+        CHECK(serial_open(&rp) < 0, "%s bits = %d: the CAT port opened",
+              k % 2 ? "stop" : "data", v);
         CHECK(slots_free() == USBSER_MAX && !F.claimed[0], "refused CAT port not released");
     }
 
@@ -1399,6 +1462,333 @@ static void test_open_failure_after_claim(void)
     CHECK(slots_free() == USBSER_MAX && !F.claimed[0], "not released after the retry");
 }
 
+/* ---- the fourth review ---- */
+
+#define UNPLUG_AFTER_US 300000          /* the read is waiting by then */
+#define WOKE_WITHIN_S 2.0               /* well before the read's 5 s timeout */
+#define READ_TIMEOUT_MS 5000
+
+static void *unplug_later(void *arg)
+{
+    (void)arg;
+    usleep(UNPLUG_AFTER_US);
+    FAKE_SET(gone, 1);
+    return NULL;
+}
+
+/* An unplug wakes a one-byte read that is already waiting, with -RIG_EIO,
+ * and not at the read's timeout. */
+static void test_unplug_wakes_read(void)
+{
+    hamlib_port_t rp;
+    unsigned char b[1];
+    pthread_t t;
+    double t0, took;
+    int r;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.fd = usb_serial_open(&rp);
+    CHECK(rp.fd >= 0, "open = %d", rp.fd);
+    rp.timeout = READ_TIMEOUT_MS;
+    rp.timeout_retry = 0;
+    pthread_create(&t, NULL, unplug_later, NULL);
+    t0 = now();
+    r = read_block_direct(&rp, b, 1);
+    took = now() - t0;
+    pthread_join(t, NULL);
+    CHECK(r == -RIG_EIO, "a read waiting at the unplug returned %d, not -RIG_EIO", r);
+    CHECK(took < WOKE_WITHIN_S, "the waiting read took %.2f s to see the unplug", took);
+    usb_serial_close(rp.fd);
+    CHECK(slots_free() == USBSER_MAX, "unplugged port: slot not freed");
+}
+
+/* Two ports on one usbfs descriptor (an app passing the same "usbfd:N"
+ * twice) and the same interface: the second is refused, the first keeps
+ * working.  An interface the app claimed itself opens, and stays claimed. */
+static void test_shared_descriptor(void)
+{
+    char path[32];
+    hamlib_port_t rp;
+    int raw, a, b;
+
+    fake_reset();
+    cp2105();
+    raw = open("/dev/null", O_RDWR);
+    snprintf(path, sizeof(path), "usbfd:%d", raw);
+    a = open_port(path);
+    CHECK(a >= 0, "first port: open = %d", a);
+    port(&rp, path);
+    b = usb_serial_open(&rp);
+    CHECK(b == -RIG_EACCESS, "a second port on the same descriptor and interface: %d", b);
+    CHECK(F.claimed[0] && F.claim_fd[0] == raw, "the first port lost its claim");
+    CHECK(write(a, "abc", 3) == 3 && tx_has(3, 1.0), "the first port no longer sends");
+    usb_serial_close(a);
+    CHECK(!F.claimed[0] && slots_free() == USBSER_MAX, "not released");
+
+    fake_reset();
+    cp2105();
+    F.claimed[0] = 1;                   /* by the app, on this descriptor */
+    F.claim_fd[0] = raw;
+    a = open_port(path);
+    CHECK(a >= 0, "an interface the app claimed did not open: %d", a);
+    usb_serial_close(a);
+    CHECK(F.claimed[0] && F.released == 0, "close released the app's own claim");
+    CHECK(slots_free() == USBSER_MAX, "app's claim: slot not freed");
+    close(raw);
+}
+
+/* "@N" is a whole decimal interface number, and "usb:VID:PID" has nothing
+ * after it but ":serial": anything else is refused before a claim. */
+static void test_bad_interface_suffix(void)
+{
+    const char *bad[] = { "usb:10c4:ea70@0x1", "usb:10c4:ea70@1x", "usb:10c4:ea70@",
+                          "usb:10c4:ea70@-1", "usb:10c4:ea70@32",
+                          "usb:10c4:ea70@99999999999999999999", "usb:10c4:ea70@1@1",
+                          "usb:10c4:ea70x"
+                        };
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+    {
+        int fd;
+
+        fake_reset();
+        cp2105();
+        sysfs(0x10c4, 0xea70);
+        fd = open_port(bad[i]);
+        CHECK(fd == -RIG_EINVAL, "%s: open = %d, not -RIG_EINVAL", bad[i], fd);
+        CHECK(!F.claimed[0] && !F.claimed[1] && F.opened == 0,
+              "%s: the device opened or claimed before the refusal", bad[i]);
+        CHECK(slots_free() == USBSER_MAX, "%s: slot not freed", bad[i]);
+    }
+}
+
+/* A port is found by its descriptor only once its open has finished. */
+static void test_not_found_while_opening(void)
+{
+    int fd;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    fd = open_port("usb:10c4:ea70");
+    CHECK(fd >= 0, "open = %d", fd);
+    CHECK(!F.early_visible, "the port was found before its open finished");
+    CHECK(usb_serial_is_fd(fd), "the open port is not found");
+    usb_serial_close(fd);
+}
+
+/* A device not in the chip list: its vendor interface is passed over for
+ * the CDC-ACM UART after it, and asked for by number it is refused. */
+static void test_unlisted_vendor_interface(void)
+{
+    int fd;
+
+    fake_reset();
+    debug_probe();
+    sysfs(0x2e8a, 0x000c);
+    fd = open_port("usb:2e8a:000c");
+    CHECK(fd >= 0, "the UART after the vendor interface did not open: %d", fd);
+    CHECK(!F.claimed[0] && F.claimed[1] && F.claimed[2],
+          "claimed %d %d %d, not the CDC-ACM function", F.claimed[0], F.claimed[1],
+          F.claimed[2]);
+    usb_serial_close(fd);
+    fd = open_port("usb:2e8a:000c@0");
+    CHECK(fd == -RIG_ENIMPL && !F.claimed[0], "its vendor interface: open = %d", fd);
+    CHECK(slots_free() == USBSER_MAX, "slot not freed");
+}
+
+#define CH_NO_WAIT_BIT 0x80             /* in the divisor byte: send short packets */
+
+/* whether the CH340's divisor write asked for short packets, at a version */
+static int ch_no_wait(int version)
+{
+    int fd, i, bit = -1;
+
+    fake_reset();
+    ch340();
+    sysfs(0x1a86, 0x7523);
+    F.ch_version = version;
+    fd = open_port("usb:1a86:7523");
+    CHECK(fd >= 0, "CH340 version 0x%02x: open = %d", version, fd);
+    pthread_mutex_lock(&F.lock);
+
+    for (i = 0; i < F.nctl; i++)
+    {
+        if (F.ctl[i].type == CH_OUT && F.ctl[i].req == CH_WRITE_REG && F.ctl[i].value == 0x1312)
+        {
+            bit = (F.ctl[i].index & CH_NO_WAIT_BIT) != 0;
+        }
+    }
+
+    pthread_mutex_unlock(&F.lock);
+    usb_serial_close(fd);
+    return bit;
+}
+
+/* The CH340's timer bit, by its version: inverted up to 0x27. */
+static void test_ch340_version(void)
+{
+    CHECK(ch_no_wait(0x30) == 1, "version 0x30: the bit not set");
+    CHECK(ch_no_wait(0x27) == 0, "version 0x27: the bit set, which it reads inverted");
+}
+
+/* A PL2303's close keeps what the chip holds (RTS/CTS may be holding it). */
+static void test_pl2303_close_keeps_queue(void)
+{
+    int fd, i, n0, purged = 0;
+
+    fake_reset();
+    pl2303_dev();
+    sysfs(0x067b, 0x23a3);
+    fd = open_port("usb:067b:23a3");
+    CHECK(fd >= 0, "PL2303: open = %d", fd);
+    pthread_mutex_lock(&F.lock);
+    n0 = F.nctl;
+    pthread_mutex_unlock(&F.lock);
+    usb_serial_close(fd);
+
+    for (i = n0; i < F.nctl; i++)
+    {
+        /* HXN: vendor request 0x80, value 7 purges both pipes */
+        purged |= F.ctl[i].type == PL_OUT && F.ctl[i].req == 0x80 && F.ctl[i].value == 0x07;
+    }
+
+    CHECK(!purged, "close purged the PL2303's queues");
+}
+
+#define XOFF_SLOW_MS 200                /* each packet the adapter takes */
+#define XOFF_AFTER_US 50000             /* the first packet is going out */
+#define XOFF_WATCH_US 700000            /* three more packets' time */
+#define XONXOFF_BYTES 200
+
+/* XOFF holds bytes already queued when it arrives, XON lets them go, and
+ * neither reaches the reply parser. */
+static void test_xonxoff(void)
+{
+    hamlib_port_t rp;
+    uint8_t buf[XONXOFF_BYTES], junk[8];
+    const uint8_t xoff = 0x13, xon = 0x11;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.parm.serial.handshake = RIG_HANDSHAKE_XONXOFF;
+    CHECK(serial_open(&rp) == RIG_OK, "XON/XOFF port did not open");
+    memset(buf, 'A', sizeof(buf));
+    FAKE_SET(slow_out_ms, XOFF_SLOW_MS);
+    CHECK(write(rp.fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf), "write");
+    usleep(XOFF_AFTER_US);
+    rx_queue(&xoff, 1);
+    usleep(XOFF_WATCH_US);
+    CHECK(tx_len() <= MPS, "XOFF did not hold the queued bytes: %zu sent", tx_len());
+    FAKE_SET(slow_out_ms, 0);
+    rx_queue(&xon, 1);
+    CHECK(tx_has(sizeof(buf), 2.0), "XON did not let them go: %zu of %zu", tx_len(),
+          sizeof(buf));
+    CHECK(read(rp.fd, junk, sizeof(junk)) <= 0, "XON or XOFF reached the reader");
+    ser_close(&rp);
+    CHECK(slots_free() == USBSER_MAX, "slot not freed");
+}
+
+#define PCR_OLD_RATE 9600
+#define PCR_NEW_RATE 38400
+#define PCR_CMD_BYTES 130               /* three packets */
+#define PCR_SLOW_MS 50
+#define PCR_BITS_PER_CHAR 10            /* 8N1 */
+
+/* A baud change on a running port (the PCR1500/2500 tell the rig the new
+ * rate at the old one): what was written goes out at the old rate, and the
+ * chip is not reset or purged. */
+static void test_live_baud_change(void)
+{
+    hamlib_port_t rp;
+    uint8_t cmd[PCR_CMD_BYTES];
+    double set_t = 0, wire = PCR_CMD_BYTES * PCR_BITS_PER_CHAR / (double)PCR_OLD_RATE;
+    int i, n0, reinit = 0, rate = 0;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.parm.serial.rate = PCR_OLD_RATE;
+    CHECK(serial_open(&rp) == RIG_OK, "open at the old rate");
+    pthread_mutex_lock(&F.lock);
+    n0 = F.nctl;
+    pthread_mutex_unlock(&F.lock);
+    FAKE_SET(slow_out_ms, PCR_SLOW_MS);
+    memset(cmd, 'B', sizeof(cmd));
+    CHECK(write(rp.fd, cmd, sizeof(cmd)) == (ssize_t)sizeof(cmd), "write");
+    rp.parm.serial.rate = PCR_NEW_RATE;
+    CHECK(serial_setup(&rp) == RIG_OK, "the new rate");
+    CHECK(tx_len() == sizeof(cmd), "the rate changed with %zu of %zu bytes sent", tx_len(),
+          sizeof(cmd));
+    pthread_mutex_lock(&F.lock);
+
+    for (i = n0; i < F.nctl; i++)
+    {
+        if (F.ctl[i].type == CP_OUT && F.ctl[i].req == CP_SET_BAUDRATE)
+        {
+            set_t = F.ctl[i].t;
+            rate = F.ctl[i].data[0] | F.ctl[i].data[1] << 8 | F.ctl[i].data[2] << 16;
+        }
+
+        reinit |= F.ctl[i].type == CP_OUT && (F.ctl[i].req == CP_PURGE
+                                              || (F.ctl[i].req == CP_IFC_ENABLE && F.ctl[i].value));
+    }
+
+    CHECK(rate == PCR_NEW_RATE, "rate set to %d", rate);
+    CHECK(set_t - F.first_out >= wire, "the rate changed %.3f s after the first byte went "
+          "to the chip, before the command's %.3f s on the line", set_t - F.first_out, wire);
+    pthread_mutex_unlock(&F.lock);
+    CHECK(!reinit, "a live change reset or purged the chip");
+    FAKE_SET(slow_out_ms, 0);
+    ser_close(&rp);
+}
+
+static int failing_open(RIG *rig)
+{
+    (void)rig;
+    return -RIG_EPROTO;
+}
+
+/* A backend whose open fails, with a DCD port of its own: the unwind closes
+ * that port as it was opened (ser_open), and nothing else (stdin). */
+static void test_dcd_port_when_backend_open_fails(void)
+{
+    static struct rig_caps caps;
+    struct rig_caps *orig;
+    RIG *rig;
+
+    if (fcntl(0, F_GETFD) == -1) { open("/dev/null", O_RDONLY); }
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    rig = rig_init(RIG_MODEL_DUMMY);
+    CHECK(rig != NULL, "rig_init");
+
+    if (!rig) { return; }
+
+    orig = rig->caps;
+    caps = *orig;
+    caps.rig_open = failing_open;
+    rig->caps = &caps;
+    rig_set_conf(rig, rig_token_lookup(rig, "dcd_type"), "CTS");
+    rig_set_conf(rig, rig_token_lookup(rig, "dcd_pathname"), "usb:10c4:ea70@1");
+    CHECK(rig_open(rig) != RIG_OK, "rig_open succeeded with the backend failing");
+    CHECK(!F.claimed[1] && slots_free() == USBSER_MAX, "the DCD port was left open");
+    CHECK(fcntl(0, F_GETFD) != -1, "the unwind closed stdin");
+    rig->caps = orig;
+    rig_cleanup(rig);
+
+    if (fcntl(0, F_GETFD) == -1) { open("/dev/null", O_RDONLY); }
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/testusbserial.XXXXXX";
@@ -1435,6 +1825,16 @@ int main(void)
     RUN(test_usbfd_parse);
     RUN(test_close_does_not_block_others);
     RUN(test_open_failure_after_claim);
+    RUN(test_unplug_wakes_read);
+    RUN(test_shared_descriptor);
+    RUN(test_bad_interface_suffix);
+    RUN(test_not_found_while_opening);
+    RUN(test_unlisted_vendor_interface);
+    RUN(test_ch340_version);
+    RUN(test_pl2303_close_keeps_queue);
+    RUN(test_xonxoff);
+    RUN(test_live_baud_change);
+    RUN(test_dcd_port_when_backend_open_fails);
 
     {
         char cmd[300];
