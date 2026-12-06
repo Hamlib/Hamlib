@@ -60,6 +60,7 @@ struct dummy_stream_state
     float iq_offset;                /* Snapshot at stream open time */
     long synth_gap;                 /* RX: inject one gap of N samples */
     int burst_ptt;                  /* TX: SOB/EOB keys PTT (from caps) */
+    int ptt_claimed;                /* TX: burst has a claim on shared PTT */
     uint64_t tx_consumed;           /* TX: frames consumed by the scheduler */
 
     /* Loopback channel/rate adaptation between the TX peer's native side
