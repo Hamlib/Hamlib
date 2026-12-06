@@ -894,6 +894,9 @@ static int ftx1_close(RIG *rig)
         /* Resetting the TX power range list to the default values from the capabilities */
         memcpy(STATE(rig)->tx_range_list, rig->caps->tx_range_list1,
                sizeof(struct freq_range_list)*HAMLIB_FRQRANGESIZ);
+
+        /* Resetting RF power level granularity */
+        STATE(rig)->level_gran[LVL_RFPOWER] = rig->caps->level_gran[LVL_RFPOWER];
     }
 
     return newcat_close(rig);
@@ -999,6 +1002,12 @@ void ftx1_set_head_type(RIG *rig, int head_type)
         {
             rs->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
             rs->tx_range_list[i].high_power = high_power;
+        }
+
+        if (head_type == FTX1_HEAD_FIELD_BATTERY) {
+            /* Adjust RF power level granularity for Battery head */
+            STATE(rig)->level_gran[LVL_RFPOWER].min.f = ftx1_watts_to_normalized(FTX1_POWER_MIN_FIELD, head_type);
+            STATE(rig)->level_gran[LVL_RFPOWER].step.f = 0.1f / FTX1_POWER_MAX_FIELD_BATTERY;
         }
     }
 
@@ -1115,10 +1124,9 @@ struct rig_caps ftx1_caps = {
          *   Optima/SPA-1:  5-100W   (min=0.05 normalized)
          *
          * Static level_gran cannot represent all three configs. Using SPA-1/12V
-         * minimum (0.05) as default. Actual power limits are enforced at runtime
+         * minimum (0.05) as default. Actual power limits and step sizes are
+         * adjusted upon open in ftx1_open() and enforced at runtime
          * in ftx1_set_power() and ftx1_get_power() based on detected head type.
-         * Field Battery users may see 0.05 minimum in apps but hardware will
-         * clamp to 0.5W (0.083 normalized).
          */
         [LVL_RFPOWER] = { .min = { .f = 0.05 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
         [LVL_MONITOR_GAIN] = { .min = { .f = 0 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
