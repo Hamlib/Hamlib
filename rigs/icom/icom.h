@@ -442,6 +442,7 @@ int icom_get_raw_buf(RIG *rig, int cmd, int subcmd, int subcmdbuflen,
                      unsigned char *subcmdbuf, int *reslen, unsigned char *res);
 int icom_get_raw(RIG *rig, int cmd, int subcmd, int subcmdbuflen,
                  unsigned char *subcmdbuf, int *val);
+int icom_level_code(float value, int scale);
 int icom_set_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,
                        int subcmdbuflen, unsigned char *subcmdbuf, int val_bytes, value_t val);
 int icom_get_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,

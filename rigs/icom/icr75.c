@@ -500,9 +500,18 @@ int icr75_set_parm(RIG *rig, setting_t parm, value_t val)
         return icom_set_raw(rig, C_CTL_MEM, S_MEM_MODE_SLCT, 3, prmbuf, 0, 0);
 
     case RIG_PARM_BACKLIGHT:
+    {
+        int code = icom_level_code(val.f, 255);
+
+        if (code < 0)
+        {
+            return code;
+        }
+
         prmbuf[0] = S_PRM_BACKLT;
-        to_bcd_be(prmbuf + 1, (long long)(val.f * 255.0f), 2 * 2);
+        to_bcd_be(prmbuf + 1, code, 2 * 2);
         return icom_set_raw(rig, C_CTL_MEM, S_MEM_MODE_SLCT, 3, prmbuf, 0, 0);
+    }
 
     case RIG_PARM_BEEP:
         prmbuf[0] = S_PRM_BEEP;

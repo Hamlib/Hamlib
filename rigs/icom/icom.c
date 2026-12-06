@@ -3391,6 +3391,40 @@ int icom_set_vfo(RIG *rig, vfo_t vfo)
     RETURNFUNC2(RIG_OK);
 }
 
+/*
+ * The code a 0..1 value is sent as: the nearest of the codes 0000 to 0255
+ * on its scale, so that a value read from the rig sets the code it came
+ * from. -RIG_EINVAL for a value whose nearest code is off them (a percent
+ * given for a fraction) and for one that is not a number.
+ *
+ * The product is made as a double: as a float, one just below the half
+ * between two codes rounds up to that half.
+ */
+int icom_level_code(float value, int scale)
+{
+    double product = (double) value * scale;
+
+    /*
+     * The products that lround() turns into 0 to 255. Negated, so that
+     * NaN, for which every comparison is false, is refused too.
+     */
+    if (!(product > -0.5 && product < 255.5))
+    {
+        return -RIG_EINVAL;
+    }
+
+    return (int) lround(product);
+}
+
+/*
+ * The CI-V code a 0..1 level has at 1.0: 255, or less where the codes
+ * above it are more than 1.0 (240 for the IC-R75's noise reduction).
+ */
+static int icom_level_scale(RIG *rig, setting_t level)
+{
+    return (RIG_IS_ICR75 && level == RIG_LEVEL_NR) ? 240 : 255;
+}
+
 static int icom_set_cmd(RIG *rig, vfo_t vfo, struct cmdparams *par, value_t val)
 {
     ENTERFUNC;
@@ -3440,8 +3474,17 @@ static int icom_set_cmd(RIG *rig, vfo_t vfo, struct cmdparams *par, value_t val)
         break;
 
     case CMD_DAT_LVL:
-        to_bcd_be(&cmdbuf[cmdlen], (int)(val.f * 255.0), (par->datlen * 2));
+    {
+        int code = icom_level_code(val.f, 255);
+
+        if (code < 0)
+        {
+            RETURNFUNC(code);
+        }
+
+        to_bcd_be(&cmdbuf[cmdlen], code, (par->datlen * 2));
         break;
+    }
 
     case CMD_DAT_TIM: // returned as seconds since midnight
         to_bcd_be(&cmdbuf[cmdlen],
@@ -3576,40 +3619,34 @@ int icom_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         }
     }
 
-    /*
-     * Many levels of float type are in [0.0..1.0] range
-     */
-    if (RIG_LEVEL_IS_FLOAT(level))
-    {
-        icom_val = val.f * 255;
-    }
-    else
+    if (!RIG_LEVEL_IS_FLOAT(level))
     {
         icom_val = val.i;
     }
-
-    /* convert values to 0 .. 255 range */
-    if (RIG_IS_ICR75)
+    else if (level == RIG_LEVEL_AGC_TIME || level == RIG_LEVEL_SPECTRUM_REF)
     {
-        switch (level)
+        /* in seconds and in dB, converted where the command is chosen */
+        icom_val = 0;
+    }
+    else if (RIG_IS_ICR75
+             && (level == RIG_LEVEL_PBT_IN || level == RIG_LEVEL_PBT_OUT))
+    {
+        /* in Hz around code 128 */
+        icom_val = (val.f / 10.0) + 128;
+
+        if (icom_val > 255)
         {
-        case RIG_LEVEL_NR:
-            icom_val = val.f * 240;
-            break;
+            icom_val = 255;
+        }
+    }
+    else
+    {
+        /* The other levels of float type are in [0.0..1.0] range. */
+        icom_val = icom_level_code(val.f, icom_level_scale(rig, level));
 
-        case RIG_LEVEL_PBT_IN:
-        case RIG_LEVEL_PBT_OUT:
-            icom_val = (val.f / 10.0) + 128;
-
-            if (icom_val > 255)
-            {
-                icom_val = 255;
-            }
-
-            break;
-
-        default:
-            break;
+        if (icom_val < 0)
+        {
+            RETURNFUNC(icom_val);
         }
     }
 
@@ -9898,7 +9935,12 @@ int icom_set_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,
 
     if (RIG_LEVEL_IS_FLOAT(level))
     {
-        icom_val = (int)(val.f * 255.0f);
+        icom_val = icom_level_code(val.f, 255);
+
+        if (icom_val < 0)
+        {
+            RETURNFUNC(icom_val);
+        }
     }
     else
     {
