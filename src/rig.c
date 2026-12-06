@@ -1859,6 +1859,11 @@ int HAMLIB_API rig_close(RIG *rig)
         network_multicast_receiver_stop(rig);
         network_multicast_publisher_stop(rig);
     }
+    else
+    {
+        /* skip_init may have been set after rig_open() started the reader. */
+        async_data_handler_stop(rig);
+    }
 
     /* Streams go first, before the backend closes and before the ports do.
      * Their threads run on backend resources, so a backend that releases

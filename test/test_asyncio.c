@@ -459,6 +459,53 @@ static void test_skip_init_never_prepares_routing(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
+/* skip_init is one variable for all rigs: an application may set it for
+ * another handle and then close a rig whose reader runs.  The reader reads
+ * the port that rig_close() closes, so it stops whatever skip_init says. */
+static void test_rig_close_with_skip_init_stops_the_reader(void)
+{
+    RIG *rig = new_test_rig(1);
+    int status;
+#ifndef _WIN32
+    int pipe_fd[4];
+    int i;
+#endif
+
+    frame_sent = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(STATE(rig)->async_data_handler_thread_run);
+#ifndef _WIN32
+    pipe_fd[0] = RIGPORT(rig)->fd_sync_read;
+    pipe_fd[1] = RIGPORT(rig)->fd_sync_write;
+    pipe_fd[2] = RIGPORT(rig)->fd_sync_error_read;
+    pipe_fd[3] = RIGPORT(rig)->fd_sync_error_write;
+#endif
+
+    skip_init = 1;
+    status = rig_close(rig);
+    skip_init = 0;
+
+    TEST_CHECK(status == RIG_OK);
+    /* Fatal: rig_cleanup() would free the memory a remaining reader uses. */
+    TEST_ASSERT_(!STATE(rig)->async_data_handler_thread_run
+                 && STATE(rig)->async_data_handler_priv_data == NULL,
+                 "the reader still runs on the closed port");
+    TEST_CHECK(!RIGPORT(rig)->asyncio);
+    TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
+#ifndef _WIN32
+
+    for (i = 0; i < 4; i++)
+    {
+        TEST_CHECK_(fcntl(pipe_fd[i], F_GETFD) == -1 && errno == EBADF,
+                    "pipe descriptor %d was left open", pipe_fd[i]);
+    }
+
+#endif
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
 /* Reader creation failure must undo pipe preparation and all published state. */
 static void test_failed_reader_start_rolls_back_state(void)
 {
@@ -553,6 +600,8 @@ TEST_LIST =
       test_disabled_async_never_prepares_routing },
     { "skip_init_never_prepares_routing",
       test_skip_init_never_prepares_routing },
+    { "rig_close_with_skip_init_stops_the_reader",
+      test_rig_close_with_skip_init_stops_the_reader },
     { "failed_reader_start_rolls_back_state",
       test_failed_reader_start_rolls_back_state },
     { "failed_morse_thread_start_rolls_back_state",
