@@ -824,6 +824,7 @@ static int ftx1_detect_head_type(RIG *rig)
 static int ftx1_open(RIG *rig)
 {
     struct newcat_priv_data *priv;
+    int head_type;
     int ret;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -843,40 +844,30 @@ static int ftx1_open(RIG *rig)
     }
 
     /* Auto-detect head type and SPA-1 presence - store in per-rig instance */
-    priv->ftx1_head_type = ftx1_detect_head_type(rig);
+    head_type = ftx1_detect_head_type(rig);
     priv->ftx1_spa1_detected = ftx1_detect_spa1(rig);
     priv->ftx1_detection_done = 1;
 
     rig_debug(RIG_DEBUG_VERBOSE,
               "%s: detection complete - head_type=%d spa1_detected=%d\n",
-              __func__, priv->ftx1_head_type, priv->ftx1_spa1_detected);
+              __func__, head_type, priv->ftx1_spa1_detected);
 
     /* Cross-check: if head_type is SPA-1, spa1_detected should also be true */
-    if (priv->ftx1_head_type == FTX1_HEAD_SPA1 && !priv->ftx1_spa1_detected)
+    if (head_type == FTX1_HEAD_SPA1 && !priv->ftx1_spa1_detected)
     {
         rig_debug(RIG_DEBUG_WARN,
                   "%s: PC reports SPA-1 but VE4 detection failed\n", __func__);
     }
 
-    if (priv->ftx1_head_type == FTX1_HEAD_UNKNOWN && priv->ftx1_spa1_detected)
+    if (head_type == FTX1_HEAD_UNKNOWN && priv->ftx1_spa1_detected)
     {
         rig_debug(RIG_DEBUG_WARN,
                   "%s: unable to detect head type but SPA-1 was detected, assuming SPA-1\n",
                   __func__);
-        priv->ftx1_head_type = FTX1_HEAD_SPA1;
+        head_type = FTX1_HEAD_SPA1;
     }
 
-    if (priv->ftx1_head_type != FTX1_HEAD_SPA1) {
-        /* Tx Power range for FTX1 field heads is the same among all the frequency ranges */
-        for (int i = 0; i < HAMLIB_FRQRANGESIZ; i++) {
-            STATE(rig)->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
-            if (priv->ftx1_head_type == FTX1_HEAD_FIELD_BATTERY)
-                STATE(rig)->tx_range_list[i].high_power = FTX1_POWER_MAX_FIELD_BATTERY * 1000;
-            else
-                STATE(rig)->tx_range_list[i].high_power = FTX1_POWER_MAX_FIELD_12V * 1000;
-        }
-    }
-
+    ftx1_set_head_type(rig, head_type);
     return RIG_OK;
 }
 
@@ -896,7 +887,7 @@ static int ftx1_close(RIG *rig)
     if (priv)
     {
         /* Reset detection state for next open */
-        priv->ftx1_head_type = FTX1_HEAD_UNKNOWN;
+        __atomic_store_n(&priv->ftx1_head_type, FTX1_HEAD_UNKNOWN, __ATOMIC_RELAXED);
         priv->ftx1_spa1_detected = 0;
         priv->ftx1_detection_done = 0;
 
@@ -967,14 +958,13 @@ int ftx1_has_spa1(RIG *rig)
     }
 
     return priv->ftx1_spa1_detected ||
-           priv->ftx1_head_type == FTX1_HEAD_SPA1;
+           ftx1_get_head_type(rig) == FTX1_HEAD_SPA1;
 }
 
 /*
  * ftx1_get_head_type - Get detected head type
  *
- * Returns FTX1_HEAD_FIELD_BATTERY, FTX1_HEAD_FIELD_12V, FTX1_HEAD_SPA1,
- * or FTX1_HEAD_UNKNOWN
+ * The Field head can be identified without knowing its power source.
  */
 int ftx1_get_head_type(RIG *rig)
 {
@@ -991,7 +981,28 @@ int ftx1_get_head_type(RIG *rig)
         return FTX1_HEAD_UNKNOWN;
     }
 
-    return priv->ftx1_head_type;
+    /* Power conversions can read the head type outside the rig API lock. */
+    return __atomic_load_n(&priv->ftx1_head_type, __ATOMIC_ACQUIRE);
+}
+
+void ftx1_set_head_type(RIG *rig, int head_type)
+{
+    struct rig_state *rs = STATE(rig);
+    struct newcat_priv_data *priv = rs->priv;
+
+    if (head_type != FTX1_HEAD_UNKNOWN && head_type != FTX1_HEAD_SPA1)
+    {
+        int high_power = ftx1_max_watts(head_type) * 1000;
+
+        for (int i = 0; i < HAMLIB_FRQRANGESIZ
+                && !RIG_IS_FRNG_END(rs->tx_range_list[i]); i++)
+        {
+            rs->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
+            rs->tx_range_list[i].high_power = high_power;
+        }
+    }
+
+    __atomic_store_n(&priv->ftx1_head_type, head_type, __ATOMIC_RELEASE);
 }
 
 /*

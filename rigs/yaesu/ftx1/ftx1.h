@@ -57,6 +57,7 @@
 #define FTX1_HEAD_FIELD_BATTERY 1   /* Field Head on battery (0.5-6W) */
 #define FTX1_HEAD_FIELD_12V     2   /* Field Head on 12V (0.5-10W) */
 #define FTX1_HEAD_SPA1          3   /* Optima/SPA-1 amplifier (5-100W) */
+#define FTX1_HEAD_FIELD_UNKNOWN_SOURCE 4
 
 /* Legacy alias for backwards compatibility */
 #define FTX1_HEAD_FIELD FTX1_HEAD_FIELD_12V
@@ -76,11 +77,17 @@
 static inline float ftx1_max_watts(int head_type)
 {
     if (head_type == FTX1_HEAD_FIELD_BATTERY)
+    {
         return FTX1_POWER_MAX_FIELD_BATTERY;
-    else if (head_type == FTX1_HEAD_FIELD_12V)
+    }
+
+    if (head_type == FTX1_HEAD_FIELD_12V
+            || head_type == FTX1_HEAD_FIELD_UNKNOWN_SOURCE)
+    {
         return FTX1_POWER_MAX_FIELD_12V;
-    else
-        return FTX1_POWER_MAX_SPA1;
+    }
+
+    return FTX1_POWER_MAX_SPA1;
 }
 
 static inline float ftx1_watts_to_normalized(float watts, int head_type)
@@ -260,6 +267,7 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  */
 extern int ftx1_has_spa1(RIG *rig);
 extern int ftx1_get_head_type(RIG *rig);
+extern void ftx1_set_head_type(RIG *rig, int head_type);
 
 /*
  * FTX-1 antenna tuner types (per-antenna, EX030701 for ANT1 / EX030702 for
