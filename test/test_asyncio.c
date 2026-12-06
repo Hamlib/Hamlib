@@ -26,6 +26,8 @@
 #include "hamlib/port.h"
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "cache.h"
+#include "event.h"
 #include "iofunc.h"
 #include "misc.h"
 #include "rig_internal.h"
@@ -33,12 +35,17 @@
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_ASYNC_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 999)
 #define TEST_FRAME_BYTE 0x5a
+#define TEST_ASYNC_FRAME_BYTE 0xa5
 
 static int backend_opened_in_direct_mode;
 static int backend_closed_in_direct_mode;
 static int frame_sent;
 /* Set by a test once rig_open() has returned; read by the reader thread. */
 static int reader_logs_error;
+/* Set by a test: the reader receives one frame that is not a reply. */
+static int reader_gets_async_frame;
+/* Set by a test: the VFO whose frequency change that frame reports. */
+static vfo_t reader_event_vfo = RIG_VFO_A;
 
 /* The backend's open and close hooks run while no reader owns the port. */
 static int stub_rig_open(RIG *rig)
@@ -73,6 +80,12 @@ static int stub_read_frame_direct(RIG *rig, size_t buffer_length,
     /* Keep the reader alive until the normal stop path asks it to exit. */
     while (STATE(rig)->async_data_handler_thread_run)
     {
+        if (__atomic_exchange_n(&reader_gets_async_frame, 0, __ATOMIC_ACQ_REL))
+        {
+            ((unsigned char *) buffer)[0] = TEST_ASYNC_FRAME_BYTE;
+            return 1;
+        }
+
         if (__atomic_load_n(&reader_logs_error, __ATOMIC_ACQUIRE))
         {
             /* Too long for rig_debug()'s stack buffer, so it allocates one. */
@@ -91,19 +104,28 @@ static int stub_is_async_frame(RIG *rig, size_t frame_length,
 {
     (void) rig;
     (void) frame_length;
-    (void) frame;
-    /* Treat the emitted byte as a command response that belongs in the pipe. */
-    return 0;
+    /* Any other byte is a command response that belongs in the pipe. */
+    return frame[0] == TEST_ASYNC_FRAME_BYTE;
 }
 
 static int stub_process_async_frame(RIG *rig, size_t frame_length,
                                     const unsigned char *frame)
 {
-    (void) rig;
+    int status;
+
     (void) frame_length;
     (void) frame;
-    /* Required by async-capable caps; unreachable because every frame is sync. */
-    return RIG_OK;
+
+    /* A frequency and a mode change from the rig: into the cache, to the
+     * multicast publisher and to the application's callback. */
+    status = rig_fire_freq_event(rig, reader_event_vfo, 14074000);
+
+    if (status == RIG_OK)
+    {
+        status = rig_fire_mode_event(rig, RIG_VFO_A, RIG_MODE_USB, 2400);
+    }
+
+    return status;
 }
 
 /* A private backend keeps rig_open()/rig_close() real while replacing only I/O. */
@@ -454,6 +476,98 @@ static void test_reader_stopped_while_logging_releases_debug_lock(void)
     test_debug_init();
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
+
+static int cache_used;
+
+/* Keeps the reader in the first warning the cache logs for a VFO it does not
+ * know, as a log callback that waits for its output would. */
+static int hold_reader_in_cache_log(enum rig_debug_level_e level,
+                                    rig_ptr_t arg, const char *fmt, va_list ap)
+{
+    (void) level;
+    (void) arg;
+    (void) ap;
+
+    if (!pthread_equal(pthread_self(), test_thread)
+            && strstr(fmt, "unknown vfo") != NULL
+            && !__atomic_exchange_n(&reader_in_log, 1, __ATOMIC_ACQ_REL))
+    {
+        while (__atomic_load_n(&hold_reader_log, __ATOMIC_ACQUIRE))
+        {
+            hl_usleep(1000);
+            pthread_testcancel();
+        }
+    }
+
+    return 0;
+}
+
+static void *use_cache_and_log(void *arg)
+{
+    /* The cache warns again. */
+    rig_set_cache_freq((RIG *) arg, RIG_VFO_TX, 7074000);
+    __atomic_store_n(&cache_used, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* The reader updates the cache with each frame, and the cache warns about an
+ * update it cannot make.  A log callback may keep the reader waiting there.
+ * rig_close() stops the reader all the same, and the cache and the log stay
+ * usable. */
+static void test_reader_stopped_in_a_cache_log_keeps_no_lock(void)
+{
+    RIG *rig = new_test_rig(1);
+    pthread_t closer;
+    pthread_t other;
+
+    TEST_ASSERT(rig != NULL);
+    test_thread = pthread_self();
+    frame_sent = 1;
+    __atomic_store_n(&hold_reader_log, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_in_log, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cache_used, 0, __ATOMIC_RELEASE);
+    /* The cache keeps no frequency for this VFO. */
+    reader_event_vfo = RIG_VFO_TX;
+    /* Set before the reader starts, which reads both when it logs. */
+    rig_set_debug(RIG_DEBUG_WARN);
+    rig_set_debug_callback(hold_reader_in_cache_log, NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+
+    if (!wait_for(&reader_in_log))
+    {
+        fail_and_end_process("the reader logged no cache warning");
+    }
+
+    /* The callback holds the reader until rig_close() has returned. */
+    if (!rig_close_returns(rig, &closer))
+    {
+        fail_and_end_process(
+            "rig_close() does not return with the reader in a cache log");
+    }
+
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+    __atomic_store_n(&hold_reader_log, 0, __ATOMIC_RELEASE);
+    reader_event_vfo = RIG_VFO_A;
+
+    if (pthread_create(&other, NULL, use_cache_and_log, rig) != 0)
+    {
+        fail_and_end_process("no thread to use the cache from");
+    }
+
+    if (!wait_for(&cache_used))
+    {
+        fail_and_end_process(
+            "the cache hangs once the reader was stopped in a cache log");
+    }
+
+    TEST_CHECK(pthread_join(other, NULL) == 0);
+
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
 #endif
 
 /* Configuration off means neither pipes nor a reader should be created. */
@@ -547,6 +661,8 @@ TEST_LIST =
 #ifndef __ANDROID__
     { "reader_stopped_while_logging_releases_debug_lock",
       test_reader_stopped_while_logging_releases_debug_lock },
+    { "reader_stopped_in_a_cache_log_keeps_no_lock",
+      test_reader_stopped_in_a_cache_log_keeps_no_lock },
 #endif
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },
