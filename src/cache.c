@@ -135,6 +135,11 @@ void rig_cache_destroy(struct rig_cache *cache)
     free(cache);
 }
 
+/*
+ * A cancelled thread keeps the locks it holds, and a thread can be cancelled
+ * in a log call.  So nothing logs between lock and unlock: what is to be
+ * logged is copied there and logged after the unlock.
+ */
 static void rig_cache_lock(RIG *rig)
 {
     pthread_mutex_lock(&CACHE(rig)->mutex);
@@ -145,7 +150,11 @@ static void rig_cache_unlock(RIG *rig)
     pthread_mutex_unlock(&CACHE(rig)->mutex);
 }
 
-static void rig_cache_show_locked(RIG *rig, const char *func, int line);
+static void rig_get_cache_snapshot_locked(RIG *rig,
+        struct rig_cache_snapshot *snapshot);
+static void rig_cache_show_snapshot(RIG *rig,
+                                    const struct rig_cache_snapshot *snapshot,
+                                    const char *func, int line);
 
 static void rig_get_cache_routing_snapshot_locked(
     RIG *rig, struct rig_cache_routing_snapshot *snapshot)
@@ -216,11 +225,16 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
     struct rig_cache *cachep = CACHE(rig);
     struct mode_cache_entry entry;
     struct rig_cache_routing_snapshot routing;
+    struct rig_cache_snapshot before, after;
+    const char *routed = NULL;
+    vfo_t routed_vfo = RIG_VFO_NONE;
+    bool other = false;
+    int retval = RIG_OK;
 
     ENTERFUNC;
 
     rig_cache_lock(rig);
-    rig_cache_show_locked(rig, __func__, __LINE__);
+    rig_get_cache_snapshot_locked(rig, &before);
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -229,13 +243,13 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
     }
     else if (vfo == RIG_VFO_TX)
     {
-        vfo = cachep->tx_vfo;
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: TX VFO = %s\n", __func__, rig_strvfo(vfo));
+        vfo = routed_vfo = cachep->tx_vfo;
+        routed = "TX";
     }
     else if (vfo == RIG_VFO_RX)
     {
-        vfo = cachep->rx_vfo;
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: RX VFO = %s\n", __func__, rig_strvfo(vfo));
+        vfo = routed_vfo = cachep->rx_vfo;
+        routed = "RX";
     }
 
     // pick a sane default
@@ -246,8 +260,8 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
     if (vfo == RIG_VFO_OTHER)
     {
         rig_get_cache_routing_snapshot_locked(rig, &routing);
-        vfo = vfo_fixup_from_snapshot(rig, vfo, routing.split, &routing,
-                                      __func__, __LINE__);
+        vfo = vfo_fixup_from_snapshot_quiet(rig, vfo, routing.split, &routing);
+        other = true;
     }
 
     if (vfo == RIG_VFO_ALL)
@@ -270,9 +284,7 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
         elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthMem, HAMLIB_ELAPSED_INVALIDATE);
-        rig_cache_show_locked(rig, __func__, __LINE__);
-        rig_cache_unlock(rig);
-        RETURNFUNC(RIG_OK);
+        goto done;
     }
 
     switch (vfo)
@@ -354,10 +366,8 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
         break;
 
     default:
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s\n", __func__, __LINE__,
-                  rig_strvfo(vfo));
-        rig_cache_unlock(rig);
-        RETURNFUNC(-RIG_EINTERNAL);
+        retval = -RIG_EINTERNAL;
+        goto done;
     }
 
     if (vfo == cachep->current_vfo)
@@ -372,9 +382,37 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
 
     update_mode_cache_entry(&entry, mode, width, width_action,
                             invalidate_mode);
-    rig_cache_show_locked(rig, __func__, __LINE__);
+
+done:
+    rig_get_cache_snapshot_locked(rig, &after);
     rig_cache_unlock(rig);
-    RETURNFUNC(RIG_OK);
+
+    rig_cache_show_snapshot(rig, &before, __func__, __LINE__);
+
+    if (routed != NULL)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s VFO = %s\n", __func__, routed,
+                  rig_strvfo(routed_vfo));
+    }
+
+    if (other)
+    {
+        // once more from the same snapshot, for the messages it logs
+        vfo_fixup_from_snapshot(rig, RIG_VFO_OTHER, routing.split, &routing,
+                                __func__, __LINE__);
+    }
+
+    if (retval != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s\n", __func__, __LINE__,
+                  rig_strvfo(vfo));
+    }
+    else
+    {
+        rig_cache_show_snapshot(rig, &after, __func__, __LINE__);
+    }
+
+    RETURNFUNC(retval);
 }
 
 int rig_set_cache_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
@@ -415,17 +453,20 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
     int flag = HAMLIB_ELAPSED_SET;
     struct rig_cache *cachep = CACHE(rig);
+    struct rig_cache_snapshot before, after;
+    bool show = rig_need_debug(RIG_DEBUG_CACHE);
+    vfo_t asked_vfo = vfo;
+    vfo_t current_vfo;
+    int retval = RIG_OK;
 
     rig_cache_lock(rig);
 
-    if (rig_need_debug(RIG_DEBUG_CACHE))
+    if (show)
     {
-        rig_cache_show_locked(rig, __func__, __LINE__);
+        rig_get_cache_snapshot_locked(rig, &before);
     }
 
-    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
-              __LINE__,
-              rig_strvfo(vfo), rig_strvfo(cachep->current_vfo));
+    current_vfo = cachep->current_vfo;
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -440,13 +481,6 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
     if (vfo == RIG_VFO_NONE || vfo == RIG_VFO_CURR) { vfo = RIG_VFO_A; }
 
     if (vfo == RIG_VFO_SUB && cachep->satmode) { vfo = RIG_VFO_SUB_A; };
-
-    if (rig_need_debug(RIG_DEBUG_CACHE))
-    {
-        rig_debug(RIG_DEBUG_CACHE, "%s(%d): set vfo=%s to freq=%.0f\n", __func__,
-                  __LINE__,
-                  rig_strvfo(vfo), freq);
-    }
 
     if (vfo == cachep->current_vfo)
     {
@@ -523,31 +557,59 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         break;
 
     case RIG_VFO_OTHER:
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_OTHER\n", __func__,
-                  __LINE__);
         break;
 
     default:
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo?, vfo=%s\n", __func__, __LINE__,
-                  rig_strvfo(vfo));
-        rig_cache_unlock(rig);
-        return (-RIG_EINVAL);
+        retval = -RIG_EINVAL;
+        break;
     }
 
-    if (rig_need_debug(RIG_DEBUG_CACHE))
+    if (show)
     {
-        rig_cache_show_locked(rig, __func__, __LINE__);
-        rig_cache_unlock(rig);
-        return (RIG_OK);
+        rig_get_cache_snapshot_locked(rig, &after);
     }
 
     rig_cache_unlock(rig);
-    return (RIG_OK);
+
+    if (show)
+    {
+        rig_cache_show_snapshot(rig, &before, __func__, __LINE__);
+    }
+
+    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
+              __LINE__,
+              rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
+
+    if (show)
+    {
+        rig_debug(RIG_DEBUG_CACHE, "%s(%d): set vfo=%s to freq=%.0f\n", __func__,
+                  __LINE__,
+                  rig_strvfo(vfo), freq);
+    }
+
+    if (vfo == RIG_VFO_OTHER)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_OTHER\n", __func__,
+                  __LINE__);
+    }
+
+    if (retval != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo?, vfo=%s\n", __func__, __LINE__,
+                  rig_strvfo(vfo));
+    }
+    else if (show)
+    {
+        rig_cache_show_snapshot(rig, &after, __func__, __LINE__);
+    }
+
+    return (retval);
 }
 
 void rig_invalidate_cache_current_freq(RIG *rig)
 {
     struct rig_cache *cachep = CACHE(rig);
+    bool known = true;
     vfo_t vfo;
 
     rig_cache_lock(rig);
@@ -601,12 +663,17 @@ void rig_invalidate_cache_current_freq(RIG *rig)
         break;
 
     default:
-        rig_debug(RIG_DEBUG_WARN, "%s: unknown current VFO %s\n", __func__,
-                  rig_strvfo(vfo));
+        known = false;
         break;
     }
 
     rig_cache_unlock(rig);
+
+    if (!known)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: unknown current VFO %s\n", __func__,
+                  rig_strvfo(vfo));
+    }
 }
 
 /**
@@ -649,6 +716,12 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
                            int *cache_ms_width)
 {
     struct rig_cache *cachep;
+    vfo_t asked_vfo = vfo;
+    vfo_t current_vfo;
+    const char *routed = NULL;
+    vfo_t routed_vfo = RIG_VFO_NONE;
+    bool other_known = true;
+    int retval = RIG_OK;
 
     if (!rig || !CACHE(rig) || !freq || !cache_ms_freq || !mode
             || !cache_ms_mode || !width || !cache_ms_width)
@@ -656,17 +729,14 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
         return -RIG_EINVAL;
     }
 
-    cachep = CACHE(rig);
-    rig_cache_lock(rig);
-
     if (rig_need_debug(RIG_DEBUG_CACHE))
     {
         ENTERFUNC2;
     }
 
-    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
-              __LINE__,
-              rig_strvfo(vfo), rig_strvfo(cachep->current_vfo));
+    cachep = CACHE(rig);
+    rig_cache_lock(rig);
+    current_vfo = cachep->current_vfo;
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -674,13 +744,13 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
     }
     else if (vfo == RIG_VFO_TX)
     {
-        vfo = cachep->tx_vfo;
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: TX VFO = %s\n", __func__, rig_strvfo(vfo));
+        vfo = routed_vfo = cachep->tx_vfo;
+        routed = "TX";
     }
     else if (vfo == RIG_VFO_RX)
     {
-        vfo = cachep->rx_vfo;
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: RX VFO = %s\n", __func__, rig_strvfo(vfo));
+        vfo = routed_vfo = cachep->rx_vfo;
+        routed = "RX";
     }
     else if (vfo == RIG_VFO_OTHER)
     {
@@ -722,14 +792,10 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
             break;
 
         case RIG_VFO_NONE:
-            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_NONE\n", __func__,
-                      __LINE__);
             break;
 
         default:
-            rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s, curr_vfo=%s\n", __func__,
-                      __LINE__,
-                      rig_strvfo(vfo), rig_strvfo(cachep->current_vfo));
+            other_known = false;
         }
     }
 
@@ -854,10 +920,40 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
         break;
 
     default:
+        retval = -RIG_EINVAL;
+        break;
+    }
+
+    rig_cache_unlock(rig);
+
+    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
+              __LINE__,
+              rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
+
+    if (routed != NULL)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s VFO = %s\n", __func__, routed,
+                  rig_strvfo(routed_vfo));
+    }
+
+    if (asked_vfo == RIG_VFO_OTHER && current_vfo == RIG_VFO_NONE)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_NONE\n", __func__,
+                  __LINE__);
+    }
+
+    if (!other_known)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s, curr_vfo=%s\n", __func__,
+                  __LINE__,
+                  rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
+    }
+
+    if (retval != RIG_OK)
+    {
         rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo?, vfo=%s\n", __func__, __LINE__,
                   rig_strvfo(vfo));
-        rig_cache_unlock(rig);
-        RETURNFUNC2(-RIG_EINVAL);
+        RETURNFUNC2(retval);
     }
 
     rig_debug(RIG_DEBUG_CACHE, "%s(%d): vfo=%s, freq=%.0f, mode=%s, width=%d\n",
@@ -866,11 +962,9 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
 
     if (rig_need_debug(RIG_DEBUG_CACHE))
     {
-        rig_cache_unlock(rig);
         RETURNFUNC2(RIG_OK);
     }
 
-    rig_cache_unlock(rig);
     return RIG_OK;
 }
 
@@ -1193,11 +1287,11 @@ void rig_get_cache_routing_snapshot(
     rig_cache_unlock(rig);
 }
 
-void rig_get_cache_snapshot(RIG *rig, struct rig_cache_snapshot *snapshot)
+static void rig_get_cache_snapshot_locked(RIG *rig,
+        struct rig_cache_snapshot *snapshot)
 {
     struct rig_cache *cachep = CACHE(rig);
 
-    rig_cache_lock(rig);
     snapshot->current_vfo = cachep->current_vfo;
     snapshot->observed_vfo = cachep->observed_vfo;
     snapshot->rx_vfo = cachep->rx_vfo;
@@ -1233,13 +1327,19 @@ void rig_get_cache_snapshot(RIG *rig, struct rig_cache_snapshot *snapshot)
     snapshot->split = cachep->split;
     snapshot->split_vfo = cachep->split_vfo;
     snapshot->satmode = cachep->satmode;
+}
+
+void rig_get_cache_snapshot(RIG *rig, struct rig_cache_snapshot *snapshot)
+{
+    rig_cache_lock(rig);
+    rig_get_cache_snapshot_locked(rig, snapshot);
     rig_cache_unlock(rig);
 }
 
-static void rig_cache_show_locked(RIG *rig, const char *func, int line)
+static void rig_cache_show_snapshot(RIG *rig,
+                                    const struct rig_cache_snapshot *cachep,
+                                    const char *func, int line)
 {
-    struct rig_cache *cachep = CACHE(rig);
-
     rig_debug(RIG_DEBUG_CACHE,
               "%s(%d): freqMainA=%.0f, modeMainA=%s, widthMainA=%d\n", func, line,
               cachep->freqMainA, rig_strrmode(cachep->modeMainA),
@@ -1264,9 +1364,10 @@ static void rig_cache_show_locked(RIG *rig, const char *func, int line)
 
 void rig_cache_show(RIG *rig, const char *func, int line)
 {
-    rig_cache_lock(rig);
-    rig_cache_show_locked(rig, func, line);
-    rig_cache_unlock(rig);
+    struct rig_cache_snapshot snapshot;
+
+    rig_get_cache_snapshot(rig, &snapshot);
+    rig_cache_show_snapshot(rig, &snapshot, func, line);
 }
 
 /*! @} */
