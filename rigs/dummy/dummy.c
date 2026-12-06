@@ -2855,6 +2855,7 @@ struct rig_caps dummy_caps =
 
     .stream_open =  dummy_stream_open,
     .stream_close = dummy_stream_close,
+    .stream_drain = dummy_stream_drain,
 
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };

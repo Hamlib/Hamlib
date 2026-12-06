@@ -138,9 +138,39 @@ int stream_push_tx_target(struct rig_stream *stream,
         stream->tx_target_count++;
     }
 
+    pthread_cond_signal(&stream->ringbuf.data_available);
     pthread_mutex_unlock(&stream->ringbuf.lock);
 
     return RIG_OK;
+}
+
+
+int stream_has_tx_target_locked(const struct rig_stream *stream)
+{
+    return stream && stream->tx_target_count > 0;
+}
+
+
+int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
+                                struct rig_stream_tx_target *target)
+{
+    if (!stream || !target || stream->tx_target_count == 0)
+    {
+        return 0;
+    }
+
+    int oldest = (stream->tx_target_head + RIG_STREAM_TX_TARGET_DEPTH
+                  - stream->tx_target_count) % RIG_STREAM_TX_TARGET_DEPTH;
+
+    if (stream->tx_targets[oldest].sample_index > up_to_index)
+    {
+        return 0;
+    }
+
+    *target = stream->tx_targets[oldest];
+    stream->tx_target_count--;
+
+    return 1;
 }
 
 
@@ -153,26 +183,8 @@ int rig_stream_pop_tx_target(struct rig_stream *stream, uint64_t up_to_index,
     }
 
     pthread_mutex_lock(&stream->ringbuf.lock);
-
-    if (stream->tx_target_count == 0)
-    {
-        pthread_mutex_unlock(&stream->ringbuf.lock);
-        return 0;
-    }
-
-    int oldest = (stream->tx_target_head + RIG_STREAM_TX_TARGET_DEPTH
-                  - stream->tx_target_count) % RIG_STREAM_TX_TARGET_DEPTH;
-
-    if (stream->tx_targets[oldest].sample_index > up_to_index)
-    {
-        pthread_mutex_unlock(&stream->ringbuf.lock);
-        return 0;
-    }
-
-    *target = stream->tx_targets[oldest];
-    stream->tx_target_count--;
-
+    int popped = stream_pop_tx_target_locked(stream, up_to_index, target);
     pthread_mutex_unlock(&stream->ringbuf.lock);
 
-    return 1;
+    return popped;
 }

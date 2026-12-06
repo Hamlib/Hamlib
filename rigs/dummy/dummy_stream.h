@@ -41,7 +41,7 @@
 /* Threading model: each stream has one worker thread that solely owns its
  * mutable scratch/accumulator fields (phase_acc, tx_consumed, conversion
  * buffers).  Cross-thread state is limited to `running` (atomic stop flag) and
- * the ring buffers (internally locked).  A loopback RX thread resolves its TX
+ * state protected by the ring lock. A loopback RX thread resolves its TX
  * peer from the priv stream-state table under priv->stream_states_lock each
  * iteration.  No other field is written from more than one thread. */
 struct dummy_stream_state
@@ -60,6 +60,8 @@ struct dummy_stream_state
     float iq_offset;                /* Snapshot at stream open time */
     long synth_gap;                 /* RX: inject one gap of N samples */
     int burst_ptt;                  /* TX: SOB/EOB keys PTT (from caps) */
+    int tx_busy;                    /* Pacing or target in flight (ring lock) */
+    int ptt_claimed;                /* TX: burst has a claim on shared PTT */
     uint64_t tx_consumed;           /* TX: frames consumed by the scheduler */
 
     /* Loopback channel/rate adaptation between the TX peer's native side
@@ -74,5 +76,6 @@ struct dummy_stream_state
 /* Backend stream_open / stream_close hooks */
 int dummy_stream_open(RIG *rig, struct rig_stream *stream);
 int dummy_stream_close(RIG *rig, struct rig_stream *stream);
+int dummy_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms);
 
 #endif /* HAMLIB_DUMMY_STREAM_H */
