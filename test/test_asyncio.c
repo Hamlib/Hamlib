@@ -25,6 +25,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "event.h"
 #include "iofunc.h"
 #include "misc.h"
 #include "rig_internal.h"
@@ -32,12 +33,15 @@
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_ASYNC_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 999)
 #define TEST_FRAME_BYTE 0x5a
+#define TEST_ASYNC_FRAME_BYTE 0xa5
 
 static int backend_opened_in_direct_mode;
 static int backend_closed_in_direct_mode;
 static int frame_sent;
 /* Set by a test once rig_open() has returned; read by the reader thread. */
 static int reader_logs_error;
+/* Set by a test: the reader receives one frame that is not a reply. */
+static int reader_gets_async_frame;
 
 /* The backend's open and close hooks run while no reader owns the port. */
 static int stub_rig_open(RIG *rig)
@@ -72,6 +76,12 @@ static int stub_read_frame_direct(RIG *rig, size_t buffer_length,
     /* Keep the reader alive until the normal stop path asks it to exit. */
     while (STATE(rig)->async_data_handler_thread_run)
     {
+        if (__atomic_exchange_n(&reader_gets_async_frame, 0, __ATOMIC_ACQ_REL))
+        {
+            ((unsigned char *) buffer)[0] = TEST_ASYNC_FRAME_BYTE;
+            return 1;
+        }
+
         if (__atomic_load_n(&reader_logs_error, __ATOMIC_ACQUIRE))
         {
             /* Too long for rig_debug()'s stack buffer, so it allocates one. */
@@ -90,9 +100,8 @@ static int stub_is_async_frame(RIG *rig, size_t frame_length,
 {
     (void) rig;
     (void) frame_length;
-    (void) frame;
-    /* Treat the emitted byte as a command response that belongs in the pipe. */
-    return 0;
+    /* Any other byte is a command response that belongs in the pipe. */
+    return frame[0] == TEST_ASYNC_FRAME_BYTE;
 }
 
 static int stub_process_async_frame(RIG *rig, size_t frame_length,
@@ -101,8 +110,8 @@ static int stub_process_async_frame(RIG *rig, size_t frame_length,
     (void) rig;
     (void) frame_length;
     (void) frame;
-    /* Required by async-capable caps; unreachable because every frame is sync. */
-    return RIG_OK;
+    /* A frequency change from the rig, which goes into the cache. */
+    return rig_fire_freq_event(rig, RIG_VFO_A, 14074000);
 }
 
 /* A private backend keeps rig_open()/rig_close() real while replacing only I/O. */
@@ -322,6 +331,83 @@ static void test_reader_stopped_while_logging_releases_debug_lock(void)
     test_debug_init();
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
+
+static int reader_cancelled_in_log;
+static int close_returned;
+
+/* Cancels the reader inside the first message it logs under the cache lock,
+ * as a stop arriving right then would. */
+static int cancel_reader_in_cache_log(enum rig_debug_level_e level,
+                                      rig_ptr_t arg, const char *fmt, va_list ap)
+{
+    (void) level;
+    (void) arg;
+    (void) ap;
+
+    if (!pthread_equal(pthread_self(), test_thread)
+            && strstr(fmt, "current_vfo=") != NULL
+            && !__atomic_exchange_n(&reader_cancelled_in_log, 1,
+                                    __ATOMIC_ACQ_REL))
+    {
+        pthread_cancel(pthread_self());
+        pthread_testcancel();
+    }
+
+    return 0;
+}
+
+static void *close_rig(void *arg)
+{
+    rig_close((RIG *) arg);
+    __atomic_store_n(&close_returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* A cancelled thread keeps the locks it holds.  The reader handles a frame
+ * under the cache lock and others, so a stop must not end it there, or
+ * rig_close() would wait for that lock for ever. */
+static void test_reader_stopped_while_handling_a_frame_keeps_no_lock(void)
+{
+    RIG *rig = new_test_rig(1);
+    pthread_t closer;
+    int i;
+
+    TEST_ASSERT(rig != NULL);
+    test_thread = pthread_self();
+    frame_sent = 1;
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* The cache logs under its lock only at this level. */
+    rig_set_debug(RIG_DEBUG_CACHE);
+    rig_set_debug_callback(cancel_reader_in_cache_log, NULL);
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 5000
+            && !__atomic_load_n(&reader_cancelled_in_log, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_ASSERT_(__atomic_load_n(&reader_cancelled_in_log, __ATOMIC_ACQUIRE),
+                 "the reader logged nothing under the cache lock");
+
+    /* On its own thread, so that a hang fails the test instead of stopping it. */
+    TEST_ASSERT(pthread_create(&closer, NULL, close_rig, rig) == 0);
+
+    for (i = 0; i < 5000 && !__atomic_load_n(&close_returned, __ATOMIC_ACQUIRE);
+            i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_ASSERT_(__atomic_load_n(&close_returned, __ATOMIC_ACQUIRE),
+                 "rig_close() hangs once the reader was stopped while handling a frame");
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
 #endif
 
 /* Configuration off means neither pipes nor a reader should be created. */
@@ -411,6 +497,8 @@ TEST_LIST =
 #ifndef __ANDROID__
     { "reader_stopped_while_logging_releases_debug_lock",
       test_reader_stopped_while_logging_releases_debug_lock },
+    { "reader_stopped_while_handling_a_frame_keeps_no_lock",
+      test_reader_stopped_while_handling_a_frame_keeps_no_lock },
 #endif
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },

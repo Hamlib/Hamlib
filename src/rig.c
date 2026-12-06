@@ -8946,6 +8946,21 @@ static int morse_data_handler_stop(RIG *rig)
     RETURNFUNC(RIG_OK);
 }
 
+/*
+ * A cancelled thread keeps the locks it holds, so the reader may be cancelled
+ * while it reads, but not while it handles what it read.
+ */
+static void async_data_handler_cancellable(int enable)
+{
+#ifndef __ANDROID__
+    /* Bionic has no thread cancellation. */
+    pthread_setcancelstate(enable ? PTHREAD_CANCEL_ENABLE : PTHREAD_CANCEL_DISABLE,
+                           NULL);
+#else
+    (void) enable;
+#endif
+}
+
 static void *async_data_handler(void *arg)
 {
     struct async_data_handler_args_s *args = (struct async_data_handler_args_s *)
@@ -8967,6 +8982,7 @@ static void *async_data_handler(void *arg)
         int async_frame;
         int result;
 
+        async_data_handler_cancellable(1);
         result = rig->caps->read_frame_direct(rig, sizeof(frame), frame);
 
         if (result < 0)
@@ -8991,6 +9007,7 @@ static void *async_data_handler(void *arg)
             continue;
         }
 
+        async_data_handler_cancellable(0);
         frame_length = result;
 
         async_frame = rig->caps->is_async_frame(rig, frame_length, frame);
