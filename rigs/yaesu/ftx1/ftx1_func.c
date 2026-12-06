@@ -99,6 +99,7 @@ extern int ftx1_set_agc(RIG *rig, vfo_t vfo, int val);
 extern int ftx1_get_agc(RIG *rig, vfo_t vfo, int *val);
 extern int ftx1_get_smeter(RIG *rig, vfo_t vfo, int *val);
 extern int ftx1_get_meter(RIG *rig, int meter_type, int *val);
+extern int ftx1_get_rfpower_meter(RIG *rig, bool in_watts, float *val);
 extern int ftx1_set_monitor_level(RIG *rig, vfo_t vfo, float val);
 extern int ftx1_get_monitor_level(RIG *rig, vfo_t vfo, float *val);
 extern int ftx1_set_amc_output(RIG *rig, float val);
@@ -546,20 +547,8 @@ int ftx1_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
             return ret;
         case RIG_LEVEL_RFPOWER_METER_WATTS:
         case RIG_LEVEL_RFPOWER_METER:
-            ret = ftx1_get_meter(rig, 5, &ival);  /* RM5=RF Power */
-            if (ret != RIG_OK)
-                return ret;
-            val->f = rig_raw2val_float(ival, &rig->caps->rfpower_meter_cal);
-            if (ftx1_has_spa1(rig)) {
-                if (level == RIG_LEVEL_RFPOWER_METER)
-                    val->f = ftx1_watts_to_normalized(val->f, FTX1_HEAD_SPA1);
-            } else {
-                val->f /= 10;
-                if (level == RIG_LEVEL_RFPOWER_METER) {
-                    val->f = ftx1_watts_to_normalized(val->f, ftx1_get_head_type(rig));
-                }
-            }
-            return ret;
+            return ftx1_get_rfpower_meter(
+                       rig, level == RIG_LEVEL_RFPOWER_METER_WATTS, &val->f);
         case RIG_LEVEL_IF:
             {
                 int on, shift_hz;
