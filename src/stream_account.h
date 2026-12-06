@@ -71,6 +71,14 @@ void stream_consume_account_locked(struct rig_stream *stream,
 int stream_push_tx_target(struct rig_stream *stream,
                           const struct rig_stream_tx_target *target);
 
+/* Backend-facing: return 1 when a bound burst target is queued.
+ * Caller holds stream->ringbuf.lock. */
+int stream_has_tx_target_locked(const struct rig_stream *stream);
+
+/* Same as rig_stream_pop_tx_target(), caller already holds ringbuf.lock. */
+int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
+                                struct rig_stream_tx_target *target);
+
 /* Backend-facing: pop the oldest pending burst target whose sample_index
  * is <= up_to_index (the backend's current TX position). Returns 1 when a
  * target was returned, 0 when none is pending. */

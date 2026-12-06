@@ -33,6 +33,7 @@
 #include <string.h>
 #include <math.h>
 
+#include "stream.h"
 #include "stream_time.h"
 
 /* Access dummy backend private data for mode configuration */
@@ -3284,6 +3285,58 @@ void test_codec_loopback_roundtrip(void)
 }
 
 
+/* Pausing a codec TX stream while its scheduler is waiting on an empty ring
+ * must not consume a frame written after pause returns. */
+static void test_codec_tx_pause_holds_queued_frame(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_OPUS;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    /* Give the scheduler a moment to block waiting on the empty ring, then
+     * pause before writing so any wakeup must honor the paused state. */
+    struct timespec settle = { 0, 20000000L }; /* 20 ms */
+    nanosleep(&settle, NULL);
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+
+    unsigned char frame[100];
+    memset(frame, 0x55, sizeof(frame));
+    struct rig_stream_write_info winfo = { 0 };
+    winfo.codec_frame_samples = 960;
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                 0, &winfo) == RIG_OK);
+    TEST_ASSERT(written == sizeof(frame));
+
+    nanosleep(&settle, NULL);
+
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    size_t count = tx->ringbuf.count;
+    uint64_t total = tx->ringbuf.write_total;
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+
+    TEST_CHECK(count == total && count > 0);
+    TEST_MSG("expected paused codec frame retained (count=%zu write_total=%llu)",
+             count, (unsigned long long)total);
+
+    TEST_ASSERT(rig_stream_resume(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+
+    rig_stream_close(rig, tx);
+    close_dummy(rig);
+}
+
+
 #ifdef HAVE_SAMPLERATE
 /* The stream_resample_quality conf token is honored at pipeline creation:
  * a resampled open succeeds at every advertised quality level. */
@@ -3399,6 +3452,575 @@ void test_iq_upsample_rejected(void)
 }
 
 
+struct dummy_burst_ptt_watch
+{
+    pthread_mutex_t lock;
+    rig_stream_t *stream;
+    int keys;
+    int releases;
+    size_t avail_at_key;
+    size_t avail_at_release;
+    pthread_cond_t *hold_release;
+};
+
+static int record_dummy_burst_ptt(RIG *rig, vfo_t vfo, ptt_t ptt,
+                                  rig_ptr_t arg)
+{
+    (void)rig;
+    (void)vfo;
+    struct dummy_burst_ptt_watch *watch = arg;
+    size_t avail = stream_ringbuf_available(&watch->stream->ringbuf);
+
+    pthread_mutex_lock(&watch->lock);
+
+    if (ptt == RIG_PTT_OFF)
+    {
+        watch->releases++;
+        watch->avail_at_release = avail;
+
+        while (watch->hold_release)
+        {
+            pthread_cond_signal(watch->hold_release);
+            pthread_cond_wait(watch->hold_release, &watch->lock);
+        }
+    }
+    else
+    {
+        watch->keys++;
+        watch->avail_at_key = avail;
+    }
+
+    pthread_mutex_unlock(&watch->lock);
+    return RIG_OK;
+}
+
+/* A short sub-frame burst must key before its audio is read and release PTT
+ * only after all samples ahead of EOB have been consumed from the ring. */
+static void test_tx_burst_ptt_waits_for_audio_consumption(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct dummy_burst_ptt_watch watch;
+    memset(&watch, 0, sizeof(watch));
+    pthread_cond_t hold;
+    pthread_cond_init(&hold, NULL);
+    watch.hold_release = &hold;
+    watch.stream = stream;
+    watch.avail_at_release = (size_t)-1;
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+
+    float audio[400];
+    memset(audio, 0, sizeof(audio));
+    size_t written = 0;
+    struct rig_stream_write_info info;
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(written == sizeof(audio));
+
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, 0, &written,
+                                 100, &info) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+
+    /* The scheduler has popped EOB and emptied the ring, but its PTT
+     * callback has not returned. Neither poll nor finite drain may succeed. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&watch.lock);
+
+    while (!watch.releases
+            && !pthread_cond_timedwait(&hold, &watch.lock, &deadline))
+    {
+    }
+
+    int keys = watch.keys, releases = watch.releases;
+    size_t avail_at_key = watch.avail_at_key;
+    size_t avail_at_release = watch.avail_at_release;
+    pthread_mutex_unlock(&watch.lock);
+
+    TEST_CHECK(rig_stream_drain(rig, stream, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_stream_drain(rig, stream, 5) == -RIG_ETIMEOUT);
+    pthread_mutex_lock(&watch.lock);
+    watch.hold_release = NULL;
+    pthread_cond_signal(&hold);
+    pthread_mutex_unlock(&watch.lock);
+
+    TEST_CHECK(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+    ptt_t ptt = RIG_PTT_ON;
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(keys == 1);
+    TEST_CHECK(releases == 1);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+    TEST_CHECK(avail_at_key == sizeof(audio));
+    TEST_MSG("expected %zu bytes queued at PTT ON, got %zu",
+             sizeof(audio), avail_at_key);
+    TEST_CHECK(avail_at_release == 0);
+    TEST_MSG("expected 0 bytes queued at PTT OFF, got %zu", avail_at_release);
+
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_cond_destroy(&hold);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+/* Failure can retire a popped SOB while the scheduler waits for rig_lock. */
+static void test_tx_failed_pending_sob_never_keys(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct dummy_burst_ptt_watch watch = { 0 };
+    watch.stream = stream;
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+
+    struct rig_stream_write_info info = { 0 };
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    float sample = 0.5f;
+    size_t written = 0;
+    rig_lock(rig, 1);
+    TEST_CHECK(rig_stream_write(rig, stream, &sample, sizeof(sample),
+                                &written, 0, &info) == RIG_OK);
+    TEST_CHECK(written == sizeof(sample));
+    int pending = 1;
+
+    for (int i = 0; pending && i < 5000; i++)
+    {
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        pending = stream->tx_target_count != 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+
+        if (pending)
+        {
+            hl_usleep(1000);
+        }
+    }
+
+    TEST_CHECK(!pending);
+    stream_mark_failed(stream, RIG_COMM_REASON_LINK_TIMEOUT);
+    rig_lock(rig, 0);
+    TEST_CHECK(rig_stream_drain(rig, stream, 0) == -RIG_EIO);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_CHECK(watch.keys == 0);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+/* An overwrite overrun advances the ring's producer index past overwritten
+ * samples; Dummy must realign its cursor and still release PTT at EOB with no
+ * subsequent write. */
+static void test_tx_burst_ptt_releases_after_overrun(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    cfg->buffer_bytes = 1024;   /* 256 native F32 samples */
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct dummy_burst_ptt_watch watch;
+    memset(&watch, 0, sizeof(watch));
+    watch.stream = stream;
+    watch.avail_at_release = (size_t)-1;
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+
+    /* Three 256-sample writes (3072 bytes) into a 1024-byte ring overwrite
+     * 512 unread samples before EOB. */
+    float audio[256];
+    memset(audio, 0, sizeof(audio));
+    size_t written = 0;
+    struct rig_stream_write_info info;
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, NULL) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, NULL) == RIG_OK);
+
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, 0, &written,
+                                 100, &info) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+
+    int keys = 0, releases = 0;
+    size_t avail_at_release = (size_t)-1;
+    ptt_t ptt = RIG_PTT_ON;
+
+    for (int i = 0; i < 300; i++)
+    {
+        pthread_mutex_lock(&watch.lock);
+        keys = watch.keys;
+        releases = watch.releases;
+        avail_at_release = watch.avail_at_release;
+        pthread_mutex_unlock(&watch.lock);
+
+        if (releases == 1
+                && rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK
+                && ptt == RIG_PTT_OFF)
+        {
+            break;
+        }
+
+        struct timespec ts = { 0, 10000000L }; /* 10 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    struct rig_stream_stats stats;
+    TEST_ASSERT(rig_stream_get_stats(rig, stream, &stats) == RIG_OK);
+    TEST_CHECK(stats.overruns >= 1);
+    TEST_CHECK(keys == 1);
+    TEST_CHECK(releases == 1);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+    TEST_CHECK(avail_at_release == 0);
+    TEST_CHECK(stream_ringbuf_available(&stream->ringbuf) == 0);
+
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+static void test_failed_tx_releases_burst_ptt_before_close(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    for (int paused = 0; paused <= 1; paused++)
+    {
+        rig_stream_t *stream = NULL;
+        TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+        struct rig_stream_write_info info = { 0 };
+        info.flags = RIG_STREAM_TIME_FLAG_SOB;
+        float sample = 0.5f;
+        size_t written = 0;
+        TEST_ASSERT(rig_stream_write(rig, stream, &sample, sizeof(sample),
+                                     &written, 100, &info) == RIG_OK);
+        TEST_ASSERT(written == sizeof(sample));
+        TEST_ASSERT(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+        ptt_t ptt = RIG_PTT_OFF;
+        TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+        TEST_ASSERT(ptt == RIG_PTT_ON);
+
+        if (paused)
+        {
+            TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+        }
+
+        stream_mark_failed(stream, RIG_COMM_REASON_LINK_TIMEOUT);
+        TEST_CHECK(rig_stream_drain(rig, stream, 0) == -RIG_EIO);
+
+        for (int i = 0; i < 500 && ptt != RIG_PTT_OFF; i++)
+        {
+            hl_usleep(10000);
+            TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+        }
+
+        TEST_CHECK_(ptt == RIG_PTT_OFF, "PTT held after failure (paused=%d)", paused);
+        TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    }
+
+    rig_stream_config_free(cfg);
+    close_dummy(rig);
+}
+
+/* Closing a TX stream releases its PTT claim even without EOB. */
+static void test_tx_burst_close_after_drain_releases_ptt(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+
+    float audio[480];
+    memset(audio, 0, sizeof(audio));
+    size_t written = 0;
+    struct rig_stream_write_info info;
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(written == sizeof(audio));
+    TEST_ASSERT(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+    ptt_t ptt = RIG_PTT_OFF;
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+    TEST_ASSERT(rig_stream_close(rig, stream) == RIG_OK);
+
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    /* A burst on an externally keyed rig cannot claim that key for cleanup. */
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+    TEST_ASSERT(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    /* Closing either of two active bursts must leave the other keyed. */
+    rig_stream_t *sibling = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    TEST_ASSERT(rig_stream_open(rig, cfg, &sibling) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, stream, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, sibling, audio, sizeof(audio),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(rig_stream_drain(rig, sibling, 1000) == RIG_OK);
+    TEST_ASSERT(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+    TEST_ASSERT(rig_stream_close(rig, sibling) == RIG_OK);
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    rig_stream_config_free(cfg);
+    close_dummy(rig);
+}
+
+/* Multichannel I/Q bursts index full multichannel frames (stream->frame_bytes);
+ * Dummy must consume all channels before releasing PTT at EOB. */
+static void test_tx_burst_multichannel_iq_waits_for_all_frames(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_IQ_TX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 2;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_ASSERT(stream->frame_bytes == 16);
+
+    struct dummy_burst_ptt_watch watch;
+    memset(&watch, 0, sizeof(watch));
+    watch.stream = stream;
+    watch.avail_at_release = (size_t)-1;
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+
+    /* 400 two-channel CF32 frames = 400 * 16 = 6400 bytes. */
+    float iq[400 * 2 * 2];
+    memset(iq, 0, sizeof(iq));
+    size_t written = 0;
+    struct rig_stream_write_info info;
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, iq, sizeof(iq),
+                                 &written, 100, &info) == RIG_OK);
+    TEST_ASSERT(written == sizeof(iq));
+    memset(&info, 0, sizeof(info));
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, iq, 0, &written,
+                                 100, &info) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+
+    int keys = 0, releases = 0;
+    size_t avail_at_key = 0, avail_at_release = (size_t)-1;
+    ptt_t ptt = RIG_PTT_ON;
+    for (int i = 0; i < 300; i++)
+    {
+        pthread_mutex_lock(&watch.lock);
+        keys = watch.keys;
+        releases = watch.releases;
+        avail_at_key = watch.avail_at_key;
+        avail_at_release = watch.avail_at_release;
+        pthread_mutex_unlock(&watch.lock);
+
+        if (releases == 1
+                && rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK
+                && ptt == RIG_PTT_OFF)
+        {
+            break;
+        }
+
+        struct timespec ts = { 0, 10000000L }; /* 10 ms */
+
+        nanosleep(&ts, NULL);
+    }
+
+    TEST_CHECK(keys == 1);
+    TEST_CHECK(releases == 1);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+    TEST_CHECK(avail_at_key == sizeof(iq));
+    TEST_CHECK(avail_at_release == 0);
+    TEST_MSG("expected 0 bytes queued at PTT OFF, got %zu", avail_at_release);
+
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+static void test_tx_iq_overwrite_preserves_next_burst_boundary(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_IQ_TX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 3;
+    cfg->buffer_bytes = 64;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_ASSERT(stream->frame_bytes == 24);
+    TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+
+    struct dummy_burst_ptt_watch watch = { .stream = stream };
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+    float iq[2 * 3 * 2] = { 0 };
+    size_t written = 0;
+    struct rig_stream_write_info info = { .flags = RIG_STREAM_TIME_FLAG_SOB };
+
+    for (int i = 0; i < 2; i++)
+    {
+        info.flags = RIG_STREAM_TIME_FLAG_SOB;
+        TEST_ASSERT(rig_stream_write(rig, stream, iq, sizeof(iq), &written,
+                                     0, &info) == RIG_OK);
+        TEST_ASSERT(written == sizeof(iq));
+        info.flags = RIG_STREAM_TIME_FLAG_EOB;
+        TEST_ASSERT(rig_stream_write(rig, stream, iq, 0, &written,
+                                     0, &info) == RIG_OK);
+    }
+
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+    int releases = 0;
+
+    for (int i = 0; i < 300 && releases < 2; i++)
+    {
+        pthread_mutex_lock(&watch.lock);
+        releases = watch.releases;
+        pthread_mutex_unlock(&watch.lock);
+
+        if (releases < 2)
+        {
+            hl_usleep(10000);
+        }
+    }
+
+    rig_stream_close(rig, stream);
+    TEST_CHECK(releases == 2);
+    TEST_CHECK(watch.keys == 2);
+    TEST_CHECK(watch.avail_at_key == sizeof(iq));
+    TEST_CHECK(watch.avail_at_release == 0);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+/* A residual partial frame in the TX ring must not spin the scheduler or
+ * prevent rig_stream_drain() from completing. */
+static void test_tx_partial_frame_drains_without_spinning(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    unsigned char partial[5] = { 1, 2, 3, 4, 5 };
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, stream, partial, sizeof(partial),
+                                 &written, 100, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(partial));
+
+    TEST_CHECK(rig_stream_drain(rig, stream, 1000) == RIG_OK);
+    TEST_CHECK(stream_ringbuf_available(&stream->ringbuf) == 0);
+
+    rig_stream_close(rig, stream);
+    close_dummy(rig);
+}
+
+
 TEST_LIST =
 {
     { "caps_query",                   test_caps_query },
@@ -3416,6 +4038,7 @@ TEST_LIST =
     { "require_native_per_stage",     test_require_native_per_stage },
     { "codec_rx_frame_sequence",      test_codec_rx_frame_sequence },
     { "codec_loopback_roundtrip",     test_codec_loopback_roundtrip },
+    { "codec_tx_pause_holds_queued_frame", test_codec_tx_pause_holds_queued_frame },
 #ifdef HAVE_SAMPLERATE
     { "resample_quality_open",        test_resample_quality_open },
     { "audio_rx_tone_resampled",      test_audio_rx_tone_resampled },
@@ -3455,6 +4078,14 @@ TEST_LIST =
     { "timed_tx_late_counter",                 test_timed_tx_late_counter },
     { "tx_write_overrun_direct",               test_tx_write_overrun_direct },
     { "timed_tx_gates_and_keys_ptt",           test_timed_tx_gates_and_keys_ptt },
+    { "tx_failed_pending_sob_never_keys", test_tx_failed_pending_sob_never_keys },
+    { "tx_burst_ptt_waits_for_audio_consumption", test_tx_burst_ptt_waits_for_audio_consumption },
+    { "tx_burst_ptt_releases_after_overrun",   test_tx_burst_ptt_releases_after_overrun },
+    { "failed_tx_releases_burst_ptt_before_close", test_failed_tx_releases_burst_ptt_before_close },
+    { "tx_burst_close_after_drain_releases_ptt", test_tx_burst_close_after_drain_releases_ptt },
+    { "tx_burst_multichannel_iq_waits_for_all_frames", test_tx_burst_multichannel_iq_waits_for_all_frames },
+    { "tx_iq_overwrite_preserves_next_burst_boundary", test_tx_iq_overwrite_preserves_next_burst_boundary },
+    { "tx_partial_frame_drains_without_spinning", test_tx_partial_frame_drains_without_spinning },
     { "timed_tx_horizon_rejected",             test_timed_tx_horizon_rejected },
     { NULL, NULL }
 };
