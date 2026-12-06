@@ -19,6 +19,8 @@
 #include "test_debug.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hamlib/port.h"
@@ -35,6 +37,8 @@
 static int backend_opened_in_direct_mode;
 static int backend_closed_in_direct_mode;
 static int frame_sent;
+/* Set by a test once rig_open() has returned; read by the reader thread. */
+static int reader_logs_error;
 
 /* The backend's open and close hooks run while no reader owns the port. */
 static int stub_rig_open(RIG *rig)
@@ -69,6 +73,13 @@ static int stub_read_frame_direct(RIG *rig, size_t buffer_length,
     /* Keep the reader alive until the normal stop path asks it to exit. */
     while (STATE(rig)->async_data_handler_thread_run)
     {
+        if (__atomic_load_n(&reader_logs_error, __ATOMIC_ACQUIRE))
+        {
+            /* Too long for rig_debug()'s stack buffer, so it allocates one. */
+            rig_debug(RIG_DEBUG_ERR, "%s: %02000d\n", __func__, 0);
+            return -RIG_EIO;
+        }
+
         hl_usleep(1000);
     }
 
@@ -304,6 +315,147 @@ static void test_backend_without_frame_reader_starts_no_reader(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
+/* Bionic cannot cancel a thread, and Hamlib does not try to there. */
+#ifndef __ANDROID__
+/* Waits up to five seconds for a flag that another thread sets. */
+static int wait_for(const int *flag)
+{
+    int i;
+
+    for (i = 0; i < 5000 && !__atomic_load_n(flag, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(1000);
+    }
+
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static pthread_t test_thread;
+static int hold_reader_log;
+static int reader_in_log;
+static int log_returned;
+static int close_returned;
+
+static void *close_rig(void *arg)
+{
+    rig_close((RIG *) arg);
+    __atomic_store_n(&close_returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* The debug lock is one for the process.  With it lost, or held by a reader
+ * that nothing stops, the next test that logs would hang if it ran in this
+ * process, as it does with --no-exec. */
+static void fail_and_end_process(const char *what)
+{
+    TEST_CHECK_(0, "%s", what);
+    exit(EXIT_FAILURE);
+}
+
+/* rig_close() on its own thread, so that a hang fails the test instead of
+ * stopping it. */
+static int rig_close_returns(RIG *rig, pthread_t *closer)
+{
+    __atomic_store_n(&close_returned, 0, __ATOMIC_RELEASE);
+
+    if (pthread_create(closer, NULL, close_rig, rig) != 0)
+    {
+        /* The reader a test holds in a callback stays there. */
+        fail_and_end_process("no thread for rig_close()");
+    }
+
+    return wait_for(&close_returned);
+}
+
+/* Holds the reader inside rig_debug(), with the debug lock taken. */
+static int hold_reader_in_log(enum rig_debug_level_e level, rig_ptr_t arg,
+                              const char *fmt, va_list ap)
+{
+    (void) level;
+    (void) arg;
+    (void) fmt;
+    (void) ap;
+
+    if (!pthread_equal(pthread_self(), test_thread))
+    {
+        __atomic_store_n(&reader_in_log, 1, __ATOMIC_RELEASE);
+
+        while (__atomic_load_n(&hold_reader_log, __ATOMIC_ACQUIRE))
+        {
+            hl_usleep(1000);
+            pthread_testcancel();
+        }
+    }
+
+    return 0;
+}
+
+static void *log_one_error(void *arg)
+{
+    (void) arg;
+    rig_debug(RIG_DEBUG_ERR, "%s: logged after the reader stopped\n", __func__);
+    __atomic_store_n(&log_returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Stopping the reader cancels its thread.  A reader cancelled while it logs
+ * must not keep the debug lock, or every later rig_debug() call would hang. */
+static void test_reader_stopped_while_logging_releases_debug_lock(void)
+{
+    RIG *rig = new_test_rig(1);
+    pthread_t closer;
+    pthread_t logger;
+
+    TEST_ASSERT(rig != NULL);
+    test_thread = pthread_self();
+    /* Only error messages reach the callback. */
+    rig_set_debug(RIG_DEBUG_ERR);
+    rig_set_debug_callback(hold_reader_in_log, NULL);
+    __atomic_store_n(&hold_reader_log, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_in_log, 0, __ATOMIC_RELEASE);
+    /* The reader has no frame to deliver, it only waits. */
+    frame_sent = 1;
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* Only now: rig_open() logs too, and would wait for the held lock. */
+    __atomic_store_n(&reader_logs_error, 1, __ATOMIC_RELEASE);
+
+    if (!wait_for(&reader_in_log))
+    {
+        fail_and_end_process("the reader logged no error");
+    }
+
+    /* The callback holds the reader, and the lock, until this has returned. */
+    if (!rig_close_returns(rig, &closer))
+    {
+        fail_and_end_process(
+            "rig_close() does not stop a reader that is logging");
+    }
+
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+    __atomic_store_n(&hold_reader_log, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_logs_error, 0, __ATOMIC_RELEASE);
+
+    if (pthread_create(&logger, NULL, log_one_error, NULL) != 0)
+    {
+        fail_and_end_process("no thread to log from");
+    }
+
+    if (!wait_for(&log_returned))
+    {
+        fail_and_end_process(
+            "rig_debug() hangs once the reader was stopped while logging");
+    }
+
+    TEST_CHECK(pthread_join(logger, NULL) == 0);
+
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+#endif
+
 /* Configuration off means neither pipes nor a reader should be created. */
 static void test_disabled_async_never_prepares_routing(void)
 {
@@ -392,6 +544,10 @@ TEST_LIST =
       test_backend_managed_port_keeps_its_reader },
     { "backend_without_frame_reader_starts_no_reader",
       test_backend_without_frame_reader_starts_no_reader },
+#ifndef __ANDROID__
+    { "reader_stopped_while_logging_releases_debug_lock",
+      test_reader_stopped_while_logging_releases_debug_lock },
+#endif
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },
     { "skip_init_never_prepares_routing",
