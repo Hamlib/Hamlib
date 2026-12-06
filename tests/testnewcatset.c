@@ -520,6 +520,26 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
     return 0;
 }
 
+static int expect_ftx1_meter(RIG *rig, setting_t setting, float expected)
+{
+    value_t level = { .f = -1.0f };
+    int ret = rig->caps->get_level(rig, RIG_VFO_MAIN, setting, &level);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (level.f != expected)
+    {
+        fprintf(stderr, "FTX-1 %s: expected %g, got %g\n",
+                rig_strlevel(setting), expected, level.f);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
 static int restore_ftx1_field_power(RIG *rig)
 {
     const freq_t frequency = 14074000;
@@ -550,7 +570,14 @@ static int restore_ftx1_field_power(RIG *rig)
         return -RIG_EPROTO;
     }
 
-    return rig->caps->set_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, level);
+    ret = rig->caps->set_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, level);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    return expect_ftx1_meter(rig, RIG_LEVEL_RFPOWER_METER_WATTS, 4.0f);
 }
 
 static int test_ftx1_field_power_recovery(void)
@@ -564,11 +591,71 @@ static int test_ftx1_field_power_recovery(void)
         { "PC;", "PC1005;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
+        { "RM5;", "RM5125000;" },
     };
 
     return run_ftx1_case("FTX-1 Field power recovery", exchanges,
                          sizeof(exchanges) / sizeof(exchanges[0]),
                          restore_ftx1_field_power);
+}
+
+static int read_ftx1_spa1_meter(RIG *rig)
+{
+    int ret = expect_ftx1_meter(rig, RIG_LEVEL_RFPOWER_METER_WATTS, 100.0f);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    return expect_ftx1_meter(rig, RIG_LEVEL_RFPOWER_METER, 1.0f);
+}
+
+static int retry_ftx1_spa1_meter(RIG *rig)
+{
+    value_t level = { .f = -1.0f };
+    int ret = rig->caps->get_level(rig, RIG_VFO_MAIN,
+                                   RIG_LEVEL_RFPOWER_METER_WATTS, &level);
+
+    if (ret != -RIG_EPROTO || level.f != -1.0f)
+    {
+        fprintf(stderr, "FTX-1 meter: malformed PC reply returned %d and %g\n",
+                ret, level.f);
+        return -RIG_EPROTO;
+    }
+
+    return read_ftx1_spa1_meter(rig);
+}
+
+static int test_ftx1_spa1_power_meter(void)
+{
+    static const struct cat_exchange normal[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "RM5;", "RM5185000;" },
+        { "RM5;", "RM5185000;" },
+    };
+    static const struct cat_exchange recovered[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "?;" },
+        { "VE4;", "?;" },
+        { "PC;", "PC2bad;" },
+        { "PC;", "PC2100;" },
+        { "RM5;", "RM5185000;" },
+        { "RM5;", "RM5185000;" },
+    };
+
+    return run_ftx1_case("FTX-1 SPA-1 meter", normal,
+                         sizeof(normal) / sizeof(normal[0]),
+                         read_ftx1_spa1_meter)
+           || run_ftx1_case("FTX-1 SPA-1 meter recovery", recovered,
+                            sizeof(recovered) / sizeof(recovered[0]),
+                            retry_ftx1_spa1_meter);
 }
 
 int main(void)
@@ -619,7 +706,8 @@ int main(void)
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
-             || test_ftx1_field_power_recovery() != 0;
+             || test_ftx1_field_power_recovery() != 0
+             || test_ftx1_spa1_power_meter() != 0;
 
 #ifdef _WIN32
     WSACleanup();
