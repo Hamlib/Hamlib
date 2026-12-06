@@ -88,9 +88,9 @@ static size_t pkt_data_len(const struct rig_stream_packet_header *hdr)
     return hdr->payload_len > skip ? hdr->payload_len - skip : 0;
 }
 
-/* Globals required by rigctl_parse.c */
-int lock_mode = 0;
-powerstat_t rig_powerstat = RIG_POWER_ON;
+/* Globals required by rigctl_parse.c are provided by libhamlib. */
+extern int lock_mode;
+extern powerstat_t rig_powerstat;
 extern int is_rigctld;
 
 
