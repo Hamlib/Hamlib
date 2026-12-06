@@ -1124,7 +1124,7 @@ static void rig_open_close_lines(RIG *rig)
     if ((pttp->type.ptt == RIG_PTT_SERIAL_RTS || pttp->type.ptt == RIG_PTT_SERIAL_DTR)
             && pttp->fd >= 0 && pttp->fd != rp->fd)
     {
-        port_close(pttp, RIG_PORT_SERIAL);
+        ser_close(pttp);
         pttp->fd = -1;
     }
 
@@ -1132,7 +1132,7 @@ static void rig_open_close_lines(RIG *rig)
             || dcdp->type.dcd == RIG_DCD_SERIAL_CAR)
             && dcdp->fd >= 0 && dcdp->fd != rp->fd && dcdp->fd != pttp->fd)
     {
-        port_close(dcdp, RIG_PORT_SERIAL);
+        ser_close(dcdp);
         dcdp->fd = -1;
     }
 }
@@ -1914,7 +1914,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -1929,7 +1929,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -1967,9 +1967,11 @@ int HAMLIB_API rig_close(RIG *rig)
     case RIG_DCD_SERIAL_DSR:
     case RIG_DCD_SERIAL_CTS:
     case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
+        /* opened with ser_open(): closed with ser_close(), which, unlike
+         * port_close(), has no async pipes to close */
+        if (dcdp->fd >= 0 && dcdp->fd != rp->fd)
         {
-            port_close(dcdp, RIG_PORT_SERIAL);
+            ser_close(dcdp);
         }
 
         break;
