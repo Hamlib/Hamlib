@@ -1,5 +1,5 @@
 /*
- * Hamlib Yaesu NewCAT set command transaction tests
+ * Hamlib Yaesu NewCAT command transaction tests
  * Copyright (c) 2026 by Hamlib Team
  *
  * This library is free software; you can redistribute it and/or
@@ -28,6 +28,7 @@ extern struct rig_caps ft710_caps;
 extern struct rig_caps ft9000_caps;
 extern struct rig_caps ft891_caps;
 extern struct rig_caps ft991_caps;
+extern struct rig_caps ftx1_caps;
 
 enum peer_response
 {
@@ -56,6 +57,20 @@ struct peer_case
 struct query_case
 {
     int fd;
+    int status;
+};
+
+struct cat_exchange
+{
+    const char *command;
+    const char *reply;
+};
+
+struct cat_script
+{
+    int fd;
+    const struct cat_exchange *exchanges;
+    size_t count;
     int status;
 };
 
@@ -213,6 +228,37 @@ static int write_all(int fd, const char *buffer)
     }
 
     return 0;
+}
+
+static void *run_cat_script(void *arg)
+{
+    struct cat_script *script = arg;
+    char command[32];
+
+    for (size_t i = 0; i < script->count; i++)
+    {
+        const struct cat_exchange *exchange = &script->exchanges[i];
+
+        if (read_frame(script->fd, command, sizeof(command), 2000) != 0)
+        {
+            fprintf(stderr, "CAT: timed out waiting for %s\n", exchange->command);
+            return NULL;
+        }
+
+        if (strcmp(command, exchange->command) != 0)
+        {
+            fprintf(stderr, "CAT: expected %s, got %s\n", exchange->command, command);
+            return NULL;
+        }
+
+        if (exchange->reply && write_all(script->fd, exchange->reply) != 0)
+        {
+            return NULL;
+        }
+    }
+
+    script->status = 0;
+    return NULL;
 }
 
 static void *run_set_peer(void *arg)
@@ -419,6 +465,112 @@ static int run_case(const char *name, rig_model_t model,
     return 0;
 }
 
+static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
+                         size_t count, int (*exercise)(RIG *))
+{
+    int sockets[2];
+    pthread_t thread;
+    struct cat_script script = { .exchanges = exchanges, .count = count, .status = -1 };
+    RIG *rig;
+    int ret = -RIG_EINTERNAL;
+
+    if (open_test_connection(sockets) != 0)
+    {
+        perror("test socket setup");
+        return 1;
+    }
+
+    rig = rig_init(RIG_MODEL_FTX1);
+
+    if (rig != NULL)
+    {
+        RIGPORT(rig)->fd = sockets[0];
+        RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+        RIGPORT(rig)->timeout = 300;
+        RIGPORT(rig)->retry = 0;
+        STATE(rig)->auto_power_on = 0;
+        script.fd = sockets[1];
+
+        if (pthread_create(&thread, NULL, run_cat_script, &script) == 0)
+        {
+            ret = rig->caps->rig_open(rig);
+
+            if (ret == RIG_OK)
+            {
+                ret = exercise(rig);
+            }
+
+            pthread_join(thread, NULL);
+        }
+
+        RIGPORT(rig)->fd = -1;
+        rig_cleanup(rig);
+    }
+
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+
+    if (ret != RIG_OK || script.status != 0)
+    {
+        fprintf(stderr, "%s: rig status %d, CAT script status %d\n",
+                name, ret, script.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int restore_ftx1_field_power(RIG *rig)
+{
+    const freq_t frequency = 14074000;
+    const freq_range_t *range;
+    value_t level = { .f = -1.0f };
+    unsigned int mwpower = 0;
+    int ret = rig->caps->get_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, &level);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    ret = rig_power2mW(rig, &mwpower, level.f, frequency, RIG_MODE_USB);
+
+    if (ret != RIG_OK || level.f != 0.5f || mwpower != 5000)
+    {
+        fprintf(stderr, "Field power: expected 0.5 and 5000 mW, got %g and %u\n",
+                level.f, mwpower);
+        return -RIG_EPROTO;
+    }
+
+    range = rig_get_range(STATE(rig)->tx_range_list, frequency, RIG_MODE_USB);
+
+    if (range == NULL || range->high_power != 10000 || range->low_power != 500)
+    {
+        fprintf(stderr, "Field power: expected a 500 to 10000 mW TX range\n");
+        return -RIG_EPROTO;
+    }
+
+    return rig->caps->set_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, level);
+}
+
+static int test_ftx1_field_power_recovery(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "?;" },
+        { "VE4;", "?;" },
+        { "PC;", "PC1005;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+    };
+
+    return run_ftx1_case("FTX-1 Field power recovery", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         restore_ftx1_field_power);
+}
+
 int main(void)
 {
     int result;
@@ -439,6 +591,7 @@ int main(void)
     rig_register(&ft9000_caps);
     rig_register(&ft891_caps);
     rig_register(&ft991_caps);
+    rig_register(&ftx1_caps);
 
     result = run_case("FT-891 tune", RIG_MODEL_FT891, ACTION_TUNE,
                       "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
@@ -465,7 +618,8 @@ int main(void)
              || run_case("FT-9000 tune", RIG_MODEL_FT9000, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
-                         "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0;
+                         "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
+             || test_ftx1_field_power_recovery() != 0;
 
 #ifdef _WIN32
     WSACleanup();
