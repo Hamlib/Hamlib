@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <hamlib/rig.h>
+#include "cal.h"
 #include "misc.h"
 #include "yaesu.h"
 #include "newcat.h"
@@ -435,6 +436,41 @@ int ftx1_get_power(RIG *rig, float *val)
     }
 
     return ret;
+}
+
+int ftx1_get_rfpower_meter(RIG *rig, bool in_watts, float *val)
+{
+    int head_type = ftx1_has_spa1(rig) ? FTX1_HEAD_SPA1 : ftx1_get_head_type(rig);
+    int raw;
+    int ret;
+    float watts;
+
+    if (head_type == FTX1_HEAD_UNKNOWN)
+    {
+        ret = ftx1_read_power(rig, &head_type, NULL);
+
+        if (ret != RIG_OK)
+        {
+            return ret;
+        }
+    }
+
+    ret = ftx1_get_meter(rig, 5, &raw);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    watts = rig_raw2val_float(raw, &rig->caps->rfpower_meter_cal);
+
+    if (head_type != FTX1_HEAD_SPA1)
+    {
+        watts /= 10;
+    }
+
+    *val = in_watts ? watts : ftx1_watts_to_normalized(watts, head_type);
+    return RIG_OK;
 }
 
 /* Set VOX Gain (VG P1P2P3;) */
