@@ -3482,7 +3482,7 @@ declare_proto_rig(get_mode_bandwidths)
 
         SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
                  rig_passband_wide(rig, mode_bit));
-        fprintf(fout, "Wide=%s", freqbuf);
+        fprintf(fout, "Wide=%s\n", freqbuf);
     }
 
 
