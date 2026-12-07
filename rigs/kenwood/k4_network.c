@@ -23,6 +23,7 @@
 #include <linux/sockios.h>
 #endif
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <openssl/ssl.h>
@@ -61,6 +62,7 @@
 #define K4_AUDIO_FORMAT TOKEN_BACKEND(915)
 #define K4_OPUS_BITRATE TOKEN_BACKEND(916)
 #define K4_OPUS_TX_CHANNELS TOKEN_BACKEND(917)
+#define K4_TRANSPORT TOKEN_BACKEND(918)
 
 #define K4_PSK_CIPHERS \
     "ECDHE-PSK-AES256-CBC-SHA384:ECDHE-PSK-CHACHA20-POLY1305:" \
@@ -80,6 +82,8 @@ enum k4_tx_recovery { K4_RECOVERY_NONE, K4_RECOVERY_RX, K4_RECOVERY_QUIET,
 
 enum k4_tx_confirmation { K4_TX_UNCONFIRMED, K4_TX_CONFIRMING, K4_TX_OBSERVED };
 
+enum k4_readback { K4_FIRST_REPLY, K4_RETAINED_REPLY, K4_UDP_STARTUP_EM };
+
 struct k4_session
 {
     RIG *rig;
@@ -90,7 +94,7 @@ struct k4_session
     int changed_monotonic;
     pthread_t thread;
     int started, stop, error, fd;
-    int tls, receiver, authority, need_rx;
+    int tls, udp, receiver, authority, need_rx;
     int encode_mode, opus_bitrate, opus_tx_channels, tx_new_burst;
 #ifdef HAVE_K4_OPUS
     OpusDecoder *rx_opus;
@@ -143,6 +147,7 @@ struct k4_session
     char expected[4];
     char response[K4_CAT_MAX];
     int pending, sent, result, retained, retained_error;
+    int awaiting_udp_em;
     int observing_setter, setter_error;
     char setter_expected[4];
     int barrier, pings_outstanding;
@@ -276,6 +281,12 @@ static const struct confparams k4_config[] =
         K4_OPUS_TX_CHANNELS, "k4_opus_tx_channels", "Opus TX channels",
         "TX channel count for EM2/EM3 Opus encoding (1=mono, 2=stereo)",
         "2", RIG_CONF_NUMERIC, { .n = {1, 2, 1} }
+    },
+    {
+        K4_TRANSPORT, "k4_transport", "K4 transport",
+        "TCP or DTLS 1.2 PSK over UDP. Keying, audio TX, and verified changes "
+        "to VFO frequency and split require TCP",
+        "tcp", RIG_CONF_COMBO, { .c = { .combostr = { "tcp", "udp", NULL } } }
     },
     { .token = RIG_CONF_END }
 };
@@ -536,6 +547,16 @@ static void fail_locked(struct k4_session *s, int error)
 
 static void expire_command_locked(struct k4_session *s)
 {
+    /* Only startup can retry this idempotent EM negotiation. Failure of the
+     * final attempt closes the association before any client CAT request. */
+    if (s->awaiting_udp_em)
+    {
+        s->pending = 0;
+        s->result = s->response[0] ? -RIG_EPROTO : -RIG_ETIMEOUT;
+        pthread_cond_broadcast(&s->changed);
+        return;
+    }
+
     if (s->sent) { fail_locked(s, -RIG_ETIMEOUT); return; }
 
     rig_debug(RIG_DEBUG_ERR,
@@ -568,7 +589,7 @@ static int socket_wait(int fd, short events, int64_t deadline)
     }
 }
 
-enum k4_tls_operation { K4_TLS_CONNECT, K4_TLS_READ, K4_TLS_WRITE };
+enum k4_tls_operation { K4_TLS_CONNECT, K4_TLS_READ, K4_TLS_WRITE, K4_TLS_SHUTDOWN };
 
 /* OpenSSL's socket BIO cannot use MSG_NOSIGNAL. Preserve the caller's signal
  * policy and any pre-existing pending SIGPIPE while consuming only a signal
@@ -595,7 +616,8 @@ static int tls_io(struct k4_session *s, enum k4_tls_operation operation,
 #endif
     int result = operation == K4_TLS_CONNECT ? SSL_connect(s->ssl)
                  : operation == K4_TLS_READ ? SSL_read(s->ssl, (void *)buffer, size)
-                 : SSL_write(s->ssl, buffer, size);
+                 : operation == K4_TLS_WRITE ? SSL_write(s->ssl, buffer, size)
+                 : SSL_shutdown(s->ssl);
 #if defined(SIGPIPE) && !defined(SO_NOSIGPIPE)
     int saved_errno = errno;
 
@@ -665,6 +687,8 @@ static int send_bytes(struct k4_session *s, const unsigned char *data,
 static int send_frame(struct k4_session *s, const unsigned char *payload,
                       size_t size)
 {
+    if (s->udp) { return send_bytes(s, payload, size); }
+
     unsigned char frame[4 * K4_TX_SAMPLES + 32];
 
     if (size + 12 > sizeof(frame)) { return -RIG_EINVAL; }
@@ -896,7 +920,7 @@ static void ingest_cat(struct k4_session *s)
         {
             if (s->retained == 1) { s->retained = 2; }
         }
-        else
+        else if (!s->awaiting_udp_em)
         {
             s->pending = 0;
             s->result = RIG_OK;
@@ -967,6 +991,16 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
             }
         }
 
+        /* Coalesced reports may include the RDY snapshot before the readback. */
+        if (s->awaiting_udp_em && s->pending && s->sent
+                && strlen(s->response) == 3
+                && s->response[2] == '0' + s->encode_mode)
+        {
+            s->pending = 0;
+            s->result = RIG_OK;
+            pthread_cond_broadcast(&s->changed);
+        }
+
         return RIG_OK;
     }
 
@@ -1014,7 +1048,17 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
             if (s->rx_sequence_valid)
             {
-                unsigned missing = (unsigned char)(p[2] - s->rx_sequence - 1);
+                unsigned char diff = (unsigned char)(p[2] - s->rx_sequence);
+
+                if (s->udp && (diff == 0 || diff >= 128))
+                {
+                    rig_debug(RIG_DEBUG_VERBOSE,
+                              "K4 backend UDP RX duplicate/late audio packet dropped: seq=%u expected_after=%u\n",
+                              (unsigned)p[2], (unsigned)s->rx_sequence);
+                    return RIG_OK;
+                }
+
+                unsigned missing = (unsigned char)(diff - 1);
                 /* A full counter cycle, a reverse jump, or changing geometry
                  * cannot establish the number of missing samples. */
                 int ambiguous = received - s->rx_last_packet >=
@@ -1166,6 +1210,29 @@ static int parse_locked(struct k4_session *s)
 
 static int receive_locked(struct k4_session *s)
 {
+    if (s->udp)
+    {
+        for (int pkt = 0; pkt < 16; ++pkt)
+        {
+            int n = tls_io(s, K4_TLS_READ, s->input, (int)sizeof(s->input));
+
+            if (n <= 0)
+            {
+                int e = SSL_get_error(s->ssl, n);
+                return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE
+                       ? RIG_OK : -RIG_EIO;
+            }
+
+            int rc = payload_locked(s, s->input, (size_t)n);
+
+            if (rc != RIG_OK) { return rc; }
+
+            s->last_receive = now_ms();
+        }
+
+        return RIG_OK;
+    }
+
     size_t available = sizeof(s->input) - s->input_len;
     int n;
 
@@ -1201,6 +1268,8 @@ static int receive_locked(struct k4_session *s)
 
 static int socket_queued(struct k4_session *s, int *queued)
 {
+    if (s->udp) { *queued = 0; return RIG_OK; }
+
 #ifdef SO_NWRITE
     socklen_t length = sizeof(*queued);
     return getsockopt(s->fd, SOL_SOCKET, SO_NWRITE, queued,
@@ -1663,6 +1732,11 @@ static void *worker(void *opaque)
                 s->need_rx = 0;
             }
 
+            if (s->udp && s->ssl && (!s->error || s->error == -RIG_ENAVAIL))
+            {
+                (void)tls_io(s, K4_TLS_SHUTDOWN, NULL, 0);
+            }
+
             shutdown(s->fd, SHUT_RDWR);
             pthread_mutex_unlock(&s->lock);
             break;
@@ -1740,7 +1814,7 @@ static void *worker(void *opaque)
         {
             rc = send_cat(s, "PING");
 
-            if (rc == RIG_OK) { ++s->pings_outstanding; }
+            if (rc == RIG_OK && !s->udp) { ++s->pings_outstanding; }
 
             s->last_ping = now_ms();
         }
@@ -1772,9 +1846,9 @@ static int wait_recovery_locked(struct k4_session *s)
     return s->error ? s->error : s->stop ? -RIG_ENAVAIL : RIG_OK;
 }
 
-/* A timeout poisons the session: a delayed reply must not satisfy a later request. */
+/* Client queries fail the session on a reply timeout to preserve correlation. */
 static int transaction(RIG *rig, const char *command, char *reply, size_t size,
-                       int fresh, int recovery_rx, int retained,
+                       int fresh, int recovery_rx, enum k4_readback readback,
                        int64_t deadline)
 {
     struct k4_session *s = session(rig);
@@ -1796,7 +1870,15 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
     /* TX authority belongs exclusively to set_ptt; raw CAT cannot bypass it. */
     if (!permitted_cat(command) && !(recovery_rx && !strcmp(command, "RX"))) { rc = -RIG_ECONF; }
 
-    if (rc == RIG_OK && size && !fresh && cached_query(command))
+    int verified_setter = !size
+                          && (((!strncmp(command, "FA", 2) || !strncmp(command, "FB", 2))
+                               && strlen(command) == 13 && strspn(command + 2, "0123456789") == 11)
+                              || !strcmp(command, "FT0") || !strcmp(command, "FT1"));
+
+    /* Reordered CAT reports cannot establish retained setter state. */
+    if (rc == RIG_OK && s->udp && verified_setter) { rc = -RIG_ENAVAIL; }
+
+    if (rc == RIG_OK && !s->udp && size && !fresh && cached_query(command))
     {
         for (size_t i = 0; i < s->cache_count; ++i)
             if (!strcmp(s->cache[i].key, key))
@@ -1824,16 +1906,17 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
 
     if (rc == RIG_OK)
     {
-        if (!size && ((!strncmp(command, "FA", 2) || !strncmp(command, "FB", 2))
-                      && strlen(command) == 13 && strspn(command + 2, "0123456789") == 11
-                      || !strcmp(command, "FT0") || !strcmp(command, "FT1")))
+        if (verified_setter)
         {
             s->observing_setter = 1;
             s->setter_error = 0;
             key_of(command, s->setter_expected);
         }
 
-        s->retained = retained ? 1 : 0;
+        int retained = readback == K4_RETAINED_REPLY;
+        s->awaiting_udp_em = readback == K4_UDP_STARTUP_EM;
+        s->response[0] = 0;
+        s->retained = retained && !s->udp;
         s->retained_error = retained && s->observing_setter
                             && !strcmp(key, s->setter_expected) && s->setter_error;
 
@@ -1866,8 +1949,8 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
 
         s->pending = 1;
         s->sent = 0;
-        /* PONG orders CAT traffic; VFO-dependent power recall may still be pending. */
-        s->barrier = fresh ? 1 : 0;
+        /* PONG fences CAT reports only on an ordered transport. */
+        s->barrier = fresh && !s->udp;
 
         while (s->pending && !s->error)
         {
@@ -1879,6 +1962,7 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
         }
 
         rc = s->result;
+        s->awaiting_udp_em = 0;
 
         if (rc == RIG_OK && retained && s->retained_error) { rc = -RIG_ERJCTED; }
 
@@ -1919,7 +2003,8 @@ int k4_network_query_retained_until(RIG *rig, const char *command, char *reply,
 {
     if (!size || !reply) { return -RIG_EINVAL; }
 
-    return transaction(rig, command, reply, size, 1, 0, 1, deadline);
+    return transaction(rig, command, reply, size, 1, 0,
+                       K4_RETAINED_REPLY, deadline);
 }
 
 static int open_error(struct k4_session *s, const char *reason, int rc,
@@ -2061,6 +2146,9 @@ static unsigned int psk(SSL *ssl, const char *hint, char *identity,
 
 static int connect_session(struct k4_session *s, const char *endpoint)
 {
+    if (s->udp && !s->tls)
+    { return open_error(s, "UDP transport requires DTLS (k4_tls=1)", -RIG_ECONF, 0); }
+
     char host[256];
     unsigned port = s->tls ? 9204 : 9205;
     struct sockaddr_storage address;
@@ -2097,30 +2185,46 @@ static int connect_session(struct k4_session *s, const char *endpoint)
     /* Numeric IPv4 keeps connection deadlines bounded. */
     else { return open_error(s, "endpoint requires a numeric IPv4 address", -RIG_ECONF, 0); }
 
-    s->fd = socket(AF_INET, SOCK_STREAM, 0);
+    s->fd = socket(AF_INET, s->udp ? SOCK_DGRAM : SOCK_STREAM, 0);
 
     if (s->fd < 0) { return open_error(s, "socket creation failed; detail is errno", -RIG_EIO, errno); }
 
-    int nodelay = 1;
-    /* Kernel accounting includes per-packet memory beyond wire bytes; the
-     * output-queue check, rather than this allocation, bounds audio latency. */
     int send_buffer = s->tx_backlog_ms * (int)tx_bytes_per_ms(s) * 4;
 
-    if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))
-            || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
-    { return open_error(s, "TCP latency/buffer setup failed; detail is errno", -RIG_EIO, errno); }
+    if (s->udp)
+    {
+        if (send_buffer < 65536) { send_buffer = 65536; }
 
-    int queued;
+        int recv_buffer = 262144;
 
-    if (socket_queued(s, &queued) != RIG_OK)
-    { return open_error(s, "TCP output-queue accounting unavailable", -RIG_ENAVAIL, 0); }
+        if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
+        { return open_error(s, "UDP send-buffer setup failed; detail is errno", -RIG_EIO, errno); }
+
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &recv_buffer, sizeof(recv_buffer));
+    }
+    else
+    {
+        int nodelay = 1;
+        /* Kernel accounting includes per-packet memory beyond wire bytes; the
+         * output-queue check, rather than this allocation, bounds audio latency. */
+
+        if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))
+                || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
+        { return open_error(s, "TCP latency/buffer setup failed; detail is errno", -RIG_EIO, errno); }
+
+        int queued;
+
+        if (socket_queued(s, &queued) != RIG_OK)
+        { return open_error(s, "TCP output-queue accounting unavailable", -RIG_ENAVAIL, 0); }
+    }
 
 #ifdef SO_NOSIGPIPE
-    int yes = 1;
+    {
+        int yes = 1;
 
-    if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)))
-    { return open_error(s, "TCP SIGPIPE suppression failed", -RIG_EIO, errno); }
-
+        if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)))
+        { return open_error(s, "socket SIGPIPE suppression failed", -RIG_EIO, errno); }
+    }
 #endif
 
     if (fcntl(s->fd, F_SETFL, O_NONBLOCK) < 0)
@@ -2131,7 +2235,8 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
     if (rc < 0)
     {
-        if (errno != EINPROGRESS) { return open_error(s, "TCP connect failed; detail is errno", -RIG_EIO, errno); }
+        if (s->udp || errno != EINPROGRESS)
+        { return open_error(s, s->udp ? "UDP connect failed; detail is errno" : "TCP connect failed; detail is errno", -RIG_EIO, errno); }
 
         rc = socket_wait(s->fd, POLLOUT, deadline);
 
@@ -2148,16 +2253,17 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
     /* Some kernels retune send capacity during connect. */
     if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
-    { return open_error(s, "connected TCP send-buffer setup failed", -RIG_EIO, errno); }
+    { return open_error(s, "connected socket send-buffer setup failed", -RIG_EIO, errno); }
 
     if (s->tls)
     {
-        s->ssl_ctx = SSL_CTX_new(TLS_client_method());
+        int proto = s->udp ? DTLS1_2_VERSION : TLS1_2_VERSION;
+        s->ssl_ctx = SSL_CTX_new(s->udp ? DTLS_client_method() : TLS_client_method());
 
         if (!s->ssl_ctx) { return open_error(s, "TLS context creation failed", -RIG_EIO, 0); }
 
-        if (!SSL_CTX_set_min_proto_version(s->ssl_ctx, TLS1_2_VERSION)
-                || !SSL_CTX_set_max_proto_version(s->ssl_ctx, TLS1_2_VERSION)
+        if (!SSL_CTX_set_min_proto_version(s->ssl_ctx, proto)
+                || !SSL_CTX_set_max_proto_version(s->ssl_ctx, proto)
                 || !SSL_CTX_set_cipher_list(s->ssl_ctx, K4_PSK_CIPHERS))
         { return open_error(s, "TLS protocol or PSK cipher setup failed", -RIG_EIO, 0); }
 
@@ -2167,7 +2273,22 @@ static int connect_session(struct k4_session *s, const char *endpoint)
         if (!s->ssl) { return open_error(s, "TLS session creation failed", -RIG_EIO, 0); }
 
         SSL_set_app_data(s->ssl, s);
-        SSL_set_fd(s->ssl, s->fd);
+
+        if (s->udp)
+        {
+            BIO *bio = BIO_new_dgram(s->fd, BIO_NOCLOSE);
+
+            if (!bio) { return open_error(s, "DTLS datagram BIO creation failed", -RIG_EIO, 0); }
+
+            BIO_ctrl_set_connected(bio, &address);
+            SSL_set_bio(s->ssl, bio, bio);
+            SSL_set_options(s->ssl, SSL_OP_NO_QUERY_MTU);
+            SSL_set_mtu(s->ssl, 1200);
+        }
+        else
+        {
+            SSL_set_fd(s->ssl, s->fd);
+        }
 
         for (;;)
         {
@@ -2183,10 +2304,33 @@ static int connect_session(struct k4_session *s, const char *endpoint)
             if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
             { return handshake_error(s, rc, error, saved_errno); }
 
+            int64_t wait_deadline = deadline;
+
+            if (s->udp)
+            {
+                struct timeval tv;
+
+                if (DTLSv1_get_timeout(s->ssl, &tv) == 1)
+                {
+                    int64_t dtls_deadline = now_ms() + (int64_t)tv.tv_sec * 1000
+                                            + tv.tv_usec / 1000;
+
+                    if (dtls_deadline < wait_deadline) { wait_deadline = dtls_deadline; }
+                }
+            }
+
             rc = socket_wait(s->fd, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
-                             deadline);
+                             wait_deadline);
+
+            if (s->udp && rc == -RIG_ETIMEOUT && now_ms() < deadline)
+            {
+                DTLSv1_handle_timeout(s->ssl);
+                continue;
+            }
 
             if (rc != RIG_OK) { return open_error(s, "TLS handshake wait failed", rc, 0); }
+
+            if (s->udp) { DTLSv1_handle_timeout(s->ssl); }
         }
     }
     else
@@ -2225,6 +2369,8 @@ static int k4_close(RIG *rig)
     fail_locked(s, -RIG_ENAVAIL);
     pthread_mutex_unlock(&s->lock);
 
+    int had_worker = s->started;
+
     if (s->started) { pthread_join(s->thread, NULL); s->started = 0; }
 
 #ifdef HAVE_K4_OPUS
@@ -2235,6 +2381,8 @@ static int k4_close(RIG *rig)
 
 #endif
 
+    if (!had_worker && s->udp && s->ssl) { (void)tls_io(s, K4_TLS_SHUTDOWN, NULL, 0); }
+
     if (s->ssl) { SSL_free(s->ssl); s->ssl = NULL; }
 
     if (s->ssl_ctx) { SSL_CTX_free(s->ssl_ctx); s->ssl_ctx = NULL; }
@@ -2244,6 +2392,50 @@ static int k4_close(RIG *rig)
     OPENSSL_cleanse(s->password, sizeof(s->password));
     s->password_len = 0;
     return rc;
+}
+
+static int verify_audio_format(struct k4_session *s, const char *setting)
+{
+    char reply[16];
+
+    if (!s->udp)
+    {
+        int rc = transaction(s->rig, "EM", reply, sizeof(reply), 1, 0,
+                             K4_RETAINED_REPLY, 0);
+        return rc == RIG_OK && strcmp(reply, setting) ? -RIG_EPROTO : rc;
+    }
+
+    const int64_t deadline = rig_monotonic_ms() + K4_TIMEOUT_MS;
+    int confirmed_once = 0;
+
+    for (;;)
+    {
+        int64_t probe = rig_monotonic_ms() + (K4_TIMEOUT_MS + 2) / 3;
+
+        if (probe > deadline) { probe = deadline; }
+
+        int rc = transaction(s->rig, "EM", reply, sizeof(reply), 1, 0,
+                             K4_UDP_STARTUP_EM, probe);
+
+        /* UDP cannot fence the RDY dump. An isolated matching report needs
+         * corroboration from a second explicit query before publication. */
+        if (rc == RIG_OK)
+        {
+            if (confirmed_once) { return RIG_OK; }
+            confirmed_once = 1;
+            continue;
+        }
+
+        if ((rc != -RIG_ETIMEOUT && rc != -RIG_EPROTO) || probe == deadline
+                || rig_monotonic_ms() >= deadline)
+        {
+            return rc;
+        }
+
+        confirmed_once = 0;
+        rc = transaction(s->rig, setting, NULL, 0, 0, 0, K4_FIRST_REPLY, deadline);
+        if (rc != RIG_OK) { return rc; }
+    }
 }
 
 static int k4_open(RIG *rig)
@@ -2333,9 +2525,11 @@ static int k4_open(RIG *rig)
         rc = k4_network_transaction(rig, latency, NULL, 0);
     }
 
-    if (rc == RIG_OK) { stage = "audio format verification failed"; rc = k4_network_query_retained(rig, "EM", identity, sizeof(identity)); }
-
-    if (rc == RIG_OK && strcmp(identity, em_cmd)) { rc = -RIG_EPROTO; }
+    if (rc == RIG_OK)
+    {
+        stage = "audio format verification failed";
+        rc = verify_audio_format(s, em_cmd);
+    }
 
     if (rc == RIG_OK)
     {
@@ -2355,7 +2549,7 @@ static int k4_open(RIG *rig)
         session_caps[1].sample_rates[0] = 12000;
         session_caps[1].channels[0] = session_tx_channels(s);
         session_caps[1].max_streams = 1;
-        rc = stream_set_session_caps(rig, session_caps, 2);
+        rc = stream_set_session_caps(rig, session_caps, !s->udp ? 2 : 1);
     }
 
     if (rc != RIG_OK) { open_error(s, stage, rc, 0); k4_close(rig); }
@@ -2546,6 +2740,17 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
         return RIG_OK;
     }
 
+    if (token == K4_TRANSPORT)
+    {
+        if (!strcmp(value, "tcp") || !strcmp(value, "TCP") || !strcmp(value, "0"))
+        { s->udp = 0; }
+        else if (!strcmp(value, "udp") || !strcmp(value, "UDP") || !strcmp(value, "1"))
+        { s->udp = 1; }
+        else { return -RIG_EINVAL; }
+
+        return RIG_OK;
+    }
+
     int n;
 
     if (!strcmp(value, "0") || (token == K4_RECEIVER && !strcmp(value, "Main"))) { n = 0; }
@@ -2569,7 +2774,7 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
         int enabled = 0;
         socklen_t length = sizeof(enabled);
 
-        if (s->fd < 0
+        if (s->udp || s->fd < 0
                 || getsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length)) { return -RIG_ENAVAIL; }
 
         sprintf(value, "%d", enabled);
@@ -2594,6 +2799,7 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
     else if (token == K4_AUDIO_FORMAT) { sprintf(value, "em%d", s->encode_mode); }
     else if (token == K4_OPUS_BITRATE) { sprintf(value, "%d", s->opus_bitrate); }
     else if (token == K4_OPUS_TX_CHANNELS) { sprintf(value, "%d", s->opus_tx_channels); }
+    else if (token == K4_TRANSPORT) { sprintf(value, "%s", s->udp ? "udp" : "tcp"); }
     else { return -RIG_EINVAL; }
 
     return RIG_OK;
@@ -2754,6 +2960,8 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
 
     if (!rx && stream->type != RIG_STREAM_TYPE_AUDIO_TX) { return -RIG_ENAVAIL; }
 
+    if (!rx && s->udp) { return -RIG_ENAVAIL; }
+
     if (!rx && PTTPORT(rig)->type.ptt != RIG_PTT_RIG
             && PTTPORT(rig)->type.ptt != RIG_PTT_RIG_MICDATA)
     {
@@ -2887,6 +3095,9 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     (void)vfo;
 
     if (ptt != RIG_PTT_OFF && ptt != RIG_PTT_ON && ptt != RIG_PTT_ON_DATA) { return -RIG_EINVAL; }
+
+    /* A delayed UDP TX command could arrive after a confirmed unkey. */
+    if (ptt != RIG_PTT_OFF && s->udp) { return -RIG_ENAVAIL; }
 
     if (ptt == RIG_PTT_OFF)
     {
