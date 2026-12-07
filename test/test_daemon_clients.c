@@ -942,6 +942,127 @@ void test_rigctld_set_channel_prompts_reach_the_client(void)
 }
 
 
+/* Send one line and read the reply up to and including its "RPRT" line
+ * (extended-response replies have several lines before it). Returns 0 with
+ * the reply in `buf`. */
+static int exchange(int sock, const char *line, char *buf, size_t size)
+{
+    size_t got = 0;
+
+    if (send(sock, line, strlen(line), 0) != (ssize_t)strlen(line))
+    {
+        snprintf(exchange_failure, sizeof(exchange_failure), "send: %s",
+                 strerror(errno));
+        return -1;
+    }
+
+    buf[0] = '\0';
+
+    for (;;)
+    {
+        const char *rprt = strstr(buf, "RPRT ");
+        ssize_t n;
+
+        if (rprt != NULL && strchr(rprt, '\n') != NULL)
+        {
+            return 0;
+        }
+
+        if (got >= size - 1)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "no room for the daemon's reply after %zu bytes", got);
+            return -1;
+        }
+
+        n = recv(sock, buf + got, size - 1 - got, 0);
+
+        if (n <= 0)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "waiting for the status of '%s': %s", line,
+                     n == 0 ? "connection closed" : strerror(errno));
+            return -1;
+        }
+
+        got += (size_t)n;
+        buf[got] = '\0';
+    }
+}
+
+/* A request that fails in the daemon itself, here a set_channel on a channel
+ * the rig has no capabilities for, is reported to its client and nothing
+ * more: the rig is not reopened, so another client's stream, which a reopen
+ * would close, stays open. */
+void test_rigctld_request_failure_keeps_other_streams(void)
+{
+    struct daemon_proc proc;
+    struct timeval tv = { EXCHANGE_TIMEOUT_MS / 1000,
+                          (EXCHANGE_TIMEOUT_MS % 1000) * 1000 };
+    char reply[2048];
+    char status_command[64];
+    const char *id_text;
+    int stream_id = -1;
+    int streamer;
+    int other;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    streamer = connect_to(proc.port);
+    other = connect_to(proc.port);
+
+    if (!TEST_CHECK_(streamer >= 0 && other >= 0, "could not connect to rigctld"))
+    {
+        stop_daemon(&proc);
+        return;
+    }
+
+    setsockopt(streamer, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(other, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (!TEST_CHECK_(exchange(streamer, "+\\stream_open AUDIO_RX PCM_S16 48000\n",
+                              reply, sizeof(reply)) == 0
+                     && (id_text = strstr(reply, "stream_id: ")) != NULL
+                     && sscanf(id_text, "stream_id: %d", &stream_id) == 1,
+                     "stream_open failed: '%s' %s", reply, exchange_failure))
+    {
+        dump_log(&proc);
+        close(streamer);
+        close(other);
+        stop_daemon(&proc);
+        return;
+    }
+
+    TEST_CHECK_(exchange(other, "\\set_channel 99\n", reply, sizeof(reply)) == 0
+                && strcmp(reply, "RPRT -2\n") == 0,
+                "set_channel on an unknown channel got '%s' %s", reply,
+                exchange_failure);
+
+    snprintf(status_command, sizeof(status_command), "+\\stream_status %d\n",
+             stream_id);
+
+    if (!TEST_CHECK_(exchange(streamer, status_command, reply, sizeof(reply)) == 0
+                     && strstr(reply, "RPRT 0\n") != NULL,
+                     "the other client's stream %d did not survive: '%s' %s",
+                     stream_id, reply, exchange_failure))
+    {
+        dump_log(&proc);
+    }
+
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
+    close(streamer);
+    close(other);
+    stop_daemon(&proc);
+}
+
+
 TEST_LIST =
 {
     { "rigctld_sessions_survive_churn", test_rigctld_sessions_survive_churn },
@@ -949,6 +1070,8 @@ TEST_LIST =
       test_rigctld_stalled_client_does_not_block_others },
     { "rigctld_set_channel_prompts_reach_the_client",
       test_rigctld_set_channel_prompts_reach_the_client },
+    { "rigctld_request_failure_keeps_other_streams",
+      test_rigctld_request_failure_keeps_other_streams },
     { "rotctld_sessions_survive_churn", test_rotctld_sessions_survive_churn },
     { "ampctld_sessions_survive_churn", test_ampctld_sessions_survive_churn },
     { NULL, NULL }

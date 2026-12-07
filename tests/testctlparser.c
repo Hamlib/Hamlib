@@ -606,6 +606,88 @@ done:
     is_rigctld = saved_is_rigctld;
     return result;
 }
+
+/* A stream command from a connection that does not own the stream is
+ * refused by the registry's ownership check: a failure of the request,
+ * which rigctld must report without reopening the rig. */
+static int check_stream_ownership_failure_flag(RIG *rig)
+{
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    struct rigctld_stream *stream;
+    int saved_is_rigctld = is_rigctld;
+    char command[64];
+    char response[512];
+    char *id_text;
+    int result = 1;
+    int stream_id = 0;
+    int ret;
+
+    is_rigctld = 1;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
+    rig_powerstat = RIG_POWER_ON;
+
+    if ((HAMLIB_STATE(rig)->comm_state == 0 && rig_open(rig) != RIG_OK)
+            || rigctld_stream_registry_init(&g_stream_registry) != 0)
+    {
+        is_rigctld = saved_is_rigctld;
+        return 1;
+    }
+
+    ret = parse_secure_network_command_output(rig,
+            "+\\stream_open AUDIO_RX PCM_S16 48000\n", &connection,
+            response, sizeof(response));
+    id_text = strstr(response, "stream_id: ");
+
+    if (ret != RIG_OK || id_text == NULL
+            || sscanf(id_text, "stream_id: %d", &stream_id) != 1)
+    {
+        fprintf(stderr, "stream_open failed: %d '%s'\n", ret, response);
+        goto done;
+    }
+
+    stream = rigctld_stream_registry_find_by_id(&g_stream_registry, stream_id);
+
+    if (stream == NULL)
+    {
+        fprintf(stderr, "stream %d not registered\n", stream_id);
+        goto done;
+    }
+
+    /* Another connection opened it. */
+    stream->client_id = rigctld_client_id_get() + 1;
+
+    snprintf(command, sizeof(command), "+\\stream_status %d\n", stream_id);
+    ret = parse_secure_network_command_output(rig, command, &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_EACCESS || !connection.request_failed)
+    {
+        fprintf(stderr, "stream_status of another client's stream: ret %d, "
+                "request_failed %d, response '%s'\n", ret,
+                connection.request_failed, response);
+        goto done;
+    }
+
+    snprintf(command, sizeof(command), "+\\stream_close %d\n", stream_id);
+    ret = parse_secure_network_command_output(rig, command, &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_EACCESS || !connection.request_failed)
+    {
+        fprintf(stderr, "stream_close of another client's stream: ret %d, "
+                "request_failed %d, response '%s'\n", ret,
+                connection.request_failed, response);
+        goto done;
+    }
+
+    result = 0;
+
+done:
+    rigctld_stream_registry_close_all(&g_stream_registry);
+    rigctld_stream_registry_destroy(&g_stream_registry);
+    is_rigctld = saved_is_rigctld;
+    return result;
+}
 #endif
 
 static int parse_command(RIG *rig, FILE *input, char *argv[], int argc,
@@ -1502,6 +1584,19 @@ static int check_request_failure_flag(RIG *rig, struct rig_caps *caps)
     {
         fprintf(stderr, "get_ant -RIG_EIO: ret %d, request_failed %d\n",
                 ret, connection.request_failed);
+        failed = 1;
+    }
+
+    /* set_channel on a channel the rig has no capabilities for fails in
+     * the parser, before any input is read or the rig is used. */
+    ret = parse_secure_network_command_output(rig, "H 5\n", &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_ECONF || !connection.request_failed
+            || strcmp(response, "RPRT -2\n") != 0)
+    {
+        fprintf(stderr, "set_channel without mem caps: ret %d, request_failed "
+                "%d, response '%s'\n", ret, connection.request_failed, response);
         failed = 1;
     }
 
@@ -2724,6 +2819,7 @@ int main(void)
 #ifdef HAVE_SOCKETPAIR
             || check_client_wait_lock_scope(rig) != 0
             || check_stream_client_address(rig) != 0
+            || check_stream_ownership_failure_flag(rig) != 0
 #endif
        )
     {

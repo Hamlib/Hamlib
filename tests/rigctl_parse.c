@@ -1253,7 +1253,9 @@ static int rigctl_prepare_channel(RIG *rig, FILE *fin, FILE *fout,
 
     if (!mem_caps)
     {
-        return -RIG_ECONF;
+        rig_debug(RIG_DEBUG_ERR, "%s: no memory channel capabilities for '%s'\n",
+                  __func__, arg1);
+        return request_failure(-RIG_ECONF);
     }
 
     if (mem_caps->bank_num)
@@ -4380,7 +4382,7 @@ declare_proto_rig(set_level)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(rig_set_ext_level(rig, vfo, cfp->token, val));
@@ -4498,7 +4500,7 @@ declare_proto_rig(get_level)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(status);
@@ -4704,7 +4706,7 @@ declare_proto_rig(set_parm)
             fprintf(fout, "%s\n", p + 1);
             RETURNFUNC2(RIG_OK);
         }
-        else { RETURNFUNC2(-RIG_EINTERNAL); }
+        else { RETURNFUNC2(request_failure(-RIG_EINTERNAL)); }
     }
 
     if (parm == RIG_PARM_KEYERTYPE && strcmp(arg2, "?") != 0)
@@ -4767,7 +4769,7 @@ declare_proto_rig(set_parm)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(rig_set_ext_parm(rig, cfp->token, val));
@@ -4893,7 +4895,7 @@ declare_proto_rig(get_parm)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(status);
@@ -5319,7 +5321,7 @@ int dump_chan(FILE *fout, RIG *rig, channel_t *chan)
             continue;
 
         default:
-            RETURNFUNC2(-RIG_EINTERNAL);
+            RETURNFUNC2(request_failure(-RIG_EINTERNAL));
         }
 
         fprintf(fout, ",\t %s: %s", cfp->name, lstr);
@@ -7526,7 +7528,7 @@ declare_proto_rig(stream_close)
         rig_debug(RIG_DEBUG_ERR, "%s: stream_id %d: %s\n",
                   __func__, stream_id,
                   err == -RIG_EACCESS ? "access denied" : "not found");
-        RETURNFUNC2(err);
+        RETURNFUNC2(request_failure(err));
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: closing stream id=%d type=%s\n",
@@ -7588,7 +7590,7 @@ static struct rigctld_stream *lookup_stream_by_arg(const char *arg,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: stream %d owned by client %d, caller is %d\n",
                   func_name, stream_id, stream->client_id, caller_id);
-        *err = -RIG_EACCESS;
+        *err = request_failure(-RIG_EACCESS);
         return NULL;
     }
 
@@ -7617,7 +7619,7 @@ declare_proto_rig(stream_status)
         rig_debug(RIG_DEBUG_ERR, "%s: stream %d has no backend\n",
                   __func__, stream->stream_id);
         rigctld_stream_registry_unlock(&g_stream_registry);
-        RETURNFUNC2(-RIG_EINTERNAL);
+        RETURNFUNC2(request_failure(-RIG_EINTERNAL));
     }
 
     struct rig_stream_stats stats;
