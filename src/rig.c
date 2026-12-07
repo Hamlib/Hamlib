@@ -1119,6 +1119,123 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
  *
  * \sa rig_init(), rig_close()
  */
+/*
+ * Closes the PTT, DCD and rig ports, in that order; a PTT or DCD port
+ * that shares the rig port's descriptor is left to the rig port.  The
+ * tail of rig_close(), also used when rig_open() fails after opening them.
+ */
+static void rig_close_ports(RIG *rig)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    hamlib_port_t *pttp = PTTPORT(rig);
+    hamlib_port_t *dcdp = DCDPORT(rig);
+
+    /*
+     * FIXME: what happens if PTT and rig ports are the same?
+     *          (eg. ptt_type = RIG_PTT_SERIAL)
+     *
+     * A PTT or DCD serial port of its own is closed with ser_close(), not
+     * port_close(): only the rig port goes through port_open(), which sets
+     * the async pipe descriptors to -1, so port_close() on the others would
+     * take their zeroed descriptors for open pipes and close stdin.
+     */
+    switch (pttp->type.ptt)
+    {
+    case RIG_PTT_NONE:
+    case RIG_PTT_RIG:
+    case RIG_PTT_RIG_MICDATA:
+        break;
+
+    case RIG_PTT_SERIAL_RTS:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_rts(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_SERIAL_DTR:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_dtr(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_PARALLEL:
+        par_ptt_set(pttp, RIG_PTT_OFF);
+        par_close(pttp);
+        break;
+
+    case RIG_PTT_CM108:
+        cm108_ptt_set(pttp, RIG_PTT_OFF);
+        cm108_close(pttp);
+        break;
+
+    case RIG_PTT_GPIO:
+    case RIG_PTT_GPION:
+        gpio_ptt_set(pttp, RIG_PTT_OFF);
+        gpio_close(pttp);
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported PTT type %d\n",
+                  __func__,
+                  pttp->type.ptt);
+    }
+
+    switch (dcdp->type.dcd)
+    {
+    case RIG_DCD_NONE:
+    case RIG_DCD_RIG:
+        break;
+
+    case RIG_DCD_SERIAL_DSR:
+    case RIG_DCD_SERIAL_CTS:
+    case RIG_DCD_SERIAL_CAR:
+        if (dcdp->fd != rp->fd)
+        {
+            ser_close(dcdp);
+        }
+
+        break;
+
+    case RIG_DCD_PARALLEL:
+        par_close(dcdp);
+        break;
+
+    case RIG_DCD_GPIO:
+    case RIG_DCD_GPION:
+        gpio_close(dcdp);
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported DCD type %d\n",
+                  __func__,
+                  dcdp->type.dcd);
+    }
+
+    dcdp->fd = pttp->fd = -1;
+
+    port_close(rp, rp->type.rig);
+}
+
 /* Report the rig's power state during open and clear auto_power_on when it is
  * already on. Split out of rig_open() because the probe has to run at
  * different points depending on who owns the transport: for an ordinary port
@@ -1162,24 +1279,39 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
 }
 
 /*
- * Undo an open that failed after the port came up: close the backend and
- * the port, and clear comm_state so the caller may retry rig_open().
+ * Undo an open that failed after the ports came up, so the caller may
+ * retry rig_open() on the same handle.  Everything acquired so far goes
+ * through the normal teardown: once the backend has opened, that is
+ * rig_close() itself, which also stops any handler thread that did start
+ * and drops the backend's stream state.  The CAT retry count rig_open()
+ * lowers for the backend's initialization is restored.
  */
-static void rig_open_unwind(RIG *rig, int status)
+static void rig_open_unwind(RIG *rig, int status, int retry_save,
+                            int backend_opened)
 {
     struct rig_state *rs = STATE(rig);
-    hamlib_port_t *rp = RIGPORT(rig);
 
-    rig_debug(RIG_DEBUG_ERR, "%s: open failed after the port was opened: %s\n",
+    rig_debug(RIG_DEBUG_ERR, "%s: open failed after the ports were opened: %s\n",
               __func__, rigerror2(status));
 
-    if (rig->caps->rig_close)
+    RIGPORT(rig)->retry = retry_save;
+
+    if (backend_opened)
     {
-        rig->caps->rig_close(rig);
+        rig_close(rig);
+    }
+    else
+    {
+        if (rs->stream_state)
+        {
+            rig_stream_state_cleanup(rs->stream_state);
+            rs->stream_state = NULL;
+        }
+
+        rig_close_ports(rig);
+        rs->comm_state = 0;
     }
 
-    port_close(rp, rp->type.rig);
-    rs->comm_state = 0;
     rs->comm_status = RIG_COMM_STATUS_ERROR;
 }
 
@@ -1623,7 +1755,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
+        rig_close_ports(rig);
         rs->comm_status = RIG_COMM_STATUS_ERROR;
         RETURNFUNC2(status);
     }
@@ -1663,10 +1795,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
         if (status != RIG_OK)
         {
-            remove_opened_rig(rig);
-            port_close(rp, rp->type.rig);
-            rs->comm_state = 0;
-            rs->comm_status = RIG_COMM_STATUS_ERROR;
+            rig_open_unwind(rig, status, retry_save, 0);
             RETURNFUNC2(status);
         }
 
@@ -1726,7 +1855,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
-        rig_open_unwind(rig, status);
+        rig_open_unwind(rig, status, retry_save, 1);
         RETURNFUNC2(status);
     }
 
@@ -1737,8 +1866,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
         if (status < 0)
         {
-            async_data_handler_stop(rig);
-            rig_open_unwind(rig, status);
+            rig_open_unwind(rig, status, retry_save, 1);
             RETURNFUNC2(status);
         }
     }
@@ -1879,7 +2007,6 @@ int HAMLIB_API rig_open(RIG *rig)
 int HAMLIB_API rig_close(RIG *rig)
 {
     const struct rig_caps *caps;
-    hamlib_port_t *rp, *pttp, *dcdp;
     struct rig_state *rs;
 
     if (!rig || !rig->caps)
@@ -1892,9 +2019,6 @@ int HAMLIB_API rig_close(RIG *rig)
 
     caps = rig->caps;
     rs = STATE(rig);
-    rp = RIGPORT(rig);
-    pttp = PTTPORT(rig);
-    dcdp = DCDPORT(rig);
 
     if (!rs->comm_state)
     {
@@ -1933,110 +2057,7 @@ int HAMLIB_API rig_close(RIG *rig)
     }
 
 
-    /*
-     * FIXME: what happens if PTT and rig ports are the same?
-     *          (eg. ptt_type = RIG_PTT_SERIAL)
-     *
-     * A PTT or DCD serial port of its own is closed with ser_close(), not
-     * port_close(): only the rig port goes through port_open(), which sets
-     * the async pipe descriptors to -1, so port_close() on the others would
-     * take their zeroed descriptors for open pipes and close stdin.
-     */
-    switch (pttp->type.ptt)
-    {
-    case RIG_PTT_NONE:
-    case RIG_PTT_RIG:
-    case RIG_PTT_RIG_MICDATA:
-        break;
-
-    case RIG_PTT_SERIAL_RTS:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_rts(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                ser_close(pttp);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_SERIAL_DTR:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_dtr(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                ser_close(pttp);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_PARALLEL:
-        par_ptt_set(pttp, RIG_PTT_OFF);
-        par_close(pttp);
-        break;
-
-    case RIG_PTT_CM108:
-        cm108_ptt_set(pttp, RIG_PTT_OFF);
-        cm108_close(pttp);
-        break;
-
-    case RIG_PTT_GPIO:
-    case RIG_PTT_GPION:
-        gpio_ptt_set(pttp, RIG_PTT_OFF);
-        gpio_close(pttp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported PTT type %d\n",
-                  __func__,
-                  pttp->type.ptt);
-    }
-
-    switch (dcdp->type.dcd)
-    {
-    case RIG_DCD_NONE:
-    case RIG_DCD_RIG:
-        break;
-
-    case RIG_DCD_SERIAL_DSR:
-    case RIG_DCD_SERIAL_CTS:
-    case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
-        {
-            ser_close(dcdp);
-        }
-
-        break;
-
-    case RIG_DCD_PARALLEL:
-        par_close(dcdp);
-        break;
-
-    case RIG_DCD_GPIO:
-    case RIG_DCD_GPION:
-        gpio_close(dcdp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported DCD type %d\n",
-                  __func__,
-                  dcdp->type.dcd);
-    }
-
-    dcdp->fd = pttp->fd = -1;
-
-    port_close(rp, rp->type.rig);
+    rig_close_ports(rig);
 
     // zero split so it will allow it to be set again on open for rigctld
     rig_set_cache_split(rig, RIG_SPLIT_OFF, RIG_VFO_NONE);

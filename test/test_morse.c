@@ -22,16 +22,27 @@
 #include "test_debug.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#  include <netinet/in.h>
+#  include <sys/select.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "hamlib/port.h"
 #include "misc.h"
 #include "rig_internal.h"
 #include "fifo.h"
 #include "cache.h"
+#include "stream.h"
 
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_MORSE_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 998)
@@ -223,6 +234,16 @@ static struct rig_caps morse_caps =
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
 };
 
+static void forget_sent(void)
+{
+    pthread_mutex_lock(&sent_lock);
+    sent[0] = '\0';
+    send_calls = 0;
+    longest_send = 0;
+    vfo_call_count = 0;
+    pthread_mutex_unlock(&sent_lock);
+}
+
 static RIG *open_test_rig(void)
 {
     static int registered;
@@ -238,13 +259,7 @@ static RIG *open_test_rig(void)
         registered = 1;
     }
 
-    pthread_mutex_lock(&sent_lock);
-    sent[0] = '\0';
-    send_calls = 0;
-    longest_send = 0;
-    vfo_call_count = 0;
-    pthread_mutex_unlock(&sent_lock);
-
+    forget_sent();
     rig = rig_init(TEST_MORSE_MODEL);
 
     if (rig == NULL)
@@ -866,9 +881,11 @@ static int failing_thread_start(pthread_t *thread, void *(*routine)(void *),
     return EAGAIN;
 }
 
+#ifdef _WIN32
+
 /* Async data is off for this model, so the Morse thread is the only handler
  * rig_open() starts, well after the port is open. */
-static void test_open_that_fails_late_can_be_retried(void)
+static void test_open_that_fails_late_closes_what_it_opened(void)
 {
     RIG *rig = open_test_rig();
 
@@ -893,6 +910,181 @@ static void test_open_that_fails_late_can_be_retried(void)
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
 }
+
+#else
+
+/* A model with everything a late failure has to undo: a rig port (TCP to
+ * a listener here), a DCD port of its own (a pseudo-terminal), a backend
+ * open that publishes stream session caps, and a CAT retry count. */
+#define TEST_PORT_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 997)
+
+static int port_rig_open(RIG *rig)
+{
+    struct rig_stream_caps session =
+    {
+        .type = RIG_STREAM_TYPE_AUDIO_RX,
+        .formats = RIG_STREAM_FORMAT_PCM_S16,
+        .sample_rates = { 48000, 0 },
+        .channels = { 1, 0 },
+        .max_streams = 1,
+    };
+
+    return stream_set_session_caps(rig, &session, 1);
+}
+
+static struct rig_caps port_caps =
+{
+    .rig_model = TEST_PORT_MODEL,
+    .model_name = "Morse port test",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_TRANSCEIVER,
+    .port_type = RIG_PORT_NETWORK,
+    .timeout = 200,
+    .retry = 2,
+    .rig_open = port_rig_open,
+    .get_mode = stub_get_mode,
+    .send_morse = stub_send_morse,
+    .stop_morse = stub_stop_morse,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
+static int listen_on_loopback(int *port)
+{
+    struct sockaddr_in addr = { 0 };
+    socklen_t len = sizeof(addr);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (fd < 0 || bind(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0
+            || listen(fd, 2) != 0
+            || getsockname(fd, (struct sockaddr *) &addr, &len) != 0)
+    {
+        return -1;
+    }
+
+    *port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static int readable_within(int fd, int ms)
+{
+    struct timeval timeout = { ms / 1000, (ms % 1000) * 1000 };
+    fd_set fds;
+
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    return select(fd + 1, &fds, NULL, NULL, &timeout) == 1;
+}
+
+static int accept_within(int listener, int ms)
+{
+    return readable_within(listener, ms) ? accept(listener, NULL, NULL) : -1;
+}
+
+/* Whether the other end closed the connection. */
+static int peer_closed(int fd, int ms)
+{
+    char c;
+
+    return readable_within(fd, ms) && read(fd, &c, 1) == 0;
+}
+
+/* The two lowest free descriptors; a leaked one moves them up. */
+static void lowest_free_fds(int out[2])
+{
+    out[0] = dup(0);
+    out[1] = dup(0);
+    close(out[0]);
+    close(out[1]);
+}
+
+/* Async data is off for this model, so the Morse thread is the only handler
+ * rig_open() starts, well after the ports are open and the backend has
+ * initialized.  Everything acquired by then must be released, and the same
+ * handle must open again without a rig_close(). */
+static void test_open_that_fails_late_closes_what_it_opened(void)
+{
+    static int registered;
+    int listener, port, master, conn;
+    int before[2], after[2];
+    const char *slave;
+    RIG *rig;
+
+    if (!registered)
+    {
+        TEST_ASSERT(rig_register(&port_caps) == RIG_OK);
+        registered = 1;
+    }
+
+    listener = listen_on_loopback(&port);
+    TEST_ASSERT(listener >= 0);
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    TEST_ASSERT(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    slave = ptsname(master);
+    TEST_ASSERT(slave != NULL);
+
+    forget_sent();
+    rig = rig_init(TEST_PORT_MODEL);
+    TEST_ASSERT(rig != NULL);
+    STATE(rig)->poll_interval = 0;
+    snprintf(RIGPORT(rig)->pathname, sizeof(RIGPORT(rig)->pathname),
+             "127.0.0.1:%d", port);
+    DCDPORT(rig)->type.dcd = RIG_DCD_SERIAL_DSR;
+    snprintf(DCDPORT(rig)->pathname, sizeof(DCDPORT(rig)->pathname), "%s", slave);
+    DCDPORT(rig)->parm.serial.rate = 9600;
+    DCDPORT(rig)->parm.serial.data_bits = 8;
+    DCDPORT(rig)->parm.serial.stop_bits = 1;
+    DCDPORT(rig)->parm.serial.parity = RIG_PARITY_NONE;
+    DCDPORT(rig)->parm.serial.handshake = RIG_HANDSHAKE_NONE;
+
+    lowest_free_fds(before);
+    rig_set_thread_start(failing_thread_start);
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    rig_set_thread_start(NULL);
+    conn = accept_within(listener, 1000);
+    TEST_ASSERT_(conn >= 0, "the open connected to the rig port");
+
+    TEST_CHECK_(STATE(rig)->comm_state == 0, "a failed open leaves the rig closed");
+    TEST_CHECK_(peer_closed(conn, 1000), "the rig port connection was closed");
+    TEST_CHECK_(RIGPORT(rig)->fd == -1, "the rig port is closed (fd %d)",
+                RIGPORT(rig)->fd);
+    TEST_CHECK_(DCDPORT(rig)->fd == -1, "the DCD port is closed (fd %d)",
+                DCDPORT(rig)->fd);
+    close(conn);
+    lowest_free_fds(after);
+    TEST_CHECK_(after[0] == before[0] && after[1] == before[1],
+                "no descriptor leaked (lowest free were %d,%d, now %d,%d)",
+                before[0], before[1], after[0], after[1]);
+    TEST_CHECK_(STATE(rig)->stream_state == NULL,
+                "the backend's stream state is gone");
+    TEST_CHECK_(RIGPORT(rig)->retry == port_caps.retry,
+                "the CAT retry count is restored (%d)", RIGPORT(rig)->retry);
+
+    TEST_CHECK_(rig_open(rig) == RIG_OK, "the open can be retried");
+    conn = accept_within(listener, 1000);
+    TEST_ASSERT_(conn >= 0, "the retry connected to the rig port");
+    TEST_CHECK_(DCDPORT(rig)->fd >= 0, "the retry opened the DCD port");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK_(peer_closed(conn, 1000), "rig_close() closed the rig port");
+    close(conn);
+    lowest_free_fds(after);
+    TEST_CHECK_(after[0] == before[0] && after[1] == before[1],
+                "rig_close() released every descriptor (%d,%d vs %d,%d)",
+                before[0], before[1], after[0], after[1]);
+    rig_cleanup(rig);
+    close(master);
+    close(listener);
+}
+
+#endif
 
 /* rig_register() hashes the model number modulo 65535 (RIGLSTHASHSZ in
  * register.c), so these two land in one bucket. */
@@ -973,8 +1165,8 @@ TEST_LIST =
       test_a_later_send_does_not_hide_a_stop },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
-    { "open_that_fails_late_can_be_retried",
-      test_open_that_fails_late_can_be_retried },
+    { "open_that_fails_late_closes_what_it_opened",
+      test_open_that_fails_late_closes_what_it_opened },
     { "registering_a_model_twice_is_refused",
       test_registering_a_model_twice_is_refused },
     { NULL, NULL }
