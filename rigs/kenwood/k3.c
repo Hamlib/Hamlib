@@ -1420,6 +1420,11 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     return RIG_OK;
 }
 
+static int k4_valid_frequency(freq_t freq)
+{
+    return freq >= kHz(100) && freq <= 99999999999.0;
+}
+
 static int k4_read_value(RIG *rig, const char *command, freq_t *value,
                          int64_t deadline)
 {
@@ -1444,7 +1449,7 @@ static int k4_read_value(RIG *rig, const char *command, freq_t *value,
     {
         if (*value > 1) { return -RIG_EPROTO; }
     }
-    else if (*value < 100000 || *value > 54000000)
+    else if (!k4_valid_frequency(*value))
     {
         return -RIG_EPROTO;
     }
@@ -1546,6 +1551,11 @@ static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     if (vfo == RIG_VFO_SUB) { vfo = RIG_VFO_B; }
 
     if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_EINVAL; }
+
+    if (!k4_valid_frequency(freq))
+    {
+        return -RIG_EINVAL;
+    }
 
     freq = trunc(freq);
     SNPRINTF(command, sizeof(command), "F%c", vfo == RIG_VFO_A ? 'A' : 'B');
