@@ -3,7 +3,50 @@
 #define HAMLIB_K4_NETWORK_H
 
 #include <stdint.h>
+#include <string.h>
 #include <hamlib/rig.h>
+
+#define K4_TX_FRAME_MS 20
+#define K4_MAX_TX_BACKLOG_MS 500
+
+/* A short packet advances the 12 kHz wire clock by its actual duration,
+ * but still has a full scheduling interval in which to be sent. */
+static inline int64_t k4_tx_advance_clock(int64_t *next_ms, int64_t epoch_ms,
+        uint64_t end_frame)
+{
+    int64_t deadline = *next_ms + K4_TX_FRAME_MS;
+    *next_ms = epoch_ms + (int64_t)(end_frame / 12);
+    return deadline;
+}
+
+struct k4_opus_backlog
+{
+    uint64_t packet_ends[K4_MAX_TX_BACKLOG_MS / K4_TX_FRAME_MS];
+    size_t count;
+};
+
+/* A partially queued packet still represents a full frame. Wire positions
+ * include intervening CAT traffic and any TLS record overhead. */
+static inline int k4_opus_backlog_ms(struct k4_opus_backlog *backlog,
+                                     uint64_t sent, size_t queued)
+{
+    uint64_t drained = sent >= queued ? sent - queued : 0;
+    size_t retired = 0;
+
+    while (retired < backlog->count && backlog->packet_ends[retired] <= drained)
+    {
+        ++retired;
+    }
+
+    if (retired)
+    {
+        backlog->count -= retired;
+        memmove(backlog->packet_ends, backlog->packet_ends + retired,
+                backlog->count * sizeof(backlog->packet_ends[0]));
+    }
+
+    return (int)backlog->count * K4_TX_FRAME_MS;
+}
 
 void k4_network_register(void);
 int k4_network_transaction(RIG *rig, const char *command, char *reply,

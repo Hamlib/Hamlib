@@ -38,5 +38,5 @@ rigs_kenwood_libhamlib_kenwood_la_CPPFLAGS = \
 	$(AM_CPPFLAGS)
 
 rigs_kenwood_libhamlib_kenwood_la_CFLAGS = \
-	$(AM_CFLAGS) $(K4_OPENSSL_CFLAGS)
-rigs_kenwood_libhamlib_kenwood_la_LIBADD = $(K4_OPENSSL_LIBS)
+	$(AM_CFLAGS) $(K4_OPENSSL_CFLAGS) $(K4_OPUS_CFLAGS)
+rigs_kenwood_libhamlib_kenwood_la_LIBADD = $(K4_OPENSSL_LIBS) $(K4_OPUS_LIBS)
