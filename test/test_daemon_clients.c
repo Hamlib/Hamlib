@@ -776,11 +776,179 @@ void test_rigctld_stalled_client_does_not_block_others(void)
 }
 
 
+/* Watchdog for each step of an exchange with the daemon: a prompt or a
+ * reply that does not arrive at all, which is the failure looked for. */
+#define EXCHANGE_TIMEOUT_MS 5000
+
+/* The prompts rigctl_parse() sends for a dummy memory channel in
+ * extended-response mode, in order, and the value each is answered with. */
+static const struct
+{
+    const char *prompt;
+    const char *value;
+} channel_fields[] =
+{
+    { "Bank Num: ", "0\n" },
+    { "ant: ", "1\n" },
+    { "Frequency: ", "14250000\n" },
+    { "mode (FM,LSB,etc...): ", "USB\n" },
+    { "width: ", "2400\n" },
+    { "tx freq: ", "14250000\n" },
+    { "tx mode (FM,LSB,etc...): ", "USB\n" },
+    { "tx width: ", "2400\n" },
+    { "split (0,1): ", "0\n" },
+    { "rptr shift (+-0): ", "0\n" },
+    { "rptr offset: ", "0\n" },
+    { "tuning step: ", "0\n" },
+    { "rit (Hz,0=off): ", "0\n" },
+    { "xit (Hz,0=off): ", "0\n" },
+    { "funcs: ", "0\n" },
+    { "ctcss tone freq in tenth of Hz (0=off): ", "0\n" },
+    { "ctcss sql freq in tenth of Hz (0=off): ", "0\n" },
+    { "dcs code: ", "0\n" },
+    { "dcs sql: ", "0\n" },
+    { "scan group: ", "0\n" },
+    { "flags: ", "0\n" },
+    { "channel desc: ", "prompted\n" },
+};
+
+/* Why the last read from the daemon gave up, for the check that reports it. */
+static char exchange_failure[256];
+
+/* Read from the daemon until `expected` has arrived after the text already
+ * consumed (the daemon may send several pieces in one segment), or the
+ * watchdog fires. Returns 0 when it has, with `*consumed` moved past it. */
+static int read_until(int sock, char *buf, size_t size, size_t *got,
+                      size_t *consumed, const char *expected)
+{
+    for (;;)
+    {
+        const char *found;
+        ssize_t n;
+
+        buf[*got] = '\0';
+        found = strstr(buf + *consumed, expected);
+
+        if (found != NULL)
+        {
+            *consumed = (size_t)(found - buf) + strlen(expected);
+            return 0;
+        }
+
+        if (*got >= size - 1)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "no room for the daemon's reply after %zu bytes", *got);
+            return -1;
+        }
+
+        n = recv(sock, buf + *got, size - 1 - *got, 0);
+
+        if (n <= 0)
+        {
+            buf[*got] = '\0';
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "waiting for '%s': %s after '%s'", expected,
+                     n == 0 ? "connection closed" : strerror(errno), buf);
+            return -1;
+        }
+
+        *got += (size_t)n;
+    }
+}
+
+/* A set_channel in extended-response mode prompts for each field of the
+ * channel, and a client sends each value only once it has seen the prompt.
+ * rigctld buffers replies until the rig lock is released, so the header and
+ * the prompts, written before the values are read, have to be delivered
+ * before the daemon waits for the client. */
+void test_rigctld_set_channel_prompts_reach_the_client(void)
+{
+    struct daemon_proc proc;
+    struct timeval tv = { EXCHANGE_TIMEOUT_MS / 1000,
+                          (EXCHANGE_TIMEOUT_MS % 1000) * 1000 };
+    const char *command = "+\\set_channel 1\n";
+    char buf[4096];
+    size_t got = 0;
+    size_t consumed = 0;
+    size_t i;
+    int sock;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    sock = connect_to(proc.port);
+
+    if (!TEST_CHECK_(sock >= 0, "could not connect to rigctld"))
+    {
+        stop_daemon(&proc);
+        return;
+    }
+
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    TEST_CHECK(send(sock, command, strlen(command), 0)
+               == (ssize_t)strlen(command));
+
+    if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed,
+                                "set_channel: 1\n") == 0,
+                     "the extended response header did not arrive: %s",
+                     exchange_failure))
+    {
+        dump_log(&proc);
+        close(sock);
+        stop_daemon(&proc);
+        return;
+    }
+
+    for (i = 0; i < sizeof(channel_fields) / sizeof(channel_fields[0]); i++)
+    {
+        const char *value = channel_fields[i].value;
+
+        if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed,
+                                    channel_fields[i].prompt) == 0,
+                         "prompt %zu '%s' did not arrive: %s", i,
+                         channel_fields[i].prompt, exchange_failure))
+        {
+            dump_log(&proc);
+            close(sock);
+            stop_daemon(&proc);
+            return;
+        }
+
+        TEST_CHECK(send(sock, value, strlen(value), 0) == (ssize_t)strlen(value));
+    }
+
+    /* Every value was read and the command ran: the dummy backend's own
+     * verdict on the channel (it wants ext_levels) is not the point here. */
+    got = 0;
+    consumed = 0;
+
+    if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed, "\n") == 0
+                     && strncmp(buf, "RPRT ", 5) == 0,
+                     "set_channel was not answered with a status: '%s' %s",
+                     buf, exchange_failure))
+    {
+        dump_log(&proc);
+    }
+
+    close(sock);
+    stop_daemon(&proc);
+}
+
+
 TEST_LIST =
 {
     { "rigctld_sessions_survive_churn", test_rigctld_sessions_survive_churn },
     { "rigctld_stalled_client_does_not_block_others",
       test_rigctld_stalled_client_does_not_block_others },
+    { "rigctld_set_channel_prompts_reach_the_client",
+      test_rigctld_set_channel_prompts_reach_the_client },
     { "rotctld_sessions_survive_churn", test_rotctld_sessions_survive_churn },
     { "ampctld_sessions_survive_churn", test_ampctld_sessions_survive_churn },
     { NULL, NULL }

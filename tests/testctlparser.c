@@ -1264,13 +1264,56 @@ static int check_reply_buffering(void)
         }
 
 #endif
-        status = rigctld_reply_send(&reply, fsockout);
+        status = rigctld_reply_send(&reply);
 
         if (status != RIG_OK || read_reply(sockets[1], received, sizeof(received)) != 0
                 || strcmp(received, "RPRT 0\n") != 0)
         {
             fprintf(stderr, "reply send returned %d, client got '%s'\n", status,
                     received);
+            failed = 1;
+        }
+    }
+
+    /* A command that prompts for input flushes the reply so far, and the
+     * rest of the reply is buffered again until it is sent. */
+    if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        failed = 1;
+    }
+    else
+    {
+        fputs("set_channel: 1\n", reply.stream);
+        status = rigctld_reply_flush(&reply);
+
+        if (status != RIG_OK || reply.stream == NULL
+                || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "set_channel: 1\n") != 0)
+        {
+            fprintf(stderr, "reply flush returned %d, client got '%s'\n",
+                    status, received);
+            failed = 1;
+        }
+
+        fputs("RPRT 0\n", reply.stream);
+        fflush(reply.stream);
+#ifdef HAVE_OPEN_MEMSTREAM
+
+        if (peer_has_data(sockets[1]))
+        {
+            fprintf(stderr, "reply after a flush reached the client early\n");
+            failed = 1;
+        }
+
+#endif
+        status = rigctld_reply_send(&reply);
+
+        if (status != RIG_OK
+                || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "RPRT 0\n") != 0)
+        {
+            fprintf(stderr, "reply after a flush: send returned %d, client got "
+                    "'%s'\n", status, received);
             failed = 1;
         }
     }
@@ -1295,7 +1338,7 @@ static int check_reply_buffering(void)
             fwrite(filler, 1, sizeof(filler), reply.stream);
         }
 
-        status = rigctld_reply_send(&reply, fsockout);
+        status = rigctld_reply_send(&reply);
 
         if (status != -RIG_EIO || elapsed_ms(&started, HAMLIB_ELAPSED_GET) > 10000)
         {

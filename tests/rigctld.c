@@ -1486,13 +1486,16 @@ void *handle_socket(void *arg)
 
         /* The reply is prepared while rigctl_parse() holds the rig lock and
          * sent once it has released it, so a client that has stopped reading
-         * stalls only its own thread. */
+         * stalls only its own thread. A command that prompts for more input
+         * flushes the reply so far through handle_data.reply. */
+        handle_data_arg->reply = &reply;
         retcode = rigctl_parse(handle_data_arg->rig, fsockin, reply.stream, NULL, 0,
                                mutex_rigctld, 1, 0,
                                &handle_data_arg->vfo_mode, send_cmd_term,
                                &ext_resp, &my_resp_sep,
                                handle_data_arg->use_password);
-        reply_status = rigctld_reply_send(&reply, fsockout);
+        handle_data_arg->reply = NULL;
+        reply_status = rigctld_reply_send(&reply);
 
         if (retcode != 0)
         {

@@ -1497,6 +1497,26 @@ static int rigctl_prepare_channel(RIG *rig, FILE *fin, FILE *fout,
     return RIG_OK;
 }
 
+/* Where the prompts for a command's trailing input go, and where the rest
+ * of the reply goes (`*fout` is updated). rigctld buffers the reply until
+ * the rig lock is released, but a client sends the input only once it has
+ * seen the prompt: deliver what has been buffered so far, the extended
+ * response header, and let the prompts go to the client as they are
+ * written. Elsewhere the prompts go to the reply stream itself. */
+static FILE *rigctl_prompt_stream(FILE **fout)
+{
+    struct handle_data *connection = pthread_getspecific(thread_data_key);
+
+    if (connection == NULL || connection->reply == NULL)
+    {
+        return *fout;
+    }
+
+    rigctld_reply_flush(connection->reply);
+    *fout = connection->reply->stream;
+    return connection->reply->client;
+}
+
 static int rigctl_command_has_trailing_input(unsigned char cmd,
         const char *arg1)
 {
@@ -2709,6 +2729,7 @@ readline_repeat:
                 && rigctl_command_has_trailing_input(cmd, p1))
         {
             int prepared_status;
+            FILE *prompt_out;
 
             if (lock_held)
             {
@@ -2716,8 +2737,9 @@ readline_repeat:
                 lock_held = 0;
             }
 
+            prompt_out = rigctl_prompt_stream(&fout);
             prepared_status = rigctl_prepare_command_input(
-                                  my_rig, fin, fout, interactive, prompt,
+                                  my_rig, fin, prompt_out, interactive, prompt,
                                   *ext_resp_ptr, cmd, p1, &prepared);
 
             if (sync_cb)
