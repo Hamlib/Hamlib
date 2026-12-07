@@ -55,6 +55,7 @@
 #define K4_RECORD TOKEN_BACKEND(912)
 #define K4_TX_LEAD TOKEN_BACKEND(913)
 #define K4_NET_PASSWORD TOKEN_BACKEND(914)
+#define K4_AUDIO_FORMAT TOKEN_BACKEND(915)
 
 #define K4_PSK_CIPHERS \
     "ECDHE-PSK-AES256-CBC-SHA384:ECDHE-PSK-CHACHA20-POLY1305:" \
@@ -85,6 +86,7 @@ struct k4_session
     pthread_t thread;
     int started, stop, error, fd;
     int tls, receiver, authority, need_rx;
+    int encode_mode;
     unsigned generation;
     unsigned tx_generation;
     enum k4_tx_confirmation tx_confirmation;
@@ -114,8 +116,10 @@ struct k4_session
     unsigned rx_count;
     unsigned char rx_sequence;
     int rx_sequence_valid;
-    unsigned char audio_wire[7 + K4_TX_SAMPLES * 4 + 12];
+    unsigned char audio_wire[16384];
     size_t audio_wire_size, audio_wire_offset, audio_pcm_samples;
+    int16_t rx_pcm_s16[12000];
+    float rx_pcm_f32[12000];
     unsigned char input[K4_FRAME_MAX + 12];
     size_t input_len;
     char cat[K4_CAT_MAX];
@@ -151,15 +155,28 @@ static const struct confparams k4_net_ext_parms[] =
 static const struct rig_stream_caps k4_stream_caps[] =
 {
     {
-        .type = RIG_STREAM_TYPE_AUDIO_RX, .formats = RIG_STREAM_FORMAT_PCM_S16,
+        .type = RIG_STREAM_TYPE_AUDIO_RX,
+        .formats = RIG_STREAM_FORMAT_PCM_S16 | RIG_STREAM_FORMAT_PCM_F32,
         .sample_rates = {12000}, .channels = {1}, .max_streams = 1
     },
     {
-        .type = RIG_STREAM_TYPE_AUDIO_TX, .formats = RIG_STREAM_FORMAT_PCM_S16,
+        .type = RIG_STREAM_TYPE_AUDIO_TX,
+        .formats = RIG_STREAM_FORMAT_PCM_S16 | RIG_STREAM_FORMAT_PCM_F32,
         .sample_rates = {12000}, .channels = {2}, .max_streams = 1
     },
     { 0 }
 };
+
+static rig_stream_format_t session_pcm_format(const struct k4_session *s)
+{
+    return s->encode_mode == 0 ? RIG_STREAM_FORMAT_PCM_F32
+           : RIG_STREAM_FORMAT_PCM_S16;
+}
+
+static size_t tx_bytes_per_ms(const struct k4_session *s)
+{
+    return s->encode_mode == 0 ? 96 : 48;
+}
 
 static const struct confparams k4_config[] =
 {
@@ -225,6 +242,11 @@ static const struct confparams k4_config[] =
     {
         K4_NODELAY, "k4_tcp_nodelay", "TCP_NODELAY status",
         "Read-only socket diagnostic", "0", RIG_CONF_STRING, {}
+    },
+    {
+        K4_AUDIO_FORMAT, "k4_audio_format", "K4 audio format",
+        "Wire audio encoding (em0=24-bit raw S32LE as PCM_F32, em1=16-bit raw PCM_S16)",
+        "em1", RIG_CONF_COMBO, { .c = { .combostr = { "em0", "em1", NULL } } }
     },
     { .token = RIG_CONF_END }
 };
@@ -920,13 +942,15 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
         if (!count || count > 12000) { return payload_error(s, "audio sample count", p, n); }
 
-        if (p[3] != 1)
+        if (p[3] != (unsigned char)s->encode_mode)
         {
-            /* Startup may carry the server's default Opus before EM1 takes effect. */
+            /* Startup may carry another server default encoding before EM takes effect. */
             return s->rx ? payload_error(s, "active RX encoding", p, n) : RIG_OK;
         }
 
-        if (n != h + count * 4) { return payload_error(s, "PCM byte count", p, n); }
+        size_t sample_bytes = p[3] == 0 ? 8 : 4;
+
+        if (n != h + count * sample_bytes) { return payload_error(s, "PCM byte count", p, n); }
 
         if (s->rx && s->rx_route_valid && !s->rx->paused)
         {
@@ -958,15 +982,33 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
             s->rx_sequence = p[2];
             s->rx_count = count;
             s->rx_last_packet = received;
-            int16_t mono[12000];
 
-            for (unsigned i = 0; i < count; ++i)
+            if (p[3] == 0)
             {
-                size_t j = h + i * 4 + s->receiver * 2;
-                mono[i] = (int16_t)(p[j] | ((unsigned)p[j + 1] << 8));
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    size_t j = h + i * 8 + (size_t)s->receiver * 4;
+                    uint32_t u = (uint32_t)p[j] | ((uint32_t)p[j + 1] << 8)
+                                 | ((uint32_t)p[j + 2] << 16) | ((uint32_t)p[j + 3] << 24);
+                    int32_t sample = (int32_t)u;
+                    s->rx_pcm_f32[i] = (float)sample / 8388608.0f;
+                }
+
+                stream_backend_write(s->rx, s->rx_pcm_f32,
+                                     count * sizeof(s->rx_pcm_f32[0]));
+            }
+            else
+            {
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    size_t j = h + i * 4 + s->receiver * 2;
+                    s->rx_pcm_s16[i] = (int16_t)(p[j] | ((unsigned)p[j + 1] << 8));
+                }
+
+                stream_backend_write(s->rx, s->rx_pcm_s16,
+                                     count * sizeof(s->rx_pcm_s16[0]));
             }
 
-            stream_backend_write(s->rx, mono, count * sizeof(mono[0]));
             s->rx_position += count;
 
             if (!s->rx_last_anchor || received - s->rx_last_anchor >= 1000)
@@ -1221,18 +1263,25 @@ static int tx_locked(struct k4_session *s)
 
     if (rc != RIG_OK) { return rc; }
 
-    size_t budget = (size_t)s->tx_backlog_ms * 48;
+    size_t budget = (size_t)s->tx_backlog_ms * tx_bytes_per_ms(s);
     size_t frame_bytes = (size_t)tx->frame_bytes;
+    size_t max_bytes = K4_TX_SAMPLES * frame_bytes;
 
     for (int frame = 0; frame < (s->tx_lead.lead_ms ? 16 : 256); ++frame)
     {
-        int16_t pcm[K4_TX_SAMPLES * 2];
+        union
+        {
+            int16_t s16[K4_TX_SAMPLES * 2];
+            float f32[K4_TX_SAMPLES * 2];
+            unsigned char raw[K4_TX_SAMPLES * 8];
+        } pcm;
+
         pthread_mutex_lock(&tx->ringbuf.lock);
         size_t count = tx->ringbuf.count;
 
         if (tx->ringbuf.closing || tx->ringbuf.failed) { count = 0; }
 
-        if (count > sizeof(pcm)) { count = sizeof(pcm); }
+        if (count > max_bytes) { count = max_bytes; }
 
         count -= count % frame_bytes;
 
@@ -1269,7 +1318,7 @@ static int tx_locked(struct k4_session *s)
                                                                 s->tx_lead.frames);
         }
 
-        if (count) { stream_ringbuf_consume_locked(&tx->ringbuf, (unsigned char *)pcm, count); }
+        if (count) { stream_ringbuf_consume_locked(&tx->ringbuf, pcm.raw, count); }
 
         pthread_mutex_unlock(&tx->ringbuf.lock);
 
@@ -1316,12 +1365,39 @@ static int tx_locked(struct k4_session *s)
         memcpy(wire, "\xfe\xfd\xfc\xfb", 4);
         wire[4] = wire[5] = 0;
         wire[6] = (unsigned char)(payload >> 8); wire[7] = (unsigned char)payload;
-        wire[8] = 1; wire[9] = 1; wire[10] = seq; wire[11] = 1;
+        wire[8] = 1; wire[9] = 1; wire[10] = seq; wire[11] = (unsigned char)s->encode_mode;
         wire[12] = (unsigned char)samples; wire[13] = (unsigned char)(samples >> 8);
         wire[14] = 0;
 
-        for (size_t i = 0; i < count / 2; ++i)
-        { wire[15 + i * 2] = (unsigned char)pcm[i]; wire[16 + i * 2] = (uint16_t)pcm[i] >> 8; }
+        if (s->encode_mode == 0)
+        {
+            for (size_t i = 0; i < (size_t)samples * 2; ++i)
+            {
+                float x = pcm.f32[i];
+
+                if (!isfinite(x)) { x = 0.0f; }
+
+                if (x > 1.0f) { x = 1.0f; }
+                else if (x < -1.0f) { x = -1.0f; }
+
+                double scaled = (double)x * 8388607.0;
+                int32_t v = (int32_t)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+
+                if (v > 8388607) { v = 8388607; }
+                else if (v < -8388608) { v = -8388608; }
+
+                uint32_t u = (uint32_t)v;
+                wire[15 + i * 4]     = (unsigned char)u;
+                wire[15 + i * 4 + 1] = (unsigned char)(u >> 8);
+                wire[15 + i * 4 + 2] = (unsigned char)(u >> 16);
+                wire[15 + i * 4 + 3] = (unsigned char)(u >> 24);
+            }
+        }
+        else
+        {
+            for (size_t i = 0; i < count / 2; ++i)
+            { wire[15 + i * 2] = (unsigned char)pcm.s16[i]; wire[16 + i * 2] = (uint16_t)pcm.s16[i] >> 8; }
+        }
 
         memcpy(wire + 15 + count, "\xfb\xfc\xfd\xfe", 4);
         s->audio_wire_size = count + 19;
@@ -1422,7 +1498,8 @@ static void *worker(void *opaque)
 
         if (rc == RIG_OK) { rc = socket_queued(s, &queued); }
 
-        int control_ready = !s->audio_wire_size && queued < s->tx_backlog_ms * 24
+        int control_ready = !s->audio_wire_size
+                            && queued < s->tx_backlog_ms * (int)(tx_bytes_per_ms(s) / 2)
                             && socket_writable(s);
 
         if (rc == RIG_OK && control_ready) { rc = recover_tx_locked(s); }
@@ -1846,7 +1923,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
     int nodelay = 1;
     /* Kernel accounting includes per-packet memory beyond wire bytes; the
      * output-queue check, rather than this allocation, bounds audio latency. */
-    int send_buffer = s->tx_backlog_ms * 48 * 4;
+    int send_buffer = s->tx_backlog_ms * (int)tx_bytes_per_ms(s) * 4;
 
     if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))
             || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
@@ -2052,7 +2129,10 @@ static int k4_open(RIG *rig)
 
     if (rc == RIG_OK) { stage = "K22 compatibility setup failed"; rc = k4_network_transaction(rig, "K22", NULL, 0); }
 
-    if (rc == RIG_OK) { stage = "EM1 audio format setup failed"; rc = k4_network_transaction(rig, "EM1", NULL, 0); }
+    char em_cmd[16];
+    snprintf(em_cmd, sizeof(em_cmd), "EM%d", s->encode_mode);
+
+    if (rc == RIG_OK) { stage = "EM audio format setup failed"; rc = k4_network_transaction(rig, em_cmd, NULL, 0); }
 
     if (rc == RIG_OK && s->latency >= 0)
     {
@@ -2064,7 +2144,7 @@ static int k4_open(RIG *rig)
 
     if (rc == RIG_OK) { stage = "audio format verification failed"; rc = k4_network_query_retained(rig, "EM", identity, sizeof(identity)); }
 
-    if (rc == RIG_OK && strcmp(identity, "EM1")) { rc = -RIG_EPROTO; }
+    if (rc == RIG_OK && strcmp(identity, em_cmd)) { rc = -RIG_EPROTO; }
 
     if (rc == RIG_OK)
     {
@@ -2072,7 +2152,19 @@ static int k4_open(RIG *rig)
         struct kenwood_priv_data *priv = STATE(rig)->priv;
         priv->k2_ext_lvl = 2;
         priv->no_id = 1;
-        rc = stream_set_session_caps(rig, k4_stream_caps, 2);
+        rig_stream_format_t fmt = session_pcm_format(s);
+        struct rig_stream_caps session_caps[3] = {0};
+        session_caps[0].type = RIG_STREAM_TYPE_AUDIO_RX;
+        session_caps[0].formats = fmt;
+        session_caps[0].sample_rates[0] = 12000;
+        session_caps[0].channels[0] = 1;
+        session_caps[0].max_streams = 1;
+        session_caps[1].type = RIG_STREAM_TYPE_AUDIO_TX;
+        session_caps[1].formats = fmt;
+        session_caps[1].sample_rates[0] = 12000;
+        session_caps[1].channels[0] = 2;
+        session_caps[1].max_streams = 1;
+        rc = stream_set_session_caps(rig, session_caps, 2);
     }
 
     if (rc != RIG_OK) { open_error(s, stage, rc, 0); k4_close(rig); }
@@ -2099,6 +2191,7 @@ static int k4_init(RIG *rig)
     s->rig = rig;
     s->fd = -1;
     s->tls = 1;
+    s->encode_mode = 1;
     s->tx_backlog_ms = 200;
     s->tx_stall_ms = 1500;
     s->record_ms = 5000;
@@ -2217,6 +2310,17 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
         return RIG_OK;
     }
 
+    if (token == K4_AUDIO_FORMAT)
+    {
+        if (!strcmp(value, "em0") || !strcmp(value, "EM0") || !strcmp(value, "0"))
+        { s->encode_mode = 0; }
+        else if (!strcmp(value, "em1") || !strcmp(value, "EM1") || !strcmp(value, "1"))
+        { s->encode_mode = 1; }
+        else { return -RIG_EINVAL; }
+
+        return RIG_OK;
+    }
+
     int n;
 
     if (!strcmp(value, "0") || (token == K4_RECEIVER && !strcmp(value, "Main"))) { n = 0; }
@@ -2262,6 +2366,7 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
     else if (token == K4_SERIAL) { strcpy(value, s->serial); }
     else if (token == K4_TLS) { sprintf(value, "%d", s->tls); }
     else if (token == K4_RECEIVER) { sprintf(value, "%d", s->receiver); }
+    else if (token == K4_AUDIO_FORMAT) { sprintf(value, "em%d", s->encode_mode); }
     else { return -RIG_EINVAL; }
 
     return RIG_OK;
@@ -2404,7 +2509,7 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
         return -RIG_ECONF;
     }
 
-    if (stream->backend_config.format != RIG_STREAM_FORMAT_PCM_S16
+    if (stream->backend_config.format != session_pcm_format(s)
             || stream->backend_config.sample_rate != 12000
             || stream->backend_config.channels != (rx ? 1 : 2)) { return -RIG_EINVAL; }
 
