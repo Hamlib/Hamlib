@@ -578,13 +578,14 @@ AS_IF([test "x$with_k4_network" != xno], [
         AC_LINK_IFELSE([AC_LANG_PROGRAM([[
             #include <openssl/ssl.h>
             #include <openssl/sha.h>
-            #if defined(OPENSSL_NO_TLS1_2) || defined(OPENSSL_NO_PSK)
-            #error TLS 1.2 with PSK is required
+            #if defined(OPENSSL_NO_TLS1_2) || defined(OPENSSL_NO_DTLS1_2) || defined(OPENSSL_NO_PSK)
+            #error TLS and DTLS 1.2 with PSK are required
             #endif
         ]], [[
             SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
             SSL_CTX_set_psk_client_callback(ctx, NULL);
             SSL_CTX_free(ctx);
+            SSL_CTX_free(SSL_CTX_new(DTLS_client_method()));
             return SHA384(NULL, 0, NULL) == NULL;
         ]])], [have_k4_openssl=yes])
         AC_MSG_RESULT([$have_k4_openssl])

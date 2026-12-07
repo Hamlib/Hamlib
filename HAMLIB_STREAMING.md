@@ -2397,6 +2397,26 @@ Two model-specific notes, both learned the hard way:
 
 ---
 
+### 12.4 Elecraft K4 network
+
+Model 2990 (`RIG_MODEL_K4NET`) connects to the radio's numeric IPv4
+address on port 9204. Set either `k4_password_file` or the write-only
+`net_password` before opening the rig.
+
+| K4 operation | TCP with TLS-PSK (default) | UDP with DTLS-PSK |
+|---|---|---|
+| Read CAT state and receive 12 kHz audio | Yes | Yes |
+| Change frequency or split with verified readback | Yes | Requires TCP |
+| Key PTT and send audio | With CAT PTT | Requires TCP |
+| Request PTT off | Yes | Yes |
+
+UDP datagrams can arrive out of order. TCP preserves the command order
+needed to confirm a frequency or split change and to recover from a
+failed keying request. Both transports support EM0 and EM1 raw audio.
+EM2 and EM3 require libopus.
+
+---
+
 ## 13. Building and tests
 
 libsamplerate is the subsystem's only optional dependency, used by

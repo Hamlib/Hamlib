@@ -18,6 +18,7 @@ TEST_LIST = {{"unavailable", unavailable}, {NULL, NULL}};
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netinet/tcp.h>
 #include <openssl/ssl.h>
@@ -91,9 +92,12 @@ struct radio
     pthread_t thread;
     pthread_mutex_t lock;
     char password_path[80];
-    int tls;
+    int tls, udp;
+    int dtls_cookie_count;
     unsigned char rx_sequence;
     int encode_mode, force_em_reply;
+    int prefix_em_report, isolated_em_snapshot, drop_first_em_set, drop_em_query;
+    int em_queries;
     int read_stall_ms, stall_active, stall_done, stall_rx_frames, receive_window;
     struct playout playout;
     SSL_CTX *tls_context;
@@ -128,7 +132,15 @@ static int send_wire(struct radio *m, const unsigned char *p, size_t n)
     {
         int count = SSL_write(m->tls_socket, p, (int)n);
 
-        if (count <= 0) { return -1; }
+        if (count <= 0)
+        {
+            int err = SSL_get_error(m->tls_socket, count);
+
+            if (m->udp && (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ))
+            { usleep(1000); continue; }
+
+            return -1;
+        }
 
         p += count;
         n -= (size_t)count;
@@ -165,6 +177,8 @@ static size_t frame(unsigned char *out, const unsigned char *payload, size_t n)
 
 static int send_payload(struct radio *m, const unsigned char *p, size_t n)
 {
+    if (m->udp) { return send_wire(m, p, n); }
+
     unsigned char wire[4096];
     size_t len = frame(wire, p, n);
 
@@ -353,6 +367,14 @@ static void command(struct radio *m, const char *text)
     if (!strcmp(text, "K4")) { strcpy(reply, "K40;"); }
     else if (!strcmp(text, "EM"))
     {
+        if (++m->em_queries == m->drop_em_query) { return; }
+
+        if (m->isolated_em_snapshot && m->em_queries == 1)
+        {
+            cat(m, "EM0;");
+            return;
+        }
+
         if (m->startup_sub3) { cat(m, "SB3;MXB.B;FX1;"); }
 
         if (m->route_dump)
@@ -377,8 +399,13 @@ static void command(struct radio *m, const char *text)
             cat(m, dump);
         }
 
-        snprintf(reply, sizeof(reply), "EM%d;",
-                 m->force_em_reply >= 0 ? m->force_em_reply : m->encode_mode);
+        int mode = m->force_em_reply >= 0 ? m->force_em_reply : m->encode_mode;
+
+        if (m->prefix_em_report)
+        {
+            snprintf(reply, sizeof(reply), "EM%d;EM%d;", !mode, mode);
+        }
+        else { snprintf(reply, sizeof(reply), "EM%d;", mode); }
     }
     else if (!strcmp(text, "ID")) { strcpy(reply, "ID017;"); }
     else if (!strcmp(text, "SN")) { strcpy(reply, "SN12345;"); }
@@ -570,7 +597,11 @@ static void command(struct radio *m, const char *text)
     { ++m->settings; }
     else if (!strcmp(text, "EM0") || !strcmp(text, "EM1")
              || !strcmp(text, "EM2") || !strcmp(text, "EM3"))
-    { m->encode_mode = text[2] - '0'; ++m->settings; }
+    {
+        if (m->drop_first_em_set) { m->drop_first_em_set = 0; return; }
+        m->encode_mode = text[2] - '0';
+        ++m->settings;
+    }
     else
     {
         fprintf(stderr, "Unexpected mock CAT command: %s\n", text);
@@ -641,6 +672,26 @@ static void receive_payload(struct radio *m, unsigned char *p, size_t n)
     else { ++m->bad; }
 }
 
+static int dtls_cookie_generate(SSL *ssl, unsigned char *cookie,
+                                unsigned int *cookie_len)
+{
+    struct radio *m = SSL_get_app_data(ssl);
+    static const unsigned char fixed_cookie[16] = "hamlib-k4-dtls!";
+    memcpy(cookie, fixed_cookie, sizeof(fixed_cookie));
+    *cookie_len = sizeof(fixed_cookie);
+    ++m->dtls_cookie_count;
+    return 1;
+}
+
+static int dtls_cookie_verify(SSL *ssl, const unsigned char *cookie,
+                              unsigned int cookie_len)
+{
+    (void)ssl;
+    static const unsigned char fixed_cookie[16] = "hamlib-k4-dtls!";
+    return cookie_len == sizeof(fixed_cookie)
+           && memcmp(cookie, fixed_cookie, sizeof(fixed_cookie)) == 0;
+}
+
 static void *serve(void *opaque)
 {
     /* A peer-side TLS alert during shutdown must not terminate the fixture. */
@@ -651,6 +702,163 @@ static void *serve(void *opaque)
     struct radio *m = opaque;
     unsigned char input[8192];
     size_t used = 0;
+
+    if (m->udp)
+    {
+        for (;;)
+        {
+            pthread_mutex_lock(&m->lock);
+            int stop = m->stop;
+            pthread_mutex_unlock(&m->lock);
+
+            if (stop) { return NULL; }
+
+            struct pollfd ready = {m->listener, POLLIN, 0};
+
+            int result = poll(&ready, 1, 50);
+
+            if (result < 0) { return NULL; }
+
+            if (result > 0 && (ready.revents & POLLIN)) { break; }
+        }
+
+        if (m->reject_auth == 2) { return NULL; }
+
+        m->tls_context = SSL_CTX_new(DTLS_server_method());
+
+        if (!m->tls_context) { return NULL; }
+
+        SSL_CTX_set_min_proto_version(m->tls_context, DTLS1_2_VERSION);
+        SSL_CTX_set_max_proto_version(m->tls_context, DTLS1_2_VERSION);
+        SSL_CTX_set_cipher_list(m->tls_context,
+                                "ECDHE-PSK-AES256-CBC-SHA384:PSK-AES256-CBC-SHA384:PSK-AES256-CBC-SHA");
+        SSL_CTX_set_psk_server_callback(m->tls_context, server_psk);
+        SSL_CTX_set_cookie_generate_cb(m->tls_context, dtls_cookie_generate);
+        SSL_CTX_set_cookie_verify_cb(m->tls_context, dtls_cookie_verify);
+        m->tls_socket = SSL_new(m->tls_context);
+
+        if (!m->tls_socket) { return NULL; }
+
+        SSL_set_app_data(m->tls_socket, m);
+        SSL_set_options(m->tls_socket, SSL_OP_COOKIE_EXCHANGE | SSL_OP_NO_QUERY_MTU);
+        SSL_set_mtu(m->tls_socket, 1200);
+        BIO *bio = BIO_new_dgram(m->listener, BIO_NOCLOSE);
+
+        if (!bio) { return NULL; }
+
+        SSL_set_bio(m->tls_socket, bio, bio);
+        BIO_ADDR *client_addr = BIO_ADDR_new();
+
+        if (!client_addr) { return NULL; }
+
+        for (;;)
+        {
+            pthread_mutex_lock(&m->lock);
+            int stop = m->stop;
+            pthread_mutex_unlock(&m->lock);
+
+            if (stop) { BIO_ADDR_free(client_addr); return NULL; }
+
+            int lrc = DTLSv1_listen(m->tls_socket, client_addr);
+
+            if (lrc > 0) { break; }
+
+            if (lrc < 0)
+            {
+                int err = SSL_get_error(m->tls_socket, lrc);
+
+                if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+                { BIO_ADDR_free(client_addr); return NULL; }
+            }
+
+            struct pollfd ready = {m->listener, POLLIN, 0};
+
+            poll(&ready, 1, 50);
+        }
+
+        struct sockaddr_in peer = {0};
+        size_t addr_len = sizeof(peer.sin_addr);
+
+        if (BIO_ADDR_family(client_addr) == AF_INET
+                && BIO_ADDR_rawaddress(client_addr, &peer.sin_addr, &addr_len) == 1)
+        {
+            peer.sin_family = AF_INET;
+            peer.sin_port = BIO_ADDR_rawport(client_addr);
+            connect(m->listener, (struct sockaddr *)&peer, sizeof(peer));
+            BIO_ctrl_set_connected(bio, &peer);
+        }
+
+        BIO_ADDR_free(client_addr);
+        pthread_mutex_lock(&m->lock);
+        m->client = m->listener;
+        ++m->connections;
+        pthread_mutex_unlock(&m->lock);
+
+        for (;;)
+        {
+            pthread_mutex_lock(&m->lock);
+            int stop = m->stop;
+            pthread_mutex_unlock(&m->lock);
+
+            if (stop) { return NULL; }
+
+            int rc = SSL_accept(m->tls_socket);
+
+            if (rc == 1) { break; }
+
+            int err = SSL_get_error(m->tls_socket, rc);
+
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+            { return NULL; }
+
+            struct pollfd ready = {m->listener, err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, 0};
+
+            poll(&ready, 1, 50);
+
+            DTLSv1_handle_timeout(m->tls_socket);
+        }
+
+        SSL_set_mtu(m->tls_socket, 4096);
+        m->authenticated = 1;
+
+        for (;;)
+        {
+            pthread_mutex_lock(&m->lock);
+            int stop = m->stop;
+            pthread_mutex_unlock(&m->lock);
+
+            if (stop) { return NULL; }
+
+            struct pollfd ready = {m->listener, POLLIN, 0};
+
+            int prc = poll(&ready, 1, 50);
+
+            if (prc < 0) { break; }
+
+            if (prc == 0) { continue; }
+
+            pthread_mutex_lock(&m->lock);
+            int count = SSL_read(m->tls_socket, input, (int)sizeof(input));
+
+            if (count > 0)
+            {
+                receive_payload(m, input, (size_t)count);
+                stop = m->stop;
+                pthread_mutex_unlock(&m->lock);
+
+                if (stop) { break; }
+
+                continue;
+            }
+
+            int err = SSL_get_error(m->tls_socket, count);
+            pthread_mutex_unlock(&m->lock);
+
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) { break; }
+        }
+
+        return NULL;
+    }
 
     for (;;)
     {
@@ -813,13 +1021,14 @@ static void *serve(void *opaque)
     return NULL;
 }
 
-static int start(struct radio *m)
+static int start_mode(struct radio *m, int udp)
 {
     memset(m, 0, sizeof(*m));
     m->client = -1;
     m->sub = 1;
     m->encode_mode = 1;
     m->force_em_reply = -1;
+    m->udp = udp;
     m->freq_a = m->freq_b = 10136000;
     strcpy(m->power_reply, "PC030L");
     strcpy(m->mix, "A.B");
@@ -835,18 +1044,39 @@ static int start(struct radio *m)
 
     if (!ok) { return -1; }
 
-    m->listener = socket(AF_INET, SOCK_STREAM, 0);
+    m->listener = socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(addr);
 
-    if (m->listener < 0 || bind(m->listener, (struct sockaddr *)&addr, len)
+    if (m->listener < 0) { return -1; }
+
+    if (udp)
+    {
+        int buf = 262144;
+        setsockopt(m->listener, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+        setsockopt(m->listener, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+
+        if (fcntl(m->listener, F_SETFL, O_NONBLOCK) < 0) { return -1; }
+    }
+
+    if (bind(m->listener, (struct sockaddr *)&addr, len)
             || getsockname(m->listener, (struct sockaddr *)&addr, &len)
-            || listen(m->listener, 1)) { return -1; }
+            || (!udp && listen(m->listener, 1))) { return -1; }
 
     m->port = ntohs(addr.sin_port);
     return pthread_create(&m->thread, NULL, serve, m);
+}
+
+static int start(struct radio *m)
+{
+    return start_mode(m, 0);
+}
+
+static int start_udp(struct radio *m)
+{
+    return start_mode(m, 1);
 }
 
 static void stop(struct radio *m)
@@ -855,7 +1085,7 @@ static void stop(struct radio *m)
     m->stop = 1;
     m->playout.stop = 1;
 
-    if (m->client >= 0) { shutdown(m->client, SHUT_RDWR); }
+    if (m->client >= 0 && m->client != m->listener) { shutdown(m->client, SHUT_RDWR); }
 
     shutdown(m->listener, SHUT_RDWR);
     pthread_mutex_unlock(&m->lock);
@@ -867,7 +1097,7 @@ static void stop(struct radio *m)
 
     if (m->tls_context) { SSL_CTX_free(m->tls_context); }
 
-    if (m->client >= 0) { close(m->client); }
+    if (m->client >= 0 && m->client != m->listener) { close(m->client); }
 
     close(m->listener);
     unlink(m->password_path);
@@ -887,6 +1117,12 @@ static RIG *configure(struct radio *m, const char *receiver)
                             address) == RIG_OK);
     TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_tls"),
                             m->tls ? "1" : "0") == RIG_OK);
+
+    if (m->udp)
+    {
+        TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_transport"),
+                                "udp") == RIG_OK);
+    }
     TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_password_file"),
                             m->password_path) == RIG_OK);
     TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "net_audio_receiver"),
@@ -4547,6 +4783,48 @@ static void test_em0_and_em1_mismatch_rejected(void)
     }
 }
 
+static void test_startup_em_readback(void)
+{
+    for (int udp = 0; udp <= 1; ++udp)
+    {
+        for (int mismatch = 0; mismatch <= 1; ++mismatch)
+        {
+            struct radio m;
+            TEST_ASSERT(start_mode(&m, udp) == 0);
+            m.tls = 1;
+            m.prefix_em_report = 1;
+            m.isolated_em_snapshot = udp && mismatch;
+
+            if (mismatch) { m.force_em_reply = 1; }
+
+            if (udp && !mismatch)
+            {
+                m.drop_first_em_set = 1;
+                m.drop_em_query = 2;
+            }
+
+            RIG *rig = configure(&m, "Main");
+            TEST_ASSERT(rig != NULL);
+            TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                     "em0") == RIG_OK);
+            int rc = rig_open(rig);
+
+            if (mismatch)
+            {
+                TEST_CHECK(rc == -RIG_EPROTO || (udp && rc == -RIG_ETIMEOUT));
+            }
+            else { TEST_CHECK(rc == RIG_OK); }
+
+            if (rc == RIG_OK) { rig_close(rig); }
+
+            rig_cleanup(rig);
+            stop(&m);
+            TEST_CHECK(m.em_queries >= (udp && !mismatch ? 4 : 1));
+            TEST_CHECK(m.encode_mode == 0);
+        }
+    }
+}
+
 #ifdef HAVE_K4_OPUS
 static int send_em_opus_packet(struct radio *m, int encode_mode,
                                const unsigned char *opus_data, size_t opus_len,
@@ -5058,6 +5336,280 @@ static void test_opus_rejected_when_unbuilt(void)
 }
 #endif
 
+static void test_dtls_udp_session_cat_and_em1_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(m.dtls_cookie_count >= 1);
+
+    char nodelay[16] = "";
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "k4_tcp_nodelay"),
+                             nodelay, sizeof(nodelay)) == -RIG_ENAVAIL);
+
+    char val[16] = "";
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "k4_transport"),
+                             val, sizeof(val)) == RIG_OK);
+    TEST_CHECK(strcmp(val, "udp") == 0);
+
+    freq_t f = 0;
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &f) == RIG_OK);
+    TEST_CHECK(f == 10136000);
+
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(audio_samples(&m, m.rx_sequence++, 4, 4321) == 0);
+    pthread_mutex_unlock(&m.lock);
+    int16_t rx_pcm[4] = {0};
+    size_t got = 0;
+    TEST_CHECK(rig_stream_read(rig, rx, rx_pcm, sizeof(rx_pcm), &got, 1000,
+                               NULL) == RIG_OK);
+    TEST_CHECK(got == sizeof(rx_pcm) && rx_pcm[0] == 4321 && rx_pcm[3] == 4321);
+    rig_stream_close(rig, rx);
+
+    TEST_CHECK(rig_stream_caps_count(rig) == 1);
+    const struct rig_stream_caps *caps = rig_stream_caps_at(rig, 0);
+    TEST_ASSERT(caps != NULL);
+    TEST_CHECK(caps->type == RIG_STREAM_TYPE_AUDIO_RX);
+    rig_stream_t *tx = NULL;
+    TEST_CHECK(open_stream(rig, 1, 12000, 2, 0, &tx) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON_DATA) == -RIG_ENAVAIL);
+    pthread_mutex_lock(&m.lock);
+    m.tx = 1;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.unkeys > 0 && m.tx == 0 && m.keys == 0 && m.audio_frames == 0);
+}
+
+static void test_dtls_udp_rejects_plaintext(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 0;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_open(rig) == -RIG_ECONF);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.connections == 0);
+}
+
+static void test_dtls_udp_cat_after_lost_reports(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 1000) == RIG_OK);
+    char reply[32];
+    TEST_ASSERT(k4_network_transaction(rig, "FA", reply, sizeof(reply)) == RIG_OK);
+    TEST_CHECK(strcmp(reply, "FA00010136000") == 0);
+
+    pthread_mutex_lock(&m.lock);
+    m.freq_a = 14074000;  /* Its unsolicited change report was lost. */
+    m.hold_pong = 1;
+    pthread_mutex_unlock(&m.lock);
+    int held = 0;
+    int64_t deadline = test_now_ms() + 5000;
+
+    while (!held && test_now_ms() < deadline)
+    {
+        usleep(10000);
+        pthread_mutex_lock(&m.lock);
+        held = m.held_pongs;
+        pthread_mutex_unlock(&m.lock);
+    }
+
+    TEST_ASSERT(held > 0);
+    TEST_CHECK(k4_network_transaction(rig, "FA", reply, sizeof(reply)) == RIG_OK);
+    TEST_CHECK(strcmp(reply, "FA00014074000") == 0);
+    value_t power = {.f = 0.5f};
+    TEST_CHECK(rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER, power) == RIG_OK);
+    ptt_t ptt;
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK && ptt == RIG_PTT_OFF);
+    split_t split;
+    vfo_t tx_vfo;
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) == RIG_OK
+               && split == RIG_SPLIT_OFF);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 14100000) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_B, 14200000) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B) == -RIG_ENAVAIL);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.fa_sets == 0 && m.fb_sets == 0 && m.ft_sets == 0);
+    TEST_CHECK(strcmp(m.power_set, "PC055H") == 0);
+}
+
+static void test_dtls_udp_drops_duplicate_and_late_audio(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(audio_samples(&m, 10, 4, 1010) == 0);
+    TEST_CHECK(audio_samples(&m, 11, 4, 1011) == 0);
+    TEST_CHECK(audio_samples(&m, 11, 4, 2222) == 0); /* duplicate */
+    TEST_CHECK(audio_samples(&m, 9,  4, 3333) == 0); /* late/out-of-order */
+    TEST_CHECK(audio_samples(&m, 12, 4, 1012) == 0);
+    pthread_mutex_unlock(&m.lock);
+
+    int16_t rx_pcm[12] = {0};
+    size_t total = 0;
+
+    while (total < sizeof(rx_pcm))
+    {
+        size_t got = 0;
+        TEST_ASSERT(rig_stream_read(rig, rx, (unsigned char *)rx_pcm + total,
+                                    sizeof(rx_pcm) - total, &got, 1000, NULL) == RIG_OK);
+        total += got;
+    }
+
+    for (int i = 0; i < 4; ++i)
+    {
+        TEST_CHECK(rx_pcm[i] == 1010);
+        TEST_CHECK(rx_pcm[4 + i] == 1011);
+        TEST_CHECK(rx_pcm[8 + i] == 1012);
+    }
+
+    TEST_CHECK(rx->dropped_samples_gap == 0 && rx->gaps_unknown == 0);
+    rig_stream_close(rig, rx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+static void test_dtls_udp_em0_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em0") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                0, &rx) == RIG_OK);
+    int32_t left[4] = {1000 * 256, -2000 * 256, 4000 * 256, -8000 * 256};
+    int32_t right[4] = {0};
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(send_em0_samples(&m, 1, left, right, 4) == 0);
+    pthread_mutex_unlock(&m.lock);
+    float rx_pcm[4] = {0};
+    size_t got = 0;
+    TEST_CHECK(rig_stream_read(rig, rx, rx_pcm, sizeof(rx_pcm), &got, 1000,
+                               NULL) == RIG_OK);
+    TEST_CHECK(got == sizeof(rx_pcm));
+    TEST_CHECK(fabsf(rx_pcm[0] - 1000.0f / 32768.0f) < 1e-7f);
+    rig_stream_close(rig, rx);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+#ifdef HAVE_K4_OPUS
+static void test_dtls_udp_opus_em3_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em3") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                0, &rx) == RIG_OK);
+    int err = 0;
+    OpusEncoder *enc = opus_encoder_create(12000, 2, OPUS_APPLICATION_VOIP, &err);
+    TEST_ASSERT(enc != NULL && err == OPUS_OK);
+
+    for (int f = 0; f < 6; ++f)
+    {
+        float stereo[240 * 2];
+
+        for (int i = 0; i < 240; ++i)
+        {
+            double t = (double)(f * 240 + i) / 12000.0;
+            stereo[i * 2] = (float)(0.5 * sin(2 * 3.141592653589793 * 1000.0 * t));
+            stereo[i * 2 + 1] = 0.0f;
+        }
+
+        unsigned char pkt[512];
+        int plen = opus_encode_float(enc, stereo, 240, pkt, sizeof(pkt));
+        TEST_ASSERT(plen > 0);
+        pthread_mutex_lock(&m.lock);
+        TEST_CHECK(send_em_opus_packet(&m, 3, pkt, (size_t)plen, 240) == 0);
+        pthread_mutex_unlock(&m.lock);
+    }
+
+    opus_encoder_destroy(enc);
+
+    float rx_buf[240 * 6];
+    size_t rx_total = 0;
+
+    while (rx_total < sizeof(rx_buf))
+    {
+        size_t got = 0;
+        TEST_ASSERT(rig_stream_read(rig, rx, (unsigned char *)rx_buf + rx_total,
+                                    sizeof(rx_buf) - rx_total, &got, 1000, NULL) == RIG_OK);
+        rx_total += got;
+    }
+
+    double energy = 0.0;
+
+    for (int i = 240 * 2; i < 240 * 6; ++i) { energy += (double)rx_buf[i] * rx_buf[i]; }
+
+    TEST_CHECK(sqrt(energy / (240.0 * 4.0)) > 0.25);
+    rig_stream_close(rig, rx);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+#endif
+
+static void test_dtls_udp_close_with_default_sigpipe(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    freq_t f = 0;
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &f) == RIG_OK);
+#ifdef SIGPIPE
+    void (*previous)(int) = signal(SIGPIPE, SIG_DFL);
+    TEST_ASSERT(previous != SIG_ERR);
+#endif
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+#ifdef SIGPIPE
+    signal(SIGPIPE, previous);
+#endif
+    rig_cleanup(rig);
+    stop(&m);
+}
+
 TEST_LIST =
 {
     {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
@@ -5115,6 +5667,7 @@ TEST_LIST =
     {"em0_rx_decodes_24bit_s32le", test_em0_rx_decodes_24bit_s32le},
     {"em0_tx_encodes_24bit_s32le_clamped", test_em0_tx_encodes_24bit_s32le_clamped},
     {"em0_and_em1_mismatch_rejected", test_em0_and_em1_mismatch_rejected},
+    {"startup_em_readback", test_startup_em_readback},
 #ifdef HAVE_K4_OPUS
     {"opus_tx_burst_boundaries", test_opus_tx_burst_boundaries},
     {"opus_tx_continuous_burst", test_opus_tx_continuous_burst},
@@ -5125,6 +5678,15 @@ TEST_LIST =
     {"opus_tcp_backlog", test_opus_tcp_backlog},
 #else
     {"opus_rejected_when_unbuilt", test_opus_rejected_when_unbuilt},
+#endif
+    {"dtls_udp_session_cat_and_em1_rx", test_dtls_udp_session_cat_and_em1_rx},
+    {"dtls_udp_rejects_plaintext", test_dtls_udp_rejects_plaintext},
+    {"dtls_udp_cat_after_lost_reports", test_dtls_udp_cat_after_lost_reports},
+    {"dtls_udp_drops_duplicate_and_late_audio", test_dtls_udp_drops_duplicate_and_late_audio},
+    {"dtls_udp_em0_rx", test_dtls_udp_em0_rx},
+    {"dtls_udp_close_with_default_sigpipe", test_dtls_udp_close_with_default_sigpipe},
+#ifdef HAVE_K4_OPUS
+    {"dtls_udp_opus_em3_rx", test_dtls_udp_opus_em3_rx},
 #endif
 #ifdef HAVE_SAMPLERATE
     {"converted_abort_discards_pending", test_converted_abort_discards_pending_audio},
