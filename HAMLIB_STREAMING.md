@@ -541,6 +541,9 @@ Semantics:
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **Local PCM TX writes** preserve unread samples. A write that makes partial
+  progress reports its accepted whole-frame prefix; retry the remaining suffix.
+  A converter may retain one slice of output while the native ring is full.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -706,13 +709,14 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
-wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
-streams instead **drop the newest** incoming frame on the RX producer edge
-(overwriting would destroy frame alignment; see §4), and the blocking
-`rig_stream_write()` never drops at all.
+wins), which is the right trade-off for real-time audio/I/Q. Raw TX streams
+instead preserve unread samples and apply backpressure (`-RIG_ETIMEOUT` or a
+partial prefix write) when full. Codec-frame streams instead **drop the newest**
+incoming frame on the RX producer edge (overwriting would destroy frame
+alignment; see §4), and the blocking `rig_stream_write()` never drops at all.
 
 ---
 

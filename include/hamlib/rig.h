@@ -3767,7 +3767,13 @@ rig_stream_read(RIG *rig,
  * info, when non-NULL, carries a timed-burst target (seconds/picoseconds) and
  * SOB/EOB flags. For PCM, EOB ends the burst after the accepted samples,
  * including when a zero-length write ends a previous block. A muted write
- * is accepted for pacing and its samples are discarded.
+ * is accepted for pacing and its samples are discarded. PCM writes preserve
+ * unread samples and may accept a whole-frame prefix; retry only the
+ * unaccepted suffix. A full ring with no progress returns -RIG_ETIMEOUT.
+ * Conversion may retain one bounded slice of accepted output until the ring
+ * has space; a zero-length PCM write with EOB drains or retains EOB until
+ * that retained output fits. Metadata belongs to the first accepted prefix
+ * and must not be repeated when retrying its suffix.
  *
  * SOB and scheduled starts refer to the next native output sample. For a
  * distinct rate-converted burst, first end any previous segment with EOB
@@ -3778,11 +3784,11 @@ rig_stream_read(RIG *rig,
  * requested, even if it times out waiting for converter access. Retry
  * drain to completion before writing again, or close the stream.
  *
- * \return RIG_OK on success, -RIG_EINVAL on bad arguments or a write
- *         during an unfinished local resampler drain, -RIG_ETIMEOUT
- *         when converter admission or codec space times out (zero bytes
- *         accepted), -RIG_ENAVAIL for unsupported timed TX or a closing
- *         stream, -RIG_EIO for stream failure, or a backend error.
+ * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments
+ *         or a write during an unfinished local resampler drain,
+ *         -RIG_ETIMEOUT when converter admission or ring space times out
+ *         (zero bytes accepted), -RIG_ENAVAIL for unsupported timed TX or a
+ *         closing stream, -RIG_EIO for stream failure, or a backend error.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_write(RIG *rig,
