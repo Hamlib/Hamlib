@@ -28,6 +28,9 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/sha.h>
+#ifdef HAVE_K4_OPUS
+#include <opus.h>
+#endif
 
 #include "hamlib/port.h"
 #include "elecraft.h"
@@ -39,7 +42,7 @@
 
 #define K4_FRAME_MAX 262144
 #define K4_CAT_MAX 256
-#define K4_TX_SAMPLES 240
+#define K4_TX_SAMPLES (12 * K4_TX_FRAME_MS)
 #define K4_TLS_RECORD_OVERHEAD 128
 #define K4_TIMEOUT_MS 2000
 #define K4_PASSWORD TOKEN_BACKEND(901)
@@ -56,6 +59,8 @@
 #define K4_TX_LEAD TOKEN_BACKEND(913)
 #define K4_NET_PASSWORD TOKEN_BACKEND(914)
 #define K4_AUDIO_FORMAT TOKEN_BACKEND(915)
+#define K4_OPUS_BITRATE TOKEN_BACKEND(916)
+#define K4_OPUS_TX_CHANNELS TOKEN_BACKEND(917)
 
 #define K4_PSK_CIPHERS \
     "ECDHE-PSK-AES256-CBC-SHA384:ECDHE-PSK-CHACHA20-POLY1305:" \
@@ -86,7 +91,13 @@ struct k4_session
     pthread_t thread;
     int started, stop, error, fd;
     int tls, receiver, authority, need_rx;
-    int encode_mode;
+    int encode_mode, opus_bitrate, opus_tx_channels, tx_new_burst;
+#ifdef HAVE_K4_OPUS
+    OpusDecoder *rx_opus;
+    OpusEncoder *tx_opus;
+    int16_t rx_opus_s16[2880 * 2];
+    float rx_opus_f32[2880 * 2];
+#endif
     unsigned generation;
     unsigned tx_generation;
     enum k4_tx_confirmation tx_confirmation;
@@ -101,7 +112,7 @@ struct k4_session
     SSL *ssl;
     struct rig_stream *rx, *tx;
     int rx_route_valid, rx_sub_enabled;
-    uint64_t tx_completed_samples;
+    uint64_t last_drain_target, audio_start_index;
     int64_t next_audio, last_receive, last_ping;
     int tx_lead_ms;
     struct stream_tx_lead tx_lead;
@@ -118,6 +129,8 @@ struct k4_session
     int rx_sequence_valid;
     unsigned char audio_wire[16384];
     size_t audio_wire_size, audio_wire_offset, audio_pcm_samples;
+    uint64_t plain_bytes_sent;
+    struct k4_opus_backlog opus_backlog;
     int16_t rx_pcm_s16[12000];
     float rx_pcm_f32[12000];
     unsigned char input[K4_FRAME_MAX + 12];
@@ -162,15 +175,21 @@ static const struct rig_stream_caps k4_stream_caps[] =
     {
         .type = RIG_STREAM_TYPE_AUDIO_TX,
         .formats = RIG_STREAM_FORMAT_PCM_S16 | RIG_STREAM_FORMAT_PCM_F32,
-        .sample_rates = {12000}, .channels = {2}, .max_streams = 1
+        .sample_rates = {12000}, .channels = {1, 2}, .max_streams = 1
     },
     { 0 }
 };
 
 static rig_stream_format_t session_pcm_format(const struct k4_session *s)
 {
-    return s->encode_mode == 0 ? RIG_STREAM_FORMAT_PCM_F32
+    return (s->encode_mode == 0 || s->encode_mode == 3)
+           ? RIG_STREAM_FORMAT_PCM_F32
            : RIG_STREAM_FORMAT_PCM_S16;
+}
+
+static int session_tx_channels(const struct k4_session *s)
+{
+    return s->encode_mode >= 2 ? s->opus_tx_channels : 2;
 }
 
 static size_t tx_bytes_per_ms(const struct k4_session *s)
@@ -212,7 +231,7 @@ static const struct confparams k4_config[] =
     {
         K4_TX_BACKLOG, "k4_tx_backlog_ms", "TX host backlog (ms)",
         "Maximum host TCP audio backlog; already delivered bytes cannot be recalled", "200",
-        RIG_CONF_NUMERIC, { .n = {50, 500, 1} }
+        RIG_CONF_NUMERIC, { .n = {50, K4_MAX_TX_BACKLOG_MS, 1} }
     },
     {
         K4_TX_STALL, "k4_tx_stall_ms", "TX stall budget (ms)",
@@ -245,8 +264,18 @@ static const struct confparams k4_config[] =
     },
     {
         K4_AUDIO_FORMAT, "k4_audio_format", "K4 audio format",
-        "Wire audio encoding (em0=24-bit raw S32LE as PCM_F32, em1=16-bit raw PCM_S16)",
-        "em1", RIG_CONF_COMBO, { .c = { .combostr = { "em0", "em1", NULL } } }
+        "Wire audio encoding (em0=24-bit raw S32LE as PCM_F32, em1=16-bit raw PCM_S16, em2=Opus as PCM_S16, em3=Opus as PCM_F32)",
+        "em1", RIG_CONF_COMBO, { .c = { .combostr = { "em0", "em1", "em2", "em3", NULL } } }
+    },
+    {
+        K4_OPUS_BITRATE, "k4_opus_bitrate", "Opus TX bitrate",
+        "Target bitrate in bps for EM2/EM3 TX Opus encoding (6000..128000)",
+        "24000", RIG_CONF_NUMERIC, { .n = {6000, 128000, 1000} }
+    },
+    {
+        K4_OPUS_TX_CHANNELS, "k4_opus_tx_channels", "Opus TX channels",
+        "TX channel count for EM2/EM3 Opus encoding (1=mono, 2=stereo)",
+        "2", RIG_CONF_NUMERIC, { .n = {1, 2, 1} }
     },
     { .token = RIG_CONF_END }
 };
@@ -616,7 +645,12 @@ static int send_bytes(struct k4_session *s, const unsigned char *data,
             if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { return -RIG_EIO; }
         }
 
-        if (n > 0) { data += n; size -= n; }
+        if (n > 0)
+        {
+            if (!s->ssl) { s->plain_bytes_sent += (size_t)n; }
+            data += n;
+            size -= n;
+        }
         else
         {
             int rc = socket_wait(s->fd, wait_for, deadline);
@@ -687,6 +721,11 @@ static void begin_tx_recovery_locked(struct k4_session *s)
     }
 
     s->next_audio = 0;
+#ifdef HAVE_K4_OPUS
+
+    if (s->tx_opus) { opus_encoder_ctl(s->tx_opus, OPUS_RESET_STATE); }
+
+#endif
     s->need_rx = 1;
     s->tx_recovery = K4_RECOVERY_RX;
     s->recovery_deadline = now_ms() + K4_TIMEOUT_MS;
@@ -948,9 +987,26 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
             return s->rx ? payload_error(s, "active RX encoding", p, n) : RIG_OK;
         }
 
-        size_t sample_bytes = p[3] == 0 ? 8 : 4;
+        if (p[3] == 0 || p[3] == 1)
+        {
+            size_t sample_bytes = p[3] == 0 ? 8 : 4;
 
-        if (n != h + count * sample_bytes) { return payload_error(s, "PCM byte count", p, n); }
+            if (n != h + count * sample_bytes) { return payload_error(s, "PCM byte count", p, n); }
+        }
+        else if (p[3] == 2 || p[3] == 3)
+        {
+#ifdef HAVE_K4_OPUS
+
+            if (n <= h || n - h > 4096) { return payload_error(s, "Opus payload length", p, n); }
+
+#else
+            return payload_error(s, "Opus support disabled", p, n);
+#endif
+        }
+        else
+        {
+            return payload_error(s, "unknown RX encoding", p, n);
+        }
 
         if (s->rx && s->rx_route_valid && !s->rx->paused)
         {
@@ -971,6 +1027,12 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                     stream_fill_gap(s->rx, gap, RIG_STREAM_DROP_GAP);
                     s->rx_position += gap;
                     rx_anchor_locked(s, RIG_STREAM_TIME_FLAG_DISCONTINUITY);
+#ifdef HAVE_K4_OPUS
+
+                    if (p[3] >= 2 && s->rx_opus && (gap == 0 || missing >= 4))
+                    { opus_decoder_ctl(s->rx_opus, OPUS_RESET_STATE); }
+
+#endif
                     rig_debug(RIG_DEBUG_WARN,
                               "K4 backend RX sequence gap: missing=%u samples=%llu receive_stall_ms=%lld unsized=%d\n",
                               missing, (unsigned long long)gap,
@@ -978,38 +1040,78 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                 }
             }
 
-            s->rx_sequence_valid = 1;
-            s->rx_sequence = p[2];
-            s->rx_count = count;
-            s->rx_last_packet = received;
+            unsigned delivered = count;
+#ifdef HAVE_K4_OPUS
 
-            if (p[3] == 0)
+            if (p[3] == 2)
             {
-                for (unsigned i = 0; i < count; ++i)
-                {
-                    size_t j = h + i * 8 + (size_t)s->receiver * 4;
-                    uint32_t u = (uint32_t)p[j] | ((uint32_t)p[j + 1] << 8)
-                                 | ((uint32_t)p[j + 2] << 16) | ((uint32_t)p[j + 3] << 24);
-                    int32_t sample = (int32_t)u;
-                    s->rx_pcm_f32[i] = (float)sample / 8388608.0f;
-                }
+                if (!s->rx_opus) { return -RIG_EIO; }
 
-                stream_backend_write(s->rx, s->rx_pcm_f32,
-                                     count * sizeof(s->rx_pcm_f32[0]));
-            }
-            else
-            {
-                for (unsigned i = 0; i < count; ++i)
-                {
-                    size_t j = h + i * 4 + s->receiver * 2;
-                    s->rx_pcm_s16[i] = (int16_t)(p[j] | ((unsigned)p[j + 1] << 8));
-                }
+                int decoded = opus_decode(s->rx_opus, p + h, (opus_int32)(n - h),
+                                          s->rx_opus_s16, 2880, 0);
+
+                if (decoded <= 0 || decoded > 2880)
+                { return payload_error(s, "Opus RX decode failed", p, n); }
+
+                delivered = (unsigned)decoded;
+
+                for (unsigned i = 0; i < delivered; ++i)
+                { s->rx_pcm_s16[i] = s->rx_opus_s16[i * 2 + s->receiver]; }
 
                 stream_backend_write(s->rx, s->rx_pcm_s16,
-                                     count * sizeof(s->rx_pcm_s16[0]));
+                                     delivered * sizeof(s->rx_pcm_s16[0]));
             }
+            else if (p[3] == 3)
+            {
+                if (!s->rx_opus) { return -RIG_EIO; }
 
-            s->rx_position += count;
+                int decoded = opus_decode_float(s->rx_opus, p + h, (opus_int32)(n - h),
+                                                s->rx_opus_f32, 2880, 0);
+
+                if (decoded <= 0 || decoded > 2880)
+                { return payload_error(s, "Opus RX decode failed", p, n); }
+
+                delivered = (unsigned)decoded;
+
+                for (unsigned i = 0; i < delivered; ++i)
+                { s->rx_pcm_f32[i] = s->rx_opus_f32[i * 2 + s->receiver]; }
+
+                stream_backend_write(s->rx, s->rx_pcm_f32,
+                                     delivered * sizeof(s->rx_pcm_f32[0]));
+            }
+            else
+#endif
+                if (p[3] == 0)
+                {
+                    for (unsigned i = 0; i < count; ++i)
+                    {
+                        size_t j = h + i * 8 + (size_t)s->receiver * 4;
+                        uint32_t u = (uint32_t)p[j] | ((uint32_t)p[j + 1] << 8)
+                                     | ((uint32_t)p[j + 2] << 16) | ((uint32_t)p[j + 3] << 24);
+                        int32_t sample = (int32_t)u;
+                        s->rx_pcm_f32[i] = (float)sample / 8388608.0f;
+                    }
+
+                    stream_backend_write(s->rx, s->rx_pcm_f32,
+                                         count * sizeof(s->rx_pcm_f32[0]));
+                }
+                else
+                {
+                    for (unsigned i = 0; i < count; ++i)
+                    {
+                        size_t j = h + i * 4 + s->receiver * 2;
+                        s->rx_pcm_s16[i] = (int16_t)(p[j] | ((unsigned)p[j + 1] << 8));
+                    }
+
+                    stream_backend_write(s->rx, s->rx_pcm_s16,
+                                         count * sizeof(s->rx_pcm_s16[0]));
+                }
+
+            s->rx_sequence_valid = 1;
+            s->rx_sequence = p[2];
+            s->rx_count = delivered;
+            s->rx_last_packet = received;
+            s->rx_position += delivered;
 
             if (!s->rx_last_anchor || received - s->rx_last_anchor >= 1000)
             { rx_anchor_locked(s, 0); }
@@ -1117,6 +1219,16 @@ static int socket_writable(struct k4_session *s)
     return poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLOUT);
 }
 
+static uint64_t socket_bytes_sent(struct k4_session *s)
+{
+    return s->ssl ? BIO_number_written(SSL_get_wbio(s->ssl)) : s->plain_bytes_sent;
+}
+
+static int opus_backlog_ms(struct k4_session *s, int queued)
+{
+    return k4_opus_backlog_ms(&s->opus_backlog, socket_bytes_sent(s), queued);
+}
+
 static void tx_drop_locked(struct k4_session *s, size_t samples,
                            uint64_t sample_index)
 {
@@ -1129,7 +1241,6 @@ static void tx_drop_locked(struct k4_session *s, size_t samples,
     s->tx->dropped_samples_overrun += event.dropped_samples;
     pthread_mutex_unlock(&s->tx->ringbuf.lock);
     stream_record_write_status(s->tx, &event, 0);
-    s->tx_completed_samples += samples;
     s->tx_dropped_samples += samples;
     pthread_cond_broadcast(&s->changed);
 }
@@ -1148,8 +1259,7 @@ static int audio_lead_expired_locked(struct k4_session *s)
         return -RIG_ETIMEOUT;
     }
 
-    tx_drop_locked(s, s->audio_pcm_samples,
-                   s->tx_retired_samples - s->audio_pcm_samples);
+    tx_drop_locked(s, s->audio_pcm_samples, s->audio_start_index);
     s->audio_wire_size = s->audio_wire_offset = 0;
     s->audio_lead_deadline_ms = 0;
     rig_debug(RIG_DEBUG_ERR,
@@ -1203,13 +1313,18 @@ static int audio_write_locked(struct k4_session *s)
 
     if (n > 0)
     {
+        if (!s->ssl) { s->plain_bytes_sent += (size_t)n; }
         s->audio_wire_offset += (size_t)n;
         stream_tx_lead_admitted(&s->tx_lead, s->audio_attempt_ms);
     }
 
     if (s->audio_wire_offset == s->audio_wire_size)
     {
-        s->tx_completed_samples += s->audio_pcm_samples;
+        if (s->encode_mode >= 2)
+        {
+            s->opus_backlog.packet_ends[s->opus_backlog.count++] = socket_bytes_sent(s);
+        }
+
         s->tx_sent_samples += s->audio_pcm_samples;
         s->audio_wire_size = s->audio_wire_offset = 0;
         pthread_cond_broadcast(&s->changed);
@@ -1266,6 +1381,7 @@ static int tx_locked(struct k4_session *s)
     size_t budget = (size_t)s->tx_backlog_ms * tx_bytes_per_ms(s);
     size_t frame_bytes = (size_t)tx->frame_bytes;
     size_t max_bytes = K4_TX_SAMPLES * frame_bytes;
+    int is_opus = s->encode_mode >= 2;
 
     for (int frame = 0; frame < (s->tx_lead.lead_ms ? 16 : 256); ++frame)
     {
@@ -1285,13 +1401,52 @@ static int tx_locked(struct k4_session *s)
 
         count -= count % frame_bytes;
 
-        if (s->tx_lead.lead_ms && count)
+        struct rig_stream_tx_target boundary;
+
+        while (stream_pop_tx_target_locked(tx, s->tx_retired_samples, &boundary))
+        {
+            s->tx_new_burst = 1;
+
+            if (!s->audio_wire_size) { s->tx_stalled_since = 0; }
+        }
+
+        const struct rig_stream_tx_target *end = stream_peek_tx_target_locked(tx);
+        int at_end = end
+                     && end->sample_index - s->tx_retired_samples <= count / frame_bytes;
+
+        if (at_end) { count = (size_t)(end->sample_index - s->tx_retired_samples) * frame_bytes; }
+
+        if (!count || (is_opus && count < max_bytes && !at_end)
+                || (s->tx_new_burst && s->audio_wire_size))
+        {
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+            break;
+        }
+
+        /* A finished burst can be followed by an arbitrary application pause.
+         * Adjacent bursts still share the wire clock, including Opus padding. */
+        if (s->tx_new_burst && now >= s->next_audio)
+        {
+            int lead_ms = s->tx_lead.lead_ms;
+            memset(&s->tx_lead, 0, sizeof(s->tx_lead));
+            s->tx_lead.lead_ms = lead_ms;
+            s->next_audio = 0;
+        }
+
+        s->tx_new_burst = 0;
+        unsigned samples = (unsigned)(count / frame_bytes);
+        unsigned wire_samples = is_opus ? K4_TX_SAMPLES : samples;
+        size_t est_wire = count + 19 + K4_TLS_RECORD_OVERHEAD;
+        int backlog_full = is_opus
+                           ? opus_backlog_ms(s, queued) + K4_TX_FRAME_MS > s->tx_backlog_ms
+                           : (size_t)queued + est_wire > budget;
+
+        if (s->tx_lead.lead_ms)
         {
             now = now_ms();
-            uint64_t sample_count = count / frame_bytes;
             int64_t wait = stream_tx_lead_wait_range(&s->tx_lead, now, 12000,
                                                      s->tx_lead.frames,
-                                                     s->tx_lead.frames + sample_count);
+                                                     s->tx_lead.frames + wire_samples);
 
             if (wait)
             {
@@ -1307,8 +1462,7 @@ static int tx_locked(struct k4_session *s)
                 return RIG_OK;
             }
 
-            if (!socket_writable(s)
-                    || (size_t)queued + count + 19 + K4_TLS_RECORD_OVERHEAD > budget)
+            if (!socket_writable(s) || backlog_full)
             {
                 pthread_mutex_unlock(&tx->ringbuf.lock);
                 return RIG_OK;
@@ -1318,24 +1472,26 @@ static int tx_locked(struct k4_session *s)
                                                                 s->tx_lead.frames);
         }
 
-        if (count) { stream_ringbuf_consume_locked(&tx->ringbuf, pcm.raw, count); }
+        stream_ringbuf_consume_locked(&tx->ringbuf, pcm.raw, count);
+
+        if (is_opus && count < max_bytes)
+        {
+            memset(pcm.raw + count, 0, max_bytes - count);
+        }
 
         pthread_mutex_unlock(&tx->ringbuf.lock);
-
-        if (!count) { break; }
 
         if (!s->next_audio) { s->next_audio = s->tx_started_ms = now; }
 
         int64_t late = now - s->next_audio;
-        unsigned samples = (unsigned)(count / frame_bytes);
         unsigned char seq = s->sequence++;
-        s->next_audio = s->tx_started_ms
-                        + (int64_t)(s->tx_retired_samples + samples) * 1000 / 12000;
+        s->tx_lead.frames += wire_samples;
+        int64_t deadline = k4_tx_advance_clock(&s->next_audio, s->tx_started_ms,
+                                               s->tx_lead.frames);
         int congested = s->audio_wire_size || !socket_writable(s)
-                        || (size_t)queued + count + 19 + K4_TLS_RECORD_OVERHEAD > budget;
+                        || backlog_full;
 
-        if (!s->tx_lead.lead_ms && (late >= (int64_t)(samples * 1000 + 11999) / 12000
-                                    || congested))
+        if (!s->tx_lead.lead_ms && (now >= deadline || congested))
         {
             tx_drop_locked(s, samples, s->tx_retired_samples);
             s->tx_retired_samples += samples;
@@ -1358,18 +1514,35 @@ static int tx_locked(struct k4_session *s)
             continue;
         }
 
+        s->audio_start_index = s->tx_retired_samples;
         s->tx_retired_samples += samples;
-        s->tx_lead.frames += samples;
         unsigned char *wire = s->audio_wire;
-        size_t payload = count + 7;
-        memcpy(wire, "\xfe\xfd\xfc\xfb", 4);
-        wire[4] = wire[5] = 0;
-        wire[6] = (unsigned char)(payload >> 8); wire[7] = (unsigned char)payload;
+        size_t payload = 0;
         wire[8] = 1; wire[9] = 1; wire[10] = seq; wire[11] = (unsigned char)s->encode_mode;
-        wire[12] = (unsigned char)samples; wire[13] = (unsigned char)(samples >> 8);
+        wire[12] = (unsigned char)wire_samples;
+        wire[13] = (unsigned char)(wire_samples >> 8);
         wire[14] = 0;
 
-        if (s->encode_mode == 0)
+        if (is_opus)
+        {
+#ifdef HAVE_K4_OPUS
+            unsigned char encoded[1500];
+            int encoded_len = s->encode_mode == 2
+                              ? opus_encode(s->tx_opus, pcm.s16, K4_TX_SAMPLES,
+                                            encoded, sizeof(encoded))
+                              : opus_encode_float(s->tx_opus, pcm.f32, K4_TX_SAMPLES,
+                                                  encoded, sizeof(encoded));
+
+            if (encoded_len <= 0 || 7 + (size_t)encoded_len + 12 > sizeof(s->audio_wire))
+            { return -RIG_EIO; }
+
+            memcpy(wire + 15, encoded, (size_t)encoded_len);
+            payload = 7 + (size_t)encoded_len;
+#else
+            return -RIG_ENAVAIL;
+#endif
+        }
+        else if (s->encode_mode == 0)
         {
             for (size_t i = 0; i < (size_t)samples * 2; ++i)
             {
@@ -1392,15 +1565,22 @@ static int tx_locked(struct k4_session *s)
                 wire[15 + i * 4 + 2] = (unsigned char)(u >> 16);
                 wire[15 + i * 4 + 3] = (unsigned char)(u >> 24);
             }
+
+            payload = count + 7;
         }
         else
         {
             for (size_t i = 0; i < count / 2; ++i)
             { wire[15 + i * 2] = (unsigned char)pcm.s16[i]; wire[16 + i * 2] = (uint16_t)pcm.s16[i] >> 8; }
+
+            payload = count + 7;
         }
 
-        memcpy(wire + 15 + count, "\xfb\xfc\xfd\xfe", 4);
-        s->audio_wire_size = count + 19;
+        memcpy(wire, "\xfe\xfd\xfc\xfb", 4);
+        wire[4] = wire[5] = 0;
+        wire[6] = (unsigned char)(payload >> 8); wire[7] = (unsigned char)payload;
+        memcpy(wire + 8 + payload, "\xfb\xfc\xfd\xfe", 4);
+        s->audio_wire_size = payload + 12;
         s->audio_wire_offset = 0;
         s->audio_pcm_samples = samples;
         s->audio_write_started = now;
@@ -1500,6 +1680,7 @@ static void *worker(void *opaque)
 
         int control_ready = !s->audio_wire_size
                             && queued < s->tx_backlog_ms * (int)(tx_bytes_per_ms(s) / 2)
+                            && (s->encode_mode < 2 || opus_backlog_ms(s, queued) * 2 < s->tx_backlog_ms)
                             && socket_writable(s);
 
         if (rc == RIG_OK && control_ready) { rc = recover_tx_locked(s); }
@@ -2046,6 +2227,14 @@ static int k4_close(RIG *rig)
 
     if (s->started) { pthread_join(s->thread, NULL); s->started = 0; }
 
+#ifdef HAVE_K4_OPUS
+
+    if (s->rx_opus) { opus_decoder_destroy(s->rx_opus); s->rx_opus = NULL; }
+
+    if (s->tx_opus) { opus_encoder_destroy(s->tx_opus); s->tx_opus = NULL; }
+
+#endif
+
     if (s->ssl) { SSL_free(s->ssl); s->ssl = NULL; }
 
     if (s->ssl_ctx) { SSL_CTX_free(s->ssl_ctx); s->ssl_ctx = NULL; }
@@ -2072,6 +2261,8 @@ static int k4_open(RIG *rig)
     s->tx_recovery = K4_RECOVERY_NONE;
     s->observing_setter = s->setter_error = s->retained = 0;
     s->audio_wire_size = s->audio_wire_offset = 0;
+    s->plain_bytes_sent = 0;
+    s->opus_backlog.count = 0;
     int rc = read_password(s);
 
     if (rc == RIG_OK) { rc = connect_session(s, RIGPORT(rig)->pathname); }
@@ -2162,7 +2353,7 @@ static int k4_open(RIG *rig)
         session_caps[1].type = RIG_STREAM_TYPE_AUDIO_TX;
         session_caps[1].formats = fmt;
         session_caps[1].sample_rates[0] = 12000;
-        session_caps[1].channels[0] = 2;
+        session_caps[1].channels[0] = session_tx_channels(s);
         session_caps[1].max_streams = 1;
         rc = stream_set_session_caps(rig, session_caps, 2);
     }
@@ -2192,6 +2383,8 @@ static int k4_init(RIG *rig)
     s->fd = -1;
     s->tls = 1;
     s->encode_mode = 1;
+    s->opus_bitrate = 24000;
+    s->opus_tx_channels = 2;
     s->tx_backlog_ms = 200;
     s->tx_stall_ms = 1500;
     s->record_ms = 5000;
@@ -2290,7 +2483,7 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
                   K4_TX_BACKLOG ? 50
                   : token == K4_RX_BUFFER ? 1000 : 500;
         int high = token == K4_RECORD ? 10000 : token == K4_LATENCY ? 7 : token ==
-                   K4_TX_BACKLOG ? 500
+                   K4_TX_BACKLOG ? K4_MAX_TX_BACKLOG_MS
                    : token == K4_RX_BUFFER ? 10000 : 5000;
 
         if (errno || end == value || *end || number < low || number > high) { return -RIG_EINVAL; }
@@ -2316,7 +2509,39 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
         { s->encode_mode = 0; }
         else if (!strcmp(value, "em1") || !strcmp(value, "EM1") || !strcmp(value, "1"))
         { s->encode_mode = 1; }
+        else if (!strcmp(value, "em2") || !strcmp(value, "EM2") || !strcmp(value, "2"))
+        {
+#ifdef HAVE_K4_OPUS
+            s->encode_mode = 2;
+#else
+            return -RIG_ENAVAIL;
+#endif
+        }
+        else if (!strcmp(value, "em3") || !strcmp(value, "EM3") || !strcmp(value, "3"))
+        {
+#ifdef HAVE_K4_OPUS
+            s->encode_mode = 3;
+#else
+            return -RIG_ENAVAIL;
+#endif
+        }
         else { return -RIG_EINVAL; }
+
+        return RIG_OK;
+    }
+
+    if (token == K4_OPUS_BITRATE || token == K4_OPUS_TX_CHANNELS)
+    {
+        char *end;
+        errno = 0;
+        long number = strtol(value, &end, 10);
+        int low = token == K4_OPUS_BITRATE ? 6000 : 1;
+        int high = token == K4_OPUS_BITRATE ? 128000 : 2;
+
+        if (errno || end == value || *end || number < low || number > high) { return -RIG_EINVAL; }
+
+        if (token == K4_OPUS_BITRATE) { s->opus_bitrate = (int)number; }
+        else { s->opus_tx_channels = (int)number; }
 
         return RIG_OK;
     }
@@ -2367,6 +2592,8 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
     else if (token == K4_TLS) { sprintf(value, "%d", s->tls); }
     else if (token == K4_RECEIVER) { sprintf(value, "%d", s->receiver); }
     else if (token == K4_AUDIO_FORMAT) { sprintf(value, "em%d", s->encode_mode); }
+    else if (token == K4_OPUS_BITRATE) { sprintf(value, "%d", s->opus_bitrate); }
+    else if (token == K4_OPUS_TX_CHANNELS) { sprintf(value, "%d", s->opus_tx_channels); }
     else { return -RIG_EINVAL; }
 
     return RIG_OK;
@@ -2459,8 +2686,33 @@ static int k4_tx_write_prepare(struct rig_stream *stream, int timeout_ms,
 
         if (s->authority)
         {
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            /* Keep a slot for a drain racing the final EOB write. */
+            int full = stream->tx_target_count >= RIG_STREAM_TX_TARGET_DEPTH - 1;
+            int closing = stream->ringbuf.closing;
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+
+            if (closing || !full)
+            {
+                pthread_mutex_unlock(&s->lock);
+                return closing ? -RIG_ENAVAIL : RIG_OK;
+            }
+
+            int64_t now = now_ms();
+
+            if (timeout_ms >= 0 && now >= start + timeout_ms)
+            {
+                pthread_mutex_unlock(&s->lock);
+                return -RIG_ETIMEOUT;
+            }
+
+            int64_t wake = now + 10;
+
+            if (timeout_ms >= 0 && wake > start + timeout_ms) { wake = start + timeout_ms; }
+
+            wait_changed_until(s, wake);
             pthread_mutex_unlock(&s->lock);
-            return RIG_OK;
+            continue;
         }
 
         if (s->tx_confirmation != K4_TX_UNCONFIRMED && timeout_ms != 0)
@@ -2492,6 +2744,9 @@ static int k4_tx_write_prepare(struct rig_stream *stream, int timeout_ms,
     }
 }
 
+static int k4_passive_drain(RIG *rig, struct rig_stream *stream,
+                            int timeout_ms);
+
 static int k4_stream_open(RIG *rig, struct rig_stream *stream)
 {
     struct k4_session *s = session(rig);
@@ -2511,7 +2766,8 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
 
     if (stream->backend_config.format != session_pcm_format(s)
             || stream->backend_config.sample_rate != 12000
-            || stream->backend_config.channels != (rx ? 1 : 2)) { return -RIG_EINVAL; }
+            || stream->backend_config.channels != (rx ? 1 : session_tx_channels(s)))
+    { return -RIG_EINVAL; }
 
     int sub_enabled = 0;
     int rc = RIG_OK;
@@ -2529,24 +2785,50 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
     else if (rx ? s->rx != NULL : s->tx != NULL) { rc = -RIG_ECONF; }
     else
     {
+        size_t minimum = rx ? (size_t)s->rx_buffer_ms * stream->config.sample_rate
+                              * stream->frame_bytes / 1000 : 0;
+
+        if (!rx && s->encode_mode >= 2)
+        {
+            minimum = K4_TX_SAMPLES * (size_t)stream->frame_bytes;
+        }
+
+        if (stream->ringbuf.capacity < minimum)
+        {
+            size_t capacity = stream->ringbuf.capacity;
+
+            while (capacity < minimum) { capacity *= 2; }
+
+            unsigned char *buffer = malloc(capacity);
+
+            if (!buffer) { pthread_mutex_unlock(&s->lock); return -RIG_ENOMEM; }
+
+            free(stream->ringbuf.buffer);
+            stream->ringbuf.buffer = buffer;
+            stream->ringbuf.capacity = capacity;
+        }
+
         if (rx)
         {
-            size_t minimum = (size_t)s->rx_buffer_ms * stream->config.sample_rate
-                             * stream->frame_bytes / 1000;
-
-            if (stream->ringbuf.capacity < minimum)
+            if (s->encode_mode >= 2)
             {
-                size_t capacity = stream->ringbuf.capacity;
+#ifdef HAVE_K4_OPUS
+                int opus_err = 0;
+                OpusDecoder *dec = opus_decoder_create(12000, 2, &opus_err);
 
-                while (capacity < minimum) { capacity *= 2; }
+                if (!dec || opus_err != OPUS_OK)
+                {
+                    if (dec) { opus_decoder_destroy(dec); }
 
-                unsigned char *buffer = malloc(capacity);
+                    pthread_mutex_unlock(&s->lock);
+                    return -RIG_EIO;
+                }
 
-                if (!buffer) { pthread_mutex_unlock(&s->lock); return -RIG_ENOMEM; }
-
-                free(stream->ringbuf.buffer);
-                stream->ringbuf.buffer = buffer;
-                stream->ringbuf.capacity = capacity;
+                s->rx_opus = dec;
+#else
+                pthread_mutex_unlock(&s->lock);
+                return -RIG_ENAVAIL;
+#endif
             }
 
             s->rx = stream; s->rx_route_valid = 1; s->rx_sub_enabled = sub_enabled;
@@ -2554,7 +2836,33 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
         }
         else
         {
-            s->tx = stream; s->tx_completed_samples = 0; s->next_audio = 0;
+            if (s->encode_mode >= 2)
+            {
+#ifdef HAVE_K4_OPUS
+                int opus_err = 0;
+                OpusEncoder *enc = opus_encoder_create(12000, s->opus_tx_channels,
+                                                       OPUS_APPLICATION_VOIP, &opus_err);
+
+                if (!enc || opus_err != OPUS_OK)
+                {
+                    if (enc) { opus_encoder_destroy(enc); }
+
+                    pthread_mutex_unlock(&s->lock);
+                    return -RIG_EIO;
+                }
+
+                opus_encoder_ctl(enc, OPUS_SET_BITRATE(s->opus_bitrate));
+                s->tx_opus = enc;
+#else
+                pthread_mutex_unlock(&s->lock);
+                return -RIG_ENAVAIL;
+#endif
+            }
+
+            s->tx = stream;
+            s->last_drain_target = 0;
+            s->tx_new_burst = 0;
+            s->next_audio = 0;
             memset(&s->tx_lead, 0, sizeof(s->tx_lead));
             s->tx_lead.lead_ms = s->tx_lead_ms;
             s->audio_lead_deadline_ms = 0;
@@ -2562,6 +2870,7 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
             s->tx_stalled_since = 0;
             s->tx_sent_samples = s->tx_dropped_samples = s->tx_retired_samples = 0;
             stream->tx_write_prepare = k4_tx_write_prepare;
+            stream->tx_drain_passive = k4_passive_drain;
         }
 
         stream->backend_priv = s;
@@ -2966,9 +3275,27 @@ static int k4_stream_close(RIG *rig, struct rig_stream *stream)
         tx_error = s->error;
     }
 
-    if (s->rx == stream) { s->rx = NULL; }
+    if (s->rx == stream)
+    {
+        s->rx = NULL;
+#ifdef HAVE_K4_OPUS
 
-    if (s->tx == stream) { s->tx = NULL; s->authority = 0; ++s->generation; }
+        if (s->rx_opus) { opus_decoder_destroy(s->rx_opus); s->rx_opus = NULL; }
+
+#endif
+    }
+
+    if (s->tx == stream)
+    {
+        s->tx = NULL;
+        s->authority = 0;
+        ++s->generation;
+#ifdef HAVE_K4_OPUS
+
+        if (s->tx_opus) { opus_encoder_destroy(s->tx_opus); s->tx_opus = NULL; }
+
+#endif
+    }
 
     stream->tx_write_prepare = NULL;
     stream->backend_priv = NULL;
@@ -2977,39 +3304,63 @@ static int k4_stream_close(RIG *rig, struct rig_stream *stream)
     return owned_tx ? k4_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) : rc;
 }
 
-/* The completion boundary is host submission, never a claim of RF playout. */
-static int k4_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+static int drain_tx(struct rig_stream *stream, int timeout_ms, int finish)
 {
-    struct k4_session *s = session(rig);
-
     if (stream->type == RIG_STREAM_TYPE_AUDIO_RX) { return RIG_OK; }
 
-    pthread_mutex_lock(&stream->ringbuf.lock);
-    uint64_t target = stream->frame_bytes
-                      ? stream->ringbuf.write_total / (uint64_t)stream->frame_bytes
-                      : 0;
-    pthread_mutex_unlock(&stream->ringbuf.lock);
-    int64_t deadline = now_ms() + (timeout_ms < 0 ? 60000 : timeout_ms);
+    struct k4_session *s = stream->backend_priv;
+
+    int64_t deadline = now_ms() + timeout_ms;
     pthread_mutex_lock(&s->lock);
-    int rc = RIG_OK;
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    uint64_t target = stream->ringbuf.write_total / (uint64_t)stream->frame_bytes;
 
-    while (s->tx_completed_samples < target)
+    if (finish && target > s->last_drain_target)
     {
-        if (s->error || s->stop || !s->authority || s->tx != stream) { rc = -RIG_EIO; break; }
-
-        if (now_ms() >= deadline) { rc = -RIG_ETIMEOUT; break; }
-
-        int64_t poll_deadline = now_ms() + 10;
-        wait_changed_until(s, poll_deadline < deadline ? poll_deadline : deadline);
+        struct rig_stream_tx_target end = { .sample_index = target,
+            .flags = RIG_STREAM_TIME_FLAG_EOB
+        };
+        stream_push_tx_target_locked(stream, &end);
+        s->last_drain_target = target;
     }
 
-    /* Recovery retires dropped bytes as completed, so reaching the target
-     * does not establish success after transmit authority was revoked. */
-    if (s->error || s->stop || !s->authority || s->tx != stream)
-    { rc = -RIG_EIO; }
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+    int rc = RIG_OK;
+
+    for (;;)
+    {
+        if (!stream->active) { rc = -RIG_ENAVAIL; break; }
+
+        if (s->error || s->stop || !s->authority || s->tx != stream)
+        { rc = -RIG_EIO; break; }
+
+        /* A later drop can retire while an earlier TLS record is unfinished. */
+        if (s->tx_retired_samples >= target
+                && (!s->audio_wire_size || s->audio_start_index >= target)) { break; }
+
+        int64_t now = now_ms();
+
+        if (timeout_ms >= 0 && now >= deadline) { rc = -RIG_ETIMEOUT; break; }
+
+        /* The frontend closes its lifetime guard before entering backend close. */
+        int64_t wake = now + 10;
+        wait_changed_until(s, timeout_ms >= 0 && deadline < wake ? deadline : wake);
+    }
 
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+static int k4_passive_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+{
+    (void)rig;
+    return drain_tx(stream, timeout_ms, 0);
+}
+
+static int k4_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+{
+    (void)rig;
+    return drain_tx(stream, timeout_ms, 1);
 }
 
 void k4_network_register(void)

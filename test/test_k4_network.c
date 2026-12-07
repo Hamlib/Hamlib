@@ -22,6 +22,9 @@ TEST_LIST = {{"unavailable", unavailable}, {NULL, NULL}};
 #include <netinet/tcp.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#ifdef HAVE_K4_OPUS
+#include <opus.h>
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -83,6 +86,8 @@ struct radio
     char mix[16];
     unsigned char capture[CAPTURE_BYTES];
     size_t captured;
+    size_t opus_packet_lens[1024];
+    int opus_packet_count;
     pthread_t thread;
     pthread_mutex_t lock;
     char password_path[80];
@@ -563,7 +568,8 @@ static void command(struct radio *m, const char *text)
     { ++m->latency_commands; m->latency_value = text[2] - '0'; }
     else if (!strcmp(text, "RDY") || !strcmp(text, "K40") || !strcmp(text, "K22"))
     { ++m->settings; }
-    else if (!strcmp(text, "EM0") || !strcmp(text, "EM1"))
+    else if (!strcmp(text, "EM0") || !strcmp(text, "EM1")
+             || !strcmp(text, "EM2") || !strcmp(text, "EM3"))
     { m->encode_mode = text[2] - '0'; ++m->settings; }
     else
     {
@@ -605,17 +611,32 @@ static void receive_payload(struct radio *m, unsigned char *p, size_t n)
 
         unsigned samples = n >= 7 ? p[4] | ((unsigned)p[5] << 8) : 0;
 
-        if (n < 7 || p[1] != 1 || p[3] != (unsigned char)m->encode_mode || p[6] != 0
-                || !samples || samples > 240
-                || n != 7 + samples * (m->encode_mode == 0 ? 8u : 4u)
-                || !m->tx || m->captured + n - 7 > CAPTURE_BYTES)
-        { ++m->bad; return; }
+        if (m->encode_mode >= 2)
+        {
+            if (n <= 7 || p[1] != 1 || p[3] != (unsigned char)m->encode_mode || p[6] != 0
+                    || samples != 240 || !m->tx || m->captured + n - 7 > CAPTURE_BYTES
+                    || m->opus_packet_count >= 1024)
+            { ++m->bad; return; }
 
-        memcpy(m->capture + m->captured, p + 7, n - 7);
-        m->captured += n - 7;
-        ++m->audio_frames;
+            memcpy(m->capture + m->captured, p + 7, n - 7);
+            m->captured += n - 7;
+            m->opus_packet_lens[m->opus_packet_count++] = n - 7;
+            ++m->audio_frames;
+        }
+        else
+        {
+            if (n < 7 || p[1] != 1 || p[3] != (unsigned char)m->encode_mode || p[6] != 0
+                    || !samples || samples > 240
+                    || n != 7 + samples * (m->encode_mode == 0 ? 8u : 4u)
+                    || !m->tx || m->captured + n - 7 > CAPTURE_BYTES)
+            { ++m->bad; return; }
 
-        if (p[3] == 1) { playout_receive(m, p, samples); }
+            memcpy(m->capture + m->captured, p + 7, n - 7);
+            m->captured += n - 7;
+            ++m->audio_frames;
+
+            if (p[3] == 1) { playout_receive(m, p, samples); }
+        }
     }
     else { ++m->bad; }
 }
@@ -1237,7 +1258,15 @@ static void test_stream_configuration_bounds_and_opt_in(void)
     }
 }
 
-static void test_netrigctl_cat_and_audio(void)
+#ifdef HAVE_K4_OPUS
+enum { OPUS_BURST_PACKETS = 4, OPUS_BURST_TAIL = 120 };
+
+static int write_opus_continuous_burst(RIG *rig, rig_stream_t *tx);
+static void await_opus_packets(struct radio *m, int expected_packets);
+static void check_opus_burst_tail(const struct radio *m);
+#endif
+
+static void test_netrigctl_cat_and_audio_mode(int opus)
 {
     struct radio m;
     TEST_ASSERT(start(&m) == 0);
@@ -1247,7 +1276,8 @@ static void test_netrigctl_cat_and_audio(void)
     snprintf(radio_address, sizeof(radio_address), "127.0.0.1:%d", m.port);
     snprintf(daemon_address, sizeof(daemon_address), "127.0.0.1:%d", port);
     snprintf(port_arg, sizeof(port_arg), "%d", port);
-    snprintf(config, sizeof(config), "k4_password_file=%s", m.password_path);
+    snprintf(config, sizeof(config), "k4_password_file=%s%s", m.password_path,
+             opus ? ",k4_audio_format=em2,net_tx_lead_ms=100" : "");
     char model[16];
     snprintf(model, sizeof(model), "%d", (int)RIG_MODEL_K4NET);
     char *args[] = {"rigctld", "-m", model, "-r", radio_address, "-C", config,
@@ -1291,27 +1321,30 @@ static void test_netrigctl_cat_and_audio(void)
         goto done;
     }
 
-    if (!TEST_CHECK(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK))
-    {
-        goto done;
-    }
-
-    const int16_t expected[] = {17319, 17319, 17319, 17319};
-    int16_t received[4] = {0};
     size_t count = 0;
-    pthread_mutex_lock(&m.lock);
-    int sent = audio_samples(&m, m.rx_sequence++, 4, expected[0]);
-    pthread_mutex_unlock(&m.lock);
-    if (!TEST_CHECK(sent == 0)) { goto done; }
-    if (!TEST_CHECK(rig_stream_read(rig, rx, received, sizeof(received),
-                                    &count, 5000, NULL) == RIG_OK)
-            || !TEST_CHECK(count == sizeof(expected)
-                           && memcmp(received, expected, sizeof(expected)) == 0))
+    if (!opus)
     {
-        goto done;
+        if (!TEST_CHECK(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK))
+        {
+            goto done;
+        }
+
+        const int16_t expected[] = {17319, 17319, 17319, 17319};
+        int16_t received[4] = {0};
+        pthread_mutex_lock(&m.lock);
+        int sent = audio_samples(&m, m.rx_sequence++, 4, expected[0]);
+        pthread_mutex_unlock(&m.lock);
+        if (!TEST_CHECK(sent == 0)) { goto done; }
+        if (!TEST_CHECK(rig_stream_read(rig, rx, received, sizeof(received),
+                                        &count, 5000, NULL) == RIG_OK)
+                || !TEST_CHECK(count == sizeof(expected)
+                               && memcmp(received, expected, sizeof(expected)) == 0))
+        {
+            goto done;
+        }
+        TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+        rx = NULL;
     }
-    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
-    rx = NULL;
 
     if (!TEST_CHECK(open_stream(rig, 1, 12000, 2, 0, &tx) == RIG_OK)
             || !TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK))
@@ -1319,6 +1352,19 @@ static void test_netrigctl_cat_and_audio(void)
         goto done;
     }
     keyed = 1;
+
+#ifdef HAVE_K4_OPUS
+    if (opus)
+    {
+        if (!write_opus_continuous_burst(rig, tx)) { goto done; }
+
+        /* The UDP EOB alone must make the last partial frame ready. */
+        await_opus_packets(&m, OPUS_BURST_PACKETS);
+        TEST_CHECK(rig_stream_drain(rig, tx, 3000) == RIG_OK);
+        goto done;
+    }
+#endif
+
     int16_t pcm[240 * 2];
     unsigned char wire[sizeof(pcm)];
     for (size_t i = 0; i < sizeof(pcm) / sizeof(pcm[0]); ++i)
@@ -1359,7 +1405,23 @@ done:
     stop(&m);
     TEST_CHECK(m.authenticated && m.connections == 1 && m.fa_queries > 0);
     TEST_CHECK(m.keys == 1 && m.unkeys >= 1 && m.audio_after_unkey == 0);
+
+#ifdef HAVE_K4_OPUS
+    if (opus) { check_opus_burst_tail(&m); }
+#endif
 }
+
+static void test_netrigctl_cat_and_audio(void)
+{
+    test_netrigctl_cat_and_audio_mode(0);
+}
+
+#ifdef HAVE_K4_OPUS
+static void test_netrigctl_opus_partial_final_burst(void)
+{
+    test_netrigctl_cat_and_audio_mode(1);
+}
+#endif
 
 static void test_receiver_selection_and_fragmented_cat(void)
 {
@@ -3461,6 +3523,98 @@ static void test_clocked_tx_lead_absorbs_stall(void)
     }
 }
 
+static void test_raw_short_tx_tail(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig && rig_open(rig) == RIG_OK);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream(rig, 1, 12000, 2, 4096, &tx) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    /* After a full packet the 11-frame tail is due at 1020 ms. It can
+     * still be sent at 1022 ms, even though its wire duration is under 1 ms. */
+    int64_t next = 1000;
+    TEST_CHECK(k4_tx_advance_clock(&next, 1000, 240) == 1020);
+    TEST_CHECK(next == 1020);
+    TEST_CHECK(k4_tx_advance_clock(&next, 1000, 251) == 1040);
+    TEST_CHECK(next == 1020);
+
+    int16_t pcm[11 * 2];
+
+    for (size_t i = 0; i < 11 * 2; ++i) { pcm[i] = (int16_t)i; }
+
+    size_t wrote = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
+                                 NULL) == RIG_OK);
+    TEST_ASSERT(wrote == sizeof(pcm));
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    await_capture(&m, sizeof(pcm));
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.audio_frames == 1 && !memcmp(m.capture, pcm, sizeof(pcm)));
+    pthread_mutex_unlock(&m.lock);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig); rig_cleanup(rig); stop(&m);
+}
+
+static void test_drained_tx_restarts_after_idle(void)
+{
+    for (int lead = 0; lead <= 100; lead += 100)
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        m.tls = 1;
+        RIG *rig = configure(&m, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "net_tx_lead_ms"),
+                                 lead ? "100" : "0") == RIG_OK);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        rig_stream_t *tx = NULL;
+        TEST_ASSERT(open_stream(rig, 1, 12000, 2, 4096, &tx) == RIG_OK);
+        TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+        int16_t pcm[240 * 2] = {0};
+        size_t wrote = 0;
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
+                                     NULL) == RIG_OK);
+        TEST_ASSERT(wrote == sizeof(pcm));
+
+        if (lead) { TEST_ASSERT(rig_stream_drain(rig, tx, -1) == RIG_OK); }
+
+        await_capture(&m, sizeof(pcm));
+        usleep(120000);
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
+                                     NULL) == RIG_OK);
+        TEST_ASSERT(wrote == sizeof(pcm));
+        TEST_ASSERT(rig_stream_drain(rig, tx, -1) == RIG_OK);
+        size_t expected = sizeof(pcm);
+
+        if (!lead)
+        {
+            /* The second packet belongs to the original, now late burst. */
+            struct rig_stream_write_status loss = {0};
+            TEST_ASSERT(rig_stream_wait_write_status(rig, tx, &loss, 0) == RIG_OK);
+            TEST_CHECK(loss.event == RIG_STREAM_WRITE_EVENT_OVERRUN);
+            TEST_CHECK(loss.sample_index == 240 && loss.dropped_samples == 240);
+            struct rig_stream_stats stats;
+            TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+            TEST_CHECK(stats.dropped_samples_overrun == 240);
+        }
+        else { expected += sizeof(pcm); }
+
+        await_capture(&m, expected);
+        usleep(120000);
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
+                                     NULL) == RIG_OK);
+        TEST_ASSERT(wrote == sizeof(pcm));
+        TEST_ASSERT(rig_stream_drain(rig, tx, -1) == RIG_OK);
+        await_capture(&m, expected + sizeof(pcm));
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+        rig_close(rig); rig_cleanup(rig); stop(&m);
+    }
+}
+
 static void test_tx_lead_exhaustion_fails_drain(void)
 {
     struct radio m;
@@ -3478,7 +3632,7 @@ static void test_tx_lead_exhaustion_fails_drain(void)
     TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
                                  NULL) == RIG_OK);
     TEST_ASSERT(wrote == sizeof(pcm));
-    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    await_capture(&m, sizeof(pcm));
     usleep(150000);
     TEST_ASSERT(rig_stream_write(rig, tx, pcm, 960, &wrote, 1000, NULL) == RIG_OK);
     TEST_CHECK(rig_stream_drain(rig, tx, 1000) == -RIG_EIO);
@@ -4393,10 +4547,523 @@ static void test_em0_and_em1_mismatch_rejected(void)
     }
 }
 
+#ifdef HAVE_K4_OPUS
+static int send_em_opus_packet(struct radio *m, int encode_mode,
+                               const unsigned char *opus_data, size_t opus_len,
+                               unsigned samples)
+{
+    unsigned char payload[7 + 2048] = {1, 1, 0, 0, 0, 0, 0};
+
+    if (!opus_len || opus_len > 2048) { return -1; }
+
+    payload[2] = m->rx_sequence++;
+    payload[3] = (unsigned char)encode_mode;
+    payload[4] = (unsigned char)samples;
+    payload[5] = (unsigned char)(samples >> 8);
+    memcpy(payload + 7, opus_data, opus_len);
+    return send_payload(m, payload, 7 + opus_len);
+}
+
+static void await_opus_packets(struct radio *m, int expected_packets)
+{
+    for (int i = 0; i < 300; ++i)
+    {
+        pthread_mutex_lock(&m->lock);
+        int count = m->opus_packet_count;
+        pthread_mutex_unlock(&m->lock);
+
+        if (count >= expected_packets) { break; }
+
+        usleep(10000);
+    }
+
+    pthread_mutex_lock(&m->lock);
+    int count = m->opus_packet_count;
+    pthread_mutex_unlock(&m->lock);
+    TEST_CHECK(count == expected_packets);
+    TEST_MSG("opus_packet_count=%d expected=%d", count, expected_packets);
+}
+
+static int write_opus_continuous_burst(RIG *rig, rig_stream_t *tx)
+{
+    const size_t first = 100;
+    const size_t full = (OPUS_BURST_PACKETS - 1) * 240;
+    int16_t pcm[(OPUS_BURST_PACKETS - 1) * 240 + OPUS_BURST_TAIL][2] = {0};
+
+    for (size_t i = 0; i < OPUS_BURST_TAIL; ++i)
+    {
+        int16_t value = (int16_t)(20000.0 * sin(2 * 3.141592653589793 * i / 20.0));
+        pcm[full + i][0] = value;
+        pcm[full + i][1] = value;
+    }
+
+    size_t written = 0;
+    if (!TEST_CHECK(rig_stream_write(rig, tx, pcm, first * sizeof(pcm[0]),
+                                     &written, 1000, NULL) == RIG_OK)
+            || !TEST_CHECK(written == first * sizeof(pcm[0])))
+    {
+        return 0;
+    }
+
+    struct rig_stream_write_info eob = {.flags = RIG_STREAM_TIME_FLAG_EOB};
+    size_t remaining = sizeof(pcm) - written;
+
+    if (rig->caps->rig_model == RIG_MODEL_NETRIGCTL
+            && !TEST_CHECK((size_t)rig_stream_get_max_payload(tx) < remaining))
+    {
+        return 0;
+    }
+
+    return TEST_CHECK(rig_stream_write(rig, tx, pcm + first, remaining,
+                                        &written, 1000, &eob) == RIG_OK)
+           && TEST_CHECK(written == remaining);
+}
+
+static void check_opus_burst_tail(const struct radio *m)
+{
+    TEST_ASSERT(m->opus_packet_count == OPUS_BURST_PACKETS);
+    int err;
+    OpusDecoder *decoder = opus_decoder_create(12000, 2, &err);
+    TEST_ASSERT(decoder && err == OPUS_OK);
+    size_t offset = 0;
+
+    for (int packet = 0; packet < OPUS_BURST_PACKETS; ++packet)
+    {
+        opus_int32 len = (opus_int32)m->opus_packet_lens[packet];
+        int16_t decoded[240 * 2] = {0};
+        TEST_CHECK(opus_decode(decoder, m->capture + offset, len, decoded, 240, 0)
+                   == 240);
+        offset += (size_t)len;
+
+        /* The first three packets are silent. The tone only exists in the
+         * final 120 input samples, before the encoder pads the frame. */
+        int peak = 0;
+
+        for (size_t i = 0; i < sizeof(decoded) / sizeof(decoded[0]); ++i)
+        {
+            int amplitude = abs(decoded[i]);
+            if (amplitude > peak) { peak = amplitude; }
+        }
+
+        TEST_CHECK(packet == OPUS_BURST_PACKETS - 1 ? peak > 1000 : peak < 500);
+        TEST_MSG("Opus packet %d peak %d", packet, peak);
+    }
+
+    opus_decoder_destroy(decoder);
+}
+
+static void test_opus_tx_continuous_burst(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                             "em2") == RIG_OK);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "net_tx_lead_ms"),
+                             "100") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream(rig, 1, 12000, 2, 4096, &tx) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(write_opus_continuous_burst(rig, tx));
+    await_opus_packets(&m, OPUS_BURST_PACKETS);
+    TEST_CHECK(stream_drain_passive(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.keys == 1 && m.unkeys >= 1 && !m.audio_after_unkey);
+    check_opus_burst_tail(&m);
+}
+
+static void test_opus_tx_burst_boundaries(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                             "em2") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 1, RIG_STREAM_FORMAT_PCM_S16, 12000, 2, 4096,
+                                &tx) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    int16_t pcm[240 * 2] = {0};
+    size_t wrote = 0;
+
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 400, &wrote, 1000, NULL) == RIG_OK
+                && wrote == 400);
+    TEST_CHECK(stream_drain_passive(rig, tx, 40) == -RIG_ETIMEOUT);
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 560, &wrote, 1000, NULL) == RIG_OK
+                && wrote == 560);
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    await_opus_packets(&m, 1);
+
+    /* The first EOB is a zero-length write. These two bursts together fit
+     * one Opus frame, but each must produce its own complete packet. */
+    struct rig_stream_write_info end = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 400, &wrote, 1000, NULL) == RIG_OK
+                && wrote == 400);
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 0, &wrote, 1000, &end) == RIG_OK
+                && wrote == 0);
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 560, &wrote, 1000, &end) == RIG_OK
+                && wrote == 560);
+    await_opus_packets(&m, 3);
+
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 400, &wrote, 1000, NULL) == RIG_OK
+                && wrote == 400);
+    int rc = rig_stream_drain(rig, tx, 0);
+    TEST_CHECK(rc == -RIG_ETIMEOUT);
+    await_opus_packets(&m, 4);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+
+    for (int i = 0; i < RIG_STREAM_TX_TARGET_DEPTH + 2; ++i)
+    {
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, 24, &wrote, 1000, &end) == RIG_OK
+                    && wrote == 24);
+    }
+
+    await_opus_packets(&m, 4 + RIG_STREAM_TX_TARGET_DEPTH + 2);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig); rig_cleanup(rig); stop(&m);
+}
+
+/* Give each codec packet its own burst so worker scheduling cannot expire the
+ * next packet while the test is checking encoded content. */
+static void write_opus_bursts(struct radio *m, RIG *rig, rig_stream_t *tx,
+                              const void *pcm, size_t size, size_t packet_bytes)
+{
+    const unsigned char *data = pcm;
+    int packets = 0;
+
+    while (size)
+    {
+        size_t bytes = size < packet_bytes ? size : packet_bytes;
+        size_t wrote = 0;
+        TEST_ASSERT(rig_stream_write(rig, tx, data, bytes, &wrote, 1000, NULL) == RIG_OK
+                    && wrote == bytes);
+        TEST_ASSERT(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+        await_opus_packets(m, ++packets);
+        data += bytes;
+        size -= bytes;
+    }
+}
+
+static void test_opus_em2_rx_tx_roundtrip(void)
+{
+    for (int receiver = 0; receiver <= 1; ++receiver)
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        m.tls = 1;
+        RIG *rig = configure(&m, receiver ? "Sub" : "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                "em2") == RIG_OK);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+        /* RX: encode stereo 12 kHz (L=1000 Hz, R=silence/small) with Opus. */
+        rig_stream_t *rx = NULL;
+        TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_S16, 12000,
+                                    1, 0, &rx) == RIG_OK);
+        int err = 0;
+        OpusEncoder *enc = opus_encoder_create(12000, 2, OPUS_APPLICATION_VOIP, &err);
+        TEST_ASSERT(enc != NULL && err == OPUS_OK);
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(32000));
+
+        for (int f = 0; f < 10; ++f)
+        {
+            int16_t stereo[240 * 2];
+
+            for (int i = 0; i < 240; ++i)
+            {
+                double t = (double)(f * 240 + i) / 12000.0;
+                stereo[i * 2] = (int16_t)(16000.0 * sin(2 * 3.141592653589793 * 1000.0 * t));
+                stereo[i * 2 + 1] = (int16_t)(2000.0 * sin(2 * 3.141592653589793 * 1800.0 * t));
+            }
+
+            unsigned char pkt[512];
+            int plen = opus_encode(enc, stereo, 240, pkt, sizeof(pkt));
+            TEST_ASSERT(plen > 0);
+            pthread_mutex_lock(&m.lock);
+            TEST_CHECK(send_em_opus_packet(&m, 2, pkt, (size_t)plen, 240) == 0);
+            pthread_mutex_unlock(&m.lock);
+        }
+
+        opus_encoder_destroy(enc);
+
+        int16_t rx_buf[240 * 10];
+        size_t rx_total = 0;
+
+        while (rx_total < sizeof(rx_buf))
+        {
+            size_t got = 0;
+            int rc = rig_stream_read(rig, rx, (unsigned char *)rx_buf + rx_total,
+                                     sizeof(rx_buf) - rx_total, &got, 1000, NULL);
+            TEST_ASSERT(rc == RIG_OK);
+            rx_total += got;
+        }
+
+        double energy = 0.0;
+
+        for (int i = 240 * 3; i < 240 * 10; ++i)
+        {
+            double v = rx_buf[i];
+            energy += v * v;
+        }
+
+        double rms = sqrt(energy / (240.0 * 7.0));
+
+        if (!receiver) { TEST_CHECK(rms > 8000.0); }
+        else { TEST_CHECK(rms > 500.0 && rms < 3000.0); }
+
+        rig_stream_close(rig, rx);
+
+        /* The final 100-sample burst needs drain to pad its Opus packet. */
+        rig_stream_t *tx = NULL;
+        TEST_ASSERT(open_stream_fmt(rig, 1, RIG_STREAM_FORMAT_PCM_S16, 12000,
+                                    2, 0, &tx) == RIG_OK);
+        TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+        int16_t tx_pcm[580 * 2];
+
+        for (int i = 0; i < 580; ++i)
+        {
+            double t = (double)i / 12000.0;
+            int16_t s = (int16_t)(14000.0 * sin(2 * 3.141592653589793 * 1200.0 * t));
+            tx_pcm[i * 2] = s;
+            tx_pcm[i * 2 + 1] = s;
+        }
+
+        write_opus_bursts(&m, rig, tx, tx_pcm, sizeof(tx_pcm), 240 * 2 * sizeof(*tx_pcm));
+
+        OpusDecoder *dec = opus_decoder_create(12000, 2, &err);
+        TEST_ASSERT(dec != NULL && err == OPUS_OK);
+        size_t off = 0;
+        double tx_energy = 0.0;
+
+        for (int p = 0; p < m.opus_packet_count; ++p)
+        {
+            size_t plen = m.opus_packet_lens[p];
+            int16_t out[240 * 2];
+            int dec_n = opus_decode(dec, m.capture + off, (opus_int32)plen,
+                                    out, 240, 0);
+            TEST_CHECK(dec_n == 240);
+
+            for (int i = 0; i < dec_n * 2; ++i) { tx_energy += (double)out[i] * out[i]; }
+
+            off += plen;
+        }
+
+        TEST_CHECK(sqrt(tx_energy / (3.0 * 240.0 * 2.0)) > 3000.0);
+        opus_decoder_destroy(dec);
+
+        rig_stream_close(rig, tx);
+        rig_close(rig);
+        rig_cleanup(rig);
+        stop(&m);
+    }
+}
+
+static void test_opus_em3_float_rx_tx_roundtrip(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em3") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                0, &rx) == RIG_OK);
+    TEST_CHECK(rx->conversions == 0);
+    int err = 0;
+    OpusEncoder *enc = opus_encoder_create(12000, 2, OPUS_APPLICATION_VOIP, &err);
+    TEST_ASSERT(enc != NULL && err == OPUS_OK);
+
+    for (int f = 0; f < 8; ++f)
+    {
+        float stereo[240 * 2];
+
+        for (int i = 0; i < 240; ++i)
+        {
+            double t = (double)(f * 240 + i) / 12000.0;
+            stereo[i * 2] = (float)(0.5 * sin(2 * 3.141592653589793 * 1000.0 * t));
+            stereo[i * 2 + 1] = 0.0f;
+        }
+
+        unsigned char pkt[512];
+        int plen = opus_encode_float(enc, stereo, 240, pkt, sizeof(pkt));
+        TEST_ASSERT(plen > 0);
+        pthread_mutex_lock(&m.lock);
+        TEST_CHECK(send_em_opus_packet(&m, 3, pkt, (size_t)plen, 240) == 0);
+        pthread_mutex_unlock(&m.lock);
+    }
+
+    opus_encoder_destroy(enc);
+
+    float rx_buf[240 * 8];
+    size_t rx_total = 0;
+
+    while (rx_total < sizeof(rx_buf))
+    {
+        size_t got = 0;
+        TEST_ASSERT(rig_stream_read(rig, rx, (unsigned char *)rx_buf + rx_total,
+                                    sizeof(rx_buf) - rx_total, &got, 1000, NULL) == RIG_OK);
+        rx_total += got;
+    }
+
+    double energy = 0.0;
+
+    for (int i = 240 * 2; i < 240 * 8; ++i) { energy += (double)rx_buf[i] * rx_buf[i]; }
+
+    TEST_CHECK(sqrt(energy / (240.0 * 6.0)) > 0.25);
+    rig_stream_close(rig, rx);
+
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 1, RIG_STREAM_FORMAT_PCM_F32, 12000, 2,
+                                0, &tx) == RIG_OK);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    float tx_pcm[240 * 4 * 2];
+
+    for (int i = 0; i < 240 * 4; ++i)
+    {
+        float s = (float)(0.45 * sin(2 * 3.141592653589793 * 1000.0 * i / 12000.0));
+        tx_pcm[i * 2] = s;
+        tx_pcm[i * 2 + 1] = s;
+    }
+
+    write_opus_bursts(&m, rig, tx, tx_pcm, sizeof(tx_pcm), 240 * 2 * sizeof(*tx_pcm));
+
+    OpusDecoder *dec = opus_decoder_create(12000, 2, &err);
+    TEST_ASSERT(dec != NULL && err == OPUS_OK);
+    size_t off = 0;
+    double tx_energy = 0.0;
+
+    for (int p = 0; p < m.opus_packet_count; ++p)
+    {
+        size_t plen = m.opus_packet_lens[p];
+        float out[240 * 2];
+        int dec_n = opus_decode_float(dec, m.capture + off, (opus_int32)plen,
+                                      out, 240, 0);
+        TEST_CHECK(dec_n == 240);
+
+        for (int i = 0; i < dec_n * 2; ++i) { tx_energy += (double)out[i] * out[i]; }
+
+        off += plen;
+    }
+
+    TEST_CHECK(sqrt(tx_energy / (4.0 * 240.0 * 2.0)) > 0.20);
+    opus_decoder_destroy(dec);
+
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+static void test_opus_tx_mono_and_bitrate_config(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em3") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_opus_bitrate"),
+                            "5999") == -RIG_EINVAL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_opus_bitrate"),
+                            "128001") == -RIG_EINVAL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_opus_bitrate"),
+                            "48000") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_opus_tx_channels"),
+                            "3") == -RIG_EINVAL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_opus_tx_channels"),
+                            "1") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    const struct rig_stream_caps *tx_caps = rig_stream_caps_at(rig, 1);
+    TEST_ASSERT(tx_caps != NULL);
+    TEST_CHECK(tx_caps->native_channels[0] == 1 && tx_caps->native_channels[1] == 0);
+    TEST_CHECK(tx_caps->native_formats == RIG_STREAM_FORMAT_PCM_F32);
+
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 1, RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                120 * sizeof(float), &tx) == RIG_OK);
+    TEST_CHECK(tx->conversions == 0);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    float mono[240 * 3];
+
+    for (int i = 0; i < 240 * 3; ++i)
+    { mono[i] = (float)(0.4 * sin(2 * 3.141592653589793 * 1000.0 * i / 12000.0)); }
+
+    write_opus_bursts(&m, rig, tx, mono, sizeof(mono), 240 * sizeof(*mono));
+
+    int err = 0;
+    OpusDecoder *dec = opus_decoder_create(12000, 1, &err);
+    TEST_ASSERT(dec != NULL && err == OPUS_OK);
+    size_t off = 0;
+
+    for (int p = 0; p < m.opus_packet_count; ++p)
+    {
+        size_t plen = m.opus_packet_lens[p];
+        float out[240];
+        TEST_CHECK(opus_decode_float(dec, m.capture + off, (opus_int32)plen,
+                                     out, 240, 0) == 240);
+        off += plen;
+    }
+
+    opus_decoder_destroy(dec);
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+static void test_opus_tcp_backlog(void)
+{
+    struct k4_opus_backlog backlog = { .packet_ends = {1100, 1124, 1470}, .count = 3 };
+
+    /* Queued CAT bytes after the last packet do not add playout time. */
+    uint64_t sent = 1500;
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, sent, 401) == 60);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, sent, 400) == 40);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, sent, 376) == 20);
+
+    backlog.packet_ends[backlog.count++] = 1600;
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, 1600, 131) == 40);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, 1600, 130) == 20);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, 1650, 50) == 0);
+}
+#else
+static void test_opus_rejected_when_unbuilt(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em2") == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em3") == -RIG_ENAVAIL);
+    rig_cleanup(rig);
+    stop(&m);
+}
+#endif
+
 TEST_LIST =
 {
     {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
     {"clocked_tx_lead_absorbs_stall", test_clocked_tx_lead_absorbs_stall},
+    {"raw_short_tx_tail", test_raw_short_tx_tail},
+    {"drained_tx_restarts_after_idle", test_drained_tx_restarts_after_idle},
     {"tx_lead_exhaustion_fails_drain", test_tx_lead_exhaustion_fails_drain},
     {"open_prerequisite_diagnostics", test_open_prerequisite_diagnostics},
     {"authentication_failure", test_authentication_failure},
@@ -4448,6 +5115,17 @@ TEST_LIST =
     {"em0_rx_decodes_24bit_s32le", test_em0_rx_decodes_24bit_s32le},
     {"em0_tx_encodes_24bit_s32le_clamped", test_em0_tx_encodes_24bit_s32le_clamped},
     {"em0_and_em1_mismatch_rejected", test_em0_and_em1_mismatch_rejected},
+#ifdef HAVE_K4_OPUS
+    {"opus_tx_burst_boundaries", test_opus_tx_burst_boundaries},
+    {"opus_tx_continuous_burst", test_opus_tx_continuous_burst},
+    {"netrigctl_opus_partial_final_burst", test_netrigctl_opus_partial_final_burst},
+    {"opus_em2_rx_tx_roundtrip", test_opus_em2_rx_tx_roundtrip},
+    {"opus_em3_float_rx_tx_roundtrip", test_opus_em3_float_rx_tx_roundtrip},
+    {"opus_tx_mono_and_bitrate_config", test_opus_tx_mono_and_bitrate_config},
+    {"opus_tcp_backlog", test_opus_tcp_backlog},
+#else
+    {"opus_rejected_when_unbuilt", test_opus_rejected_when_unbuilt},
+#endif
 #ifdef HAVE_SAMPLERATE
     {"converted_abort_discards_pending", test_converted_abort_discards_pending_audio},
     {"finite_converted_tx", test_finite_converted_tx},
