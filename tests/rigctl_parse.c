@@ -122,6 +122,15 @@ int is_rigctld;
 extern int lock_mode; // used by rigctld
 extern powerstat_t rig_powerstat;
 pthread_key_t thread_data_key;
+static int thread_data_key_created;
+
+/* The connection this thread serves, or NULL outside a daemon. rigctl and
+ * the unit tests never create the key, and pthread_getspecific() on a key
+ * that does not exist is undefined: on macOS key 0 is the thread itself. */
+static struct handle_data *rigctl_connection(void)
+{
+    return thread_data_key_created ? pthread_getspecific(thread_data_key) : NULL;
+}
 
 
 /* variables for readline support */
@@ -1064,7 +1073,7 @@ static int next_word(char *buffer, int argc, char *argv[], int newline,
  * daemon's own setup, so rigctld reports it without reopening the rig. */
 static int request_failure(int retcode)
 {
-    struct handle_data *connection = pthread_getspecific(thread_data_key);
+    struct handle_data *connection = rigctl_connection();
 
     if (connection)
     {
@@ -1080,6 +1089,7 @@ void rigctl_parse_init(/* int threaded */)
     int retval;
 
     retval = pthread_key_create(&thread_data_key, NULL);
+    thread_data_key_created = retval == 0;
 
     if (retval != 0)
     {
@@ -1507,7 +1517,7 @@ static int rigctl_prepare_channel(RIG *rig, FILE *fin, FILE *fout,
  * written. Elsewhere the prompts go to the reply stream itself. */
 static FILE *rigctl_prompt_stream(FILE **fout)
 {
-    struct handle_data *connection = pthread_getspecific(thread_data_key);
+    struct handle_data *connection = rigctl_connection();
 
     if (connection == NULL || connection->reply == NULL)
     {
@@ -2625,7 +2635,7 @@ readline_repeat:
 
 #endif // HAVE_LIBREADLINE
 
-    connection = pthread_getspecific(thread_data_key);
+    connection = rigctl_connection();
 
     if (connection)
     {
@@ -6380,7 +6390,7 @@ declare_proto_rig(password)
     if (is_rigctld)
     {
         retval = rigctld_password_check(key);
-        connection = pthread_getspecific(thread_data_key);
+        connection = rigctl_connection();
         was_authenticated = connection && connection->is_passwordOK;
 
         if (connection && retval == 1)
@@ -7416,7 +7426,7 @@ declare_proto_rig(stream_open)
     /* The TCP client's address, for subscribe validation. fout may be a
      * buffer rather than the socket, so take it from the connection. */
     {
-        struct handle_data *connection = pthread_getspecific(thread_data_key);
+        struct handle_data *connection = rigctl_connection();
 
         if (connection && connection->clilen > 0)
         {
