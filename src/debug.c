@@ -194,6 +194,11 @@ void HAMLIB_API rig_set_debug_time_stamp(int flag)
 }
 
 
+static void debug_unlock(void *lock)
+{
+    pthread_mutex_unlock((pthread_mutex_t *) lock);
+}
+
 /**
  * \brief Print debugging messages through `stderr` by default.
  *
@@ -250,7 +255,14 @@ void HAMLIB_API rig_debug(enum rig_debug_level_e debug_level,
         return;
     }
 
+    /*
+     * Hamlib cancels its threads; one cancelled below must not keep the
+     * lock or an allocated message.
+     */
+    pthread_cleanup_push(free,
+                         history_msg != history_stack ? history_msg : NULL);
     pthread_mutex_lock(&client_debug_lock);
+    pthread_cleanup_push(debug_unlock, &client_debug_lock);
     va_start(ap, fmt);
 
     if (rig_vprintf_cb)
@@ -311,7 +323,8 @@ void HAMLIB_API rig_debug(enum rig_debug_level_e debug_level,
 
     va_end(ap);
 #endif
-    pthread_mutex_unlock(&client_debug_lock);
+    pthread_cleanup_pop(1);
+    pthread_cleanup_pop(0);
 
     if (history_msg != NULL && history_len >= 0
             && (size_t)history_len < history_capacity)

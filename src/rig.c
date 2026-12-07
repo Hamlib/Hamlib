@@ -1293,6 +1293,8 @@ int HAMLIB_API rig_open(RIG *rig)
         rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
                   __LINE__, &rs->comm_state,
                   rs->comm_state);
+        /* The reader reads this port, so it stops first, as in rig_close(). */
+        async_data_handler_stop(rig);
         port_close(rp, rp->type.rig);
         rs->comm_state = 0;
         RETURNFUNC2(-RIG_EINVAL);
@@ -1856,6 +1858,11 @@ int HAMLIB_API rig_close(RIG *rig)
         rig_poll_routine_stop(rig);
         network_multicast_receiver_stop(rig);
         network_multicast_publisher_stop(rig);
+    }
+    else
+    {
+        /* skip_init may have been set after rig_open() started the reader. */
+        async_data_handler_stop(rig);
     }
 
     /* Streams go first, before the backend closes and before the ports do.
@@ -8946,6 +8953,21 @@ static int morse_data_handler_stop(RIG *rig)
     RETURNFUNC(RIG_OK);
 }
 
+/*
+ * A cancelled thread keeps the locks it holds, so the reader may be cancelled
+ * while it reads, but not while it handles what it read.
+ */
+static void async_data_handler_cancellable(int enable)
+{
+#ifndef __ANDROID__
+    /* Bionic has no thread cancellation. */
+    pthread_setcancelstate(enable ? PTHREAD_CANCEL_ENABLE : PTHREAD_CANCEL_DISABLE,
+                           NULL);
+#else
+    (void) enable;
+#endif
+}
+
 static void *async_data_handler(void *arg)
 {
     struct async_data_handler_args_s *args = (struct async_data_handler_args_s *)
@@ -8967,6 +8989,7 @@ static void *async_data_handler(void *arg)
         int async_frame;
         int result;
 
+        async_data_handler_cancellable(1);
         result = rig->caps->read_frame_direct(rig, sizeof(frame), frame);
 
         if (result < 0)
@@ -8991,6 +9014,7 @@ static void *async_data_handler(void *arg)
             continue;
         }
 
+        async_data_handler_cancellable(0);
         frame_length = result;
 
         async_frame = rig->caps->is_async_frame(rig, frame_length, frame);
