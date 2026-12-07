@@ -124,6 +124,44 @@ void test_short_frame_does_not_match(void)
     TEST_CHECK(icom_frame_matches_cmd(C_CTL_MEM, -1, frame, 5));
 }
 
+void test_fix_preamble_rejects_full_buffer(void)
+{
+    unsigned char area[MAXFRAMELEN + 16];
+    const size_t cap = MAXFRAMELEN;
+    int ret;
+
+    memset(area, 0xa5, sizeof(area));
+    area[0] = PR;
+    area[1] = CTRLID;
+    area[2] = RADIO;
+    area[3] = C_RD_FREQ;
+    area[cap - 1] = FI;
+
+    ret = icom_frame_fix_preamble((int)cap, area, cap);
+    TEST_CHECK_(ret == -RIG_EPROTO, "expected -RIG_EPROTO, got %d", ret);
+    TEST_CHECK(area[cap] == 0xa5);
+}
+
+void test_fix_preamble_repairs_when_room_exists(void)
+{
+    unsigned char area[MAXFRAMELEN + 16];
+    const size_t cap = MAXFRAMELEN;
+    int ret;
+
+    memset(area, 0xa5, sizeof(area));
+    area[0] = PR;
+    area[1] = CTRLID;
+    area[2] = RADIO;
+    area[3] = C_RD_FREQ;
+    area[cap - 2] = FI;
+
+    ret = icom_frame_fix_preamble((int)(cap - 1), area, cap);
+    TEST_CHECK_(ret == (int)cap, "expected %zu, got %d", cap, ret);
+    TEST_CHECK(area[0] == PR && area[1] == PR && area[2] == CTRLID);
+    TEST_CHECK(area[cap - 1] == FI);
+    TEST_CHECK(area[cap] == 0xa5);
+}
+
 /* A socket pair stands in for the radio's USB port; Windows has no
  * socketpair(). */
 #ifndef _WIN32
@@ -341,7 +379,10 @@ void test_scope_line_during_echo_read(void)
         size_t length = division == 1 ? 0 : division == 11 ? 25 : 50;
         size_t n = scope_division(frame, division, 11, line + offset, length);
 
-        TEST_ASSERT(write(sockets[1], frame, n) == (ssize_t) n);
+        /* A division can arrive with only one preamble byte. */
+        size_t skip = division == 2 ? 1 : 0;
+        TEST_ASSERT(write(sockets[1], frame + skip, n - skip)
+                    == (ssize_t)(n - skip));
     }
 
     TEST_ASSERT(write(sockets[1], freq_echo, sizeof(freq_echo))
@@ -771,18 +812,75 @@ void test_long_frame_read_direct(void)
     frame[sizeof(frame) - 1] = FI;
 
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    TEST_ASSERT(write(sockets[1], frame, sizeof(frame)) == sizeof(frame));
+    TEST_ASSERT(write(sockets[1], frame + 1, sizeof(frame) - 1)
+                == (ssize_t)(sizeof(frame) - 1));
     rig = echoing_ic7300(sockets[0]);
     TEST_ASSERT(rig != NULL);
 
     memset(area, MARKER, sizeof(area));
-    n = read_icom_frame_direct(RIGPORT(rig), area, 1024);
+    n = rig->caps->read_frame_direct(rig, 1024, area);
 
     TEST_CHECK_(n == sizeof(frame), "read %d bytes", n);
     TEST_CHECK(memcmp(area, frame, sizeof(frame)) == 0);
     TEST_CHECK(untouched(area + 1024, sizeof(area) - 1024));
 
     release_ic7300(rig, sockets);
+}
+
+/* A single-preamble data reply (> ACKFRMLEN) must be repaired before the
+ * command-matching filter inspects buf[4], rather than being dropped until
+ * timeout. */
+void test_single_preamble_data_reply(void)
+{
+    int sockets[2];
+    RIG *rig;
+
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT(write(sockets[1], freq_echo, sizeof(freq_echo))
+                == sizeof(freq_echo));
+    TEST_ASSERT(write(sockets[1], freq_answer + 1, sizeof(freq_answer) - 1)
+                == (ssize_t)(sizeof(freq_answer) - 1));
+
+    rig = echoing_ic7300(sockets[0]);
+    TEST_ASSERT(rig != NULL);
+
+    check_freq_read(rig);
+
+    release_ic7300(rig, sockets);
+}
+
+void test_single_preamble_command_echo(void)
+{
+    static const unsigned char commands[] = { C_RD_FREQ, C_RD_MODE };
+    size_t i;
+
+    for (i = 0; i < sizeof(commands); i++)
+    {
+        unsigned char echo[] = { PR, IC7300, CTRLID, commands[i], FI };
+        int sockets[2];
+        RIG *rig;
+
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(write(sockets[1], echo, sizeof(echo)) == sizeof(echo));
+        TEST_ASSERT(write(sockets[1], freq_answer, sizeof(freq_answer))
+                    == sizeof(freq_answer));
+        rig = echoing_ic7300(sockets[0]);
+        TEST_ASSERT(rig != NULL);
+
+        if (commands[i] == C_RD_FREQ)
+        {
+            check_freq_read(rig);
+        }
+        else
+        {
+            int reply_len = 0;
+            TEST_CHECK(icom_transaction(rig, C_RD_FREQ, -1, NULL, 0, NULL,
+                                        &reply_len) < 0);
+            TEST_CHECK(reply_len == 0);
+        }
+
+        release_ic7300(rig, sockets);
+    }
 }
 
 #endif /* !_WIN32 */
@@ -794,6 +892,8 @@ TEST_LIST =
     { "other_replies_do_not_match",   test_other_replies_do_not_match },
     { "no_subcmd_matches_on_cmd",     test_no_subcmd_matches_on_cmd },
     { "short_frame_does_not_match",   test_short_frame_does_not_match },
+    { "fix_preamble_rejects_full_buffer", test_fix_preamble_rejects_full_buffer },
+    { "fix_preamble_repairs_when_room_exists", test_fix_preamble_repairs_when_room_exists },
 #ifndef _WIN32
     { "scope_line_during_echo_read",  test_scope_line_during_echo_read },
     { "scope_line_10ghz_center",      test_scope_line_10ghz_center },
@@ -812,6 +912,8 @@ TEST_LIST =
     },
     { "collision_byte_during_echo_read", test_collision_byte_during_echo_read },
     { "echo_check_reads_whole_frame", test_echo_check_reads_whole_frame },
+    { "single_preamble_data_reply",   test_single_preamble_data_reply },
+    { "single_preamble_command_echo", test_single_preamble_command_echo },
     { "frame_read_into_small_buffer", test_frame_read_into_small_buffer },
     { "frame_read_into_tiny_buffer", test_frame_read_into_tiny_buffer },
     { "long_frame_read_direct",       test_long_frame_read_direct },
