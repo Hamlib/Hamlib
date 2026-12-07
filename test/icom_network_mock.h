@@ -105,6 +105,7 @@ struct mock_server
     /* Copy of the connection-info request the client sent, so a test can check
      * which radio it selected and whether it asked for a TX audio path. */
     HAMLIB_ATOMIC int saw_connection_info;
+    HAMLIB_ATOMIC int hold_connection_info_reply;
     /* Answer the connection-info request with this status error (0 = OK), as
      * a radio still holding another session's slot does. */
     HAMLIB_ATOMIC uint32_t status_error;
@@ -136,6 +137,10 @@ struct mock_server
     int ctrl_seen_count;
     /* Session clean-up seen on the control socket. */
     HAMLIB_ATOMIC int saw_token_remove;
+    HAMLIB_ATOMIC int request_token_remove_replay;
+    HAMLIB_ATOMIC int request_civ_close_replay;
+    uint8_t civ_close[0x16];
+    HAMLIB_ATOMIC int saw_civ_close_replay;
     HAMLIB_ATOMIC int saw_ctrl_disconnect;
     uint8_t connection_info[0x90];
     uint16_t civ_sequence;

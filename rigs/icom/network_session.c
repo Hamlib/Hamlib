@@ -125,6 +125,8 @@ static void icom_network_session_close_fd(int fd)
  * answered. Chosen to comfortably cover the radio's own retransmit latency
  * (observed well under 100 ms) without stalling rig_close(). */
 #define ICOM_NETWORK_SESSION_DISCONNECT_GRACE_MS 300
+/* Maximum wait on one socket when neither receive worker is running. */
+#define ICOM_NETWORK_SESSION_CLOSE_POLL_MS 10
 /* Auto-reconnect backoff. The radio holds a lost session's slot for its own
  * timeout, so the early retries are expected to fail; the ramp gets past that
  * quickly and then keeps trying indefinitely at the cap. */
@@ -156,10 +158,11 @@ struct icom_network_session_socket
                                    which must NOT advance the tracked send_sequence */
     struct icom_network_txbuf txbuf;
     struct icom_network_rxtrack rxtrack;
-    unsigned resyncs;           /* times the missing set had to be abandoned */
+    HAMLIB_ATOMIC unsigned resyncs; /* times the missing set had to be abandoned */
     pthread_mutex_t lock;       /* guards send_sequence + txbuf + socket writes */
     pthread_t thread;
     HAMLIB_ATOMIC int thread_running;
+    int fail_thread_start;
 };
 
 struct icom_network_session
@@ -183,8 +186,9 @@ struct icom_network_session
     HAMLIB_ATOMIC unsigned loss_reason;   /* RIG_COMM_REASON_* */
     /* Why the previous connection ended, kept when a reconnect clears
      * loss_reason: it is what a stream from that connection reports. */
-    HAMLIB_ATOMIC unsigned previous_loss_reason;
-    pthread_mutex_t loss_lock;  /* orders the lost/loss_reason pair */
+    unsigned previous_loss_reason;
+    pthread_mutex_t loss_lock;  /* guards the generation and its health snapshot */
+    pthread_mutex_t notify_lock; /* orders delivery of health callbacks */
     /* Bumped by every successful connect, under transport_lock for writing.
      * A stream belongs to the connection it started on; once this moves on,
      * the audio calls refuse it, so a stream from before a reconnect can never
@@ -192,6 +196,8 @@ struct icom_network_session
     HAMLIB_ATOMIC unsigned generation;
     icom_network_lost_cb lost_cb;
     void *lost_ctx;
+    icom_network_before_recovery_cb before_recovery_cb;
+    void *before_recovery_ctx;
 
     pthread_t reconnect_thread;
     HAMLIB_ATOMIC int reconnect_running;
@@ -390,6 +396,13 @@ static void icom_network_session_socket_close(struct icom_network_session_socket
     }
 }
 
+static void icom_network_session_close_sockets(struct icom_network_session *s)
+{
+    icom_network_session_socket_close(&s->audio);
+    icom_network_session_socket_close(&s->civ);
+    icom_network_session_socket_close(&s->control);
+}
+
 static const char *icom_network_session_role_name(
     enum icom_network_socket_role role)
 {
@@ -476,16 +489,11 @@ static int icom_network_session_socket_failing(
     return sock->error_since_ms != 0;
 }
 
-/* Send a fully-built packet; track data packets for replay. */
-static int icom_network_session_send_tracked(struct icom_network_session_socket
-        *s, const uint8_t *packet,
-        size_t length,
-        int trackable)
+/* Send a fully-built packet while caller holds s->lock. */
+static int icom_network_session_send_tracked_locked(
+    struct icom_network_session_socket *s, const uint8_t *packet,
+    size_t length, int trackable)
 {
-    int ret;
-
-    pthread_mutex_lock(&s->lock);
-
     if (trackable)
     {
         uint16_t sequence = icom_network_get_le16(packet + ICOM_NETWORK_OFF_SEQUENCE);
@@ -503,8 +511,63 @@ static int icom_network_session_send_tracked(struct icom_network_session_socket
         }
     }
 
-    ret = icom_network_session_send_raw(s, packet, length);
+    return icom_network_session_send_raw(s, packet, length);
+}
+
+/* Send a fully-built packet; track data packets for replay. */
+static int icom_network_session_send_tracked(struct icom_network_session_socket
+        *s, const uint8_t *packet,
+        size_t length,
+        int trackable)
+{
+    int ret;
+
+    pthread_mutex_lock(&s->lock);
+    ret = icom_network_session_send_tracked_locked(s, packet, length, trackable);
     pthread_mutex_unlock(&s->lock);
+
+    return ret;
+}
+
+/* Build and send a tracked token packet atomically under control.lock so
+ * send_sequence, auth_inner_sequence, and txbuf insertion stay ordered. */
+static int icom_network_session_send_token(struct icom_network_session *s,
+        uint8_t request_type,
+        const uint8_t *authid)
+{
+    uint8_t packet[ICOM_NETWORK_TOKEN_LEN];
+    uint16_t sequence;
+    uint16_t inner;
+    int packet_length;
+    int ret;
+
+    pthread_mutex_lock(&s->control.lock);
+
+    if (s->token == 0)
+    {
+        pthread_mutex_unlock(&s->control.lock);
+        return RIG_OK;
+    }
+
+    sequence = s->control.send_sequence++;
+    inner = s->auth_inner_sequence++;
+    packet_length = icom_network_packet_build_token(packet, sizeof(packet),
+        request_type, inner, s->token_request, s->token, authid, sequence,
+        s->control.local_id, s->control.remote_id);
+
+    /* A pending renewal must not follow removal. The replay buffer retains
+     * the removal packet with its original token for retransmission. */
+    if (request_type == ICOM_NETWORK_TOKEN_REMOVE) { s->token = 0; }
+
+    if (packet_length < 0)
+    {
+        pthread_mutex_unlock(&s->control.lock);
+        return -RIG_EPROTO;
+    }
+
+    ret = icom_network_session_send_tracked_locked(&s->control, packet,
+        (size_t)packet_length, 1);
+    pthread_mutex_unlock(&s->control.lock);
 
     return ret;
 }
@@ -1143,18 +1206,8 @@ static void *icom_network_session_control_thread(void *arg)
 
         if (now - last_token >= ICOM_NETWORK_SESSION_TOKEN_RENEW_MS)
         {
-            uint8_t packet[0x40];
-            uint16_t sequence;
-            pthread_mutex_lock(&s->control.lock);
-            sequence = s->control.send_sequence++;
-            pthread_mutex_unlock(&s->control.lock);
-            icom_network_packet_build_token(packet, sizeof(packet),
-                                            ICOM_NETWORK_TOKEN_RENEW,
-                                            s->auth_inner_sequence++, s->token_request,
-                                            s->token, s->radio_identity, sequence,
-                                            s->control.local_id,
-                                            s->control.remote_id);
-            (void)icom_network_session_send_tracked(&s->control, packet, sizeof(packet), 1);
+            (void)icom_network_session_send_token(s, ICOM_NETWORK_TOKEN_RENEW,
+                                                  s->radio_identity);
             last_token = now;
         }
     }
@@ -1652,6 +1705,7 @@ icom_network_session_alloc(const struct icom_network_session_config *config)
     pthread_mutex_init(&s->audio_rx_lock, NULL);
     pthread_cond_init(&s->audio_rx_cond, NULL);
     pthread_mutex_init(&s->loss_lock, NULL);
+    pthread_mutex_init(&s->notify_lock, NULL);
     pthread_mutex_init(&s->audio_state_lock, NULL);
     pthread_rwlock_init(&s->transport_lock, NULL);
 
@@ -1696,6 +1750,20 @@ icom_network_session_config(const struct icom_network_session *s)
     return &s->config;
 }
 
+/* Once a newer loss is known, a delayed recovery must not overwrite it. */
+static void icom_network_session_notify(struct icom_network_session *s,
+                                        unsigned reason)
+{
+    pthread_mutex_lock(&s->notify_lock);
+
+    if (s->lost_cb && s->loss_reason == reason)
+    {
+        s->lost_cb(s->lost_ctx, reason);
+    }
+
+    pthread_mutex_unlock(&s->notify_lock);
+}
+
 /* Record that the session has stopped working. First reason wins: the cause
  * that got here first is the one that actually broke it. */
 static void icom_network_session_mark_lost(struct icom_network_session *s,
@@ -1703,7 +1771,7 @@ static void icom_network_session_mark_lost(struct icom_network_session *s,
 {
     pthread_mutex_lock(&s->loss_lock);
 
-    if (s->lost)
+    if (!s->connected || s->lost)
     {
         pthread_mutex_unlock(&s->loss_lock);
         return;
@@ -1717,7 +1785,7 @@ static void icom_network_session_mark_lost(struct icom_network_session *s,
     rig_debug(RIG_DEBUG_ERR, "%s: session lost (%s)\n", __func__,
               rig_strcommreason(reason));
 
-    if (s->lost_cb) { s->lost_cb(s->lost_ctx, reason); }
+    icom_network_session_notify(s, reason);
 }
 
 unsigned icom_network_session_loss_reason(const struct icom_network_session *s)
@@ -1725,9 +1793,16 @@ unsigned icom_network_session_loss_reason(const struct icom_network_session *s)
     return s->loss_reason;
 }
 
-int icom_network_session_is_valid(const struct icom_network_session *s)
+int icom_network_session_is_valid(struct icom_network_session *s)
 {
-    return s != NULL && s->connected && !s->lost;
+    int valid;
+
+    if (s == NULL) { return 0; }
+
+    pthread_mutex_lock(&s->loss_lock);
+    valid = s->connected && !s->lost;
+    pthread_mutex_unlock(&s->loss_lock);
+    return valid;
 }
 
 unsigned icom_network_session_generation(const struct icom_network_session *s)
@@ -1735,23 +1810,24 @@ unsigned icom_network_session_generation(const struct icom_network_session *s)
     return s->generation;
 }
 
-int icom_network_session_is_current(const struct icom_network_session *s,
+int icom_network_session_is_current(struct icom_network_session *s,
                                     unsigned generation, unsigned *reason)
 {
-    if (s->generation == generation && icom_network_session_is_valid(s))
-    {
-        return 1;
-    }
+    int current;
+
+    pthread_mutex_lock(&s->loss_lock);
+    current = s->generation == generation && s->connected && !s->lost;
 
     /* Still that connection: its own reason. Replaced since: the reason the
      * connection before the current one ended. */
-    if (reason)
+    if (!current && reason)
     {
         *reason = s->generation == generation ? s->loss_reason
                   : s->previous_loss_reason;
     }
 
-    return 0;
+    pthread_mutex_unlock(&s->loss_lock);
+    return current;
 }
 
 void icom_network_session_resync_counts(const struct icom_network_session *s,
@@ -1804,6 +1880,28 @@ void icom_network_session_test_age_socket(struct icom_network_session *s,
         icom_network_session_socket_for(s, role);
 
     sock->last_heard_ms = icom_network_now_ms() - age_ms;
+}
+
+void icom_network_session_test_fail_thread_start(
+    struct icom_network_session *s,
+    enum icom_network_socket_role role)
+{
+    if (s == NULL) { return; }
+
+    struct icom_network_session_socket *sock =
+        icom_network_session_socket_for(s, role);
+
+    sock->fail_thread_start = 1;
+}
+
+void icom_network_session_test_set_before_recovery_cb(
+    struct icom_network_session *s,
+    icom_network_before_recovery_cb cb, void *ctx)
+{
+    if (s == NULL) { return; }
+
+    s->before_recovery_cb = cb;
+    s->before_recovery_ctx = ctx;
 }
 
 int icom_network_session_tx_audio_available(const struct icom_network_session
@@ -2274,25 +2372,31 @@ static int icom_network_session_stage_threads(struct icom_network_session *s)
     s->civ.last_heard_ms = now;
     s->audio.last_heard_ms = now;
 
-    int control_started = pthread_create(&s->control.thread, NULL,
-                                         icom_network_session_control_thread, s);
+    int control_started;
 
-    if (control_started != 0)
+    if (s->control.fail_thread_start)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: cannot start control thread\n", __func__);
+        s->control.fail_thread_start = 0;
         return -RIG_EIO;
     }
 
+    control_started = pthread_create(&s->control.thread, NULL,
+                                     icom_network_session_control_thread, s);
+
+    if (control_started != 0) { return -RIG_EIO; }
+
     s->control.thread_running = 1;
+
+    if (s->civ.fail_thread_start)
+    {
+        s->civ.fail_thread_start = 0;
+        return -RIG_EIO;
+    }
 
     int civ_started = pthread_create(&s->civ.thread, NULL,
                                      icom_network_session_civ_thread, s);
 
-    if (civ_started != 0)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: cannot start CI-V thread\n", __func__);
-        return -RIG_EIO;
-    }
+    if (civ_started != 0) { return -RIG_EIO; }
 
     s->civ.thread_running = 1;
 
@@ -2336,32 +2440,76 @@ static void icom_network_session_stage_drain_civ(struct icom_network_session *s)
 static void icom_network_session_send_token_remove(
     struct icom_network_session *s)
 {
-    uint8_t packet[0x40];
-    uint16_t sequence;
-    int packet_length;
+    int ret;
 
-    if (s->token == 0) { return; }
-
-    pthread_mutex_lock(&s->control.lock);
-    sequence = s->control.send_sequence++;
-    pthread_mutex_unlock(&s->control.lock);
-    packet_length = icom_network_packet_build_token(packet, sizeof(packet),
-                    ICOM_NETWORK_TOKEN_REMOVE,
-                    s->auth_inner_sequence++, s->token_request,
-                    s->token, NULL, sequence, s->control.local_id,
-                    s->control.remote_id);
+    ret = icom_network_session_send_token(s, ICOM_NETWORK_TOKEN_REMOVE, NULL);
 
     /* Either way the radio keeps the session slot reserved until its own
      * timeout, so say which step failed. */
-    if (packet_length < 0)
+    if (ret == -RIG_EPROTO)
     {
         rig_debug(RIG_DEBUG_WARN, "%s: could not build the token-remove "
                                   "packet\n", __func__);
     }
-    else if (icom_network_session_send_tracked(&s->control, packet,
-             packet_length, 1) != RIG_OK)
+    else if (ret != RIG_OK)
     {
         rig_debug(RIG_DEBUG_WARN, "%s: token remove not sent\n", __func__);
+    }
+}
+
+/* Workers keep servicing their own sockets until teardown joins them. After a
+ * partial startup, answer closing-packet retransmits on the remaining sockets
+ * within the same grace period. */
+static void icom_network_session_drain_close(struct icom_network_session *s,
+        int civ_open)
+{
+    struct icom_network_session_socket *sockets[2];
+    uint8_t rbuf[ICOM_NETWORK_SESSION_PACKET_MAX];
+    int64_t deadline = icom_network_now_ms() +
+                       ICOM_NETWORK_SESSION_DISCONNECT_GRACE_MS;
+    int64_t remaining;
+    int count = 0, next = 0;
+
+    if (s->control.fd >= 0 && !s->control.thread_running)
+    {
+        sockets[count++] = &s->control;
+    }
+
+    if (civ_open && s->civ.fd >= 0 && !s->civ.thread_running)
+    {
+        sockets[count++] = &s->civ;
+    }
+
+    if (count == 0)
+    {
+        if (!s->lost)
+        {
+            icom_network_session_sleep_ms(ICOM_NETWORK_SESSION_DISCONNECT_GRACE_MS);
+        }
+
+        return;
+    }
+
+    while ((remaining = deadline - icom_network_now_ms()) > 0)
+    {
+        struct icom_network_session_socket *sock = sockets[next];
+        enum icom_network_packet_kind kind;
+        int n;
+
+        if (count == 2 && remaining > ICOM_NETWORK_SESSION_CLOSE_POLL_MS)
+        {
+            remaining = ICOM_NETWORK_SESSION_CLOSE_POLL_MS;
+        }
+
+        n = icom_network_session_recv_timeout(sock, rbuf, sizeof(rbuf),
+                                              (int)remaining);
+
+        if (n > 0)
+        {
+            (void)icom_network_session_rx_common(NULL, sock, rbuf, n, &kind);
+        }
+
+        next = (next + 1) % count;
     }
 }
 
@@ -2375,36 +2523,21 @@ static void icom_network_session_send_token_remove(
  * retransmit request should the token-remove itself be lost. */
 static void icom_network_session_abort_connect(struct icom_network_session *s)
 {
-    uint8_t rbuf[ICOM_NETWORK_SESSION_PACKET_MAX];
-    int64_t deadline;
-
-    if (s->control.fd < 0) { return; }
-
     if (s->token != 0)
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: releasing the session token after a "
                                      "failed connect\n", __func__);
         icom_network_session_send_token_remove(s);
-        deadline = icom_network_now_ms() + ICOM_NETWORK_SESSION_DISCONNECT_GRACE_MS;
-
-        while (icom_network_now_ms() < deadline)
-        {
-            enum icom_network_packet_kind kind;
-            int n = icom_network_session_recv_timeout(&s->control, rbuf,
-                    sizeof(rbuf), 50);
-
-            if (n > 0)
-            {
-                (void)icom_network_session_rx_common(NULL, &s->control, rbuf, n,
-                                                     &kind);
-            }
-        }
-
-        s->token = 0;
+        icom_network_session_drain_close(s, 0);
     }
 
-    (void)icom_network_session_send_control(&s->control,
-                                            ICOM_NETWORK_CTL_DISCONNECT);
+    if (s->control.fd >= 0)
+    {
+        (void)icom_network_session_send_control(&s->control,
+                                                ICOM_NETWORK_CTL_DISCONNECT);
+    }
+
+    icom_network_session_close_sockets(s);
 }
 
 /* The handshake stages in order; any failure after the control socket is up
@@ -2454,50 +2587,59 @@ static int icom_network_session_handshake(struct icom_network_session *s)
                 s->audio_server_port) != RIG_OK)
         {
             rig_debug(RIG_DEBUG_WARN, "%s: audio socket not connected\n", __func__);
+            icom_network_session_socket_close(&s->audio);
+            s->audio_server_port = 0;
         }
     }
+    else
+    {
+        icom_network_session_socket_close(&s->audio);
+    }
 
-    ret = icom_network_session_stage_civ_stream(s);
-
-    if (ret != RIG_OK) { return ret; }
-
-    return icom_network_session_stage_threads(s);
+    return icom_network_session_stage_civ_stream(s);
 }
 
 /* The connect itself; the caller holds transport_lock for writing. */
 static int icom_network_session_connect_locked(struct icom_network_session *s)
 {
-    int ret = icom_network_session_handshake(s);
+    int ret;
+
+    if (s->connected) { return -RIG_EINVAL; }
+
+    ret = icom_network_session_handshake(s);
 
     if (ret != RIG_OK)
     {
-        if (s->control.thread_running || s->civ.thread_running)
-        {
-            /* Got as far as the threads: the full teardown applies. */
-            icom_network_session_teardown(s);
-        }
-        else
-        {
-            icom_network_session_abort_connect(s);
-        }
-
+        icom_network_session_abort_connect(s);
         return ret;
     }
 
-    /* A new connection: streams from the previous one are refused from here
-     * on, and the flow they used is gone, so none of them counts as a user. */
-    s->generation++;
-    s->audio_rx_users = 0;
-    s->audio_tx_users = 0;
-    s->connected = 1;
+    /* A new worker may receive a disconnect immediately. Hold it at
+     * mark_lost until both workers have started and the generation is live. */
     pthread_mutex_lock(&s->loss_lock);
+    ret = icom_network_session_stage_threads(s);
 
-    if (s->lost) { s->previous_loss_reason = s->loss_reason; }
+    if (ret == RIG_OK)
+    {
+        s->previous_loss_reason = s->loss_reason;
+        s->loss_reason = RIG_COMM_REASON_NONE;
+        s->lost = 0;
+        s->generation++;
+        s->connected = 1;
+    }
 
-    s->lost = 0;
-    s->loss_reason = RIG_COMM_REASON_NONE;
     pthread_mutex_unlock(&s->loss_lock);
 
+    if (ret != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: cannot start %s thread\n", __func__,
+                  s->control.thread_running ? "CI-V" : "control");
+        icom_network_session_teardown(s);
+        return ret;
+    }
+
+    s->audio_rx_users = 0;
+    s->audio_tx_users = 0;
     icom_network_session_stage_drain_civ(s);
 
     if (s->config.auto_reconnect && !s->reconnect_running)
@@ -2999,15 +3141,7 @@ static void icom_network_session_send_stream_close(struct
 
 static void icom_network_session_teardown(struct icom_network_session *s)
 {
-    struct timespec ts;
-
-    /* Threads can be running without the session being connected: a connect
-     * that failed after starting them. They are stopped either way. */
-    if (!s->connected && !s->control.thread_running && !s->civ.thread_running
-            && !s->audio.thread_running)
-    {
-        return;
-    }
+    if (s->control.fd < 0) { return; }
 
     /* Tear down in the order the radio expects, and crucially send every
      * close/token-remove while the per-socket threads are still running, so
@@ -3023,16 +3157,7 @@ static void icom_network_session_teardown(struct icom_network_session *s)
     /* release the session slot with a token-remove on the control socket */
     icom_network_session_send_token_remove(s);
 
-    /* Give the radio a moment to request retransmits of those tracked packets;
-     * the still-running threads answer them. Skipped when the session is known
-     * lost: the packets were still worth attempting in case the detection was
-     * wrong, but waiting for answers that cannot come only delays rig_close(). */
-    if (!s->lost)
-    {
-        ts.tv_sec = 0;
-        ts.tv_nsec = ICOM_NETWORK_SESSION_DISCONNECT_GRACE_MS * 1000000L;
-        nanosleep(&ts, NULL);
-    }
+    icom_network_session_drain_close(s, 1);
 
     /* control DISCONNECT on every socket */
     if (s->audio.fd >= 0)
@@ -3065,7 +3190,10 @@ static void icom_network_session_teardown(struct icom_network_session *s)
         s->civ.thread_running = 0;
     }
 
+    pthread_mutex_lock(&s->loss_lock);
     s->connected = 0;
+    pthread_mutex_unlock(&s->loss_lock);
+    icom_network_session_close_sockets(s);
 }
 
 /* Tear the transport down and stand it back up. The sockets must be closed
@@ -3078,9 +3206,6 @@ static int icom_network_session_reestablish(struct icom_network_session *s)
      * closed and a new one, possibly with the same descriptor, opened. */
     pthread_rwlock_wrlock(&s->transport_lock);
     icom_network_session_teardown(s);
-    icom_network_session_socket_close(&s->control);
-    icom_network_session_socket_close(&s->civ);
-    icom_network_session_socket_close(&s->audio);
     ret = icom_network_session_connect_locked(s);
     pthread_rwlock_unlock(&s->transport_lock);
 
@@ -3125,7 +3250,12 @@ static void *icom_network_session_reconnect_thread(void *arg)
             rig_debug(RIG_DEBUG_VERBOSE, "%s: session re-established\n", __func__);
             delay_ms = ICOM_NETWORK_SESSION_RECONNECT_MIN_MS;
 
-            if (s->lost_cb) { s->lost_cb(s->lost_ctx, RIG_COMM_REASON_NONE); }
+            if (s->before_recovery_cb)
+            {
+                s->before_recovery_cb(s, s->before_recovery_ctx);
+            }
+
+            icom_network_session_notify(s, RIG_COMM_REASON_NONE);
         }
         else
         {
@@ -3169,9 +3299,6 @@ void icom_network_session_free(struct icom_network_session *s)
      * that failed part-way may have left threads to join. */
     icom_network_session_disconnect(s);
 
-    icom_network_session_socket_close(&s->control);
-    icom_network_session_socket_close(&s->civ);
-    icom_network_session_socket_close(&s->audio);
     pthread_mutex_destroy(&s->control.lock);
     pthread_mutex_destroy(&s->civ.lock);
     pthread_mutex_destroy(&s->audio.lock);
@@ -3180,6 +3307,7 @@ void icom_network_session_free(struct icom_network_session *s)
     pthread_mutex_destroy(&s->audio_rx_lock);
     pthread_cond_destroy(&s->audio_rx_cond);
     pthread_mutex_destroy(&s->loss_lock);
+    pthread_mutex_destroy(&s->notify_lock);
     pthread_mutex_destroy(&s->audio_state_lock);
     pthread_rwlock_destroy(&s->transport_lock);
     stream_reorder_free(s->audio_reorder);
