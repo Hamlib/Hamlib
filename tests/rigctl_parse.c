@@ -2543,7 +2543,7 @@ declare_proto_rig(get_vfo_list)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c\n", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c\n", prntbuf[0] ? prntbuf : "None", resp_sep);
 
     RETURNFUNC2(RIG_OK);
 }
@@ -2580,7 +2580,7 @@ declare_proto_rig(get_modes)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
     fprintf(fout, "\nBandwidths:");
 
