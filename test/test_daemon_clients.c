@@ -78,6 +78,7 @@ TEST_LIST =
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -663,9 +664,64 @@ static int connect_stalled_client(int port)
     return -1;
 }
 
+/* How long the daemon may take to give up on the stalled client and close
+ * its connection. The close is what RIGCTLD_SEND_TIMEOUT_SECONDS is for;
+ * this watchdog is deliberately not derived from it, so that a daemon that
+ * never closes fails the test rather than the test's own timing. */
+#define STALL_CLOSE_WATCHDOG_MS 15000
+
+/* Wait for the daemon to close the stalled connection, seen from this end
+ * as the socket reporting hang-up or an error (the daemon closes it with
+ * unread requests pending, which resets the connection), and then read it
+ * to the end. Nothing is read before that: reading would let the daemon's
+ * blocked write go through, and the daemon would carry on serving. Returns
+ * 0 once the connection has ended. */
+static int wait_for_daemon_close(int sock)
+{
+    long started = now_ms();
+    char discard[4096];
+
+    while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
+    {
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+
+        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
+        {
+            break;
+        }
+    }
+
+    if (now_ms() - started >= STALL_CLOSE_WATCHDOG_MS)
+    {
+        TEST_MSG("the daemon did not close the stalled connection within %d ms",
+                 STALL_CLOSE_WATCHDOG_MS);
+        return -1;
+    }
+
+    while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
+    {
+        ssize_t n = recv(sock, discard, sizeof(discard), MSG_DONTWAIT);
+
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                       && errno != EINTR))
+        {
+            return 0;
+        }
+
+        if (n < 0)
+        {
+            usleep(10 * 1000);
+        }
+    }
+
+    TEST_MSG("the stalled connection kept delivering replies after hang-up");
+    return -1;
+}
+
 /* A client that sends requests but never reads its replies must not hold up
  * other clients: rigctld prepares each reply under the rig lock and sends it
- * after releasing it, so only the stalled client's own thread blocks. */
+ * after releasing it, so only the stalled client's own thread blocks, and
+ * the daemon then closes that client's connection. */
 void test_rigctld_stalled_client_does_not_block_others(void)
 {
     struct daemon_proc proc;
@@ -708,6 +764,13 @@ void test_rigctld_stalled_client_does_not_block_others(void)
         dump_log(&proc);
     }
 
+    if (!TEST_CHECK_(wait_for_daemon_close(stalled) == 0,
+                     "the daemon did not close the stalled connection"))
+    {
+        dump_log(&proc);
+    }
+
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
     close(stalled);
     stop_daemon(&proc);
 }
