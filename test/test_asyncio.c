@@ -23,6 +23,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
 #include "hamlib/port.h"
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
@@ -46,6 +54,9 @@ static int reader_logs_error;
 static int reader_gets_async_frame;
 /* Set by a test: the VFO whose frequency change that frame reports. */
 static vfo_t reader_event_vfo = RIG_VFO_A;
+/* Set by a test: a stop reaches the reader while it handles that frame. */
+static int reader_stopped_in_frame;
+static int reader_left_frame;
 
 /* The backend's open and close hooks run while no reader owns the port. */
 static int stub_rig_open(RIG *rig)
@@ -108,6 +119,12 @@ static int stub_is_async_frame(RIG *rig, size_t frame_length,
     return frame[0] == TEST_ASYNC_FRAME_BYTE;
 }
 
+static void note_reader_left_frame(void *arg)
+{
+    (void) arg;
+    __atomic_store_n(&reader_left_frame, 1, __ATOMIC_RELEASE);
+}
+
 static int stub_process_async_frame(RIG *rig, size_t frame_length,
                                     const unsigned char *frame)
 {
@@ -116,6 +133,13 @@ static int stub_process_async_frame(RIG *rig, size_t frame_length,
     (void) frame_length;
     (void) frame;
 
+    if (__atomic_exchange_n(&reader_stopped_in_frame, 0, __ATOMIC_ACQ_REL))
+    {
+        /* Takes effect where the reader next can be cancelled. */
+        pthread_cancel(pthread_self());
+    }
+
+    pthread_cleanup_push(note_reader_left_frame, NULL);
     /* A frequency and a mode change from the rig: into the cache, to the
      * multicast publisher and to the application's callback. */
     status = rig_fire_freq_event(rig, reader_event_vfo, 14074000);
@@ -125,6 +149,7 @@ static int stub_process_async_frame(RIG *rig, size_t frame_length,
         status = rig_fire_mode_event(rig, RIG_VFO_A, RIG_MODE_USB, 2400);
     }
 
+    pthread_cleanup_pop(1);
     return status;
 }
 
@@ -357,10 +382,11 @@ static int hold_reader_log;
 static int reader_in_log;
 static int log_returned;
 static int close_returned;
+static int close_status;
 
 static void *close_rig(void *arg)
 {
-    rig_close((RIG *) arg);
+    close_status = rig_close((RIG *) arg);
     __atomic_store_n(&close_returned, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -568,6 +594,59 @@ static void test_reader_stopped_in_a_cache_log_keeps_no_lock(void)
     test_debug_init();
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
+
+static int hold_reader_callback;
+static int reader_in_callback;
+
+/* An application's callback that waits where a thread can be cancelled. */
+static int hold_reader_in_mode_event(RIG *rig, vfo_t vfo, rmode_t mode,
+                                     pbwidth_t width, rig_ptr_t arg)
+{
+    (void) rig;
+    (void) vfo;
+    (void) mode;
+    (void) width;
+    (void) arg;
+
+    __atomic_store_n(&reader_in_callback, 1, __ATOMIC_RELEASE);
+
+    while (__atomic_load_n(&hold_reader_callback, __ATOMIC_ACQUIRE))
+    {
+        hl_usleep(1000);
+        pthread_testcancel();
+    }
+
+    return RIG_OK;
+}
+
+/* The reader calls the application's event callbacks.  rig_close() stops a
+ * reader that waits in one; the callback may wait for something the
+ * application does only after rig_close(). */
+static void test_rig_close_stops_a_reader_waiting_in_an_event_callback(void)
+{
+    RIG *rig = new_test_rig(1);
+    pthread_t closer;
+    int closed;
+
+    TEST_ASSERT(rig != NULL);
+    frame_sent = 1;
+    __atomic_store_n(&hold_reader_callback, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    /* Callbacks can be set on an open rig only; the reader has no frame yet. */
+    TEST_ASSERT(rig_set_mode_callback(rig, hold_reader_in_mode_event, NULL)
+                == RIG_OK);
+
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(wait_for(&reader_in_callback),
+                 "the reader did not call the mode callback");
+
+    closed = rig_close_returns(rig, &closer);
+    __atomic_store_n(&hold_reader_callback, 0, __ATOMIC_RELEASE);
+    TEST_CHECK_(closed, "rig_close() waits for the application's callback");
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
 #endif
 
 /* Configuration off means neither pipes nor a reader should be created. */
@@ -648,6 +727,99 @@ static void test_failed_morse_thread_start_rolls_back_state(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
+#ifndef _WIN32
+/* A socket of the given type on a free loopback port; returns the port. */
+static int bind_to_loopback(int type, int *fd)
+{
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    *fd = socket(AF_INET, type, 0);
+    TEST_ASSERT(*fd >= 0);
+    TEST_ASSERT(bind(*fd, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+    TEST_ASSERT(getsockname(*fd, (struct sockaddr *) &addr, &len) == 0);
+    return ntohs(addr.sin_port);
+}
+
+#ifndef __ANDROID__
+static int mode_event_fired;
+
+static void *fire_mode_event(void *arg)
+{
+    rig_fire_mode_event((RIG *) arg, RIG_VFO_A, RIG_MODE_CW, 500);
+    __atomic_store_n(&mode_event_fired, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* A reader stopped with its record must not stay counted as a writer of the
+ * multicast publisher: rig_close() would wait for it for ever. */
+static void check_rig_close_waits_for_no_writer(RIG *rig)
+{
+    pthread_t closer;
+
+    if (!rig_close_returns(rig, &closer))
+    {
+        fail_and_end_process("rig_close() waits for a writer that is gone");
+    }
+
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+    TEST_CHECK(close_status == RIG_OK);
+}
+
+/* The reader hands each event to the multicast publisher under the
+ * publisher's write lock, and can be cancelled in the hand-over.  A stop that
+ * reaches the reader there must not end it with the lock taken, or the next
+ * event from any thread would wait for the lock for ever. */
+static void test_reader_stopped_while_publishing_keeps_no_lock(void)
+{
+    RIG *rig = new_test_rig(1);
+    struct timeval timeout = { 5, 0 };
+    pthread_t other;
+    char packet[16];
+    char port[16];
+    int listener;
+
+    TEST_ASSERT(rig != NULL);
+    frame_sent = 1;
+    __atomic_store_n(&mode_event_fired, 0, __ATOMIC_RELEASE);
+    /* The publisher sends to this socket instead of a multicast group. */
+    snprintf(port, sizeof(port), "%d", bind_to_loopback(SOCK_DGRAM, &listener));
+    TEST_ASSERT(setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           sizeof(timeout)) == 0);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_addr"),
+                             "127.0.0.1") == RIG_OK);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_port"),
+                             port) == RIG_OK);
+    /* Logging nothing leaves the hand-over as the first place where the
+     * reader can be cancelled. */
+    rig_set_debug(RIG_DEBUG_NONE);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(STATE(rig)->multicast_publisher_priv_data != NULL);
+
+    /* Other tests have set it, and may have run in this process. */
+    __atomic_store_n(&reader_left_frame, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_stopped_in_frame, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(wait_for(&reader_left_frame), "the reader handled no frame");
+
+    TEST_ASSERT(pthread_create(&other, NULL, fire_mode_event, rig) == 0);
+    TEST_ASSERT_(wait_for(&mode_event_fired),
+                 "the publisher's write lock was left taken");
+    TEST_CHECK(pthread_join(other, NULL) == 0);
+    TEST_CHECK_(recv(listener, packet, sizeof(packet), 0) > 0,
+                "the next event was not published");
+
+    check_rig_close_waits_for_no_writer(rig);
+    test_debug_init();
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
+#endif
+#endif
+
 TEST_LIST =
 {
     { "sync_pipe_is_separate_from_active_routing",
@@ -663,6 +835,8 @@ TEST_LIST =
       test_reader_stopped_while_logging_releases_debug_lock },
     { "reader_stopped_in_a_cache_log_keeps_no_lock",
       test_reader_stopped_in_a_cache_log_keeps_no_lock },
+    { "rig_close_stops_a_reader_waiting_in_an_event_callback",
+      test_rig_close_stops_a_reader_waiting_in_an_event_callback },
 #endif
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },
@@ -672,5 +846,11 @@ TEST_LIST =
       test_failed_reader_start_rolls_back_state },
     { "failed_morse_thread_start_rolls_back_state",
       test_failed_morse_thread_start_rolls_back_state },
+#ifndef _WIN32
+#ifndef __ANDROID__
+    { "reader_stopped_while_publishing_keeps_no_lock",
+      test_reader_stopped_while_publishing_keeps_no_lock },
+#endif
+#endif
     { NULL, NULL }
 };
