@@ -6249,7 +6249,7 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
             // A radio that never makes room (not keying) would hold the rig
             // lock here for good; a stop or close asks us to give up.
-            if (STATE(rig)->morse_abort)
+            if (rig_morse_abort_requested(rig))
             {
                 rig_debug(RIG_DEBUG_VERBOSE,
                           "%s: send abandoned, %d characters not sent\n",

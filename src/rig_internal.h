@@ -28,6 +28,12 @@ rig_morse_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_thread_start(hamlib_thread_start_t thread_start);
 
+/* Whether rig_stop_morse() or rig_close() has asked the send_morse() call
+ * in progress to give up.  A backend that waits for the radio to take more
+ * text (Kenwood KY1, the FTX-1 playing a memory) polls this and returns
+ * when it is set, so the stop can get the rig lock the send holds. */
+HL_PRIVATE extern HAMLIB_EXPORT(int) rig_morse_abort_requested(RIG *rig);
+
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
 

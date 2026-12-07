@@ -24,6 +24,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
+#include "rig_internal.h"
 #include "yaesu.h"
 #include "newcat.h"
 
@@ -188,7 +189,7 @@ static int ftx1_wait_tx(RIG *rig, int want_keyed, int timeout_ms)
 
     for (int waited = 0; waited <= timeout_ms; waited += 100)
     {
-        if (STATE(rig)->morse_abort)
+        if (rig_morse_abort_requested(rig))
         {
             return 0;
         }
@@ -243,7 +244,7 @@ int ftx1_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     }
 
     if (!ftx1_wait_tx(rig, 0, 50 * 22 * 1200 / wpm + 4000)
-            && STATE(rig)->morse_abort)
+            && rig_morse_abort_requested(rig))
     {
         return RIG_OK;  /* stop_morse() or close was called while we waited */
     }
