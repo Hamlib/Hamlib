@@ -49,6 +49,10 @@ static inline int k4_opus_backlog_ms(struct k4_opus_backlog *backlog,
 }
 
 void k4_network_register(void);
+#if defined(_WIN32) && defined(HAVE_K4_OPENSSL)
+int k4_network_tcp_queued(uintptr_t socket, uint64_t submitted,
+                          uint64_t *retransmitted, int *queued);
+#endif
 int k4_network_transaction(RIG *rig, const char *command, char *reply,
                            size_t reply_size);
 int k4_network_query_fresh(RIG *rig, const char *command, char *reply,
