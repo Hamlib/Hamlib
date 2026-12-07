@@ -2851,6 +2851,66 @@ static int run_mode_set_rttyr_case(int is_k4)
     return 0;
 }
 
+static int run_k4_invalid_freq_cases(void)
+{
+    static const double bad_freqs[] =
+    {
+        -100.0, 0.0, 0.5, 99999.9, NAN, INFINITY, 100000000000.0
+    };
+    int sockets[2];
+    RIG *rig;
+    char wire[16];
+    int n;
+    size_t i;
+    int failed = 0;
+
+    if (open_test_connection(sockets) != 0) { return 1; }
+
+    rig = rig_init(RIG_MODEL_K4);
+
+    if (rig == NULL)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    STATE(rig)->comm_state = 1;
+    rig_set_vfo_state(rig, RIG_VFO_A, RIG_VFO_B);
+
+    for (i = 0; i < sizeof(bad_freqs) / sizeof(bad_freqs[0]); i++)
+    {
+        int ret = rig_set_freq(rig, RIG_VFO_A, bad_freqs[i]);
+
+        if (ret != -RIG_EINVAL)
+        {
+            fprintf(stderr, "k4-invalid-freq[%zu]: expected %d, got %d\n",
+                    i, -RIG_EINVAL, ret);
+            failed = 1;
+        }
+    }
+
+    finish_test_writes(sockets[0]);
+    n = read_test_socket(sockets[1], wire, sizeof(wire));
+
+    if (n != 0)
+    {
+        fprintf(stderr, "k4-invalid-freq: expected no CAT output, got %d bytes\n", n);
+        failed = 1;
+    }
+
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+    return failed;
+}
+
 static int run_setter_cases(void)
 {
     static const struct setter_case cases[] =
@@ -2891,6 +2951,16 @@ static int run_setter_cases(void)
           .wire_requested = 28075000 },
         { .name = "frequency-sub-accepted", .vfo = RIG_VFO_SUB,
           .initial = 14074000, .requested = 14075000 },
+        { .name = "frequency-xvtr-accepted", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 144200000 },
+        { .name = "frequency-from-xvtr-to-hf-accepted", .vfo = RIG_VFO_A,
+          .initial = 144200000, .requested = 14074000 },
+        { .name = "frequency-microwave-xvtr-accepted", .vfo = RIG_VFO_B,
+          .initial = 28074000, .requested = 10368100000.0 },
+        { .name = "frequency-lowest-cat-value", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 100000 },
+        { .name = "frequency-highest-cat-value", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 99999999999.0 },
         { .name = "frequency-b-unchanged", .vfo = RIG_VFO_B,
           .initial = 14074000, .requested = 14074000 },
         { .name = "frequency-unchanged-match-then-rollback", .vfo = RIG_VFO_A,
@@ -3042,6 +3112,8 @@ static int run_setter_cases(void)
                 || run_recovery_case(reader, 0, 1, "ER04;") != 0
                 || run_recovery_case(reader, 0, 1, "?;") != 0) { return 1; }
     }
+
+    if (run_k4_invalid_freq_cases() != 0) { return 1; }
 
     return run_failed_write_reset_case(0);
 }
