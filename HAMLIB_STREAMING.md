@@ -2403,17 +2403,59 @@ Model 2990 (`RIG_MODEL_K4NET`) connects to the radio's numeric IPv4
 address on port 9204. Set either `k4_password_file` or the write-only
 `net_password` before opening the rig.
 
-| K4 operation | TCP with TLS-PSK (default) | UDP with DTLS-PSK |
-|---|---|---|
-| Read CAT state and receive 12 kHz audio | Yes | Yes |
-| Change frequency or split with verified readback | Yes | Requires TCP |
-| Key PTT and send audio | With CAT PTT | Requires TCP |
-| Request PTT off | Yes | Yes |
+Set `k4_transport` to `tcp` (default) or `udp` for CAT.
+`k4_audio_transport=same` (default) uses that connection for audio.
+Select `tcp` or `udp` explicitly to choose the audio transport independently.
 
-UDP datagrams can arrive out of order. TCP preserves the command order
-needed to confirm a frequency or split change and to recover from a
-failed keying request. Both transports support EM0 and EM1 raw audio.
-EM2 and EM3 require libopus.
+| CAT transport | Audio transport | Connections | Verified frequency and split changes | CAT PTT on | Audio TX |
+|---|---|---:|---|---|---|
+| TCP | TCP | 1 | Yes | Yes | Yes |
+| TCP | UDP | 2 | Yes | Yes | No |
+| UDP | TCP | 2 | No | No | No |
+| UDP | UDP | 1 | No | No | No |
+
+All four configurations support CAT reads, PTT off and 12 kHz receive
+audio. On a shared TCP connection, applications can open an audio TX
+stream by default. The backend accepts TX samples after an explicit
+CAT PTT request is confirmed. Keying, audio delivery and unkeying use
+the same ordered connection. EM0 and EM1 provide raw audio. EM2 and EM3 require libopus.
+
+Network audio TX is experimental. Earlier EM1 hardware checks confirmed
+that a K4 entered and left logical TX during a finite stream. Independent
+RF capture is still needed to verify that the Ethernet audio modulates
+the transmitter, that the last samples play before unkey, and that all
+four encodings work across packet sizes and streaming latency settings.
+In particular, mono and stereo Opus TX have only been tested in loopback.
+
+TX drain waits for all earlier samples to leave the host pipeline. An
+overrun retires the affected samples and reports their index and count
+through write status and stream statistics. A lost connection or revoked
+PTT fails the stream. Check write status when every sample must be sent.
+
+A local drain or an EOB write ends a burst. EM2 and EM3 pad the final
+partial 20 ms Opus packet with silence. A zero-timeout drain starts that
+work and can be polled until completion. Through rigctld, put EOB on
+the final UDP write so a separate TCP drain cannot split an Opus packet.
+
+This receives audio over DTLS while keeping CAT on TCP with TLS-PSK.
+
+```sh
+rigstreamtest -m 2990 -r 192.0.2.4 -t audio_rx -s 12000 -c 1 -d 3 \
+    -C k4_password_file=/path/to/password,k4_transport=tcp,k4_audio_transport=udp
+```
+
+With different transports, Hamlib opens and authenticates both connections
+during `rig_open` and verifies that both report the same radio serial
+number. In the K4 server settings, **Max Clients** must leave two slots
+available. If either connection fails to open, Hamlib closes the pair and
+returns the error. The radio can send audio on both connections. Hamlib
+delivers only the stream from the selected audio connection. It verifies
+receiver routing over TCP in both mixed configurations. A conflicting
+routing report from either connection invalidates the receive stream.
+
+On UDP, format negotiation retries during startup. If an ordinary CAT
+query times out after transmission, reopen the rig to establish a new
+session. Delayed replies carry no identifier that ties them to a query.
 
 ---
 
