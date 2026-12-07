@@ -164,6 +164,8 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    size_t pending_eob_bytes;       /* Remaining suffix bytes from a partial
+                                     * PCM write carrying EOB */
     int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
