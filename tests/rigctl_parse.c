@@ -3374,7 +3374,7 @@ declare_proto_rig(get_vfo_info)
 /* '\get_vfo_list' */
 declare_proto_rig(get_vfo_list)
 {
-    static char prntbuf[256];
+    char prntbuf[256] = "";
 
     ENTERFUNC2;
 
@@ -3385,7 +3385,7 @@ declare_proto_rig(get_vfo_list)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c\n", prntbuf[0] ? prntbuf : "None", resp_sep);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
     RETURNFUNC2(RIG_OK);
 }
@@ -3406,11 +3406,62 @@ declare_proto_rig(test)
     RETURNFUNC2(RIG_OK);
 }
 
+struct mode_bandwidths
+{
+    pbwidth_t normal, narrow, wide;
+};
+
+static struct mode_bandwidths rigctl_mode_bandwidths(RIG *rig, rmode_t mode)
+{
+    const struct rig_state *state = STATE(rig);
+    struct mode_bandwidths widths = { 0 };
+
+    if (!(state->mode_list & mode)) { return widths; }
+
+    widths.normal = rig_passband_normal(rig, mode);
+
+    if (!widths.normal) { return widths; }
+
+    if (mode == RIG_MODE_CWR || mode == RIG_MODE_RTTYR)
+    {
+        int has_reverse_filter = 0;
+
+        for (int i = 0; i < HAMLIB_FLTLSTSIZ && state->filters[i].modes; i++)
+        {
+            const struct filter_list *filter = &state->filters[i];
+
+            if (!(filter->modes & mode) || filter->width == RIG_FLT_ANY)
+            {
+                continue;
+            }
+
+            has_reverse_filter = 1;
+
+            if (!widths.narrow && filter->width < widths.normal)
+            {
+                widths.narrow = filter->width;
+            }
+            else if (!widths.wide && filter->width > widths.normal)
+            {
+                widths.wide = filter->width;
+            }
+        }
+
+        if (has_reverse_filter) { return widths; }
+
+        mode = mode == RIG_MODE_CWR ? RIG_MODE_CW : RIG_MODE_RTTY;
+    }
+
+    widths.narrow = rig_passband_narrow(rig, mode);
+    widths.wide = rig_passband_wide(rig, mode);
+    return widths;
+}
+
 /* '\get_modes' */
 declare_proto_rig(get_modes)
 {
     char prntbuf[1024] = "";
-    char freqbuf[32];
+    const char *column_sep = resp_sep == ',' ? "\t" : ",\t";
 
     ENTERFUNC2;
 
@@ -3423,68 +3474,55 @@ declare_proto_rig(get_modes)
 
     fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
-    fprintf(fout, "\nBandwidths:\n");
+    fprintf(fout, "Bandwidths:%c", resp_sep);
 
     for (rmode_t mode = 1; mode < RIG_MODE_TESTS_MAX; mode <<= 1)
     {
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode);
+        struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
+        char normal[32], narrow[32], wide[32];
 
-        if (pbnorm == 0)
+        if (widths.normal == 0)
         {
             continue;
         }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        fprintf(fout, "\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
+        if (resp_sep == ',')
+        {
+            if (format_protocol_freq(normal, sizeof(normal), widths.normal) != RIG_OK
+                    || format_protocol_freq(narrow, sizeof(narrow), widths.narrow) != RIG_OK
+                    || format_protocol_freq(wide, sizeof(wide), widths.wide) != RIG_OK)
+            {
+                RETURNFUNC2(-RIG_EINVAL);
+            }
+        }
+        else
+        {
+            sprintf_freq(normal, sizeof(normal), widths.normal);
+            sprintf_freq(narrow, sizeof(narrow), widths.narrow);
+            sprintf_freq(wide, sizeof(wide), widths.wide);
+        }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, mode));
-        fprintf(fout, "Narrow: %s,\t", freqbuf);
-
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, mode));
-        fprintf(fout, "Wide: %s\n", freqbuf);
+        fprintf(fout, "\t%s\tNormal: %s%sNarrow: %s%sWide: %s%c", rig_strrmode(mode),
+                normal, column_sep, narrow, column_sep, wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
 
 declare_proto_rig(get_mode_bandwidths)
 {
-    char freqbuf[32];
+    rmode_t mode = rig_parse_mode(arg1);
+    struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
 
     ENTERFUNC2;
 
-    rmode_t mode = rig_parse_mode(arg1);
-
-    for (rmode_t mode_bit = 1; mode_bit < RIG_MODE_TESTS_MAX; mode_bit <<= 1)
+    if (widths.normal != 0)
     {
-        if (mode_bit != mode) { continue; }
-
-        if (mode == RIG_MODE_CWR) { mode = RIG_MODE_CW; }
-
-        if (mode == RIG_MODE_RTTYR) { mode = RIG_MODE_RTTY; }
-
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode_bit);
-
-        if (pbnorm == 0)
-        {
-            continue;
-        }
-
-//        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz", pbnorm);
-        fprintf(fout, "Mode=%s\n", rig_strrmode(mode_bit));
-        fprintf(fout, "Normal=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_narrow(rig, mode_bit));
-        fprintf(fout, "Narrow=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_wide(rig, mode_bit));
-        fprintf(fout, "Wide=%s\n", freqbuf);
+        fprintf(fout, "Mode=%s%c", rig_strrmode(mode), resp_sep);
+        fprintf(fout, "Normal=%ldHz%c", widths.normal, resp_sep);
+        fprintf(fout, "Narrow=%ldHz%c", widths.narrow, resp_sep);
+        fprintf(fout, "Wide=%ldHz%c", widths.wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
