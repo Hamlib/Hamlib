@@ -2643,6 +2643,7 @@ static int run_query_cases(void)
 struct combined_split_peer
 {
     int fd;
+    rmode_t requested_mode;
     int frequency_set;
     int mode_set;
     int data_set;
@@ -2654,11 +2655,16 @@ struct combined_split_peer
 static void *run_combined_split_peer(void *arg)
 {
     struct combined_split_peer *peer = arg;
+    const char *expected_md = peer->requested_mode == RIG_MODE_RTTYR
+                              ? "MD$9;" : "MD$6;";
+    const char *expected_dt = peer->requested_mode == RIG_MODE_RTTYR
+                              ? "DT$2;" : "DT$0;";
     char cmd[32];
 
     while (read_command(peer->fd, cmd, sizeof(cmd)) == 0)
     {
         const char *reply = NULL;
+
         if (strcmp(cmd, "ID;") == 0) { reply = "ID017;"; }
         else if (strcmp(cmd, "FR;") == 0) { reply = "FR0;"; }
         else if (strcmp(cmd, "TQ;") == 0) { reply = "TQ0;"; }
@@ -2667,38 +2673,48 @@ static void *run_combined_split_peer(void *arg)
         {
             reply = peer->frequency_set ? "FB00007075000;" : "FB00007074000;";
         }
-        else if (strcmp(cmd, "MD$;") == 0) { reply = peer->mode_set ? "MD$6;" : "MD$2;"; }
-        else if (strcmp(cmd, "DT$;") == 0) { reply = peer->data_set ? "DT$0;" : "DT$2;"; }
+        else if (strcmp(cmd, "MD$;") == 0) { reply = peer->mode_set ? expected_md : "MD$2;"; }
+        else if (strcmp(cmd, "DT$;") == 0) { reply = peer->data_set ? expected_dt : "DT$1;"; }
         else if (strcmp(cmd, "BW$;") == 0) { reply = "BW$0280;"; }
         else if (strcmp(cmd, "FB00007075000;") == 0) { peer->frequency_set = 1; }
-        else if (strcmp(cmd, "MD$6;") == 0 && peer->frequency_set) { peer->mode_set = 1; }
-        else if (strcmp(cmd, "DT$0;") == 0 && peer->mode_set) { peer->data_set = !peer->reject_mode; }
+        else if (strcmp(cmd, expected_md) == 0 && peer->frequency_set) { peer->mode_set = 1; }
+        else if (strcmp(cmd, expected_dt) == 0 && peer->mode_set) { peer->data_set = !peer->reject_mode; }
         else if (strcmp(cmd, "FT1;") == 0 && peer->data_set) { peer->split = 1; }
         else
         {
-            fprintf(stderr, "K4 combined split: unexpected %s (frequency=%d mode=%d data=%d)\n",
+            fprintf(stderr,
+                    "K4 combined split: unexpected %s (frequency=%d mode=%d data=%d)\n",
                     cmd, peer->frequency_set, peer->mode_set, peer->data_set);
             peer->failed = 1;
             shutdown_test_socket(peer->fd);
             break;
         }
+
         if (reply && write_all(peer->fd, reply, strlen(reply)) != 0)
         {
             peer->failed = 1;
             break;
         }
     }
+
     return NULL;
 }
 
-static int run_k4_combined_split_case(split_t initial_split, int reject_mode)
+static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
+                                      int reject_mode)
 {
-    struct combined_split_peer peer = { .split = initial_split, .reject_mode = reject_mode };
+    struct combined_split_peer peer =
+    {
+        .requested_mode = mode,
+        .split = initial_split,
+        .reject_mode = reject_mode
+    };
     int sockets[2];
     pthread_t thread;
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
+
     if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
 
     peer.fd = sockets[1];
@@ -2717,27 +2733,122 @@ static int run_k4_combined_split_case(split_t initial_split, int reject_mode)
                                 initial_split ? RIG_VFO_B : RIG_VFO_A);
 
     int failed = pthread_create(&thread, NULL, run_combined_split_peer, &peer) != 0;
+
     if (!failed)
     {
-        int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, RIG_MODE_PKTUSB,
+        int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, mode,
                                          RIG_PASSBAND_NOCHANGE);
         finish_test_writes(sockets[0]);
         pthread_join(thread, NULL);
+
         if (rc != (reject_mode ? -RIG_ERJCTED : RIG_OK) || peer.failed
-                || !peer.frequency_set || !peer.mode_set || peer.data_set != !reject_mode
-                || peer.split != !reject_mode)
+                || !peer.frequency_set || !peer.mode_set
+                || peer.data_set != !reject_mode || peer.split != !reject_mode)
         {
-            fprintf(stderr, "K4 combined initial split=%d reject_mode=%d: rc=%d peer=%d\n",
-                    initial_split, reject_mode, rc, peer.failed);
+            fprintf(stderr,
+                    "K4 combined mode=%s initial split=%d reject_mode=%d: rc=%d peer=%d\n",
+                    rig_strrmode(mode), initial_split, reject_mode, rc, peer.failed);
             failed = 1;
         }
     }
+
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
     rig_cleanup(rig);
     return failed;
+}
+
+static int run_mode_set_rttyr_case(int is_k4)
+{
+    static const char *k3_commands[] =
+    {
+        "MD;", "BW;", "MD;", "BW;", "MD$;", "BW$;", "MD9;", "ID;", "DT2;", "ID;"
+    };
+    static const char *k3_responses[] =
+    {
+        "MD2;", "BW0280;", "MD2;", "BW0280;", "MD$2;", "BW$0280;",
+        NULL, "ID017;", NULL, "ID017;"
+    };
+    static const char *k4_commands[] =
+    {
+        "MD;", "ID;", "BW;", "ID;",
+        "MD;", "ID;", "BW;", "ID;",
+        "MD$;", "ID;", "BW$;", "ID;",
+        "MD9;", "ID;", "DT2;", "ID;"
+    };
+    static const char *k4_responses[] =
+    {
+        "MD2;", "ID017;", "BW0280;", "ID017;",
+        "MD2;", "ID017;", "BW0280;", "ID017;",
+        "MD$2;", "ID017;", "BW$0280;", "ID017;",
+        NULL, "ID017;", NULL, "ID017;"
+    };
+    struct peer_case test =
+    {
+        .fd = -1,
+        .commands = is_k4 ? k4_commands : k3_commands,
+        .responses = is_k4 ? k4_responses : k3_responses,
+        .count = is_k4
+        ? sizeof(k4_commands) / sizeof(k4_commands[0])
+        : sizeof(k3_commands) / sizeof(k3_commands[0]),
+        .status = -1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig;
+    struct kenwood_priv_data *priv;
+    int retval;
+
+    if (open_test_connection(sockets) != 0) { return 1; }
+
+    test.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &test) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    rig = rig_init(is_k4 ? RIG_MODEL_K4 : RIG_MODEL_K3);
+
+    if (rig == NULL)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        pthread_join(thread, NULL);
+        return 1;
+    }
+
+    priv = STATE(rig)->priv;
+    priv->is_k4 = is_k4;
+    priv->is_k3 = !is_k4;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_vfo_state(rig, RIG_VFO_A, RIG_VFO_B);
+
+    retval = rig_set_mode(rig, RIG_VFO_A, RIG_MODE_RTTYR, RIG_PASSBAND_NOCHANGE);
+
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    close_test_socket(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+
+    if (test.status != 0 || retval != RIG_OK)
+    {
+        fprintf(stderr, "%s-rttyr-mode-set: expected status/retval 0/%d, got %d/%d\n",
+                is_k4 ? "k4" : "k3", RIG_OK, test.status, retval);
+        return 1;
+    }
+
+    return 0;
 }
 
 static int run_setter_cases(void)
@@ -2902,9 +3013,13 @@ static int run_setter_cases(void)
     };
     size_t i;
 
-    if (run_k4_combined_split_case(RIG_SPLIT_OFF, 0)
-            || run_k4_combined_split_case(RIG_SPLIT_OFF, 1)
-            || run_k4_combined_split_case(RIG_SPLIT_ON, 0)) { return 1; }
+    if (run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_PKTUSB, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_PKTUSB, 1)
+            || run_k4_combined_split_case(RIG_SPLIT_ON, RIG_MODE_PKTUSB, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_RTTYR, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_ON, RIG_MODE_RTTYR, 0)
+            || run_mode_set_rttyr_case(0)
+            || run_mode_set_rttyr_case(1)) { return 1; }
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
