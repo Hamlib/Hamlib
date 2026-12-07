@@ -81,6 +81,7 @@
 #define K4_OPUS_BITRATE TOKEN_BACKEND(916)
 #define K4_OPUS_TX_CHANNELS TOKEN_BACKEND(917)
 #define K4_TRANSPORT TOKEN_BACKEND(918)
+#define K4_AUDIO_TRANSPORT TOKEN_BACKEND(919)
 
 #define K4_PSK_CIPHERS \
     "ECDHE-PSK-AES256-CBC-SHA384:ECDHE-PSK-CHACHA20-POLY1305:" \
@@ -196,25 +197,38 @@ enum k4_tx_recovery { K4_RECOVERY_NONE, K4_RECOVERY_RX, K4_RECOVERY_QUIET,
 
 enum k4_tx_confirmation { K4_TX_UNCONFIRMED, K4_TX_CONFIRMING, K4_TX_OBSERVED };
 
+enum k4_audio_transport { K4_AUDIO_SAME, K4_AUDIO_TCP, K4_AUDIO_UDP };
 enum k4_readback { K4_FIRST_REPLY, K4_RETAINED_REPLY, K4_UDP_STARTUP_EM };
+
+struct k4_settings
+{
+    char password_file[1024];
+    char net_password[256];
+    char serial[16];
+    int tls, receiver, encode_mode, opus_bitrate, opus_tx_channels;
+    int tx_backlog_ms, tx_stall_ms, rx_buffer_ms, ptt_wait_ms, latency, record_ms;
+    enum k4_audio_transport audio_transport;
+};
 
 struct k4_session
 {
     RIG *rig;
+    struct k4_settings *config;
+    struct k4_session *separate_audio;
     pthread_mutex_t lock;
     pthread_mutex_t transaction;
     pthread_mutex_t ptt_lock;
     pthread_cond_t changed;
     int changed_monotonic;
     pthread_t thread;
-    int started, stop, error, wsa_started;
+    int started, stop, error;
     int tx_queue_available;
 #ifdef _WIN32
     uint64_t tcp_retransmitted;
 #endif
     k4_socket_t fd;
-    int tls, udp, receiver, authority, need_rx;
-    int encode_mode, opus_bitrate, opus_tx_channels, tx_new_burst;
+    int udp, authority, need_rx;
+    int tx_new_burst;
 #ifdef HAVE_K4_OPUS
     OpusDecoder *rx_opus;
     OpusEncoder *tx_opus;
@@ -226,9 +240,6 @@ struct k4_session
     enum k4_tx_confirmation tx_confirmation;
     enum k4_tx_recovery tx_recovery;
     int64_t recovery_deadline, recovery_next_query;
-    char password_file[1024];
-    char net_password[256];
-    char serial[16];
     unsigned char password[256];
     size_t password_len;
     SSL_CTX *ssl_ctx;
@@ -243,7 +254,6 @@ struct k4_session
     int audio_write_attempted;
     int64_t command_deadline, opening_started;
     unsigned char sequence;
-    int tx_backlog_ms, tx_stall_ms, rx_buffer_ms, ptt_wait_ms, latency, record_ms;
     int64_t tx_stalled_since, audio_write_started, rx_last_packet, rx_last_anchor,
             tx_started_ms;
     uint64_t rx_position, tx_sent_samples, tx_dropped_samples, tx_retired_samples;
@@ -270,6 +280,12 @@ struct k4_session
     int observing_setter, setter_error;
     char setter_expected[4];
     int barrier, pings_outstanding;
+};
+
+struct k4_backend
+{
+    struct k4_session control;
+    struct k4_settings config;
 };
 
 static struct rig_caps k4net_caps;
@@ -306,19 +322,19 @@ static const struct rig_stream_caps k4_stream_caps[] =
 
 static rig_stream_format_t session_pcm_format(const struct k4_session *s)
 {
-    return (s->encode_mode == 0 || s->encode_mode == 3)
+    return (s->config->encode_mode == 0 || s->config->encode_mode == 3)
            ? RIG_STREAM_FORMAT_PCM_F32
            : RIG_STREAM_FORMAT_PCM_S16;
 }
 
 static int session_tx_channels(const struct k4_session *s)
 {
-    return s->encode_mode >= 2 ? s->opus_tx_channels : 2;
+    return s->config->encode_mode >= 2 ? s->config->opus_tx_channels : 2;
 }
 
 static size_t tx_bytes_per_ms(const struct k4_session *s)
 {
-    return s->encode_mode == 0 ? 96 : 48;
+    return s->config->encode_mode == 0 ? 96 : 48;
 }
 
 static const struct confparams k4_config[] =
@@ -402,10 +418,16 @@ static const struct confparams k4_config[] =
         "2", RIG_CONF_NUMERIC, { .n = {1, 2, 1} }
     },
     {
-        K4_TRANSPORT, "k4_transport", "K4 transport",
+        K4_TRANSPORT, "k4_transport", "K4 control transport",
         "TCP or DTLS 1.2 PSK over UDP. Keying, audio TX, and verified changes "
         "to VFO frequency and split require TCP",
         "tcp", RIG_CONF_COMBO, { .c = { .combostr = { "tcp", "udp", NULL } } }
+    },
+    {
+        K4_AUDIO_TRANSPORT, "k4_audio_transport", "K4 audio transport",
+        "Use the control session (same) or select TCP or UDP for audio. "
+        "Different transports use two authenticated sessions; audio TX requires shared TCP",
+        "same", RIG_CONF_COMBO, { .c = { .combostr = { "same", "tcp", "udp", NULL } } }
     },
     { .token = RIG_CONF_END }
 };
@@ -413,7 +435,13 @@ static const struct confparams k4_config[] =
 static struct k4_session *session(RIG *rig)
 {
     struct kenwood_priv_data *priv = STATE(rig)->priv;
-    return priv ? priv->data : NULL;
+    struct k4_backend *backend = priv ? priv->data : NULL;
+    return backend ? &backend->control : NULL;
+}
+
+static struct k4_session *audio_session(struct k4_session *control)
+{
+    return control->separate_audio ? control->separate_audio : control;
 }
 
 static int64_t now_ms(void)
@@ -550,7 +578,8 @@ static void trace_routing_locked(struct k4_session *s, const char *stage,
 
     rig_debug(rc == RIG_OK ? RIG_DEBUG_VERBOSE : RIG_DEBUG_ERR,
               "K4 backend RX routing: stage=%s result=%d receiver=%s SB=%s MX=%s FX=%s cache=%zu reply=%s receive_stall_ms=%lld\n",
-              stage, rc, s->receiver ? "Sub" : "Main", values[0], values[1], values[2],
+              stage, rc, s->config->receiver ? "Sub" : "Main", values[0], values[1],
+              values[2],
               s->cache_count, reply && traceable_cat(reply) ? reply : "<none/invalid>",
               (long long)(now_ms() - s->last_receive));
 }
@@ -651,9 +680,13 @@ static void fail_locked(struct k4_session *s, int error)
         s->error = error;
     }
 
-    STATE(s->rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
-    STATE(s->rig)->comm_reason = error == -RIG_ETIMEOUT
-                                 ? RIG_COMM_REASON_LINK_TIMEOUT : RIG_COMM_REASON_SOCKET_ERROR;
+    if (s == session(s->rig))
+    {
+        STATE(s->rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+        STATE(s->rig)->comm_reason = error == -RIG_ETIMEOUT
+                                     ? RIG_COMM_REASON_LINK_TIMEOUT : RIG_COMM_REASON_SOCKET_ERROR;
+    }
+
     s->authority = 0;
     s->tx_confirmation = K4_TX_UNCONFIRMED;
 
@@ -787,6 +820,7 @@ static int send_bytes(struct k4_session *s, const unsigned char *data,
         if (n > 0)
         {
             if (!s->ssl) { s->plain_bytes_sent += (size_t)n; }
+
             data += n;
             size -= n;
         }
@@ -919,10 +953,56 @@ static int sub_receiver_enabled(const char *report)
     return -1;
 }
 
+static void check_route_report(struct k4_session *s, const char *key,
+                               const char *value)
+{
+    if (s->rx && ((!strcmp(key, "MX") && s->rx_sub_enabled
+                   && strcmp(value, "MXA.B"))
+                  || (!strcmp(key, "SB") && sub_receiver_enabled(value) != s->rx_sub_enabled)
+                  || (!strcmp(key, "FX") && !s->rx_sub_enabled && strcmp(value, "FX0"))))
+    {
+        s->rx_route_valid = 0;
+        stream_mark_failed(s->rx, RIG_COMM_REASON_NONE);
+        trace_routing_locked(s, "unsolicited change", -RIG_ECONF, value);
+    }
+}
+
+/* RDY reports many unrelated families; reserve cache space for consumed state. */
+static void cache_report(struct k4_session *s, const char *key, const char *value,
+                         int invalidate_only)
+{
+    size_t i;
+
+    for (i = 0; i < s->cache_count; ++i)
+        if (!strcmp(s->cache[i].key, key)) { break; }
+
+    if (invalidate_only)
+    {
+        if (i < s->cache_count)
+        {
+            char *cached = s->cache[i].value;
+            int changed = !strcmp(key, "SB")
+                          ? sub_receiver_enabled(cached) != sub_receiver_enabled(value)
+                          : strcmp(cached, value) != 0;
+
+            if (changed) { cached[0] = 0; }
+        }
+
+        return;
+    }
+
+    if (i < sizeof(s->cache) / sizeof(s->cache[0]))
+    {
+        if (i == s->cache_count) { ++s->cache_count; }
+
+        strcpy(s->cache[i].key, key);
+        strcpy(s->cache[i].value, value);
+    }
+}
+
 static void ingest_cat(struct k4_session *s)
 {
     char key[4];
-    size_t i;
     s->cat[s->cat_len] = 0;
 
     if (report_radio_error(s, s->cat))
@@ -1014,20 +1094,10 @@ static void ingest_cat(struct k4_session *s)
             && s->pending && s->sent && !strcmp(s->command, "TQX")
             && !strcmp(s->expected, "TQ")) { s->tx_confirmation = K4_TX_OBSERVED; }
 
-    /* RDY reports many unrelated families; reserve cache space for consumed state. */
-    if (cached_query(key))
-    {
-        for (i = 0; i < s->cache_count; ++i)
-            if (!strcmp(s->cache[i].key, key)) { break; }
+    int route = !strcmp(key, "MX") || !strcmp(key, "SB") || !strcmp(key, "FX");
 
-        if (i < sizeof(s->cache) / sizeof(s->cache[0]))
-        {
-            if (i == s->cache_count) { ++s->cache_count; }
-
-            strcpy(s->cache[i].key, key);
-            strcpy(s->cache[i].value, s->cat);
-        }
-    }
+    if (cached_query(key) && (!route || s->separate_audio))
+    { cache_report(s, key, s->cat, 0); }
 
     if (s->pending && s->sent && !strcmp(s->expected, key))
     {
@@ -1045,14 +1115,19 @@ static void ingest_cat(struct k4_session *s)
         }
     }
 
-    if (s->rx && ((!strcmp(key, "MX") && s->rx_sub_enabled
-                   && strcmp(s->cat, "MXA.B"))
-                  || (!strcmp(key, "SB") && sub_receiver_enabled(s->cat) != s->rx_sub_enabled)
-                  || (!strcmp(key, "FX") && !s->rx_sub_enabled && strcmp(s->cat, "FX0"))))
+    if (route)
     {
-        s->rx_route_valid = 0;
-        stream_mark_failed(s->rx, RIG_COMM_REASON_NONE);
-        trace_routing_locked(s, "unsolicited change", -RIG_ECONF, s->cat);
+        struct k4_session *control = session(s->rig);
+        struct k4_session *audio = audio_session(control);
+
+        if (audio != s) { pthread_mutex_lock(&audio->lock); }
+
+        /* Only the ordered peer establishes a mixed RX route. Either peer
+         * can revoke it between verification and stream publication. */
+        cache_report(audio, key, s->cat, s->udp && audio != control);
+        check_route_report(audio, key, s->cat);
+
+        if (audio != s) { pthread_mutex_unlock(&audio->lock); }
     }
 }
 
@@ -1111,7 +1186,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
         /* Coalesced reports may include the RDY snapshot before the readback. */
         if (s->awaiting_udp_em && s->pending && s->sent
                 && strlen(s->response) == 3
-                && s->response[2] == '0' + s->encode_mode)
+                && s->response[2] == '0' + s->config->encode_mode)
         {
             s->pending = 0;
             s->result = RIG_OK;
@@ -1123,6 +1198,9 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
     if (p[0] == 1)
     {
+        /* A mixed connection still receives multiplexed audio on the control link. */
+        if (s->separate_audio) { return RIG_OK; }
+
         size_t h = p[1] == 0 ? 6 : 7;
 
         if (p[1] > 1 || n < h || (p[1] == 1 && p[6] != 0))
@@ -1132,7 +1210,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
         if (!count || count > 12000) { return payload_error(s, "audio sample count", p, n); }
 
-        if (p[3] != (unsigned char)s->encode_mode)
+        if (p[3] != (unsigned char)s->config->encode_mode)
         {
             /* Startup may carry another server default encoding before EM takes effect. */
             return s->rx ? payload_error(s, "active RX encoding", p, n) : RIG_OK;
@@ -1217,7 +1295,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                 delivered = (unsigned)decoded;
 
                 for (unsigned i = 0; i < delivered; ++i)
-                { s->rx_pcm_s16[i] = s->rx_opus_s16[i * 2 + s->receiver]; }
+                { s->rx_pcm_s16[i] = s->rx_opus_s16[i * 2 + s->config->receiver]; }
 
                 stream_backend_write(s->rx, s->rx_pcm_s16,
                                      delivered * sizeof(s->rx_pcm_s16[0]));
@@ -1235,7 +1313,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                 delivered = (unsigned)decoded;
 
                 for (unsigned i = 0; i < delivered; ++i)
-                { s->rx_pcm_f32[i] = s->rx_opus_f32[i * 2 + s->receiver]; }
+                { s->rx_pcm_f32[i] = s->rx_opus_f32[i * 2 + s->config->receiver]; }
 
                 stream_backend_write(s->rx, s->rx_pcm_f32,
                                      delivered * sizeof(s->rx_pcm_f32[0]));
@@ -1246,7 +1324,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                 {
                     for (unsigned i = 0; i < count; ++i)
                     {
-                        size_t j = h + i * 8 + (size_t)s->receiver * 4;
+                        size_t j = h + i * 8 + (size_t)s->config->receiver * 4;
                         uint32_t u = (uint32_t)p[j] | ((uint32_t)p[j + 1] << 8)
                                      | ((uint32_t)p[j + 2] << 16) | ((uint32_t)p[j + 3] << 24);
                         int32_t sample = (int32_t)u;
@@ -1260,7 +1338,7 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
                 {
                     for (unsigned i = 0; i < count; ++i)
                     {
-                        size_t j = h + i * 4 + s->receiver * 2;
+                        size_t j = h + i * 4 + s->config->receiver * 2;
                         s->rx_pcm_s16[i] = (int16_t)(p[j] | ((unsigned)p[j + 1] << 8));
                     }
 
@@ -1403,7 +1481,7 @@ int k4_network_tcp_queued(uintptr_t socket, uint64_t submitted,
 
     /* TCP counts retransmissions in BytesOut. Extend the 32-bit retransmit
      * counter across wraps before deriving the acknowledged wire position. */
-    *retransmitted += (uint32_t)(info.BytesRetrans - (uint32_t)*retransmitted);
+    *retransmitted += (uint32_t)(info.BytesRetrans - (uint32_t) * retransmitted);
     uint64_t unacked = *retransmitted + info.BytesInFlight;
     uint64_t acked = info.BytesOut > unacked ? info.BytesOut - unacked : 0;
 
@@ -1537,13 +1615,14 @@ static int audio_write_locked(struct k4_session *s)
     if (n > 0)
     {
         if (!s->ssl) { s->plain_bytes_sent += (size_t)n; }
+
         s->audio_wire_offset += (size_t)n;
         stream_tx_lead_admitted(&s->tx_lead, s->audio_attempt_ms);
     }
 
     if (s->audio_wire_offset == s->audio_wire_size)
     {
-        if (s->encode_mode >= 2)
+        if (s->config->encode_mode >= 2)
         {
             s->opus_backlog.packet_ends[s->opus_backlog.count++] = socket_bytes_sent(s);
         }
@@ -1564,7 +1643,7 @@ static int audio_write_locked(struct k4_session *s)
         s->audio_lead_deadline_ms = 0;
     }
     else if (audio_lead_expired_locked(s) != RIG_OK) { return -RIG_ETIMEOUT; }
-    else if (now_ms() - s->audio_write_started >= s->record_ms)
+    else if (now_ms() - s->audio_write_started >= s->config->record_ms)
     {
         rig_debug(RIG_DEBUG_ERR,
                   "K4 backend session: incomplete audio record stall_ms=%lld; connection cannot be reused\n",
@@ -1583,11 +1662,11 @@ static int tx_locked(struct k4_session *s)
 
     int64_t now = now_ms();
 
-    if (s->tx_stalled_since && now - s->tx_stalled_since >= s->tx_stall_ms)
+    if (s->tx_stalled_since && now - s->tx_stalled_since >= s->config->tx_stall_ms)
     {
         rig_debug(RIG_DEBUG_ERR,
                   "K4 backend TX aborted: stall_ms=%lld budget_ms=%d; requesting RX\n",
-                  (long long)(now - s->tx_stalled_since), s->tx_stall_ms);
+                  (long long)(now - s->tx_stalled_since), s->config->tx_stall_ms);
         begin_tx_recovery_locked(s);
         return RIG_OK;
     }
@@ -1601,10 +1680,10 @@ static int tx_locked(struct k4_session *s)
 
     if (rc != RIG_OK) { return rc; }
 
-    size_t budget = (size_t)s->tx_backlog_ms * tx_bytes_per_ms(s);
+    size_t budget = (size_t)s->config->tx_backlog_ms * tx_bytes_per_ms(s);
     size_t frame_bytes = (size_t)tx->frame_bytes;
     size_t max_bytes = K4_TX_SAMPLES * frame_bytes;
-    int is_opus = s->encode_mode >= 2;
+    int is_opus = s->config->encode_mode >= 2;
 
     for (int frame = 0; frame < (s->tx_lead.lead_ms ? 16 : 256); ++frame)
     {
@@ -1661,15 +1740,15 @@ static int tx_locked(struct k4_session *s)
         unsigned wire_samples = is_opus ? K4_TX_SAMPLES : samples;
         size_t est_wire = count + 19 + K4_TLS_RECORD_OVERHEAD;
         int backlog_full = is_opus
-                           ? opus_backlog_ms(s, queued) + K4_TX_FRAME_MS > s->tx_backlog_ms
+                           ? opus_backlog_ms(s, queued) + K4_TX_FRAME_MS > s->config->tx_backlog_ms
                            : (size_t)queued + est_wire > budget;
 
         if (s->tx_lead.lead_ms)
         {
             now = now_ms();
             int64_t wait = stream_tx_lead_wait_range(&s->tx_lead, now, 12000,
-                                                     s->tx_lead.frames,
-                                                     s->tx_lead.frames + wire_samples);
+                s->tx_lead.frames,
+                s->tx_lead.frames + wire_samples);
 
             if (wait)
             {
@@ -1692,7 +1771,7 @@ static int tx_locked(struct k4_session *s)
             }
 
             s->audio_lead_deadline_ms = stream_tx_lead_deadline(&s->tx_lead, 12000,
-                                                                s->tx_lead.frames);
+                s->tx_lead.frames);
         }
 
         stream_ringbuf_consume_locked(&tx->ringbuf, pcm.raw, count);
@@ -1723,11 +1802,11 @@ static int tx_locked(struct k4_session *s)
 
             int64_t stalled = now - s->tx_stalled_since;
 
-            if (stalled >= s->tx_stall_ms)
+            if (stalled >= s->config->tx_stall_ms)
             {
                 rig_debug(RIG_DEBUG_ERR,
                           "K4 backend TX aborted: lateness_ms=%lld stall_ms=%lld budget_ms=%d; requesting RX\n",
-                          (long long)late, (long long)stalled, s->tx_stall_ms);
+                          (long long)late, (long long)stalled, s->config->tx_stall_ms);
                 begin_tx_recovery_locked(s);
                 return RIG_OK;
             }
@@ -1741,7 +1820,8 @@ static int tx_locked(struct k4_session *s)
         s->tx_retired_samples += samples;
         unsigned char *wire = s->audio_wire;
         size_t payload = 0;
-        wire[8] = 1; wire[9] = 1; wire[10] = seq; wire[11] = (unsigned char)s->encode_mode;
+        wire[8] = 1; wire[9] = 1; wire[10] = seq;
+        wire[11] = (unsigned char)s->config->encode_mode;
         wire[12] = (unsigned char)wire_samples;
         wire[13] = (unsigned char)(wire_samples >> 8);
         wire[14] = 0;
@@ -1750,7 +1830,7 @@ static int tx_locked(struct k4_session *s)
         {
 #ifdef HAVE_K4_OPUS
             unsigned char encoded[1500];
-            int encoded_len = s->encode_mode == 2
+            int encoded_len = s->config->encode_mode == 2
                               ? opus_encode(s->tx_opus, pcm.s16, K4_TX_SAMPLES,
                                             encoded, sizeof(encoded))
                               : opus_encode_float(s->tx_opus, pcm.f32, K4_TX_SAMPLES,
@@ -1765,7 +1845,7 @@ static int tx_locked(struct k4_session *s)
             return -RIG_ENAVAIL;
 #endif
         }
-        else if (s->encode_mode == 0)
+        else if (s->config->encode_mode == 0)
         {
             for (size_t i = 0; i < (size_t)samples * 2; ++i)
             {
@@ -1907,8 +1987,9 @@ static void *worker(void *opaque)
         if (rc == RIG_OK && s->tx_queue_available) { rc = socket_queued(s, &queued); }
 
         int control_ready = !s->audio_wire_size
-                            && queued < s->tx_backlog_ms * (int)(tx_bytes_per_ms(s) / 2)
-                            && (s->encode_mode < 2 || opus_backlog_ms(s, queued) * 2 < s->tx_backlog_ms)
+                            && queued < s->config->tx_backlog_ms * (int)(tx_bytes_per_ms(s) / 2)
+                            && (s->config->encode_mode < 2
+                                || opus_backlog_ms(s, queued) * 2 < s->config->tx_backlog_ms)
                             && socket_writable(s);
 
         if (rc == RIG_OK && control_ready) { rc = recover_tx_locked(s); }
@@ -2001,20 +2082,18 @@ static int wait_recovery_locked(struct k4_session *s)
 }
 
 /* Client queries fail the session on a reply timeout to preserve correlation. */
-static int transaction(RIG *rig, const char *command, char *reply, size_t size,
-                       int fresh, int recovery_rx, enum k4_readback readback,
-                       int64_t deadline)
+static int transaction_locked(struct k4_session *s, const char *command,
+                              char *reply, size_t size, int fresh, int recovery_rx,
+                              enum k4_readback readback, int64_t deadline)
 {
-    struct k4_session *s = session(rig);
     char key[4];
 
-    if (!s || !command || strlen(command) < 2 || strlen(command) >= K4_CAT_MAX
+    if (!command || strlen(command) < 2 || strlen(command) >= K4_CAT_MAX
             || (size && !reply)) { return -RIG_EINVAL; }
 
-    if (size && rig_get_cache_timeout_ms(rig, HAMLIB_CACHE_ALL) == 0) { fresh = 1; }
+    if (size && rig_get_cache_timeout_ms(s->rig, HAMLIB_CACHE_ALL) == 0) { fresh = 1; }
 
     key_of(command, key);
-    pthread_mutex_lock(&s->transaction);
     pthread_mutex_lock(&s->lock);
     int rc = s->error ? s->error : !s->started || s->stop ? -RIG_ENAVAIL : RIG_OK;
 
@@ -2041,7 +2120,6 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
                 else { strcpy(reply, s->cache[i].value); }
 
                 pthread_mutex_unlock(&s->lock);
-                pthread_mutex_unlock(&s->transaction);
                 return rc;
             }
     }
@@ -2083,22 +2161,33 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
         {
             /* Compound setters and mode changes can change several CAT fields. */
             s->cache_count = 0;
-            const char *part = command;
+        }
 
-            while (s->rx && part && *part)
+        for (const char *part = command; *part;)
+        {
+            size_t length = strcspn(part, ";");
+
+            if (length > 2 && (!strncmp(part, "SB", 2) || !strncmp(part, "MX", 2)
+                               || !strncmp(part, "FX", 2)))
             {
-                if (!strncmp(part, "SB", 2) || !strncmp(part, "MX", 2)
-                        || !strncmp(part, "FX", 2))
+                struct k4_session *audio = audio_session(s);
+
+                if (audio != s) { pthread_mutex_lock(&audio->lock); }
+
+                if (audio->rx)
                 {
-                    s->rx_route_valid = 0;
-                    stream_mark_failed(s->rx, RIG_COMM_REASON_NONE);
-                    break;
+                    audio->rx_route_valid = 0;
+                    stream_mark_failed(audio->rx, RIG_COMM_REASON_NONE);
                 }
 
-                part = strchr(part, ';');
+                if (audio != s) { pthread_mutex_unlock(&audio->lock); }
 
-                if (part) { ++part; }
+                break;
             }
+
+            part += length;
+
+            if (*part) { ++part; }
         }
 
         s->pending = 1;
@@ -2128,6 +2217,18 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
     }
 
     pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
+static int transaction(struct k4_session *s, const char *command, char *reply,
+                       size_t size, int fresh, int recovery_rx, enum k4_readback readback,
+                       int64_t deadline)
+{
+    if (!s) { return -RIG_EINVAL; }
+
+    pthread_mutex_lock(&s->transaction);
+    int rc = transaction_locked(s, command, reply, size, fresh, recovery_rx,
+                                readback, deadline);
     pthread_mutex_unlock(&s->transaction);
     return rc;
 }
@@ -2135,7 +2236,7 @@ static int transaction(RIG *rig, const char *command, char *reply, size_t size,
 int k4_network_transaction(RIG *rig, const char *command, char *reply,
                            size_t size)
 {
-    return transaction(rig, command, reply, size, 0, 0, 0, 0);
+    return transaction(session(rig), command, reply, size, 0, 0, 0, 0);
 }
 
 int k4_network_query_fresh(RIG *rig, const char *command, char *reply,
@@ -2143,7 +2244,7 @@ int k4_network_query_fresh(RIG *rig, const char *command, char *reply,
 {
     if (!size || !reply) { return -RIG_EINVAL; }
 
-    return transaction(rig, command, reply, size, 1, 0, 0, 0);
+    return transaction(session(rig), command, reply, size, 1, 0, 0, 0);
 }
 
 int k4_network_query_retained(RIG *rig, const char *command, char *reply,
@@ -2157,7 +2258,7 @@ int k4_network_query_retained_until(RIG *rig, const char *command, char *reply,
 {
     if (!size || !reply) { return -RIG_EINVAL; }
 
-    return transaction(rig, command, reply, size, 1, 0,
+    return transaction(session(rig), command, reply, size, 1, 0,
                        K4_RETAINED_REPLY, deadline);
 }
 
@@ -2221,32 +2322,32 @@ static int handshake_error(struct k4_session *s, int result, int error,
 
 static int read_password(struct k4_session *s)
 {
-    if (s->net_password[0] && s->password_file[0])
+    if (s->config->net_password[0] && s->config->password_file[0])
     {
         return open_error(s, "net_password and k4_password_file cannot both be set",
                           -RIG_ECONF, 0);
     }
 
-    if (s->net_password[0])
+    if (s->config->net_password[0])
     {
-        size_t len = strlen(s->net_password);
+        size_t len = strlen(s->config->net_password);
 
-        if (len >= sizeof(s->password) || strchr(s->net_password, '\r')
-                || strchr(s->net_password, '\n'))
+        if (len >= sizeof(s->password) || strchr(s->config->net_password, '\r')
+                || strchr(s->config->net_password, '\n'))
         {
             return open_error(s, "net_password exceeds maximum length or contains newlines",
                               -RIG_ECONF, 0);
         }
 
-        memcpy(s->password, s->net_password, len);
+        memcpy(s->password, s->config->net_password, len);
         s->password_len = len;
         return RIG_OK;
     }
 
-    if (!s->password_file[0]) { return open_error(s, "k4_password_file or net_password is not configured", -RIG_ECONF, 0); }
+    if (!s->config->password_file[0]) { return open_error(s, "k4_password_file or net_password is not configured", -RIG_ECONF, 0); }
 
 #ifdef _WIN32
-    FILE *fp = fopen(s->password_file, "rb");
+    FILE *fp = fopen(s->config->password_file, "rb");
 
     if (!fp) { return open_error(s, "password file open failed; detail is errno", -RIG_ECONF, errno); }
 
@@ -2278,7 +2379,7 @@ static int read_password(struct k4_session *s)
 #else
     struct stat st;
 
-    int fd = open(s->password_file, O_RDONLY | O_NOFOLLOW);
+    int fd = open(s->config->password_file, O_RDONLY | O_NOFOLLOW);
 
     if (fd < 0) { return open_error(s, "password file open failed; detail is errno", -RIG_ECONF, errno); }
 
@@ -2332,11 +2433,11 @@ static unsigned int psk(SSL *ssl, const char *hint, char *identity,
 
 static int connect_session(struct k4_session *s, const char *endpoint)
 {
-    if (s->udp && !s->tls)
+    if (s->udp && !s->config->tls)
     { return open_error(s, "UDP transport requires DTLS (k4_tls=1)", -RIG_ECONF, 0); }
 
     char host[256];
-    unsigned port = s->tls ? 9204 : 9205;
+    unsigned port = s->config->tls ? 9204 : 9205;
     struct sockaddr_storage address;
     socklen_t address_len;
     const char *colon = strrchr(endpoint, ':');
@@ -2375,7 +2476,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
     if (s->fd == K4_INVALID_SOCKET) { return open_error(s, "socket creation failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
-    int send_buffer = s->tx_backlog_ms * (int)tx_bytes_per_ms(s) * 4;
+    int send_buffer = s->config->tx_backlog_ms * (int)tx_bytes_per_ms(s) * 4;
 
     if (s->udp)
     {
@@ -2383,10 +2484,12 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
         int recv_buffer = 262144;
 
-        if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+        if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer,
+                       sizeof(send_buffer)))
         { return open_error(s, "UDP send-buffer setup failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
-        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&recv_buffer, sizeof(recv_buffer));
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&recv_buffer,
+                   sizeof(recv_buffer));
     }
     else
     {
@@ -2394,8 +2497,10 @@ static int connect_session(struct k4_session *s, const char *endpoint)
         /* Kernel accounting includes per-packet memory beyond wire bytes; the
          * output-queue check, rather than this allocation, bounds audio latency. */
 
-        if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay))
-                || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+        if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay,
+                       sizeof(nodelay))
+                || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer,
+                              sizeof(send_buffer)))
         { return open_error(s, "TCP latency/buffer setup failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
     }
@@ -2404,7 +2509,8 @@ static int connect_session(struct k4_session *s, const char *endpoint)
     {
         int yes = 1;
 
-        if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&yes, sizeof(yes)))
+        if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&yes,
+                       sizeof(yes)))
         { return open_error(s, "socket SIGPIPE suppression failed", -RIG_EIO, k4_sock_errno()); }
     }
 #endif
@@ -2436,7 +2542,8 @@ static int connect_session(struct k4_session *s, const char *endpoint)
     }
 
     /* Some kernels retune send capacity during connect. */
-    if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+    if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer,
+                   sizeof(send_buffer)))
     { return open_error(s, "connected socket send-buffer setup failed", -RIG_EIO, k4_sock_errno()); }
 
 #ifdef _WIN32
@@ -2455,7 +2562,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
                   "K4 backend: TCP audio TX unavailable without output-queue accounting\n");
     }
 
-    if (s->tls)
+    if (s->config->tls)
     {
         int proto = s->udp ? DTLS1_2_VERSION : TLS1_2_VERSION;
         s->ssl_ctx = SSL_CTX_new(s->udp ? DTLS_client_method() : TLS_client_method());
@@ -2555,14 +2662,9 @@ static int connect_session(struct k4_session *s, const char *endpoint)
     return RIG_OK;
 }
 
-static int k4_close(RIG *rig)
+static void close_session(struct k4_session *s)
 {
-    struct k4_session *s = session(rig);
-
-    if (!s) { return RIG_OK; }
-
     pthread_mutex_lock(&s->lock);
-    int rc = RIG_OK;
     ++s->generation;
     s->authority = 0;
     s->stop = 1;
@@ -2591,7 +2693,6 @@ static int k4_close(RIG *rig)
 
     OPENSSL_cleanse(s->password, sizeof(s->password));
     s->password_len = 0;
-    return rc;
 }
 
 static int verify_audio_format(struct k4_session *s, const char *setting)
@@ -2600,7 +2701,7 @@ static int verify_audio_format(struct k4_session *s, const char *setting)
 
     if (!s->udp)
     {
-        int rc = transaction(s->rig, "EM", reply, sizeof(reply), 1, 0,
+        int rc = transaction(s, "EM", reply, sizeof(reply), 1, 0,
                              K4_RETAINED_REPLY, 0);
         return rc == RIG_OK && strcmp(reply, setting) ? -RIG_EPROTO : rc;
     }
@@ -2614,7 +2715,7 @@ static int verify_audio_format(struct k4_session *s, const char *setting)
 
         if (probe > deadline) { probe = deadline; }
 
-        int rc = transaction(s->rig, "EM", reply, sizeof(reply), 1, 0,
+        int rc = transaction(s, "EM", reply, sizeof(reply), 1, 0,
                              K4_UDP_STARTUP_EM, probe);
 
         /* UDP cannot fence the RDY dump. An isolated matching report needs
@@ -2633,20 +2734,22 @@ static int verify_audio_format(struct k4_session *s, const char *setting)
         }
 
         confirmed_once = 0;
-        rc = transaction(s->rig, setting, NULL, 0, 0, 0, K4_FIRST_REPLY, deadline);
+        rc = transaction(s, setting, NULL, 0, 0, 0, K4_FIRST_REPLY, deadline);
         if (rc != RIG_OK) { return rc; }
     }
 }
 
-static int k4_open(RIG *rig)
+static int open_session(struct k4_session *s, char *serial)
 {
-    struct k4_session *s = session(rig);
+    RIG *rig = s->rig;
+    int control = s == session(rig);
     s->opening_started = now_ms();
 
     if (s->started || s->rx || s->tx)
     { return open_error(s, "session or stream is already active", -RIG_ECONF, 0); }
 
     s->stop = s->error = s->authority = 0;
+    s->need_rx = 0;
     s->tx_confirmation = K4_TX_UNCONFIRMED;
     s->input_len = s->cat_len = s->cache_count = 0;
     s->pings_outstanding = s->barrier = 0;
@@ -2662,7 +2765,7 @@ static int k4_open(RIG *rig)
     OPENSSL_cleanse(s->password, sizeof(s->password));
     s->password_len = 0;
 
-    if (rc != RIG_OK) { k4_close(rig); return rc; }
+    if (rc != RIG_OK) { return rc; }
 
     s->last_receive = s->last_ping = now_ms();
     s->started = 1;
@@ -2671,30 +2774,34 @@ static int k4_open(RIG *rig)
     if (thread_error)
     {
         s->started = 0;
-        k4_close(rig);
         return open_error(s, "session worker creation failed; detail is pthread error",
                           -RIG_EIO, thread_error);
     }
 
     char identity[32];
     const char *stage = "K4 identity query after authentication failed";
-    rc = k4_network_transaction(rig, "K4", identity, sizeof(identity));
+    rc = transaction(s, "K4", identity, sizeof(identity), 0, 0, 0, 0);
 
     if (rc == RIG_OK && strcmp(identity, "K40") && strcmp(identity, "K41")) { rc = -RIG_EPROTO; }
 
-    if (rc == RIG_OK && s->serial[0])
+    if (rc == RIG_OK && serial)
     {
         stage = "expected serial validation failed";
-        rc = k4_network_query_fresh(rig, "SN", identity, sizeof(identity));
+        rc = transaction(s, "SN", identity, sizeof(identity), 1, 0, 0, 0);
 
-        if (rc == RIG_OK && (strncmp(identity, "SN", 2)
-                             || strcmp(identity + 2, s->serial))) { rc = -RIG_ECONF; }
+        if (rc == RIG_OK)
+        {
+            if (strncmp(identity, "SN", 2) || strlen(identity + 2) != 5
+                    || strspn(identity + 2, "0123456789") != 5) { rc = -RIG_EPROTO; }
+            else if (serial[0] && strcmp(identity + 2, serial)) { rc = -RIG_ECONF; }
+            else { strcpy(serial, identity + 2); }
+        }
     }
 
-    if (rc == RIG_OK)
+    if (rc == RIG_OK && control)
     {
         stage = "radio options query failed";
-        rc = k4_network_query_fresh(rig, "OM", identity, sizeof(identity));
+        rc = transaction(s, "OM", identity, sizeof(identity), 1, 0, 0, 0);
 
         if (rc == RIG_OK)
         {
@@ -2706,23 +2813,25 @@ static int k4_open(RIG *rig)
         }
     }
 
-    if (rc == RIG_OK) { stage = "RDY session setup failed"; rc = k4_network_transaction(rig, "RDY", NULL, 0); }
+    if (rc == RIG_OK) { stage = "RDY session setup failed"; rc = transaction(s, "RDY", NULL, 0, 0, 0, 0, 0); }
 
-    if (rc == RIG_OK) { stage = "K40 compatibility setup failed"; rc = k4_network_transaction(rig, "K40", NULL, 0); }
+    if (rc == RIG_OK) { stage = "K40 compatibility setup failed"; rc = transaction(s, "K40", NULL, 0, 0, 0, 0, 0); }
 
-    if (rc == RIG_OK) { stage = "K22 compatibility setup failed"; rc = k4_network_transaction(rig, "K22", NULL, 0); }
+    if (rc == RIG_OK) { stage = "K22 compatibility setup failed"; rc = transaction(s, "K22", NULL, 0, 0, 0, 0, 0); }
+
+    if (s->separate_audio) { return rc == RIG_OK ? rc : open_error(s, stage, rc, 0); }
 
     char em_cmd[16];
-    snprintf(em_cmd, sizeof(em_cmd), "EM%d", s->encode_mode);
+    snprintf(em_cmd, sizeof(em_cmd), "EM%d", s->config->encode_mode);
 
-    if (rc == RIG_OK) { stage = "EM audio format setup failed"; rc = k4_network_transaction(rig, em_cmd, NULL, 0); }
+    if (rc == RIG_OK) { stage = "EM audio format setup failed"; rc = transaction(s, em_cmd, NULL, 0, 0, 0, 0, 0); }
 
-    if (rc == RIG_OK && s->latency >= 0)
+    if (rc == RIG_OK && s->config->latency >= 0)
     {
         char latency[16];
-        snprintf(latency, sizeof(latency), "SL%d", s->latency);
+        snprintf(latency, sizeof(latency), "SL%d", s->config->latency);
         stage = "explicit streaming latency setup failed";
-        rc = k4_network_transaction(rig, latency, NULL, 0);
+        rc = transaction(s, latency, NULL, 0, 0, 0, 0, 0);
     }
 
     if (rc == RIG_OK)
@@ -2731,74 +2840,37 @@ static int k4_open(RIG *rig)
         rc = verify_audio_format(s, em_cmd);
     }
 
-    if (rc == RIG_OK)
-    {
-        stage = "session streaming capability setup failed";
-        struct kenwood_priv_data *priv = STATE(rig)->priv;
-        priv->k2_ext_lvl = 2;
-        priv->no_id = 1;
-        rig_stream_format_t fmt = session_pcm_format(s);
-        struct rig_stream_caps session_caps[3] = {0};
-        session_caps[0].type = RIG_STREAM_TYPE_AUDIO_RX;
-        session_caps[0].formats = fmt;
-        session_caps[0].sample_rates[0] = 12000;
-        session_caps[0].channels[0] = 1;
-        session_caps[0].max_streams = 1;
-        session_caps[1].type = RIG_STREAM_TYPE_AUDIO_TX;
-        session_caps[1].formats = fmt;
-        session_caps[1].sample_rates[0] = 12000;
-        session_caps[1].channels[0] = session_tx_channels(s);
-        session_caps[1].max_streams = 1;
-        rc = stream_set_session_caps(rig, session_caps,
-                                     s->tx_queue_available ? 2 : 1);
-    }
-
-    if (rc != RIG_OK) { open_error(s, stage, rc, 0); k4_close(rig); }
-    else
-    {
-        STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
-        STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
-    }
-
-    return rc;
+    return rc == RIG_OK ? rc : open_error(s, stage, rc, 0);
 }
 
-static int k4_init(RIG *rig)
+static int set_stream_caps(struct k4_session *s)
 {
-    int rc = kenwood_init(rig);
+    RIG *rig = s->rig;
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->k2_ext_lvl = 2;
+    priv->no_id = 1;
+    rig_stream_format_t fmt = session_pcm_format(s);
+    struct rig_stream_caps session_caps[3] = {0};
+    session_caps[0].type = RIG_STREAM_TYPE_AUDIO_RX;
+    session_caps[0].formats = fmt;
+    session_caps[0].sample_rates[0] = 12000;
+    session_caps[0].channels[0] = 1;
+    session_caps[0].max_streams = 1;
+    session_caps[1].type = RIG_STREAM_TYPE_AUDIO_TX;
+    session_caps[1].formats = fmt;
+    session_caps[1].sample_rates[0] = 12000;
+    session_caps[1].channels[0] = session_tx_channels(s);
+    session_caps[1].max_streams = 1;
+    return stream_set_session_caps(rig, session_caps,
+                                   s == session(rig) && s->tx_queue_available ? 2 : 1);
+}
 
-    if (rc != RIG_OK) { return rc; }
-
-    struct k4_session *s = calloc(1, sizeof(*s));
-
-    if (!s) { kenwood_cleanup(rig); return -RIG_ENOMEM; }
-
-    ((struct kenwood_priv_data *)STATE(rig)->priv)->data = s;
+static void init_session(struct k4_session *s, RIG *rig,
+                         struct k4_settings *config)
+{
     s->rig = rig;
+    s->config = config;
     s->fd = K4_INVALID_SOCKET;
-#ifdef _WIN32
-    WSADATA wsa;
-
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-    {
-        free(s);
-        ((struct kenwood_priv_data *)STATE(rig)->priv)->data = NULL;
-        kenwood_cleanup(rig);
-        return -RIG_EIO;
-    }
-
-    s->wsa_started = 1;
-#endif
-    s->tls = 1;
-    s->encode_mode = 1;
-    s->opus_bitrate = 24000;
-    s->opus_tx_channels = 2;
-    s->tx_backlog_ms = 200;
-    s->tx_stall_ms = 1500;
-    s->record_ms = 5000;
-    s->rx_buffer_ms = 3000;
-    s->ptt_wait_ms = 2000;
-    s->latency = -1;
     pthread_mutex_init(&s->lock, NULL);
     pthread_mutex_init(&s->transaction, NULL);
     pthread_mutex_init(&s->ptt_lock, NULL);
@@ -2816,29 +2888,148 @@ static int k4_init(RIG *rig)
 #endif
 
     if (!s->changed_monotonic) { pthread_cond_init(&s->changed, NULL); }
+}
 
+static void destroy_session(struct k4_session *s)
+{
+    pthread_cond_destroy(&s->changed);
+    pthread_mutex_destroy(&s->transaction);
+    pthread_mutex_destroy(&s->ptt_lock);
+    pthread_mutex_destroy(&s->lock);
+}
+
+static int k4_close(RIG *rig)
+{
+    struct k4_session *control = session(rig);
+
+    if (control)
+    {
+        close_session(control);
+
+        if (control->separate_audio)
+        {
+            close_session(control->separate_audio);
+            destroy_session(control->separate_audio);
+            free(control->separate_audio);
+            control->separate_audio = NULL;
+        }
+    }
+
+    return RIG_OK;
+}
+
+static int k4_open(RIG *rig)
+{
+    struct k4_session *control = session(rig);
+    int audio_udp = control->config->audio_transport == K4_AUDIO_SAME
+                    ? control->udp : control->config->audio_transport == K4_AUDIO_UDP;
+
+    if ((control->udp || audio_udp) && !control->config->tls)
+    {
+        rig_debug(RIG_DEBUG_ERR,
+                  "K4 backend: UDP transport requires DTLS (k4_tls=1)\n");
+        return -RIG_ECONF;
+    }
+
+    if (control->started || control->separate_audio) { return -RIG_ECONF; }
+
+    if (audio_udp != control->udp)
+    {
+        control->separate_audio = calloc(1, sizeof(*control->separate_audio));
+
+        if (!control->separate_audio) { return -RIG_ENOMEM; }
+
+        init_session(control->separate_audio, rig, control->config);
+        control->separate_audio->udp = audio_udp;
+    }
+
+    char serial[16];
+    strcpy(serial, control->config->serial);
+    int rc = open_session(control, control->separate_audio
+                          || serial[0] ? serial : NULL);
+
+    if (rc == RIG_OK && control->separate_audio) { rc = open_session(control->separate_audio, serial); }
+
+    if (rc == RIG_OK)
+    {
+        struct k4_session *audio = audio_session(control);
+        pthread_mutex_lock(&control->lock);
+
+        if (audio != control) { pthread_mutex_lock(&audio->lock); }
+
+        rc = control->error ? control->error : audio->error;
+
+        if (rc == RIG_OK) { rc = set_stream_caps(audio); }
+
+        if (rc == RIG_OK)
+        {
+            STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
+            STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
+        }
+
+        if (audio != control) { pthread_mutex_unlock(&audio->lock); }
+
+        pthread_mutex_unlock(&control->lock);
+    }
+
+    if (rc != RIG_OK) { k4_close(rig); }
+
+    return rc;
+}
+
+static int k4_init(RIG *rig)
+{
+    int rc = kenwood_init(rig);
+
+    if (rc != RIG_OK) { return rc; }
+
+    struct k4_backend *backend = calloc(1, sizeof(*backend));
+
+    if (!backend) { kenwood_cleanup(rig); return -RIG_ENOMEM; }
+
+#ifdef _WIN32
+    WSADATA wsa;
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        free(backend);
+        kenwood_cleanup(rig);
+        return -RIG_EIO;
+    }
+
+#endif
+    ((struct kenwood_priv_data *)STATE(rig)->priv)->data = backend;
+    struct k4_session *s = &backend->control;
+    init_session(s, rig, &backend->config);
+    s->config->tls = 1;
+    s->config->encode_mode = 1;
+    s->config->opus_bitrate = 24000;
+    s->config->opus_tx_channels = 2;
+    s->config->tx_backlog_ms = 200;
+    s->config->tx_stall_ms = 1500;
+    s->config->record_ms = 5000;
+    s->config->rx_buffer_ms = 3000;
+    s->config->ptt_wait_ms = 2000;
+    s->config->latency = -1;
     return RIG_OK;
 }
 
 static int k4_cleanup(RIG *rig)
 {
-    struct k4_session *s = session(rig);
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    struct k4_backend *backend = priv ? priv->data : NULL;
 
-    if (s)
+    if (backend)
     {
         k4_close(rig);
-        OPENSSL_cleanse(s->net_password, sizeof(s->net_password));
-        pthread_cond_destroy(&s->changed);
-        pthread_mutex_destroy(&s->transaction);
-        pthread_mutex_destroy(&s->ptt_lock);
-        pthread_mutex_destroy(&s->lock);
+        OPENSSL_cleanse(backend->config.net_password,
+                        sizeof(backend->config.net_password));
+        destroy_session(&backend->control);
 #ifdef _WIN32
-
-        if (s->wsa_started) { WSACleanup(); s->wsa_started = 0; }
-
+        WSACleanup();
 #endif
-        free(s);
-        ((struct kenwood_priv_data *)STATE(rig)->priv)->data = NULL;
+        free(backend);
+        priv->data = NULL;
     }
 
     return kenwood_cleanup(rig);
@@ -2863,19 +3054,19 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
 
     if (token == K4_PASSWORD)
     {
-        if (strlen(value) >= sizeof(s->password_file)) { return -RIG_EINVAL; }
+        if (strlen(value) >= sizeof(s->config->password_file)) { return -RIG_EINVAL; }
 
-        strcpy(s->password_file, value);
+        strcpy(s->config->password_file, value);
         return RIG_OK;
     }
 
     if (token == K4_NET_PASSWORD)
     {
-        if (strlen(value) >= sizeof(s->net_password)
+        if (strlen(value) >= sizeof(s->config->net_password)
                 || strchr(value, '\r') || strchr(value, '\n')) { return -RIG_EINVAL; }
 
-        OPENSSL_cleanse(s->net_password, sizeof(s->net_password));
-        strcpy(s->net_password, value);
+        OPENSSL_cleanse(s->config->net_password, sizeof(s->config->net_password));
+        strcpy(s->config->net_password, value);
         return RIG_OK;
     }
 
@@ -2883,7 +3074,7 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
     {
         if (strlen(value) != 5 || strspn(value, "0123456789") != 5) { return -RIG_EINVAL; }
 
-        strcpy(s->serial, value);
+        strcpy(s->config->serial, value);
         return RIG_OK;
     }
 
@@ -2901,17 +3092,17 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
 
         if (errno || end == value || *end || number < low || number > high) { return -RIG_EINVAL; }
 
-        if (token == K4_RECORD) { s->record_ms = (int)number; }
+        if (token == K4_RECORD) { s->config->record_ms = (int)number; }
 
-        if (token == K4_TX_BACKLOG) { s->tx_backlog_ms = (int)number; }
+        if (token == K4_TX_BACKLOG) { s->config->tx_backlog_ms = (int)number; }
 
-        if (token == K4_TX_STALL) { s->tx_stall_ms = (int)number; }
+        if (token == K4_TX_STALL) { s->config->tx_stall_ms = (int)number; }
 
-        if (token == K4_RX_BUFFER) { s->rx_buffer_ms = (int)number; }
+        if (token == K4_RX_BUFFER) { s->config->rx_buffer_ms = (int)number; }
 
-        if (token == K4_PTT_WAIT) { s->ptt_wait_ms = (int)number; }
+        if (token == K4_PTT_WAIT) { s->config->ptt_wait_ms = (int)number; }
 
-        if (token == K4_LATENCY) { s->latency = (int)number; }
+        if (token == K4_LATENCY) { s->config->latency = (int)number; }
 
         return RIG_OK;
     }
@@ -2919,13 +3110,13 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
     if (token == K4_AUDIO_FORMAT)
     {
         if (!strcmp(value, "em0") || !strcmp(value, "EM0") || !strcmp(value, "0"))
-        { s->encode_mode = 0; }
+        { s->config->encode_mode = 0; }
         else if (!strcmp(value, "em1") || !strcmp(value, "EM1") || !strcmp(value, "1"))
-        { s->encode_mode = 1; }
+        { s->config->encode_mode = 1; }
         else if (!strcmp(value, "em2") || !strcmp(value, "EM2") || !strcmp(value, "2"))
         {
 #ifdef HAVE_K4_OPUS
-            s->encode_mode = 2;
+            s->config->encode_mode = 2;
 #else
             return -RIG_ENAVAIL;
 #endif
@@ -2933,7 +3124,7 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
         else if (!strcmp(value, "em3") || !strcmp(value, "EM3") || !strcmp(value, "3"))
         {
 #ifdef HAVE_K4_OPUS
-            s->encode_mode = 3;
+            s->config->encode_mode = 3;
 #else
             return -RIG_ENAVAIL;
 #endif
@@ -2953,8 +3144,21 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
 
         if (errno || end == value || *end || number < low || number > high) { return -RIG_EINVAL; }
 
-        if (token == K4_OPUS_BITRATE) { s->opus_bitrate = (int)number; }
-        else { s->opus_tx_channels = (int)number; }
+        if (token == K4_OPUS_BITRATE) { s->config->opus_bitrate = (int)number; }
+        else { s->config->opus_tx_channels = (int)number; }
+
+        return RIG_OK;
+    }
+
+    if (token == K4_AUDIO_TRANSPORT)
+    {
+        if (!strcmp(value, "same") || !strcmp(value, "SAME") || !strcmp(value, "0"))
+        { s->config->audio_transport = K4_AUDIO_SAME; }
+        else if (!strcmp(value, "tcp") || !strcmp(value, "TCP") || !strcmp(value, "1"))
+        { s->config->audio_transport = K4_AUDIO_TCP; }
+        else if (!strcmp(value, "udp") || !strcmp(value, "UDP") || !strcmp(value, "2"))
+        { s->config->audio_transport = K4_AUDIO_UDP; }
+        else { return -RIG_EINVAL; }
 
         return RIG_OK;
     }
@@ -2977,8 +3181,8 @@ static int k4_set_conf(RIG *rig, hamlib_token_t token, const char *value)
                                      && !strcmp(value, "Sub"))) { n = 1; }
     else { return -RIG_EINVAL; }
 
-    if (token == K4_TLS) { s->tls = n; }
-    else if (token == K4_RECEIVER) { s->receiver = n; }
+    if (token == K4_TLS) { s->config->tls = n; }
+    else if (token == K4_RECEIVER) { s->config->receiver = n; }
     else { return -RIG_EINVAL; }
 
     return RIG_OK;
@@ -3005,21 +3209,26 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
         sprintf(value, "%d", s->tx_lead_ms);
         pthread_mutex_unlock(&s->lock);
     }
-    else if (token == K4_RECORD) { sprintf(value, "%d", s->record_ms); }
-    else if (token == K4_TX_BACKLOG) { sprintf(value, "%d", s->tx_backlog_ms); }
-    else if (token == K4_TX_STALL) { sprintf(value, "%d", s->tx_stall_ms); }
-    else if (token == K4_RX_BUFFER) { sprintf(value, "%d", s->rx_buffer_ms); }
-    else if (token == K4_PTT_WAIT) { sprintf(value, "%d", s->ptt_wait_ms); }
-    else if (token == K4_LATENCY) { sprintf(value, "%d", s->latency); }
-    else if (token == K4_PASSWORD) { strcpy(value, s->password_file); }
+    else if (token == K4_RECORD) { sprintf(value, "%d", s->config->record_ms); }
+    else if (token == K4_TX_BACKLOG) { sprintf(value, "%d", s->config->tx_backlog_ms); }
+    else if (token == K4_TX_STALL) { sprintf(value, "%d", s->config->tx_stall_ms); }
+    else if (token == K4_RX_BUFFER) { sprintf(value, "%d", s->config->rx_buffer_ms); }
+    else if (token == K4_PTT_WAIT) { sprintf(value, "%d", s->config->ptt_wait_ms); }
+    else if (token == K4_LATENCY) { sprintf(value, "%d", s->config->latency); }
+    else if (token == K4_PASSWORD) { strcpy(value, s->config->password_file); }
     else if (token == K4_NET_PASSWORD) { return -RIG_ENAVAIL; }
-    else if (token == K4_SERIAL) { strcpy(value, s->serial); }
-    else if (token == K4_TLS) { sprintf(value, "%d", s->tls); }
-    else if (token == K4_RECEIVER) { sprintf(value, "%d", s->receiver); }
-    else if (token == K4_AUDIO_FORMAT) { sprintf(value, "em%d", s->encode_mode); }
-    else if (token == K4_OPUS_BITRATE) { sprintf(value, "%d", s->opus_bitrate); }
-    else if (token == K4_OPUS_TX_CHANNELS) { sprintf(value, "%d", s->opus_tx_channels); }
-    else if (token == K4_TRANSPORT) { sprintf(value, "%s", s->udp ? "udp" : "tcp"); }
+    else if (token == K4_SERIAL) { strcpy(value, s->config->serial); }
+    else if (token == K4_TLS) { sprintf(value, "%d", s->config->tls); }
+    else if (token == K4_RECEIVER) { sprintf(value, "%d", s->config->receiver); }
+    else if (token == K4_AUDIO_FORMAT) { sprintf(value, "em%d", s->config->encode_mode); }
+    else if (token == K4_OPUS_BITRATE) { sprintf(value, "%d", s->config->opus_bitrate); }
+    else if (token == K4_OPUS_TX_CHANNELS) { sprintf(value, "%d", s->config->opus_tx_channels); }
+    else if (token == K4_TRANSPORT) { strcpy(value, s->udp ? "udp" : "tcp"); }
+    else if (token == K4_AUDIO_TRANSPORT)
+    {
+        static const char *const names[] = { "same", "tcp", "udp" };
+        strcpy(value, names[s->config->audio_transport]);
+    }
     else { return -RIG_EINVAL; }
 
     return RIG_OK;
@@ -3041,20 +3250,19 @@ static int k4_get_conf2(RIG *rig, hamlib_token_t token, char *value, int length)
     return RIG_OK;
 }
 
-static int check_routing(RIG *rig, int *sub_enabled)
+static int check_routing(struct k4_session *s, int *sub_enabled)
 {
     char value[32] = "";
-    struct k4_session *s = session(rig);
-    int rc = k4_network_query_fresh(rig, "SB", value, sizeof(value));
+    int rc = transaction_locked(s, "SB", value, sizeof(value), 1, 0, 0, 0);
 
     if (rc == RIG_OK)
     {
         *sub_enabled = sub_receiver_enabled(value);
 
-        if (*sub_enabled < 0 || (!*sub_enabled && s->receiver)) { rc = -RIG_ECONF; }
+        if (*sub_enabled < 0 || (!*sub_enabled && s->config->receiver)) { rc = -RIG_ECONF; }
         else
         {
-            rc = k4_network_query_fresh(rig, *sub_enabled ? "MX" : "FX", value, sizeof(value));
+            rc = transaction_locked(s, *sub_enabled ? "MX" : "FX", value, sizeof(value), 1, 0, 0, 0);
 
             if (rc == RIG_OK && strcmp(value, *sub_enabled ? "MXA.B" : "FX0"))
             { rc = -RIG_ECONF; }
@@ -3143,7 +3351,7 @@ static int k4_tx_write_prepare(struct rig_stream *stream, int timeout_ms,
 
         if (s->tx_confirmation != K4_TX_UNCONFIRMED && timeout_ms != 0)
         {
-            int64_t deadline = start + s->ptt_wait_ms;
+            int64_t deadline = start + s->config->ptt_wait_ms;
 
             if (timeout_ms > 0 && start + timeout_ms < deadline) { deadline = start + timeout_ms; }
 
@@ -3156,7 +3364,7 @@ static int k4_tx_write_prepare(struct rig_stream *stream, int timeout_ms,
 
             rig_debug(RIG_DEBUG_ERR,
                       "K4 backend TX confirmation wait expired: stall_ms=%lld budget_ms=%d; no audio accepted\n",
-                      (long long)(now_ms() - start), s->ptt_wait_ms);
+                      (long long)(now_ms() - start), s->config->ptt_wait_ms);
             pthread_mutex_unlock(&s->lock);
             return -RIG_ETIMEOUT;
         }
@@ -3173,14 +3381,16 @@ static int k4_tx_write_prepare(struct rig_stream *stream, int timeout_ms,
 static int k4_passive_drain(RIG *rig, struct rig_stream *stream,
                             int timeout_ms);
 
-static int k4_stream_open(RIG *rig, struct rig_stream *stream)
+static int open_audio_stream(RIG *rig, struct rig_stream *stream,
+                             struct k4_session *route)
 {
-    struct k4_session *s = session(rig);
+    struct k4_session *control = session(rig);
+    struct k4_session *s = audio_session(control);
     int rx = stream->type == RIG_STREAM_TYPE_AUDIO_RX;
 
     if (!rx && stream->type != RIG_STREAM_TYPE_AUDIO_TX) { return -RIG_ENAVAIL; }
 
-    if (!rx && s->udp) { return -RIG_ENAVAIL; }
+    if (!rx && (s != control || s->udp)) { return -RIG_ENAVAIL; }
 
     if (!rx && !s->tx_queue_available) { return -RIG_ENAVAIL; }
 
@@ -3202,23 +3412,25 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
     int sub_enabled = 0;
     int rc = RIG_OK;
 
-    if (rx) { rc = check_routing(rig, &sub_enabled); }
+    if (rx) { rc = check_routing(route, &sub_enabled); }
 
     if (rc != RIG_OK) { return rc; }
 
-    pthread_mutex_lock(&s->lock);
+    if (control != s) { pthread_mutex_lock(&control->lock); }
 
-    if (s->error || !s->started || s->stop) { rc = -RIG_EIO; }
+    pthread_mutex_lock(&s->lock);
+    if (s->error || !s->started || s->stop || route->error || route->stop) { rc = -RIG_EIO; }
     else if (!rx && (s->tx_recovery || s->audio_wire_size)) { rc = -RIG_ENAVAIL; }
     else if (rx && !routing_unchanged(s, sub_enabled))
     { rc = -RIG_ECONF; trace_routing_locked(s, "cache recheck", rc, NULL); }
     else if (rx ? s->rx != NULL : s->tx != NULL) { rc = -RIG_ECONF; }
     else
     {
-        size_t minimum = rx ? (size_t)s->rx_buffer_ms * stream->config.sample_rate
-                              * stream->frame_bytes / 1000 : 0;
+        size_t minimum = rx ? (size_t)s->config->rx_buffer_ms *
+                         stream->config.sample_rate
+                         * stream->frame_bytes / 1000 : 0;
 
-        if (!rx && s->encode_mode >= 2)
+        if (!rx && s->config->encode_mode >= 2)
         {
             minimum = K4_TX_SAMPLES * (size_t)stream->frame_bytes;
         }
@@ -3231,7 +3443,7 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
 
             unsigned char *buffer = malloc(capacity);
 
-            if (!buffer) { pthread_mutex_unlock(&s->lock); return -RIG_ENOMEM; }
+            if (!buffer) { rc = -RIG_ENOMEM; goto done; }
 
             free(stream->ringbuf.buffer);
             stream->ringbuf.buffer = buffer;
@@ -3240,7 +3452,7 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
 
         if (rx)
         {
-            if (s->encode_mode >= 2)
+            if (s->config->encode_mode >= 2)
             {
 #ifdef HAVE_K4_OPUS
                 int opus_err = 0;
@@ -3250,14 +3462,14 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
                 {
                     if (dec) { opus_decoder_destroy(dec); }
 
-                    pthread_mutex_unlock(&s->lock);
-                    return -RIG_EIO;
+                    rc = -RIG_EIO;
+                    goto done;
                 }
 
                 s->rx_opus = dec;
 #else
-                pthread_mutex_unlock(&s->lock);
-                return -RIG_ENAVAIL;
+                rc = -RIG_ENAVAIL;
+                goto done;
 #endif
             }
 
@@ -3266,26 +3478,26 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
         }
         else
         {
-            if (s->encode_mode >= 2)
+            if (s->config->encode_mode >= 2)
             {
 #ifdef HAVE_K4_OPUS
                 int opus_err = 0;
-                OpusEncoder *enc = opus_encoder_create(12000, s->opus_tx_channels,
+                OpusEncoder *enc = opus_encoder_create(12000, s->config->opus_tx_channels,
                                                        OPUS_APPLICATION_VOIP, &opus_err);
 
                 if (!enc || opus_err != OPUS_OK)
                 {
                     if (enc) { opus_encoder_destroy(enc); }
 
-                    pthread_mutex_unlock(&s->lock);
-                    return -RIG_EIO;
+                    rc = -RIG_EIO;
+                    goto done;
                 }
 
-                opus_encoder_ctl(enc, OPUS_SET_BITRATE(s->opus_bitrate));
+                opus_encoder_ctl(enc, OPUS_SET_BITRATE(s->config->opus_bitrate));
                 s->tx_opus = enc;
 #else
-                pthread_mutex_unlock(&s->lock);
-                return -RIG_ENAVAIL;
+                rc = -RIG_ENAVAIL;
+                goto done;
 #endif
             }
 
@@ -3304,10 +3516,34 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
         }
 
         stream->backend_priv = s;
-        stream->vfo = rx ? (s->receiver ? RIG_VFO_B : RIG_VFO_A) : RIG_VFO_NONE;
+        stream->vfo = rx ? (s->config->receiver ? RIG_VFO_B : RIG_VFO_A) : RIG_VFO_NONE;
     }
 
+done:
     pthread_mutex_unlock(&s->lock);
+
+    if (control != s) { pthread_mutex_unlock(&control->lock); }
+
+    return rc;
+}
+
+static int k4_stream_open(RIG *rig, struct rig_stream *stream)
+{
+    struct k4_session *control = session(rig);
+
+    struct k4_session *route = control->udp ? audio_session(control) : control;
+
+    /* Serialize route-changing CAT commands with both the ordered queries and
+     * the publication of the stream. Always take the control lock first. */
+    pthread_mutex_lock(&control->transaction);
+
+    if (route != control) { pthread_mutex_lock(&route->transaction); }
+
+    int rc = open_audio_stream(rig, stream, route);
+
+    if (route != control) { pthread_mutex_unlock(&route->transaction); }
+
+    pthread_mutex_unlock(&control->transaction);
     return rc;
 }
 
@@ -3406,7 +3642,7 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     pthread_mutex_unlock(&s->transaction);
     char state[16];
     int64_t transition_start = now_ms();
-    int64_t transition_deadline = transition_start + s->ptt_wait_ms;
+    int64_t transition_deadline = transition_start + s->config->ptt_wait_ms;
 
     /* R37 can echo TX before TQ reports the completed state transition. */
     while (rc == RIG_OK)
@@ -3478,7 +3714,7 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     if (recover_rx)
     {
         /* A valid readback mismatch must leave the control path available for RX. */
-        int off_result = transaction(rig, "RX", NULL, 0, 0, 1, 0, 0);
+        int off_result = transaction(session(rig), "RX", NULL, 0, 0, 1, 0, 0);
 
         if (off_result == RIG_OK) { off_result = k4_network_query_fresh(rig, "TQX", state, sizeof(state)); }
 
@@ -3674,7 +3910,7 @@ static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t value)
 
 static int k4_stream_close(RIG *rig, struct rig_stream *stream)
 {
-    struct k4_session *s = session(rig);
+    struct k4_session *s = stream->backend_priv;
     pthread_mutex_lock(&s->lock);
     pthread_mutex_lock(&stream->ringbuf.lock);
     rig_debug(RIG_DEBUG_VERBOSE,
@@ -3695,7 +3931,7 @@ static int k4_stream_close(RIG *rig, struct rig_stream *stream)
 
     if (s->tx == stream && s->audio_wire_size)
     {
-        int64_t deadline = s->audio_write_started + s->record_ms;
+        int64_t deadline = s->audio_write_started + s->config->record_ms;
 
         while (s->audio_wire_size && !s->error && !s->stop)
         {
