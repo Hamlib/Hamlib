@@ -4,7 +4,7 @@
  * The backend listens on UDP port 12001 for position reports.  Reports from
  * the host the command socket is connected to update the position; reports
  * from any other address are dropped and counted.  A report that fills the
- * receive buffer is read safely, and later reports still arrive.  An open
+ * receive buffer is read and applied.  An open
  * that fails before its receiver thread starts still closes cleanly.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
@@ -166,7 +166,7 @@ static unsigned long dropped_reports(ROT *rot)
 {
     const struct pstrotator_rot_priv_data *priv = ROTSTATE(rot)->priv;
 
-    return priv->dropped_reports;
+    return __atomic_load_n(&priv->dropped_reports, __ATOMIC_ACQUIRE);
 }
 
 static int wait_for_dropped_reports(ROT *rot, unsigned long expected)
@@ -234,8 +234,8 @@ static void test_report_from_another_host_is_dropped(void)
     else
     {
         TEST_ASSERT(send_report(other, "AZ:200", 6) == REPORT_SENT);
-        /* The receiver counts the report before it could have been applied,
-         * so once the count shows, an unchanged azimuth means it was dropped. */
+        /* The receiver publishes the drop once it is done with the report,
+         * so once the count shows, the azimuth is what the report left. */
         TEST_CHECK(wait_for_dropped_reports(rot, 1));
         TEST_CHECK(rot_get_position(rot, &az, &el) == RIG_OK);
         TEST_CHECK_(az == 10, "azimuth from %s was applied (az %.1f)", other, az);
@@ -245,16 +245,19 @@ static void test_report_from_another_host_is_dropped(void)
     rot_cleanup(rot);
 }
 
-static void test_report_filling_the_buffer_is_read_safely(void)
+/* The report is as long as the receiver's buffer and carries the azimuth
+ * itself, so the position only changes if that report was read. */
+static void test_report_filling_the_buffer_is_applied(void)
 {
     char full[256];
     ROT *rot = open_pstrotator();
 
     TEST_ASSERT(rot != NULL);
-    memset(full, 'A', sizeof(full));
+    memset(full, ' ', sizeof(full));
+    memcpy(full, "AZ:30", 5);
     TEST_ASSERT(send_report("127.0.0.1", full, sizeof(full)) == REPORT_SENT);
-    TEST_ASSERT(send_report("127.0.0.1", "AZ:30", 5) == REPORT_SENT);
     TEST_CHECK(wait_for_azimuth(rot, 30));
+    TEST_CHECK(dropped_reports(rot) == 0);
     TEST_CHECK(rot_close(rot) == RIG_OK);
     rot_cleanup(rot);
 }
@@ -288,8 +291,8 @@ TEST_LIST =
       test_report_from_pstrotator_updates_position },
     { "report_from_another_host_is_dropped",
       test_report_from_another_host_is_dropped },
-    { "report_filling_the_buffer_is_read_safely",
-      test_report_filling_the_buffer_is_read_safely },
+    { "report_filling_the_buffer_is_applied",
+      test_report_filling_the_buffer_is_applied },
     { "close_after_the_reply_port_was_taken",
       test_close_after_the_reply_port_was_taken },
     { NULL, NULL }
