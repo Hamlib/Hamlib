@@ -1,21 +1,31 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Elecraft Remote Protocol A1: one authenticated CAT/PCM session. */
 #include "hamlib/config.h"
+#if defined(_WIN32) && defined(HAVE_K4_OPENSSL)
+/* SIO_TCP_INFO is probed on the connected socket at runtime. */
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0a00
+#undef NTDDI_VERSION
+#define NTDDI_VERSION 0x0a000003
+#endif
 #include "k4_network.h"
 
-#if defined(HAVE_K4_OPENSSL) && !defined(_WIN32)
+#if defined(HAVE_K4_OPENSSL)
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
-#include <poll.h>
-#include <signal.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/tcp.h>
@@ -24,8 +34,16 @@
 #endif
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+#include <windows.h>
+#endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/sha.h>
@@ -70,6 +88,102 @@
     "RSA-PSK-AES256-GCM-SHA384:RSA-PSK-CHACHA20-POLY1305:" \
     "PSK-AES256-CBC-SHA384:PSK-AES256-CBC-SHA"
 
+#ifdef _WIN32
+typedef SOCKET k4_socket_t;
+typedef WSAPOLLFD k4_pollfd_t;
+#define K4_INVALID_SOCKET INVALID_SOCKET
+static int k4_poll(k4_pollfd_t *fds, unsigned long nfds, int timeout_ms)
+{
+    return WSAPoll(fds, nfds, timeout_ms);
+}
+static void k4_close_socket(k4_socket_t fd)
+{
+    closesocket(fd);
+}
+static void k4_shutdown_socket(k4_socket_t fd)
+{
+    shutdown(fd, SD_BOTH);
+}
+static int k4_set_nonblock(k4_socket_t fd)
+{
+    u_long mode = 1;
+    return ioctlsocket(fd, FIONBIO, &mode);
+}
+static int k4_sock_errno(void)
+{
+    return WSAGetLastError();
+}
+static int k4_sock_wouldblock(int err)
+{
+    return err == WSAEWOULDBLOCK || err == WSAEINTR;
+}
+static int k4_sock_inprogress(int err)
+{
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+}
+static void k4_sleep_ms(int ms)
+{
+    Sleep((DWORD)(ms > 0 ? ms : 1));
+}
+static int k4_send(k4_socket_t fd, const void *buf, size_t len)
+{
+    return (int)send(fd, (const char *)buf, (int)len, 0);
+}
+static int k4_recv(k4_socket_t fd, void *buf, size_t len)
+{
+    return (int)recv(fd, (char *)buf, (int)len, 0);
+}
+#else
+typedef int k4_socket_t;
+typedef struct pollfd k4_pollfd_t;
+#define K4_INVALID_SOCKET (-1)
+static int k4_poll(k4_pollfd_t *fds, unsigned long nfds, int timeout_ms)
+{
+    return poll(fds, (nfds_t)nfds, timeout_ms);
+}
+static void k4_close_socket(k4_socket_t fd)
+{
+    close(fd);
+}
+static void k4_shutdown_socket(k4_socket_t fd)
+{
+    shutdown(fd, SHUT_RDWR);
+}
+static int k4_set_nonblock(k4_socket_t fd)
+{
+    return fcntl(fd, F_SETFL, O_NONBLOCK);
+}
+static int k4_sock_errno(void)
+{
+    return errno;
+}
+static int k4_sock_wouldblock(int err)
+{
+    return err == EAGAIN || err == EWOULDBLOCK || err == EINTR;
+}
+static int k4_sock_inprogress(int err)
+{
+    return err == EINPROGRESS;
+}
+static void k4_sleep_ms(int ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+static int k4_send(k4_socket_t fd, const void *buf, size_t len)
+{
+#ifdef MSG_NOSIGNAL
+    return (int)send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    return (int)send(fd, buf, len, 0);
+#endif
+}
+static int k4_recv(k4_socket_t fd, void *buf, size_t len)
+{
+    return (int)recv(fd, buf, len, 0);
+}
+#endif
+
 struct k4_cache
 {
     char key[4];
@@ -93,7 +207,12 @@ struct k4_session
     pthread_cond_t changed;
     int changed_monotonic;
     pthread_t thread;
-    int started, stop, error, fd;
+    int started, stop, error, wsa_started;
+    int tx_queue_available;
+#ifdef _WIN32
+    uint64_t tcp_retransmitted;
+#endif
+    k4_socket_t fd;
     int tls, udp, receiver, authority, need_rx;
     int encode_mode, opus_bitrate, opus_tx_channels, tx_new_burst;
 #ifdef HAVE_K4_OPUS
@@ -299,9 +418,13 @@ static struct k4_session *session(RIG *rig)
 
 static int64_t now_ms(void)
 {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 static int wait_changed_until(struct k4_session *s, int64_t deadline)
@@ -324,11 +447,9 @@ static int wait_changed_until(struct k4_session *s, int64_t deadline)
     /* A relative sleep bounds fallback waits without depending on wall-clock adjustments. */
     if (remaining > 10) { remaining = 10; }
 
-    struct timespec relative = {0, remaining * 1000000};
-
     pthread_mutex_unlock(&s->lock);
 
-    nanosleep(&relative, NULL);
+    k4_sleep_ms((int)remaining);
 
     pthread_mutex_lock(&s->lock);
 
@@ -567,9 +688,9 @@ static void expire_command_locked(struct k4_session *s)
     pthread_cond_broadcast(&s->changed);
 }
 
-static int socket_wait(int fd, short events, int64_t deadline)
+static int socket_wait(k4_socket_t fd, short events, int64_t deadline)
 {
-    struct pollfd p = {fd, events, 0};
+    k4_pollfd_t p = {fd, events, 0};
 
     for (;;)
     {
@@ -577,9 +698,9 @@ static int socket_wait(int fd, short events, int64_t deadline)
 
         if (left <= 0) { return -RIG_ETIMEOUT; }
 
-        int rc = poll(&p, 1, (int)left);
+        int rc = k4_poll(&p, 1, (int)left);
 
-        if (rc < 0 && errno == EINTR) { continue; }
+        if (rc < 0 && k4_sock_errno() == EINTR) { continue; }
 
         if (rc <= 0) { return rc ? -RIG_EIO : -RIG_ETIMEOUT; }
 
@@ -658,13 +779,9 @@ static int send_bytes(struct k4_session *s, const unsigned char *data,
         }
         else
         {
-#ifdef MSG_NOSIGNAL
-            n = (int)send(s->fd, data, size, MSG_NOSIGNAL);
-#else
-            n = (int)send(s->fd, data, size, 0);
-#endif
+            n = k4_send(s->fd, data, size);
 
-            if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { return -RIG_EIO; }
+            if (n <= 0 && !k4_sock_wouldblock(k4_sock_errno())) { return -RIG_EIO; }
         }
 
         if (n > 0)
@@ -1251,13 +1368,13 @@ static int receive_locked(struct k4_session *s)
     }
     else
     {
-        n = (int)recv(s->fd, s->input + s->input_len, available, 0);
+        n = k4_recv(s->fd, s->input + s->input_len, available);
 
         if (n == 0) { return -RIG_EIO; }
 
         if (n < 0)
         {
-            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR
+            return k4_sock_wouldblock(k4_sock_errno())
                    ? RIG_OK : -RIG_EIO;
         }
     }
@@ -1266,11 +1383,52 @@ static int receive_locked(struct k4_session *s)
     return parse_locked(s);
 }
 
+#ifdef _WIN32
+int k4_network_tcp_queued(uintptr_t socket, uint64_t submitted,
+                          uint64_t *retransmitted, int *queued)
+{
+#ifdef SIO_TCP_INFO
+    TCP_INFO_v0 info;
+    DWORD version = 0, length;
+
+    if (WSAIoctl((SOCKET)socket, SIO_TCP_INFO, &version, sizeof(version),
+                 &info, sizeof(info), &length, NULL, NULL) == SOCKET_ERROR)
+    {
+        int error = WSAGetLastError();
+        return error == WSAEOPNOTSUPP || error == WSAEINVAL || error == WSAENOPROTOOPT
+               ? -RIG_ENAVAIL : -RIG_EIO;
+    }
+
+    if (length != sizeof(info)) { return -RIG_EIO; }
+
+    /* TCP counts retransmissions in BytesOut. Extend the 32-bit retransmit
+     * counter across wraps before deriving the acknowledged wire position. */
+    *retransmitted += (uint32_t)(info.BytesRetrans - (uint32_t)*retransmitted);
+    uint64_t unacked = *retransmitted + info.BytesInFlight;
+    uint64_t acked = info.BytesOut > unacked ? info.BytesOut - unacked : 0;
+
+    if (acked > submitted) { return -RIG_EIO; }
+
+    uint64_t pending = submitted - acked;
+    *queued = pending > INT_MAX ? INT_MAX : (int)pending;
+    return RIG_OK;
+#else
+    (void)socket; (void)submitted; (void)retransmitted; (void)queued;
+    return -RIG_ENAVAIL;
+#endif
+}
+
+static uint64_t socket_bytes_sent(struct k4_session *s);
+#endif
+
 static int socket_queued(struct k4_session *s, int *queued)
 {
     if (s->udp) { *queued = 0; return RIG_OK; }
 
-#ifdef SO_NWRITE
+#ifdef _WIN32
+    return k4_network_tcp_queued((uintptr_t)s->fd, socket_bytes_sent(s),
+                                 &s->tcp_retransmitted, queued);
+#elif defined(SO_NWRITE)
     socklen_t length = sizeof(*queued);
     return getsockopt(s->fd, SOL_SOCKET, SO_NWRITE, queued,
                       &length) ? -RIG_EIO : RIG_OK;
@@ -1284,8 +1442,8 @@ static int socket_queued(struct k4_session *s, int *queued)
 
 static int socket_writable(struct k4_session *s)
 {
-    struct pollfd descriptor = {s->fd, POLLOUT, 0};
-    return poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLOUT);
+    k4_pollfd_t descriptor = {s->fd, POLLOUT, 0};
+    return k4_poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLOUT);
 }
 
 static uint64_t socket_bytes_sent(struct k4_session *s)
@@ -1371,13 +1529,9 @@ static int audio_write_locked(struct k4_session *s)
     }
     else
     {
-#ifdef MSG_NOSIGNAL
-        n = (int)send(s->fd, data, left, MSG_NOSIGNAL);
-#else
-        n = (int)send(s->fd, data, left, 0);
-#endif
+        n = k4_send(s->fd, data, left);
 
-        if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { return -RIG_EIO; }
+        if (n <= 0 && !k4_sock_wouldblock(k4_sock_errno())) { return -RIG_EIO; }
     }
 
     if (n > 0)
@@ -1737,7 +1891,7 @@ static void *worker(void *opaque)
                 (void)tls_io(s, K4_TLS_SHUTDOWN, NULL, 0);
             }
 
-            shutdown(s->fd, SHUT_RDWR);
+            k4_shutdown_socket(s->fd);
             pthread_mutex_unlock(&s->lock);
             break;
         }
@@ -1750,7 +1904,7 @@ static void *worker(void *opaque)
 
         int queued = 0;
 
-        if (rc == RIG_OK) { rc = socket_queued(s, &queued); }
+        if (rc == RIG_OK && s->tx_queue_available) { rc = socket_queued(s, &queued); }
 
         int control_ready = !s->audio_wire_size
                             && queued < s->tx_backlog_ms * (int)(tx_bytes_per_ms(s) / 2)
@@ -1830,8 +1984,8 @@ static void *worker(void *opaque)
         if (rc != RIG_OK) { fail_locked(s, rc); }
 
         pthread_mutex_unlock(&s->lock);
-        struct pollfd p = {s->fd, POLLIN, 0};
-        poll(&p, 1, 2);
+        k4_pollfd_t p = {s->fd, POLLIN, 0};
+        k4_poll(&p, 1, 2);
     }
 
     return NULL;
@@ -2089,9 +2243,40 @@ static int read_password(struct k4_session *s)
         return RIG_OK;
     }
 
-    struct stat st;
-
     if (!s->password_file[0]) { return open_error(s, "k4_password_file or net_password is not configured", -RIG_ECONF, 0); }
+
+#ifdef _WIN32
+    FILE *fp = fopen(s->password_file, "rb");
+
+    if (!fp) { return open_error(s, "password file open failed; detail is errno", -RIG_ECONF, errno); }
+
+    int rc = -RIG_ECONF;
+    const char *reason = "password file must contain one nonempty line";
+    size_t n = fread(s->password, 1, sizeof(s->password), fp);
+    int extra = fgetc(fp);
+    fclose(fp);
+
+    if (extra != EOF || n == 0 || n >= sizeof(s->password))
+    {
+        reason = n == 0 ? "password file must contain one nonempty line"
+                 : "password file size is outside the supported range";
+    }
+    else
+    {
+        if (n && s->password[n - 1] == '\n') { --n; }
+
+        if (n && s->password[n - 1] == '\r') { --n; }
+
+        if (n > 0 && !memchr(s->password, '\n', n) && !memchr(s->password, 0, n))
+        {
+            s->password_len = n;
+            rc = RIG_OK;
+        }
+    }
+
+    return rc == RIG_OK ? rc : open_error(s, reason, rc, 0);
+#else
+    struct stat st;
 
     int fd = open(s->password_file, O_RDONLY | O_NOFOLLOW);
 
@@ -2128,6 +2313,7 @@ static int read_password(struct k4_session *s)
 
     close(fd);
     return rc == RIG_OK ? rc : open_error(s, reason, rc, detail);
+#endif
 }
 
 static unsigned int psk(SSL *ssl, const char *hint, char *identity,
@@ -2187,7 +2373,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
     s->fd = socket(AF_INET, s->udp ? SOCK_DGRAM : SOCK_STREAM, 0);
 
-    if (s->fd < 0) { return open_error(s, "socket creation failed; detail is errno", -RIG_EIO, errno); }
+    if (s->fd == K4_INVALID_SOCKET) { return open_error(s, "socket creation failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
     int send_buffer = s->tx_backlog_ms * (int)tx_bytes_per_ms(s) * 4;
 
@@ -2197,10 +2383,10 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
         int recv_buffer = 262144;
 
-        if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
-        { return open_error(s, "UDP send-buffer setup failed; detail is errno", -RIG_EIO, errno); }
+        if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+        { return open_error(s, "UDP send-buffer setup failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
-        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &recv_buffer, sizeof(recv_buffer));
+        setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, (const char *)&recv_buffer, sizeof(recv_buffer));
     }
     else
     {
@@ -2208,35 +2394,33 @@ static int connect_session(struct k4_session *s, const char *endpoint)
         /* Kernel accounting includes per-packet memory beyond wire bytes; the
          * output-queue check, rather than this allocation, bounds audio latency. */
 
-        if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))
-                || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
-        { return open_error(s, "TCP latency/buffer setup failed; detail is errno", -RIG_EIO, errno); }
+        if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay))
+                || setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+        { return open_error(s, "TCP latency/buffer setup failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
-        int queued;
-
-        if (socket_queued(s, &queued) != RIG_OK)
-        { return open_error(s, "TCP output-queue accounting unavailable", -RIG_ENAVAIL, 0); }
     }
 
 #ifdef SO_NOSIGPIPE
     {
         int yes = 1;
 
-        if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)))
-        { return open_error(s, "socket SIGPIPE suppression failed", -RIG_EIO, errno); }
+        if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&yes, sizeof(yes)))
+        { return open_error(s, "socket SIGPIPE suppression failed", -RIG_EIO, k4_sock_errno()); }
     }
 #endif
 
-    if (fcntl(s->fd, F_SETFL, O_NONBLOCK) < 0)
-    { return open_error(s, "nonblocking socket setup failed; detail is errno", -RIG_EIO, errno); }
+    if (k4_set_nonblock(s->fd) != 0)
+    { return open_error(s, "nonblocking socket setup failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
     int rc = connect(s->fd, (struct sockaddr *)&address, address_len);
     int64_t deadline = now_ms() + K4_TIMEOUT_MS;
 
     if (rc < 0)
     {
-        if (s->udp || errno != EINPROGRESS)
-        { return open_error(s, s->udp ? "UDP connect failed; detail is errno" : "TCP connect failed; detail is errno", -RIG_EIO, errno); }
+        int err = k4_sock_errno();
+
+        if (s->udp || !k4_sock_inprogress(err))
+        { return open_error(s, s->udp ? "UDP connect failed; detail is errno" : "TCP connect failed; detail is errno", -RIG_EIO, err); }
 
         rc = socket_wait(s->fd, POLLOUT, deadline);
 
@@ -2245,15 +2429,31 @@ static int connect_session(struct k4_session *s, const char *endpoint)
         int error = 0;
         socklen_t len = sizeof(error);
 
-        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &error, &len))
-        { return open_error(s, "TCP connection status failed; detail is errno", -RIG_EIO, errno); }
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &len))
+        { return open_error(s, "TCP connection status failed; detail is errno", -RIG_EIO, k4_sock_errno()); }
 
         if (error) { return open_error(s, "TCP connect failed; detail is errno", -RIG_EIO, error); }
     }
 
     /* Some kernels retune send capacity during connect. */
-    if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)))
-    { return open_error(s, "connected socket send-buffer setup failed", -RIG_EIO, errno); }
+    if (setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer, sizeof(send_buffer)))
+    { return open_error(s, "connected socket send-buffer setup failed", -RIG_EIO, k4_sock_errno()); }
+
+#ifdef _WIN32
+    s->tcp_retransmitted = 0;
+#endif
+    int queued;
+    rc = socket_queued(s, &queued);
+    s->tx_queue_available = !s->udp && rc == RIG_OK;
+
+    if (rc != RIG_OK && rc != -RIG_ENAVAIL)
+    { return open_error(s, "socket output-queue query failed", rc, 0); }
+
+    if (!s->udp && !s->tx_queue_available)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "K4 backend: TCP audio TX unavailable without output-queue accounting\n");
+    }
 
     if (s->tls)
     {
@@ -2276,7 +2476,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
 
         if (s->udp)
         {
-            BIO *bio = BIO_new_dgram(s->fd, BIO_NOCLOSE);
+            BIO *bio = BIO_new_dgram((int)s->fd, BIO_NOCLOSE);
 
             if (!bio) { return open_error(s, "DTLS datagram BIO creation failed", -RIG_EIO, 0); }
 
@@ -2287,7 +2487,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
         }
         else
         {
-            SSL_set_fd(s->ssl, s->fd);
+            SSL_set_fd(s->ssl, (int)s->fd);
         }
 
         for (;;)
@@ -2295,7 +2495,7 @@ static int connect_session(struct k4_session *s, const char *endpoint)
             ERR_clear_error();
             errno = 0;
             rc = tls_io(s, K4_TLS_CONNECT, NULL, 0);
-            int saved_errno = errno;
+            int saved_errno = k4_sock_errno();
 
             if (rc == 1) { break; }
 
@@ -2387,7 +2587,7 @@ static int k4_close(RIG *rig)
 
     if (s->ssl_ctx) { SSL_CTX_free(s->ssl_ctx); s->ssl_ctx = NULL; }
 
-    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    if (s->fd != K4_INVALID_SOCKET) { k4_close_socket(s->fd); s->fd = K4_INVALID_SOCKET; }
 
     OPENSSL_cleanse(s->password, sizeof(s->password));
     s->password_len = 0;
@@ -2549,7 +2749,8 @@ static int k4_open(RIG *rig)
         session_caps[1].sample_rates[0] = 12000;
         session_caps[1].channels[0] = session_tx_channels(s);
         session_caps[1].max_streams = 1;
-        rc = stream_set_session_caps(rig, session_caps, !s->udp ? 2 : 1);
+        rc = stream_set_session_caps(rig, session_caps,
+                                     s->tx_queue_available ? 2 : 1);
     }
 
     if (rc != RIG_OK) { open_error(s, stage, rc, 0); k4_close(rig); }
@@ -2574,7 +2775,20 @@ static int k4_init(RIG *rig)
 
     ((struct kenwood_priv_data *)STATE(rig)->priv)->data = s;
     s->rig = rig;
-    s->fd = -1;
+    s->fd = K4_INVALID_SOCKET;
+#ifdef _WIN32
+    WSADATA wsa;
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        free(s);
+        ((struct kenwood_priv_data *)STATE(rig)->priv)->data = NULL;
+        kenwood_cleanup(rig);
+        return -RIG_EIO;
+    }
+
+    s->wsa_started = 1;
+#endif
     s->tls = 1;
     s->encode_mode = 1;
     s->opus_bitrate = 24000;
@@ -2588,7 +2802,7 @@ static int k4_init(RIG *rig)
     pthread_mutex_init(&s->lock, NULL);
     pthread_mutex_init(&s->transaction, NULL);
     pthread_mutex_init(&s->ptt_lock, NULL);
-#if defined(_POSIX_CLOCK_SELECTION) && _POSIX_CLOCK_SELECTION >= 0
+#if !defined(_WIN32) && defined(_POSIX_CLOCK_SELECTION) && _POSIX_CLOCK_SELECTION >= 0
     pthread_condattr_t attr;
 
     if (pthread_condattr_init(&attr) == 0)
@@ -2618,6 +2832,11 @@ static int k4_cleanup(RIG *rig)
         pthread_mutex_destroy(&s->transaction);
         pthread_mutex_destroy(&s->ptt_lock);
         pthread_mutex_destroy(&s->lock);
+#ifdef _WIN32
+
+        if (s->wsa_started) { WSACleanup(); s->wsa_started = 0; }
+
+#endif
         free(s);
         ((struct kenwood_priv_data *)STATE(rig)->priv)->data = NULL;
     }
@@ -2774,8 +2993,9 @@ static int k4_get_conf(RIG *rig, hamlib_token_t token, char *value)
         int enabled = 0;
         socklen_t length = sizeof(enabled);
 
-        if (s->udp || s->fd < 0
-                || getsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length)) { return -RIG_ENAVAIL; }
+        if (s->udp || s->fd == K4_INVALID_SOCKET
+                || getsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, (char *)&enabled, &length))
+        { return -RIG_ENAVAIL; }
 
         sprintf(value, "%d", enabled);
     }
@@ -2961,6 +3181,8 @@ static int k4_stream_open(RIG *rig, struct rig_stream *stream)
     if (!rx && stream->type != RIG_STREAM_TYPE_AUDIO_TX) { return -RIG_ENAVAIL; }
 
     if (!rx && s->udp) { return -RIG_ENAVAIL; }
+
+    if (!rx && !s->tx_queue_available) { return -RIG_ENAVAIL; }
 
     if (!rx && PTTPORT(rig)->type.ptt != RIG_PTT_RIG
             && PTTPORT(rig)->type.ptt != RIG_PTT_RIG_MICDATA)
@@ -3224,9 +3446,7 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
             break;
         }
 
-        struct timespec pause = {0, 10000000};
-
-        nanosleep(&pause, NULL);
+        k4_sleep_ms(10);
     }
 
     pthread_mutex_lock(&s->lock);

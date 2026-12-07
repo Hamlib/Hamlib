@@ -3,10 +3,13 @@
 #ifdef HAVE_CONFIG_H
 #include "hamlib/config.h"
 #endif
+#if defined(_WIN32) && defined(HAVE_K4_OPENSSL)
+#include <winsock2.h>
+#endif
 #include "acutest.h"
 #include "test_debug.h"
 
-#if defined(_WIN32) || !defined(HAVE_K4_OPENSSL)
+#if !defined(HAVE_K4_OPENSSL)
 static void unavailable(void)
 {
     TEST_ASSERT(rig_load_backend("kenwood") == RIG_OK);
@@ -14,6 +17,123 @@ static void unavailable(void)
     TEST_CHECK(rig_get_caps(RIG_MODEL_K4NET) == NULL);
 }
 TEST_LIST = {{"unavailable", unavailable}, {NULL, NULL}};
+#elif defined(_WIN32)
+#include <string.h>
+#include "k4_network.h"
+
+static void win32_config_smoke(void)
+{
+    RIG *rig = rig_init(RIG_MODEL_K4NET);
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "net_password"),
+                            "tester") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em0") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_transport"),
+                            "udp") == RIG_OK);
+    char val[64] = "";
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "k4_audio_format"),
+                             val, sizeof(val)) == RIG_OK);
+    TEST_CHECK(strcmp(val, "em0") == 0);
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "k4_transport"),
+                             val, sizeof(val)) == RIG_OK);
+    TEST_CHECK(strcmp(val, "udp") == 0);
+    rig_cleanup(rig);
+}
+static void win32_tcp_pending_bytes(void)
+{
+    WSADATA wsa;
+    TEST_ASSERT(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET sender = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(listener != INVALID_SOCKET && sender != INVALID_SOCKET);
+    int receive_buffer = 8192, send_buffer = 128 * 1024;
+    TEST_ASSERT(setsockopt(listener, SOL_SOCKET, SO_RCVBUF,
+                           (const char *)&receive_buffer, sizeof(receive_buffer)) == 0);
+    TEST_ASSERT(setsockopt(sender, SOL_SOCKET, SO_SNDBUF,
+                           (const char *)&send_buffer, sizeof(send_buffer)) == 0);
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int length = sizeof(address);
+    TEST_ASSERT(bind(listener, (struct sockaddr *)&address, length) == 0);
+    TEST_ASSERT(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
+    TEST_ASSERT(listen(listener, 1) == 0);
+    TEST_ASSERT(connect(sender, (struct sockaddr *)&address, length) == 0);
+    SOCKET receiver = accept(listener, NULL, NULL);
+    TEST_ASSERT(receiver != INVALID_SOCKET);
+    uint64_t retransmitted = 0;
+    int queued = -1;
+    int rc = k4_network_tcp_queued(sender, 0, &retransmitted, &queued);
+
+    if (rc == -RIG_ENAVAIL)
+    {
+        TEST_MSG("TCP output-queue statistics unavailable on this Windows version");
+    }
+    else
+    {
+        TEST_ASSERT(rc == RIG_OK && queued == 0);
+        u_long nonblocking = 1;
+        TEST_ASSERT(ioctlsocket(sender, FIONBIO, &nonblocking) == 0);
+        char data[1024] = {0};
+        uint64_t submitted = 0;
+
+        for (;;)
+        {
+            int n = send(sender, data, sizeof(data), 0);
+
+            if (n == SOCKET_ERROR)
+            {
+                TEST_ASSERT(WSAGetLastError() == WSAEWOULDBLOCK);
+                break;
+            }
+
+            TEST_ASSERT(n > 0 && submitted < 4 * 1024 * 1024);
+            submitted += (unsigned)n;
+        }
+
+        TEST_ASSERT(k4_network_tcp_queued(sender, submitted, &retransmitted,
+                                          &queued) == RIG_OK);
+        TEST_CHECK(queued > receive_buffer);
+        DWORD timeout = 5000;
+        TEST_ASSERT(setsockopt(receiver, SOL_SOCKET, SO_RCVTIMEO,
+                               (const char *)&timeout, sizeof(timeout)) == 0);
+        uint64_t received = 0;
+
+        while (received < submitted)
+        {
+            int n = recv(receiver, data, sizeof(data), 0);
+            TEST_ASSERT(n > 0);
+            received += (unsigned)n;
+        }
+
+        DWORD start = GetTickCount();
+
+        do
+        {
+            TEST_ASSERT(k4_network_tcp_queued(sender, submitted, &retransmitted,
+                                              &queued) == RIG_OK);
+
+            if (!queued) { break; }
+
+            Sleep(1);
+        }
+        while (GetTickCount() - start < timeout);
+
+        TEST_CHECK(queued == 0);
+    }
+
+    closesocket(receiver);
+    closesocket(sender);
+    closesocket(listener);
+    WSACleanup();
+}
+TEST_LIST =
+{
+    {"win32_config_smoke", win32_config_smoke},
+    {"win32_tcp_pending_bytes", win32_tcp_pending_bytes},
+    {NULL, NULL}
+};
 #else
 
 #include <arpa/inet.h>
