@@ -601,6 +601,18 @@ AS_IF([test "x$with_k4_network" != xno], [
     ])
 ])
 
+AC_SUBST([HAMLIB_PC_K4_OPUS])
+AC_ARG_WITH([k4-opus],
+    [AS_HELP_STRING([--without-k4-opus], [disable optional libopus support for K4 EM2/EM3 audio])],
+    [], [with_k4_opus=yes])
+HAMLIB_PC_K4_OPUS=""
+AS_IF([test "x$have_k4_openssl" = xyes && test "x$with_k4_opus" != xno], [
+    PKG_CHECK_MODULES([K4_OPUS], [opus >= 1.1],
+        [AC_DEFINE([HAVE_K4_OPUS], [1], [Build K4 Opus EM2/EM3 audio support])
+         HAMLIB_PC_K4_OPUS="opus >= 1.1"],
+        [AC_MSG_WARN([libopus not found; K4 EM2/EM3 Opus audio unavailable])])
+])
+
 dnl Check for libsamplerate, used for stream resampling.
 dnl Require >= 0.1.9: that is the first BSD-2-Clause release; earlier
 dnl versions were GPL and would conflict with the LGPL frontend.
