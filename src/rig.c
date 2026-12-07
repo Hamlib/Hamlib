@@ -7790,12 +7790,17 @@ static int morse_chunk_size(const RIG *rig)
  * Hands msg to the backend in pieces it can take, under the rig lock.
  * A backend sends at most morse_chunk_size() characters per call and
  * reports success for them, so a longer text would lose its tail.
+ * A send to another VFO switches to it and back under the same lock, so
+ * no other call sees the rig on the wrong VFO in between.
  */
 static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 {
+    const struct rig_caps *caps = rig->caps;
     const int chunk = morse_chunk_size(rig);
     int len = strlen(msg);
     int retcode = RIG_OK;
+    int switch_vfo;
+    vfo_t curr_vfo = RIG_VFO_NONE;
     char *piece = calloc(1, chunk + 1);
 
     if (piece == NULL)
@@ -7805,6 +7810,13 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 
     LOCK(1);
     morse_send_begin(rig);
+    curr_vfo = rig_get_current_vfo_state(rig);
+    switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
+
+    if (switch_vfo)
+    {
+        retcode = caps->set_vfo(rig, vfo);
+    }
 
     while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
     {
@@ -7812,9 +7824,20 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 
         memcpy(piece, msg, n);
         piece[n] = '\0';
-        retcode = rig->caps->send_morse(rig, vfo, piece);
+        retcode = caps->send_morse(rig, vfo, piece);
         msg += n;
         len -= n;
+    }
+
+    if (switch_vfo)
+    {
+        /* try and revert even if we had an error above */
+        int rc2 = caps->set_vfo(rig, curr_vfo);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = rc2;
+        }
     }
 
     LOCK(0);
@@ -7840,8 +7863,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     const struct rig_caps *caps;
     struct rig_state *rs;
-    int retcode = -RIG_EINTERNAL, rc2;
-    vfo_t curr_vfo;
+    int retcode = -RIG_EINTERNAL;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -7903,25 +7925,8 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        RETURNFUNC(retcode);
-    }
-
-    HAMLIB_TRACE;
-    retcode = caps->send_morse(rig, vfo, msg);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
-
+    // Another VFO bypasses the queue: the thread sends to the current VFO.
+    retcode = morse_send_direct(rig, vfo, msg);
     RETURNFUNC(retcode);
 }
 

@@ -31,12 +31,17 @@
 #include "misc.h"
 #include "rig_internal.h"
 #include "fifo.h"
+#include "cache.h"
 
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_MORSE_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 998)
 
 static pthread_mutex_t sent_lock = PTHREAD_MUTEX_INITIALIZER;
 static char sent[256];
+
+/* The VFOs the backend was switched to, in order. */
+static vfo_t vfo_calls[8];
+static int vfo_call_count;
 
 static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
@@ -90,6 +95,9 @@ static int hold_at_checkpoint(RIG *rig)
             continue;
         }
 
+        /* A release lets one hold go. */
+        __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+
         if (!stub_waits_for_abort)
         {
             break;
@@ -120,6 +128,32 @@ static int stub_is_waiting(void)
     return __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE);
 }
 
+/* Lets the held call go and waits until it has left the checkpoint. */
+static void release_stub(void)
+{
+    int i;
+
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 300 && __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+}
+
+/* Holds the next stub_holds calls at the checkpoint, whichever backend
+ * entry they come through. */
+static int hold_if_asked(RIG *rig)
+{
+    if (__atomic_load_n(&stub_holds, __ATOMIC_ACQUIRE) <= 0)
+    {
+        return 0;
+    }
+
+    __atomic_sub_fetch(&stub_holds, 1, __ATOMIC_ACQ_REL);
+    return hold_at_checkpoint(rig);
+}
+
 /* Runs on the Morse thread: records what the backend was asked to send. */
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
@@ -130,14 +164,9 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         return RIG_OK;
     }
 
-    if (__atomic_load_n(&stub_holds, __ATOMIC_ACQUIRE) > 0)
+    if (hold_if_asked(rig))
     {
-        __atomic_sub_fetch(&stub_holds, 1, __ATOMIC_ACQ_REL);
-
-        if (hold_at_checkpoint(rig))
-        {
-            return RIG_OK;  /* abandoned, as the backends do */
-        }
+        return RIG_OK;  /* abandoned, as the backends do */
     }
 
     pthread_mutex_lock(&sent_lock);
@@ -160,6 +189,21 @@ static int stub_stop_morse(RIG *rig, vfo_t vfo)
     return RIG_OK;
 }
 
+static int stub_set_vfo(RIG *rig, vfo_t vfo)
+{
+    hold_if_asked(rig);
+    pthread_mutex_lock(&sent_lock);
+
+    if (vfo_call_count < (int)(sizeof(vfo_calls) / sizeof(vfo_calls[0])))
+    {
+        vfo_calls[vfo_call_count] = vfo;
+    }
+
+    vfo_call_count++;
+    pthread_mutex_unlock(&sent_lock);
+    return RIG_OK;
+}
+
 static struct rig_caps morse_caps =
 {
     .rig_model = TEST_MORSE_MODEL,
@@ -173,6 +217,7 @@ static struct rig_caps morse_caps =
     .timeout = 200,
     .retry = 0,
     .get_mode = stub_get_mode,
+    .set_vfo = stub_set_vfo,
     .send_morse = stub_send_morse,
     .stop_morse = stub_stop_morse,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
@@ -197,6 +242,7 @@ static RIG *open_test_rig(void)
     sent[0] = '\0';
     send_calls = 0;
     longest_send = 0;
+    vfo_call_count = 0;
     pthread_mutex_unlock(&sent_lock);
 
     rig = rig_init(TEST_MORSE_MODEL);
@@ -412,6 +458,7 @@ static void test_stop_waits_until_the_queue_is_free(void)
 struct direct_send
 {
     RIG *rig;
+    vfo_t vfo;      /* RIG_VFO_NONE sends to the current VFO */
     const char *text;
     int send_rc;
     int done;
@@ -420,8 +467,9 @@ struct direct_send
 static void *send_direct(void *arg)
 {
     struct direct_send *run = arg;
+    vfo_t vfo = run->vfo == RIG_VFO_NONE ? RIG_VFO_CURR : run->vfo;
 
-    run->send_rc = rig_send_morse(run->rig, RIG_VFO_CURR, run->text);
+    run->send_rc = rig_send_morse(run->rig, vfo, run->text);
     __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -606,6 +654,67 @@ static void test_direct_send_honors_the_backend_chunk_size(void)
     TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
     TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
                 longest_send);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    morse_caps.morse_qsize = 0;
+    rig_cleanup(rig);
+}
+
+/* A send to another VFO goes to the backend directly, with or without a
+ * queue.  It must be chunked like a send to the current VFO, and the rig
+ * lock must be held from the switch to that VFO until the switch back. */
+static void test_direct_send_to_another_vfo_is_chunked_under_the_lock(void)
+{
+    struct direct_send run = { 0 };
+    pthread_t thread;
+    RIG *rig;
+    int step;
+
+    morse_caps.morse_qsize = 3;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    /* Five backend calls: switch, three chunks, switch back.  Each is held
+     * so the test can see whether the lock is held at that point. */
+    stub_holds = 5;
+    stub_holds_until_released = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    run.rig = rig;
+    run.vfo = RIG_VFO_B;
+    run.text = "ABCDEFG";
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
+
+    for (step = 0; step < 5; step++)
+    {
+        int lock_rc;
+
+        TEST_ASSERT_(stub_is_waiting(), "the backend is in call %d", step + 1);
+        lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+        TEST_CHECK_(lock_rc == EBUSY, "the rig lock is held during call %d",
+                    step + 1);
+
+        if (lock_rc == 0)
+        {
+            pthread_mutex_unlock(&STATE(rig)->api_mutex);
+        }
+
+        release_stub();
+    }
+
+    stub_holds_until_released = 0;
+    TEST_ASSERT_(finished(&run.done), "the send returns within 5 s");
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.send_rc == RIG_OK);
+    TEST_CHECK(sent_equals("ABCDEFG"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
+    TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
+                longest_send);
+    TEST_CHECK_(vfo_call_count == 2 && vfo_calls[0] == RIG_VFO_B
+                && vfo_calls[1] == RIG_VFO_A,
+                "switched to VFO B and back to A (%d switches)", vfo_call_count);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     morse_caps.morse_qsize = 0;
     rig_cleanup(rig);
@@ -856,6 +965,8 @@ TEST_LIST =
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "direct_send_honors_the_backend_chunk_size",
       test_direct_send_honors_the_backend_chunk_size },
+    { "direct_send_to_another_vfo_is_chunked_under_the_lock",
+      test_direct_send_to_another_vfo_is_chunked_under_the_lock },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "a_later_send_does_not_hide_a_stop",
