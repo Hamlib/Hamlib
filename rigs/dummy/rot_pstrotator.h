@@ -56,7 +56,7 @@ struct pstrotator_rot_priv_data
     int sockfd2; // the reply port for PSTRotator which is port+1
     struct in_addr peer; // PSTRotator's address; replies from elsewhere are dropped
     int have_peer;
-    volatile unsigned long dropped_reports; // replies from other hosts, not applied
+    unsigned long dropped_reports; // replies from other hosts, not applied; atomic
 
     pthread_t threadid;
 

@@ -230,7 +230,10 @@ static void *pstrotator_handler_start(void *arg)
         if (readPacket(priv->sockfd2, buf, sizeof(buf), 1,
                        priv->have_peer ? &priv->peer : NULL) < 0)
         {
-            priv->dropped_reports++;
+            /* The report is done with, and nothing of it reached the
+             * position, so a reader that sees this count can rely on that. */
+            __atomic_add_fetch(&priv->dropped_reports, 1, __ATOMIC_RELEASE);
+            continue;
         }
 
         if (strlen(buf) == 0)
@@ -349,7 +352,7 @@ static int pstrotator_rot_open(ROT *rot)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: pathname=%s\n", __func__,
               ROTPORT(rot)->pathname);
     set_peer_from_command_socket(rot);
-    priv->dropped_reports = 0;
+    __atomic_store_n(&priv->dropped_reports, 0, __ATOMIC_RELEASE);
 
     if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
     {
