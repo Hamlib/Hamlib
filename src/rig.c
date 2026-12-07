@@ -1936,6 +1936,11 @@ int HAMLIB_API rig_close(RIG *rig)
     /*
      * FIXME: what happens if PTT and rig ports are the same?
      *          (eg. ptt_type = RIG_PTT_SERIAL)
+     *
+     * A PTT or DCD serial port of its own is closed with ser_close(), not
+     * port_close(): only the rig port goes through port_open(), which sets
+     * the async pipe descriptors to -1, so port_close() on the others would
+     * take their zeroed descriptors for open pipes and close stdin.
      */
     switch (pttp->type.ptt)
     {
@@ -1953,7 +1958,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -1968,7 +1973,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -2008,7 +2013,7 @@ int HAMLIB_API rig_close(RIG *rig)
     case RIG_DCD_SERIAL_CAR:
         if (dcdp->fd != rp->fd)
         {
-            port_close(dcdp, RIG_PORT_SERIAL);
+            ser_close(dcdp);
         }
 
         break;
