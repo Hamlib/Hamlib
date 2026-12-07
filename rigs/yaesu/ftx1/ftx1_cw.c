@@ -199,6 +199,13 @@ static int ftx1_wait_tx(RIG *rig, int want_keyed, int timeout_ms)
             return 0;
         }
 
+        /* A stop that arrived during the query is waiting for the rig
+         * lock; an idle answer must not start playback ahead of it. */
+        if (rig_morse_abort_requested(rig))
+        {
+            return 0;
+        }
+
         if ((ptt != RIG_PTT_OFF) == (want_keyed != 0))
         {
             return 1;
