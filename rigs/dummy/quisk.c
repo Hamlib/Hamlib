@@ -152,8 +152,12 @@ struct quisk_priv_data
     int rigctld_vfo_mode;
     vfo_t rx_vfo;
     vfo_t tx_vfo;
-    /* The server rig's tones, with room for the 0 terminator.  Each handle
-     * keeps its own; the caps are shared between handles. */
+    /* This handle's view of the caps: the model's caps with the tone lists
+     * the server advertised.  rig->caps points here while the handle lives;
+     * the model's caps are shared between handles and never written. */
+    struct rig_caps caps;
+    struct rig_caps *model_caps;
+    /* The server rig's tones, with room for the 0 terminator. */
     tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
     tone_t dcs_list[DCS_LIST_SIZE + 1];
 };
@@ -331,12 +335,22 @@ static int quisk_init(RIG *rig)
     priv->vfo_curr = RIG_VFO_A;
     priv->rigctld_vfo_mode = 0;
 
+    priv->model_caps = rig->caps;
+    priv->caps = *rig->caps;
+    rig->caps = &priv->caps;
+
     return RIG_OK;
 }
 
 static int quisk_cleanup(RIG *rig)
 {
-    if (STATE(rig)->priv) { free(STATE(rig)->priv); }
+    struct quisk_priv_data *priv = STATE(rig)->priv;
+
+    if (priv)
+    {
+        rig->caps = priv->model_caps;
+        free(priv);
+    }
 
     STATE(rig)->priv = NULL;
     return RIG_OK;
@@ -363,8 +377,10 @@ static int quisk_open(RIG *rig)
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_A;
     /* until dump_state says otherwise */
-    rs->ctcss_list = rig->caps->ctcss_list;
-    rs->dcs_list = rig->caps->dcs_list;
+    priv->caps.ctcss_list = priv->model_caps->ctcss_list;
+    priv->caps.dcs_list = priv->model_caps->dcs_list;
+    rs->ctcss_list = priv->caps.ctcss_list;
+    rs->dcs_list = priv->caps.dcs_list;
 
     SNPRINTF(cmd, sizeof(cmd), "\\dump_state\n");
 
@@ -890,6 +906,7 @@ static int quisk_open(RIG *rig)
                 }
 
                 memcpy(priv->ctcss_list, parsed_tones, sizeof(priv->ctcss_list));
+                priv->caps.ctcss_list = priv->ctcss_list;
                 rs->ctcss_list = priv->ctcss_list;
             }
             else if (strcmp(setting, "dcs_list") == 0)
@@ -907,6 +924,7 @@ static int quisk_open(RIG *rig)
                 for (i = 0; i < n && dcs[i] != 0; i++) { priv->dcs_list[i] = dcs[i]; }
 
                 priv->dcs_list[i] = 0;
+                priv->caps.dcs_list = priv->dcs_list;
                 rs->dcs_list = priv->dcs_list;
             }
             else if (strcmp(setting, "agc_levels") == 0)
