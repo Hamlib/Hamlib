@@ -88,6 +88,7 @@ struct radio
     char password_path[80];
     int tls;
     unsigned char rx_sequence;
+    int encode_mode, force_em_reply;
     int read_stall_ms, stall_active, stall_done, stall_rx_frames, receive_window;
     struct playout playout;
     SSL_CTX *tls_context;
@@ -371,7 +372,8 @@ static void command(struct radio *m, const char *text)
             cat(m, dump);
         }
 
-        strcpy(reply, "EM1;");
+        snprintf(reply, sizeof(reply), "EM%d;",
+                 m->force_em_reply >= 0 ? m->force_em_reply : m->encode_mode);
     }
     else if (!strcmp(text, "ID")) { strcpy(reply, "ID017;"); }
     else if (!strcmp(text, "SN")) { strcpy(reply, "SN12345;"); }
@@ -559,9 +561,10 @@ static void command(struct radio *m, const char *text)
     else if (strlen(text) == 3 && !strncmp(text, "SL", 2) && text[2] >= '0'
              && text[2] <= '7')
     { ++m->latency_commands; m->latency_value = text[2] - '0'; }
-    else if (!strcmp(text, "RDY") || !strcmp(text, "K40") || !strcmp(text, "K22")
-             || !strcmp(text, "EM1"))
+    else if (!strcmp(text, "RDY") || !strcmp(text, "K40") || !strcmp(text, "K22"))
     { ++m->settings; }
+    else if (!strcmp(text, "EM0") || !strcmp(text, "EM1"))
+    { m->encode_mode = text[2] - '0'; ++m->settings; }
     else
     {
         fprintf(stderr, "Unexpected mock CAT command: %s\n", text);
@@ -602,15 +605,17 @@ static void receive_payload(struct radio *m, unsigned char *p, size_t n)
 
         unsigned samples = n >= 7 ? p[4] | ((unsigned)p[5] << 8) : 0;
 
-        if (n < 7 || p[1] != 1 || p[3] != 1 || p[6] != 0
-                || !samples || samples > 240 || n != 7 + samples * 4
+        if (n < 7 || p[1] != 1 || p[3] != (unsigned char)m->encode_mode || p[6] != 0
+                || !samples || samples > 240
+                || n != 7 + samples * (m->encode_mode == 0 ? 8u : 4u)
                 || !m->tx || m->captured + n - 7 > CAPTURE_BYTES)
         { ++m->bad; return; }
 
         memcpy(m->capture + m->captured, p + 7, n - 7);
         m->captured += n - 7;
         ++m->audio_frames;
-        playout_receive(m, p, samples);
+
+        if (p[3] == 1) { playout_receive(m, p, samples); }
     }
     else { ++m->bad; }
 }
@@ -792,6 +797,8 @@ static int start(struct radio *m)
     memset(m, 0, sizeof(*m));
     m->client = -1;
     m->sub = 1;
+    m->encode_mode = 1;
+    m->force_em_reply = -1;
     m->freq_a = m->freq_b = 10136000;
     strcpy(m->power_reply, "PC030L");
     strcpy(m->mix, "A.B");
@@ -866,21 +873,29 @@ static RIG *configure(struct radio *m, const char *receiver)
     return rig;
 }
 
-static int open_stream(RIG *rig, int tx, int rate, int channels, size_t bytes,
-                       rig_stream_t **stream)
+static int open_stream_fmt(RIG *rig, int tx, rig_stream_format_t format,
+                           int rate, int channels, size_t bytes,
+                           rig_stream_t **stream)
 {
     struct rig_stream_config *c = rig_stream_config_alloc();
 
     if (!c) { return -RIG_ENOMEM; }
 
     c->type = tx ? RIG_STREAM_TYPE_AUDIO_TX : RIG_STREAM_TYPE_AUDIO_RX;
-    c->format = RIG_STREAM_FORMAT_PCM_S16;
+    c->format = format;
     c->sample_rate = rate;
     c->channels = channels;
     c->buffer_bytes = bytes;
     int ret = rig_stream_open(rig, c, stream);
     rig_stream_config_free(c);
     return ret;
+}
+
+static int open_stream(RIG *rig, int tx, int rate, int channels, size_t bytes,
+                       rig_stream_t **stream)
+{
+    return open_stream_fmt(rig, tx, RIG_STREAM_FORMAT_PCM_S16, rate, channels,
+                           bytes, stream);
 }
 
 static void inject_audio(struct radio *m, int version)
@@ -4183,6 +4198,201 @@ static void test_net_password_auth_and_conflict(void)
     }
 }
 
+static void put_le32(unsigned char *dst, int32_t value)
+{
+    uint32_t u = (uint32_t)value;
+    dst[0] = (unsigned char)u;
+    dst[1] = (unsigned char)(u >> 8);
+    dst[2] = (unsigned char)(u >> 16);
+    dst[3] = (unsigned char)(u >> 24);
+}
+
+static int32_t get_le32(const unsigned char *src)
+{
+    uint32_t u = (uint32_t)src[0] | ((uint32_t)src[1] << 8)
+                 | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+    return (int32_t)u;
+}
+
+static int send_em0_samples(struct radio *m, int version, const int32_t *left,
+                            const int32_t *right, unsigned samples)
+{
+    unsigned char payload[7 + 240 * 8] = {1, 1, 0, 0, 0, 0, 0};
+    size_t h = version == 0 ? 6 : 7;
+
+    if (!samples || samples > 240) { return -1; }
+
+    payload[1] = (unsigned char)version;
+    payload[2] = m->rx_sequence++;
+    payload[3] = 0;
+    payload[4] = (unsigned char)samples;
+    payload[5] = (unsigned char)(samples >> 8);
+
+    for (unsigned i = 0; i < samples; ++i)
+    {
+        put_le32(payload + h + i * 8, left[i]);
+        put_le32(payload + h + i * 8 + 4, right[i]);
+    }
+
+    return send_payload(m, payload, h + samples * 8);
+}
+
+static void test_em0_rx_decodes_24bit_s32le(void)
+{
+    const int32_t left[4] = {0, 8388607, -8388608, 1000 * 256};
+    const int32_t right[4] = {4194304, -4194304, 2000 * 256, -1};
+
+    for (int receiver = 0; receiver <= 1; ++receiver)
+    {
+        for (int version = 0; version <= 1; ++version)
+        {
+            struct radio m;
+            TEST_ASSERT(start(&m) == 0);
+            m.tls = 1;
+            RIG *rig = configure(&m, receiver ? "Sub" : "Main");
+            TEST_ASSERT(rig != NULL);
+            TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                    "em0") == RIG_OK);
+            TEST_ASSERT(rig_open(rig) == RIG_OK);
+            rig_stream_t *rx = NULL;
+            TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_F32, 12000,
+                                        1, 0, &rx) == RIG_OK);
+            pthread_mutex_lock(&m.lock);
+            TEST_CHECK(send_em0_samples(&m, version, left, right, 4) == 0);
+            pthread_mutex_unlock(&m.lock);
+            float out[4] = {0};
+            size_t got = 0;
+            TEST_CHECK(rig_stream_read(rig, rx, out, sizeof(out), &got, 1000,
+                                       NULL) == RIG_OK);
+            TEST_CHECK(got == sizeof(out));
+            const int32_t *expected_src = receiver ? right : left;
+
+            for (int i = 0; i < 4; ++i)
+            {
+                float expected = (float)expected_src[i] / 8388608.0f;
+                TEST_CHECK(fabsf(out[i] - expected) < 1e-7f);
+            }
+
+            if (!receiver)
+            {
+                /* Exact 256x normalization parity with EM1 1000 / 32768.0f. */
+                TEST_CHECK(fabsf(out[3] - (1000.0f / 32768.0f)) < 1e-7f);
+            }
+
+            rig_stream_close(rig, rx);
+            rig_close(rig);
+            rig_cleanup(rig);
+            stop(&m);
+        }
+    }
+}
+
+static void test_em0_tx_encodes_24bit_s32le_clamped(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                            "em0") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(open_stream_fmt(rig, 1, RIG_STREAM_FORMAT_PCM_F32, 12000, 2,
+                                0, &tx) == RIG_OK);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    float pcm[8] = {0.0f, 0.5f, -0.5f, 1.5f, -2.0f, NAN, 1.0f, -1.0f};
+    size_t wrote = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
+                                NULL) == RIG_OK);
+    TEST_CHECK(wrote == sizeof(pcm));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    await_capture(&m, 4 * 8);
+    int32_t expected[8] = {0, 4194304, -4194304, 8388607, -8388608, 0, 8388607, -8388607};
+
+    for (int i = 0; i < 8; ++i)
+    {
+        int32_t got = get_le32(m.capture + i * 4);
+        TEST_CHECK(abs(got - expected[i]) <= 1);
+        TEST_MSG("sample %d got=%d expected=%d", i, (int)got, (int)expected[i]);
+    }
+
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+static void test_em0_and_em1_mismatch_rejected(void)
+{
+    /* Invalid k4_audio_format option is rejected. */
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        RIG *rig = configure(&m, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                "invalid") == -RIG_EINVAL);
+        char val[32] = "";
+        TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                 val, sizeof(val)) == RIG_OK);
+        TEST_CHECK(strcmp(val, "em1") == 0);
+        rig_cleanup(rig);
+        stop(&m);
+    }
+
+    /* Radio reporting wrong EM reply fails rig_open with -RIG_EPROTO. */
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        m.force_em_reply = 1;
+        RIG *rig = configure(&m, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                "em0") == RIG_OK);
+        TEST_CHECK(rig_open(rig) == -RIG_EPROTO);
+        rig_cleanup(rig);
+        stop(&m);
+    }
+
+    /* Session caps match active encode mode, and mismatched wire packet fails RX. */
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        RIG *rig = configure(&m, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_format"),
+                                "em0") == RIG_OK);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        const struct rig_stream_caps *caps = rig_stream_caps_at(rig, 0);
+        TEST_ASSERT(caps != NULL);
+        TEST_CHECK((caps->formats & RIG_STREAM_FORMAT_PCM_F32) != 0);
+        caps = rig_stream_caps_at(rig, 1);
+        TEST_ASSERT(caps != NULL);
+        TEST_CHECK((caps->formats & RIG_STREAM_FORMAT_PCM_F32) != 0);
+        struct rig_stream fake = {0};
+        fake.type = RIG_STREAM_TYPE_AUDIO_RX;
+        fake.backend_config.format = RIG_STREAM_FORMAT_PCM_S16;
+        fake.backend_config.sample_rate = 12000;
+        fake.backend_config.channels = 1;
+        TEST_CHECK(rig->caps->stream_open(rig, &fake) == -RIG_EINVAL);
+        rig_stream_t *rx = NULL;
+        TEST_ASSERT(open_stream_fmt(rig, 0, RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                    0, &rx) == RIG_OK);
+        TEST_CHECK(rx->backend_config.format == RIG_STREAM_FORMAT_PCM_F32);
+        TEST_CHECK(rx->conversions == 0);
+        inject_audio(&m, 1); /* Injects EM1 into EM0 session. */
+        float out[4];
+        size_t got = 0;
+        int rc = rig_stream_read(rig, rx, out, sizeof(out), &got, 1000, NULL);
+        TEST_CHECK(rc != RIG_OK);
+        rig_stream_close(rig, rx);
+        rig_close(rig);
+        rig_cleanup(rig);
+        stop(&m);
+    }
+}
+
 TEST_LIST =
 {
     {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
@@ -4235,6 +4445,9 @@ TEST_LIST =
     {"malformed_frames_fail_stream", test_malformed_frames_fail_stream},
     {"coalesced_disconnect_reopen", test_coalesced_frames_disconnect_and_reopen},
     {"net_password_auth_and_conflict", test_net_password_auth_and_conflict},
+    {"em0_rx_decodes_24bit_s32le", test_em0_rx_decodes_24bit_s32le},
+    {"em0_tx_encodes_24bit_s32le_clamped", test_em0_tx_encodes_24bit_s32le_clamped},
+    {"em0_and_em1_mismatch_rejected", test_em0_and_em1_mismatch_rejected},
 #ifdef HAVE_SAMPLERATE
     {"converted_abort_discards_pending", test_converted_abort_discards_pending_audio},
     {"finite_converted_tx", test_finite_converted_tx},
