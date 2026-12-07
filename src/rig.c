@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 
 #include "mutex.h"
 #include "serial.h"
@@ -2210,6 +2211,11 @@ static int skip_freq(RIG *rig, vfo_t vfo)
 }
 
 
+static double freq_last_two_digits(freq_t freq)
+{
+    return fmod(trunc(freq), 100.0);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2249,6 +2255,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         return -RIG_EINVAL;
     }
 
+    if (!isfinite(freq)) { return -RIG_EINVAL; }
+
     rs = STATE(rig);
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2286,13 +2294,15 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (rs->doppler == 0)
     {
+        int last_two_digits = (int)freq_last_two_digits(freq);
+
         if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN || (vfo == RIG_VFO_CURR
                 && routing.current_vfo == RIG_VFO_A))
         {
             rig_get_cache_freq(rig, RIG_VFO_A, &cached_freq, NULL);
 
-            if (cached_freq != freq && (((int)freq % 10) != 0)
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2307,8 +2317,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         {
             rig_get_cache_freq(rig, RIG_VFO_B, &cached_freq, NULL);
 
-            if (cached_freq != freq && ((int)freq % 10) != 0
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2510,8 +2520,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         // verify our freq to ensure HZ mods are seen
         // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
         // we'll try this all the time and if it works out OK eliminate the #else
-        if (((unsigned long long)freq % 100 != 0 // only need to do if < 100Hz interval
-                || freq > 100e6))  // or if we are in the VHF and up range
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
@@ -2718,7 +2727,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     // WSJT-X senses rig precision with 55 and 56 Hz values
     // We do not want to allow cache response with these values
-    int wsjtx_special = ((long) * freq % 100) == 55 || ((long) * freq % 100) == 56;
+    double last_two_digits = freq_last_two_digits(*freq);
+    int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
     int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
     if (!rig_special && !wsjtx_special && *freq != 0 && (cache_ms_freq < cache_timeout_ms
