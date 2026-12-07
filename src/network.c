@@ -520,7 +520,8 @@ int network_close(hamlib_port_t *rp)
 {
     int ret = 0;
 
-    if (rp->fd > 0)
+    /* -1 marks a closed port; a process started without stdin gets socket 0 */
+    if (rp->fd != -1)
     {
 #ifdef __MINGW32__
         ret = closesocket(rp->fd);
@@ -528,7 +529,7 @@ int network_close(hamlib_port_t *rp)
         ret = close(rp->fd);
 #endif
         rig_debug(RIG_DEBUG_VERBOSE, "%s: close socket ret=%d\n", __func__, ret);
-        rp->fd = 0;
+        rp->fd = -1;
         /* the reference network_open() took for this socket; a port that was
          * never opened, or is closed twice, holds none */
         network_deinit();

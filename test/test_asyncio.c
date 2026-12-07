@@ -1338,6 +1338,68 @@ static void test_second_rig_open_stops_a_reader_waiting_behind_a_thread(void)
     check_reader_waiting_to_publish_is_stopped(1);
 }
 #endif
+
+/* Leaves descriptor 0 open on /dev/null.  Returns a copy of what was there,
+ * or -1 when the test itself was started with descriptor 0 closed. */
+static int save_fd0(void)
+{
+    int saved = dup(0);
+    int null_fd;
+
+    TEST_ASSERT(saved >= 0 || errno == EBADF);
+    null_fd = open("/dev/null", O_RDONLY);
+    TEST_ASSERT(null_fd >= 0);
+
+    if (null_fd != 0)
+    {
+        TEST_ASSERT(dup2(null_fd, 0) == 0);
+        close(null_fd);
+    }
+
+    return saved;
+}
+
+static void restore_fd0(int saved)
+{
+    if (saved >= 0)
+    {
+        TEST_ASSERT(dup2(saved, 0) == 0);
+        close(saved);
+    }
+    else
+    {
+        close(0);
+    }
+}
+
+/* An application that runs with descriptor 0 closed gets it for the next
+ * socket it opens.  Closing the port closes that socket too. */
+static void test_port_close_closes_a_socket_on_descriptor_0(void)
+{
+    hamlib_port_t port;
+    int saved = save_fd0();
+    int listener;
+
+    memset(&port, 0, sizeof(port));
+    port.type.rig = RIG_PORT_NETWORK;
+    port.timeout = 200;
+    snprintf(port.pathname, sizeof(port.pathname), "127.0.0.1:%d",
+             bind_to_loopback(SOCK_STREAM, &listener));
+    TEST_ASSERT(listen(listener, 1) == 0);
+
+    close(0);
+    TEST_ASSERT(port_open(&port) == RIG_OK);
+    TEST_ASSERT_(port.fd == 0, "the socket got descriptor %d", port.fd);
+
+    TEST_CHECK(port_close(&port, RIG_PORT_NETWORK) == RIG_OK);
+    TEST_CHECK_(fcntl(0, F_GETFD) == -1 && errno == EBADF,
+                "the socket on descriptor 0 was left open");
+    TEST_CHECK(port.fd == -1);
+
+    close(listener);
+    restore_fd0(saved);
+}
+
 #endif
 
 TEST_LIST =
@@ -1387,6 +1449,8 @@ TEST_LIST =
     { "second_rig_open_stops_a_reader_waiting_behind_a_thread",
       test_second_rig_open_stops_a_reader_waiting_behind_a_thread },
 #endif
+    { "port_close_closes_a_socket_on_descriptor_0",
+      test_port_close_closes_a_socket_on_descriptor_0 },
 #endif
     { NULL, NULL }
 };
