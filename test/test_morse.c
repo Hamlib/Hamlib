@@ -7,8 +7,9 @@
  * does not fit in the queue is refused whole, and the queue keeps working.
  * Text emptied from the queue before the thread takes it is never sent, and
  * rig_stop_morse() empties the queue only while the thread is not using it.
- * Closing the rig lets a send in progress finish instead of cancelling the
- * thread, and a rig opened with skip_init sends without a queue.
+ * Closing the rig gives queued text a bounded time to reach the radio and
+ * lets a send in progress finish instead of cancelling the thread; a rig
+ * opened with skip_init sends without a queue.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -58,6 +59,10 @@ static int stub_waits_for_abort;
 static int stub_holds_until_released;
 static int stub_release;
 static int stub_waiting;
+
+/* Like the FTX-1, which checks for a stop before it plays anything: a
+ * send that arrives with a stop outstanding returns without sending. */
+static int stub_drops_when_aborted;
 
 /* How the text arrived: number of send_morse() calls and the longest one. */
 static int send_calls;
@@ -119,6 +124,11 @@ static int stub_is_waiting(void)
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     (void) vfo;
+
+    if (stub_drops_when_aborted && rig_morse_abort_requested(rig))
+    {
+        return RIG_OK;
+    }
 
     if (__atomic_load_n(&stub_holds, __ATOMIC_ACQUIRE) > 0)
     {
@@ -399,122 +409,6 @@ static void test_stop_waits_until_the_queue_is_free(void)
     rig_cleanup(rig);
 }
 
-struct close_run
-{
-    RIG *rig;
-    int close_rc;
-    int done;
-};
-
-static void *close_rig(void *arg)
-{
-    struct close_run *run = arg;
-
-    run->close_rc = rig_close(run->rig);
-    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-static void test_close_while_sending_releases_the_rig_lock(void)
-{
-    struct close_run run = { 0 };
-    pthread_t thread;
-    RIG *rig = open_test_rig();
-    int lock_rc;
-    int i;
-
-    TEST_ASSERT(rig != NULL);
-    stub_holds = 1;
-    stub_holds_until_released = 1;
-    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
-    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
-    TEST_ASSERT_(stub_is_waiting(), "the Morse thread is inside send_morse()");
-
-    /* The thread holds the rig lock while it sends.  The stub is held
-     * until the close has reached the Morse thread stop and beyond the
-     * point where the old code cancelled the thread, so a cancel there
-     * would cut the send short and leave the lock held. */
-    run.rig = rig;
-    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
-
-    for (i = 0; i < 300 && STATE(rig)->morse_data_handler_thread_run; i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-
-    TEST_ASSERT_(!STATE(rig)->morse_data_handler_thread_run,
-                 "rig_close() has told the Morse thread to stop");
-    hl_usleep(500 * 1000);
-    TEST_CHECK_(!__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
-                "rig_close() waits for the send in progress");
-    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
-
-    for (i = 0; i < 500 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-
-    stub_holds_until_released = 0;
-    TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
-                 "rig_close() finishes within 5 s of the send");
-    pthread_join(thread, NULL);
-    TEST_CHECK(run.close_rc == RIG_OK);
-    TEST_CHECK_(sent_equals("E"), "the send in progress finished");
-    TEST_MSG("sent: \"%s\"", sent);
-
-    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
-    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
-
-    if (lock_rc == 0)
-    {
-        pthread_mutex_unlock(&STATE(rig)->api_mutex);
-    }
-
-    rig_cleanup(rig);
-}
-
-static void test_close_returns_when_the_radio_takes_no_more_text(void)
-{
-    struct close_run run = { 0 };
-    pthread_t thread;
-    RIG *rig = open_test_rig();
-    int lock_rc;
-    int i;
-
-    TEST_ASSERT(rig != NULL);
-    stub_holds = 1;
-    stub_waits_for_abort = 1;
-    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
-    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
-
-    /* The thread holds the rig lock while the backend waits; a close must
-     * make that wait give up rather than block behind it. */
-    run.rig = rig;
-    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
-
-    for (i = 0; i < 500 && !__atomic_load_n(&run.done, __ATOMIC_ACQUIRE); i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-
-    stub_waits_for_abort = 0;
-    TEST_ASSERT_(__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
-                 "rig_close() finishes within 5 s");
-    pthread_join(thread, NULL);
-    TEST_CHECK(run.close_rc == RIG_OK);
-    TEST_CHECK(sent_equals(""));
-
-    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
-    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
-
-    if (lock_rc == 0)
-    {
-        pthread_mutex_unlock(&STATE(rig)->api_mutex);
-    }
-
-    rig_cleanup(rig);
-}
-
 struct direct_send
 {
     RIG *rig;
@@ -559,6 +453,139 @@ static int finished(const int *done)
     }
 
     return __atomic_load_n(done, __ATOMIC_ACQUIRE);
+}
+
+struct close_run
+{
+    RIG *rig;
+    int close_rc;
+    int done;
+};
+
+static void *close_rig(void *arg)
+{
+    struct close_run *run = arg;
+
+    run->close_rc = rig_close(run->rig);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Waits up to 3 s for rig_close() to ask the send in progress to stop,
+ * which it does only once it has given up on draining the queue and is
+ * about to join the Morse thread: the point where the old code cancelled
+ * the thread instead. */
+static int close_has_asked_the_send_to_stop(RIG *rig)
+{
+    int i;
+
+    for (i = 0; i < 300 && !rig_morse_abort_requested(rig); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return rig_morse_abort_requested(rig);
+}
+
+static void test_close_while_sending_releases_the_rig_lock(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_morse_close_drain(200);
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the Morse thread is inside send_morse()");
+
+    /* The thread holds the rig lock while it sends.  The stub is held
+     * until the close has reached its shutdown of the Morse thread, so a
+     * cancel there would cut the send short and leave the lock held. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+    TEST_ASSERT_(close_has_asked_the_send_to_stop(rig),
+                 "rig_close() has reached the Morse thread shutdown");
+    TEST_CHECK_(!__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                "rig_close() waits for the send in progress");
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    stub_holds_until_released = 0;
+    TEST_ASSERT_(finished(&run.done),
+                 "rig_close() finishes within 5 s of the send");
+    rig_set_morse_close_drain(-1);
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK_(sent_equals("E"), "the send in progress finished");
+    TEST_MSG("sent: \"%s\"", sent);
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
+}
+
+/* An application may queue text and close the rig at once, before the
+ * Morse thread has taken the text.  The close must let the text reach the
+ * radio first, through a backend that drops a send once a stop is
+ * outstanding, rather than stop the thread on the spot. */
+static void test_close_sends_text_queued_just_before_it(void)
+{
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    stub_drops_when_aborted = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    stub_drops_when_aborted = 0;
+    TEST_CHECK_(sent_equals("E"), "the queued text was sent before the close");
+    TEST_MSG("sent: \"%s\"", sent);
+    rig_cleanup(rig);
+}
+
+static void test_close_returns_when_the_radio_takes_no_more_text(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_morse_close_drain(200);
+    stub_holds = 1;
+    stub_waits_for_abort = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+
+    /* The thread holds the rig lock while the backend waits; a close must
+     * make that wait give up rather than block behind it. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+
+    TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
+    stub_waits_for_abort = 0;
+    rig_set_morse_close_drain(-1);
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
 }
 
 /* A backend takes at most morse_qsize characters per call and reports
@@ -822,6 +849,8 @@ TEST_LIST =
       test_stop_waits_until_the_queue_is_free },
     { "close_while_sending_releases_the_rig_lock",
       test_close_while_sending_releases_the_rig_lock },
+    { "close_sends_text_queued_just_before_it",
+      test_close_sends_text_queued_just_before_it },
     { "close_returns_when_the_radio_takes_no_more_text",
       test_close_returns_when_the_radio_takes_no_more_text },
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },

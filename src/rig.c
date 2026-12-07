@@ -351,7 +351,15 @@ typedef struct morse_data_handler_priv_data_s
     pthread_t thread_id;
     morse_data_handler_args args;
     int keyspd;
+    int give_up;    /* close has stopped waiting for the queue to drain */
+    int exited;     /* the thread has freed the queue and is leaving */
 } morse_data_handler_priv_data;
+
+/* How long rig_close() lets the Morse thread hand queued text to the radio
+ * before it tells a send to give up.  An explicit rig_stop_morse() does not
+ * wait. */
+#define MORSE_CLOSE_DRAIN_MS 10000
+static int morse_close_drain_ms = MORSE_CLOSE_DRAIN_MS;
 
 static int morse_data_handler_stop(RIG *rig);
 int morse_data_handler_set_keyspd(RIG *rig, int keyspd);
@@ -8842,6 +8850,11 @@ void rig_set_thread_start(hamlib_thread_start_t thread_start)
     rig_thread_start = thread_start ? thread_start : start_pthread;
 }
 
+void rig_set_morse_close_drain(int ms)
+{
+    morse_close_drain_ms = ms >= 0 ? ms : MORSE_CLOSE_DRAIN_MS;
+}
+
 int rig_async_data_handler_start(RIG *rig,
                                  hamlib_thread_start_t thread_start)
 {
@@ -9015,13 +9028,37 @@ static int morse_data_handler_stop(RIG *rig)
     {
         if (morse_data_handler_priv->thread_id != 0)
         {
+            int waited;
+
             // The thread sends what the radio still accepts, frees the queue
             // and exits.  It must not be cancelled: it may be inside
             // send_morse() holding the rig lock, which would then never be
-            // released.  The stop request makes a backend that is waiting
-            // for the radio return instead, so the join cannot hang on a
-            // radio that never takes more text.
-            morse_stop_request(rig);
+            // released.  Text queued just before the close gets a bounded
+            // time to reach the radio; after that the stop request makes a
+            // backend that is waiting for the radio return instead, so the
+            // join cannot hang on a radio that never takes more text.
+            for (waited = 0; waited < morse_close_drain_ms; waited += 10)
+            {
+                if (__atomic_load_n(&morse_data_handler_priv->exited,
+                                    __ATOMIC_ACQUIRE))
+                {
+                    break;
+                }
+
+                hl_usleep(10 * 1000);
+            }
+
+            if (!__atomic_load_n(&morse_data_handler_priv->exited,
+                                 __ATOMIC_ACQUIRE))
+            {
+                rig_debug(RIG_DEBUG_WARN,
+                          "%s: queued Morse not sent within %d ms, giving up\n",
+                          __func__, morse_close_drain_ms);
+                __atomic_store_n(&morse_data_handler_priv->give_up, 1,
+                                 __ATOMIC_RELEASE);
+                morse_stop_request(rig);
+            }
+
             int err = pthread_join(morse_data_handler_priv->thread_id, NULL);
 
             if (err)
@@ -9141,6 +9178,7 @@ static void *morse_data_handler(void *arg)
         (struct morse_data_handler_args_s *) arg;
     RIG *rig = args->rig;
     struct rig_state *rs = STATE(rig);
+    morse_data_handler_priv_data *priv = rs->morse_data_handler_priv_data;
     int result;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: Starting morse data handler thread\n",
@@ -9151,7 +9189,9 @@ static void *morse_data_handler(void *arg)
 
     c = calloc(1, qsize + 1);
 
-    while (rs->morse_data_handler_thread_run || (hl_peek(rs->fifo_morse) >= 0))
+    while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
+            && (rs->morse_data_handler_thread_run
+                || hl_peek(rs->fifo_morse) >= 0))
     {
         int n = 0;
         memset(c, 0, qsize);
@@ -9272,6 +9312,7 @@ static void *morse_data_handler(void *arg)
     free(rs->fifo_morse);
     rs->fifo_morse = NULL;
     free(c);
+    __atomic_store_n(&priv->exited, 1, __ATOMIC_RELEASE);
 
     pthread_exit(NULL);
     return NULL;             // May get a warning if pthread_exit() has [[noreturn]]

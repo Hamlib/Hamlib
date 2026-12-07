@@ -28,6 +28,11 @@ rig_morse_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_thread_start(hamlib_thread_start_t thread_start);
 
+/* How long rig_close() waits for queued Morse to reach the radio before it
+ * tells the send in progress to give up; a negative value restores the
+ * default.  Lets a test reach that point without the full wait. */
+HL_PRIVATE extern HAMLIB_EXPORT(void) rig_set_morse_close_drain(int ms);
+
 /* Whether rig_stop_morse() or rig_close() has asked the send_morse() call
  * in progress to give up.  A backend that waits for the radio to take more
  * text (Kenwood KY1, the FTX-1 playing a memory) polls this and returns
