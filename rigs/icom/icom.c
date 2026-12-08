@@ -4889,7 +4889,7 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     default:
         if (RIG_LEVEL_IS_FLOAT(level))
         {
-            val->f = (float) icom_val / 255;
+            val->f = (float) icom_val / icom_level_scale(rig, level);
         }
         else
         {
@@ -4902,10 +4902,6 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     {
         switch (level)
         {
-        case RIG_LEVEL_NR:
-            val->f = (float) icom_val / 240;
-            break;
-
         case RIG_LEVEL_PBT_IN:
         case RIG_LEVEL_PBT_OUT:
             if (icom_val == 255)
