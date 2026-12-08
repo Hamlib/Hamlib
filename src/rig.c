@@ -1123,6 +1123,29 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
     }
 }
 
+/* A failed rig_open() leaves nothing open: a PTT or DCD port on its own
+ * serial line (a "usb:" one holds a USB interface and two threads) is closed
+ * with the rig port, which rig_close() would otherwise have done. */
+static void rig_open_close_lines(RIG *rig)
+{
+    hamlib_port_t *rp = RIGPORT(rig), *pttp = PTTPORT(rig), *dcdp = DCDPORT(rig);
+
+    if ((pttp->type.ptt == RIG_PTT_SERIAL_RTS || pttp->type.ptt == RIG_PTT_SERIAL_DTR)
+            && pttp->fd >= 0 && pttp->fd != rp->fd)
+    {
+        ser_close(pttp);
+        pttp->fd = -1;
+    }
+
+    if ((dcdp->type.dcd == RIG_DCD_SERIAL_DSR || dcdp->type.dcd == RIG_DCD_SERIAL_CTS
+            || dcdp->type.dcd == RIG_DCD_SERIAL_CAR)
+            && dcdp->fd >= 0 && dcdp->fd != rp->fd && dcdp->fd != pttp->fd)
+    {
+        ser_close(dcdp);
+        dcdp->fd = -1;
+    }
+}
+
 int HAMLIB_API rig_open(RIG *rig)
 {
     struct rig_caps *caps;
@@ -1563,6 +1586,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
+        rig_open_close_lines(rig);
         port_close(rp, rp->type.rig);
         rs->comm_status = RIG_COMM_STATUS_ERROR;
         RETURNFUNC2(status);
@@ -1604,6 +1628,7 @@ int HAMLIB_API rig_open(RIG *rig)
         if (status != RIG_OK)
         {
             remove_opened_rig(rig);
+            rig_open_close_lines(rig);
             port_close(rp, rp->type.rig);
             rs->comm_state = 0;
             rs->comm_status = RIG_COMM_STATUS_ERROR;
@@ -1666,6 +1691,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
+        rig_open_close_lines(rig);
         port_close(rp, rp->type.rig);
         rs->comm_status = RIG_COMM_STATUS_ERROR;
         RETURNFUNC2(status);
@@ -1681,6 +1707,7 @@ int HAMLIB_API rig_open(RIG *rig)
             rig_debug(RIG_DEBUG_ERR, "%s: cw_data_handler_start failed: %.23000s\n", __func__,
                       rigerror(status));
             async_data_handler_stop(rig);
+            rig_open_close_lines(rig);
             port_close(rp, rp->type.rig);
             rs->comm_status = RIG_COMM_STATUS_ERROR;
             RETURNFUNC2(status);
@@ -1897,7 +1924,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -1912,7 +1939,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
             if (pttp->fd != rp->fd)
             {
-                port_close(pttp, RIG_PORT_SERIAL);
+                ser_close(pttp);
             }
         }
 
@@ -1950,9 +1977,11 @@ int HAMLIB_API rig_close(RIG *rig)
     case RIG_DCD_SERIAL_DSR:
     case RIG_DCD_SERIAL_CTS:
     case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
+        /* opened with ser_open(): closed with ser_close(), which, unlike
+         * port_close(), has no async pipes to close */
+        if (dcdp->fd >= 0 && dcdp->fd != rp->fd)
         {
-            port_close(dcdp, RIG_PORT_SERIAL);
+            ser_close(dcdp);
         }
 
         break;

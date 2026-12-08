@@ -284,8 +284,12 @@ int HAMLIB_API port_open(hamlib_port_t *p)
             want_state_delay = 1;
         }
 
+        /* the port is open: a failure from here closes it, as the caller
+         * (rig_open()) sees only the error and will not */
         if (status != 0)
         {
+            ser_close(p);
+            p->fd = -1;
             return (status);
         }
 
@@ -299,6 +303,8 @@ int HAMLIB_API port_open(hamlib_port_t *p)
         if (status != 0)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: set_dtr status=%d\n", __func__, status);
+            ser_close(p);
+            p->fd = -1;
             return (status);
         }
 
@@ -1253,6 +1259,15 @@ static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
         {
             rig_debug(RIG_DEBUG_ERR, "%s(): read failed, direct=%d - %s\n", __func__,
                       direct, strerror(errno));
+            return -RIG_EIO;
+        }
+
+        /* readable, and nothing to read: end of file (a hung-up terminal, a
+         * closed socket), which would come back the same on every retry */
+        if (rd_count == 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s(): end of file after %d chars, direct=%d\n",
+                      __func__, total_count, direct);
             return -RIG_EIO;
         }
 
