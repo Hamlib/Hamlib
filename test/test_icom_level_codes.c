@@ -102,6 +102,8 @@ struct code_case
     } direct[10];
     /* The data bytes of a setting that is not a code in two bytes */
     size_t data_len;
+    /* The setting is an integer, not a 0..1 value */
+    int integer;
 };
 
 /* Answers a read of the setting with its code, stores a write and
@@ -249,8 +251,15 @@ static void check_codes_sent(const struct code_case *test)
             break;
         }
 
-        snprintf(text, sizeof(text), test->format, val.f);
-        val.f = strtof(text, NULL);
+        if (test->integer)
+        {
+            snprintf(text, sizeof(text), "%d", val.i);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), test->format, val.f);
+            val.f = strtof(text, NULL);
+        }
 
         pthread_mutex_lock(&fake.lock);
         fake.code = CODE_NOT_SET;
@@ -451,6 +460,32 @@ void test_spectrum_ref_in_db_is_sent(void)
     check_codes_sent(&test);
 }
 
+/* The IC-746PRO sets its backlight, 1A 05 02, in its own rig file */
+void test_ic746pro_backlight_code_survives(void)
+{
+    static const struct code_case test =
+    {
+        &ic746pro_caps, BY_PARM, RIG_PARM_BACKLIGHT,
+        { C_CTL_MEM, S_MEM_PARM, 0x02 }, 3, 255,
+        PARM_FORMAT,
+        { { BELOW_HALF_OF_255, 128 }, { 0.5f, 128 }, { 1.003f, REFUSED } }
+    };
+
+    check_codes_sent(&test);
+}
+
+/* Its confirmation beep, 1A 05 06, is one byte: 00 for off, 01 for on */
+void test_ic746pro_beep_code_survives(void)
+{
+    static const struct code_case test =
+    {
+        &ic746pro_caps, BY_PARM, RIG_PARM_BEEP,
+        { C_CTL_MEM, S_MEM_PARM, 0x06 }, 3, 1, .data_len = 1, .integer = 1
+    };
+
+    check_codes_sent(&test);
+}
+
 TEST_LIST =
 {
     { "level_code_survives", test_level_code_survives },
@@ -461,5 +496,10 @@ TEST_LIST =
     { "icr75_pbt_in_hz_is_sent", test_icr75_pbt_in_hz_is_sent },
     { "agc_time_in_seconds_is_sent", test_agc_time_in_seconds_is_sent },
     { "spectrum_ref_in_db_is_sent", test_spectrum_ref_in_db_is_sent },
+    {
+        "ic746pro_backlight_code_survives",
+        test_ic746pro_backlight_code_survives
+    },
+    { "ic746pro_beep_code_survives", test_ic746pro_beep_code_survives },
     { NULL, NULL }
 };

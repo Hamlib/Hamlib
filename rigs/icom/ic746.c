@@ -810,14 +810,20 @@ int ic746_set_parm(RIG *rig, setting_t parm, value_t val)
     case RIG_PARM_BACKLIGHT:
         prm_sc = S_MEM_BKLIT;
         prm_len = 2;
-        icom_val =  val.f * 255 ;
-        to_bcd_be(prmbuf + 1, (long long)icom_val, 4);
+        icom_val = icom_level_code(val.f, 255);
+
+        if (icom_val < 0)
+        {
+            return icom_val;
+        }
+
+        to_bcd_be(prmbuf, (long long)icom_val, 4);
         break;
 
     case RIG_PARM_BEEP:
         prm_sc = S_MEM_BEEP;
         prm_len = 1;
-        prmbuf[1] = val.i;
+        prmbuf[0] = val.i;
         break;
 
     default:
