@@ -104,6 +104,9 @@ struct code_case
     size_t data_len;
     /* The setting is an integer, not a 0..1 value */
     int integer;
+    /* The rig declares the level as 0..1 in steps of a code, and each value
+     * of that range is set too */
+    int declared;
 };
 
 /* Answers a read of the setting with its code, stores a write and
@@ -327,6 +330,39 @@ static void check_codes_sent(const struct code_case *test)
         }
     }
 
+    if (test->declared && code > test->max_code)
+    {
+        const gran_t *gran = &rig->caps->level_gran[rig_setting2idx(test->id)];
+        /* a float object: the constant alone may keep more precision (x87) */
+        float code_step = 1.0f / 255.0f;
+        int steps = 0;
+        int step;
+
+        TEST_CHECK_(gran->min.f == 0, "declared minimum %g, not 0",
+                    gran->min.f);
+        TEST_CHECK_(gran->max.f == 1, "declared maximum %g, not 1",
+                    gran->max.f);
+
+        if (TEST_CHECK_(gran->step.f == code_step,
+                        "declared step %g, not 1/255", gran->step.f))
+        {
+            steps = (int) lround((gran->max.f - gran->min.f) / gran->step.f);
+        }
+
+        for (step = 0; step <= steps; step++)
+        {
+            value_t val = { .f = gran->min.f + step * gran->step.f };
+            int retval = set_value(rig, test, val);
+
+            if (!TEST_CHECK_(retval == RIG_OK,
+                             "declared value %.9g: set returned %d",
+                             val.f, retval))
+            {
+                break;
+            }
+        }
+    }
+
     stop_test_peer(sockets, thread);
     pthread_mutex_destroy(&fake.lock);
     STATE(rig)->comm_state = 0;
@@ -486,6 +522,20 @@ void test_ic746pro_beep_code_survives(void)
     check_codes_sent(&test);
 }
 
+/* The noise blanker level is 14 12: a rig that takes the shared range table
+ * must declare the range of the codes for it and accept each of its values */
+void test_nb_declared_values_are_sent(void)
+{
+    static const struct code_case test =
+    {
+        &ic7600_caps, BY_LEVEL, RIG_LEVEL_NB,
+        { C_CTL_LVL, S_LVL_NB }, 2, 255, LEVEL_FORMAT,
+        .declared = 1
+    };
+
+    check_codes_sent(&test);
+}
+
 TEST_LIST =
 {
     { "level_code_survives", test_level_code_survives },
@@ -501,5 +551,6 @@ TEST_LIST =
         test_ic746pro_backlight_code_survives
     },
     { "ic746pro_beep_code_survives", test_ic746pro_beep_code_survives },
+    { "nb_declared_values_are_sent", test_nb_declared_values_are_sent },
     { NULL, NULL }
 };
