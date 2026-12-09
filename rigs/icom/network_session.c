@@ -46,8 +46,8 @@
 #ifdef HAVE_SYS_TIME_H
 #include <sys/time.h>
 #endif
-#ifdef HAVE_SYS_SELECT_H
-#include <sys/select.h>
+#ifndef __MINGW32__
+#include <poll.h>
 #endif
 
 /* Windows has no BSD socket headers; pull in winsock the same way src/network.c
@@ -329,7 +329,7 @@ static int icom_network_session_socket_open(struct icom_network_session_socket
         return -RIG_EIO;
     }
 
-    /* recv() is only called after select() saw the socket readable, but
+    /* recv() is only called after the socket reports readable, but
      * "readable" can be a pending error -- the radio refusing a packet --
      * that a send() on another thread consumes first. recv() would then wait
      * for a packet that may never come, and a teardown would wait on that
@@ -496,16 +496,22 @@ static int icom_network_session_recv_timeout(
     struct icom_network_session_socket *sock, uint8_t *buf,
     size_t buffer_length, int timeout_ms)
 {
-    fd_set rfds;
-    struct timeval tv;
     int r, err;
     ssize_t got;
+
+#ifdef __MINGW32__
+    fd_set rfds;
+    struct timeval tv;
 
     FD_ZERO(&rfds);
     FD_SET(sock->fd, &rfds);
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (long)(timeout_ms % 1000) * 1000;
-    r = select(sock->fd + 1, &rfds, NULL, NULL, &tv);
+    r = select(0, &rfds, NULL, NULL, &tv);
+#else
+    struct pollfd pfd = { sock->fd, POLLIN, 0 };
+    r = poll(&pfd, 1, timeout_ms);
+#endif
 
     if (r == 0) { return 0; }
 
