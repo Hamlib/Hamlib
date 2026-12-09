@@ -1690,6 +1690,7 @@ static int write_tx_packet(struct rigctld_stream *stream,
     }
 
     struct timespec start;
+
     struct rig_stream_write_info suffix = { 0 };
     suffix.flags = RIG_STREAM_TIME_FLAG_EOB;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -1710,9 +1711,11 @@ static int write_tx_packet(struct rigctld_stream *stream,
                                    len - *written, &prefix, slice_ms, info);
         *written += prefix;
 
-        if (ret != RIG_OK && ret != -RIG_ETIMEOUT) { return ret; }
-
-        if (ret == RIG_OK && *written == len) { return RIG_OK; }
+        if ((*written == len && (len || ret == RIG_OK))
+                || (ret != RIG_OK && ret != -RIG_ETIMEOUT))
+        {
+            return ret;
+        }
 
         /* Only the first admitted sample owns SOB and the time target.
          * A forwarding backend sends EOB with the final suffix datagram. */
@@ -1725,6 +1728,35 @@ static int write_tx_packet(struct rigctld_stream *stream,
 #ifdef RIGCTLD_COMMANDS_TEST_SENDTO
         rigctld_commands_test_tx_write_timeout(stream);
 #endif
+    }
+}
+
+static void close_dropped_tx_burst(struct rigctld_stream *stream,
+                                   const unsigned char *data, int *burst_open)
+{
+    const struct rig_stream_write_info eob_only =
+    {
+        .flags = RIG_STREAM_TIME_FLAG_EOB
+    };
+    size_t marker_written = 0;
+    int end_ret = rig_stream_write(stream->rig, stream->backend_stream,
+                                   data, 0, &marker_written,
+                                   RIGCTLD_TX_WRITE_RETRY_SLICE_MS,
+                                   &eob_only);
+
+    if (end_ret == RIG_OK)
+    {
+        *burst_open = 0;
+    }
+    else
+    {
+        /* The discarded suffix still owns EOB. A later packet must never
+         * inherit that boundary. */
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: stream %d could not end dropped TX burst: %s\n",
+                  __func__, stream->stream_id, rigerror2(end_ret));
+        stream_mark_failed(stream->backend_stream, RIG_COMM_REASON_NONE);
+        rigctld_stream_backend_failed(stream, -RIG_EIO);
     }
 }
 
@@ -1975,8 +2007,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
                 /* A split write can carry only a time target on its first
                  * packet. A failed stream still needs to report its error
                  * while the feeder is discarding a burst. */
-                if (!is_codec && burst_dropped
-                        && !stream_is_failed(stream->backend_stream))
+                if (burst_dropped && !stream_is_failed(stream->backend_stream))
                 {
                     if (starts_burst)
                     {
@@ -2024,20 +2055,20 @@ static void *rigctld_stream_feeder_tx(void *arg)
                 {
                     packet_admitted = 1;
 
+                    if (starts_burst || bytes_written > 0)
+                    {
+                        burst_open = 1;
+                        burst_dropped = 0;
+                    }
+
+                    if (ends_burst && wret == RIG_OK)
+                    {
+                        burst_open = 0;
+                        burst_dropped = 0;
+                    }
+
                     if (!is_codec)
                     {
-                        if (starts_burst || bytes_written > 0)
-                        {
-                            burst_open = 1;
-                            burst_dropped = 0;
-                        }
-
-                        if (ends_burst && wret == RIG_OK)
-                        {
-                            burst_open = 0;
-                            burst_dropped = 0;
-                        }
-
                         stream->timestamp += bytes_written / frame_bytes;
                     }
                 }
@@ -2074,26 +2105,16 @@ static void *rigctld_stream_feeder_tx(void *arg)
                             ev.dropped_samples = (uint32_t)((data_len - bytes_written)
                                                             / frame_bytes);
                         }
+
                         stream_record_write_status(stream->backend_stream,
                                                    &ev, 0);
 
-                        if (!is_codec && burst_open && ends_burst
+                        if (burst_open && ends_burst
                                 && (bytes_written || !starts_burst))
                         {
-                            struct rig_stream_write_info eob_only;
-                            size_t marker_written = 0;
-                            memset(&eob_only, 0, sizeof(eob_only));
-                            eob_only.flags = RIG_STREAM_TIME_FLAG_EOB;
-
-                            if (rig_stream_write(stream->rig,
-                                                 stream->backend_stream,
-                                                 data, 0, &marker_written, 0,
-                                                 &eob_only) == RIG_OK)
-                            {
-                                burst_open = 0;
-                            }
+                            close_dropped_tx_burst(stream, data, &burst_open);
                         }
-                        else if (!is_codec && !burst_open && winfo_ptr)
+                        else if (!burst_open && winfo_ptr)
                         {
                             if (starts_burst && !ends_burst)
                             {
@@ -2103,6 +2124,20 @@ static void *rigctld_stream_feeder_tx(void *arg)
                             {
                                 burst_dropped = 0;
                             }
+                        }
+                    }
+                }
+                else if (wret == -RIG_EINVAL && stream->running)
+                {
+                    if (burst_open && ends_burst)
+                    {
+                        if (bytes_written == 0 && !starts_burst)
+                        {
+                            close_dropped_tx_burst(stream, data, &burst_open);
+                        }
+                        else if (bytes_written > 0)
+                        {
+                            burst_open = 0;
                         }
                     }
                 }

@@ -28,6 +28,12 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <hamlib/rig.h>
+
+/* Submit a PCM buffer within one timeout, reporting all accepted bytes. */
+int write_pcm_buffer(RIG *rig, rig_stream_t *stream, const void *buffer,
+                     size_t size, size_t *written, int timeout_ms,
+                     const struct rig_stream_write_info *info);
 
 /* Per-direction backend problem counters accumulated over a run. gaps_unknown
  * is a subset of gaps, and dropped_* and concealed_* are sample totals of the
