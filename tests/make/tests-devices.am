@@ -4,6 +4,13 @@ testdxsr8_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testdxsr8_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
 	$(top_builddir)/rigs/alinco/libhamlib-alinco.la $(LDADD)
 
+check_PROGRAMS += testadat
+TESTS += testadat
+testadat_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/adat
+testadat_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testadat_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
+	$(top_builddir)/rigs/adat/libhamlib-adat.la $(LDADD)
+
 check_PROGRAMS += testgeministatus
 TESTS += testgeministatus
 testgeministatus_CPPFLAGS = $(AM_CPPFLAGS) \
