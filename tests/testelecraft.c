@@ -44,6 +44,7 @@ struct peer_case
     size_t count;
     int status;
     const int *delay_ms;
+    bool check_eof;
 };
 
 static int close_test_socket(int fd)
@@ -189,6 +190,11 @@ static void *run_peer(void *arg)
         {
             return NULL;
         }
+    }
+
+    if (test->check_eof && read_test_socket(test->fd, command, 1) != 0)
+    {
+        return NULL;
     }
 
     test->status = 0;
@@ -705,20 +711,8 @@ cleanup:
     return result || test.status != 0;
 }
 
-static int run_split_mode_set_case(int is_k4, rmode_t mode)
+static int run_k3_split_mode_set_case(rmode_t mode)
 {
-    static const char *k4_packet_commands[] =
-    {
-        "DT0;", "DT$0;", "ID;", "MD$6;", "ID;", "FT1;", "ID;"
-    };
-    static const char *k4_rttyr_commands[] =
-    {
-        "DT2;", "DT$2;", "ID;", "MD$9;", "ID;", "FT1;", "ID;"
-    };
-    static const char *k4_responses[] =
-    {
-        NULL, NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
-    };
     static const char *k3_commands[] =
     {
         "MD$;", "DT;", "DT0;", "ID;", "DT;", "MD$;", "MD$6;", "ID;", "MD$;"
@@ -739,14 +733,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     const char *const *responses;
     size_t count;
 
-    if (is_k4)
-    {
-        commands = mode == RIG_MODE_RTTYR ? k4_rttyr_commands
-                   : k4_packet_commands;
-        responses = k4_responses;
-        count = 7;
-    }
-    else if (mode == RIG_MODE_RTTYR)
+    if (mode == RIG_MODE_RTTYR)
     {
         commands = k3_rttyr_commands;
         responses = k3_rttyr_responses;
@@ -789,7 +776,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
         return 1;
     }
 
-    rig = rig_init(is_k4 ? RIG_MODEL_K4 : RIG_MODEL_K3);
+    rig = rig_init(RIG_MODEL_K3);
 
     if (rig == NULL)
     {
@@ -800,8 +787,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     }
 
     priv = STATE(rig)->priv;
-    priv->is_k4 = is_k4;
-    priv->is_k3 = !is_k4;
+    priv->is_k3 = true;
     priv->split = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
@@ -820,8 +806,8 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     if (test.status != 0 || retval != RIG_OK)
     {
         fprintf(stderr,
-                "%s-%s-split-mode-set: expected status/retval 0/%d, "
-                "got %d/%d\n", is_k4 ? "k4" : "k3", rig_strrmode(mode),
+                "k3-%s-split-mode-set: expected status/retval 0/%d, "
+                "got %d/%d\n", rig_strrmode(mode),
                 RIG_OK, test.status, retval);
         return 1;
     }
@@ -2725,6 +2711,300 @@ static int run_query_contract_case(int power_retry)
                 power_retry, failed, peer.status);
         return 1;
     }
+
+    return 0;
+}
+
+static RIG *open_k4_fixture(int sockets[2], pthread_t *thread,
+                            void *(*run)(void *), void *data, int *peer_fd)
+{
+    RIG *rig = rig_init(RIG_MODEL_K4);
+
+    if (!rig) { return NULL; }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    *peer_fd = sockets[1];
+
+    if (bound_peer_reads(sockets[1]) || pthread_create(thread, NULL, run, data))
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->is_k4 = true;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    return rig;
+}
+
+static void close_k4_fixture(RIG *rig, const int sockets[2], pthread_t thread)
+{
+    finish_test_writes(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+}
+
+struct split_mode_peer
+{
+    int fd;
+    split_t split;
+    char md_b, dt_b, wanted_md, wanted_dt;
+    unsigned width_b;
+    unsigned mode_sets, data_sets, width_sets, split_sets;
+    int failed;
+};
+
+static void *run_split_mode_peer(void *arg)
+{
+    struct split_mode_peer *peer = arg;
+    char cmd[32];
+
+    while (read_command(peer->fd, cmd, sizeof(cmd)) == 0)
+    {
+        char response[16] = "";
+
+        if (!strcmp(cmd, "ID;")) { strcpy(response, "ID017;"); }
+        else if (!strcmp(cmd, "FR;")) { strcpy(response, "FR0;"); }
+        else if (!strcmp(cmd, "TQ;")) { strcpy(response, "TQ0;"); }
+        else if (!strcmp(cmd, "FT;")) { snprintf(response, sizeof(response), "FT%d;", peer->split); }
+        else if (!strcmp(cmd, "MD;")) { strcpy(response, "MD6;"); }
+        else if (!strcmp(cmd, "DT;")) { strcpy(response, "DT1;"); }
+        else if (!strcmp(cmd, "BW;")) { strcpy(response, "BW0270;"); }
+        else if (!strcmp(cmd, "MD$;")) { snprintf(response, sizeof(response), "MD$%c;", peer->md_b); }
+        else if (!strcmp(cmd, "DT$;")) { snprintf(response, sizeof(response), "DT$%c;", peer->dt_b); }
+        else if (!strcmp(cmd, "BW$;")) { snprintf(response, sizeof(response), "BW$%04u;", peer->width_b); }
+        else if (strlen(cmd) == 5 && !strncmp(cmd, "MD$", 3)
+                 && cmd[3] == peer->wanted_md)
+        {
+            peer->md_b = cmd[3];
+            peer->split = RIG_SPLIT_OFF;
+            ++peer->mode_sets;
+        }
+        else if (strlen(cmd) == 5 && !strncmp(cmd, "DT$", 3)
+                 && cmd[3] == peer->wanted_dt)
+        {
+            peer->dt_b = cmd[3];
+            ++peer->data_sets;
+        }
+        else if (!strcmp(cmd, "BW$0240;"))
+        {
+            peer->width_b = 240;
+            ++peer->width_sets;
+        }
+        else if (!strcmp(cmd, "FT1;"))
+        {
+            peer->split = RIG_SPLIT_ON;
+            ++peer->split_sets;
+        }
+        else
+        {
+            fprintf(stderr, "K4 split-mode-only unexpected command %s\n", cmd);
+            peer->failed = 1;
+            shutdown_test_socket(peer->fd);
+            break;
+        }
+
+        if (response[0] && write_all(peer->fd, response, strlen(response)))
+        {
+            peer->failed = 1;
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+static int test_k4_split_mode_only(split_t initial)
+{
+    const bool splitting = initial == RIG_SPLIT_ON;
+    const rmode_t wanted_mode = splitting ? RIG_MODE_RTTYR : RIG_MODE_PKTUSB;
+    const pbwidth_t wanted_width = splitting ? 2400 : RIG_PASSBAND_NOCHANGE;
+    const pbwidth_t expected_width = splitting ? 2400 : 2800;
+    struct split_mode_peer peer =
+    {
+        .split = initial,
+        .md_b = '6',
+        .dt_b = splitting ? '0' : '2',
+        .wanted_md = splitting ? '9' : '6',
+        .wanted_dt = splitting ? '2' : '0',
+        .width_b = 280
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_split_mode_peer, &peer,
+                               &peer.fd);
+
+    if (!rig) { return 1; }
+
+    split_t split = RIG_SPLIT_OFF;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+    rmode_t mode_a = RIG_MODE_NONE, mode_b = RIG_MODE_NONE;
+    pbwidth_t width_a = 0, width_b = 0;
+    int rc = rig_set_split_mode(rig, RIG_VFO_B, wanted_mode, wanted_width);
+    int failed = rc != RIG_OK
+                 || rig_get_mode(rig, RIG_VFO_A, &mode_a, &width_a) != RIG_OK
+                 || rig_get_mode(rig, RIG_VFO_B, &mode_b, &width_b) != RIG_OK
+                 || mode_a != RIG_MODE_PKTLSB || width_a != 2700
+                 || mode_b != wanted_mode || width_b != expected_width
+                 || rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+                 || split != initial || tx_vfo != (splitting ? RIG_VFO_B : RIG_VFO_A);
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.failed || peer.mode_sets != 1 || peer.data_sets != 1
+            || peer.width_sets != splitting || peer.split_sets != splitting
+            || peer.md_b != peer.wanted_md || peer.dt_b != peer.wanted_dt)
+    {
+        fprintf(stderr,
+                "K4 split-mode-only initial=%d rc=%d A=%s/%ld B=%s/%ld final=%d\n",
+                initial, rc, rig_strrmode(mode_a), width_a, rig_strrmode(mode_b), width_b,
+                split);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_receiver_functions(void)
+{
+    static const char *const commands[] =
+    {
+        "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;", "AG0;", "ID;", "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;", "AG/;", "ID;", "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;",
+        "NB$1;", "ID;", "NB$0;", "ID;",
+        "ID;", "BL;", "ID;",
+        "ID;", "BL;", "ID;", "ID;", "AG$;", "ID;", "AG$/;", "ID;"
+    };
+    static const char *const responses[] =
+    {
+        "ID017;", "AG025;", "ID017;",
+        "ID017;", "AG025;", "ID017;", NULL, "ID017;", "ID017;", "AG000;", "ID017;",
+        "ID017;", "AG000;", "ID017;",
+        "ID017;", "AG000;", "ID017;", NULL, "ID017;", "ID017;", "AG025;", "ID017;",
+        "ID017;", "AG025;", "ID017;",
+        NULL, "ID017;", NULL, "ID017;",
+        "ID017;", "BL1+00;", "ID017;",
+        "ID017;", "BL0+00;", "ID017;", "ID017;", "AG$000;", "ID017;", NULL, NULL
+    };
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+    if (!rig) { return 1; }
+
+    int failed = rig_set_func(rig, RIG_VFO_MAIN, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) != -RIG_ENAVAIL
+                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) != -RIG_ETIMEOUT;
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "K4 receiver functions failed=%d peer=%d\n", failed,
+                peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_vox(void)
+{
+    static const struct
+    {
+        const char *mode, *submode, *reply;
+        int expected;
+    } cases[] =
+    {
+        {"MD2;", NULL, "VXV1;", 1},
+        {"MD7;", NULL, "VXC0;", 0},
+        {"MD6;", "DT0;", "VXD0;", 0},
+        {"MD9;", "DT1;", "VXD1;", 1},
+        {"MD6;", "DT2;", "VXC1;", 1},
+        {"MD9;", "DT3;", "VXC0;", 0},
+        {"MD2;", NULL, "VXD0;", -RIG_EPROTO},
+        {"MD2;", NULL, "VXV2;", -RIG_EPROTO},
+        {"MD2;", NULL, "VX1;", -RIG_EPROTO},
+        {"MD2;", NULL, "VXV11;", -RIG_EPROTO}
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        const char *submode = cases[i].submode;
+        const char *commands[] =
+        {
+            "ID;", "MD;", "ID;", "ID;", submode ? "DT;" : "VX;", "ID;",
+            "ID;", "VX;", "ID;"
+        };
+        const char *responses[] =
+        {
+            "ID017;", cases[i].mode, "ID017;", "ID017;",
+            submode ? submode : cases[i].reply, "ID017;",
+            "ID017;", cases[i].reply, "ID017;"
+        };
+        struct peer_case peer =
+        {
+            .commands = commands, .responses = responses,
+            .count = submode ? 9 : 6, .check_eof = true
+        };
+
+        int sockets[2];
+        pthread_t thread;
+        RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+        if (!rig) { return 1; }
+
+        int status = -1;
+        int rc = rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_VOX, &status);
+        int sub = rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_VOX, &status);
+
+        close_k4_fixture(rig, sockets, thread);
+
+        int expected_rc = cases[i].expected < 0 ? cases[i].expected : RIG_OK;
+        int expected_status = cases[i].expected < 0 ? -1 : cases[i].expected;
+
+        if (peer.status || rc != expected_rc || status != expected_status
+                || sub != -RIG_ENAVAIL)
+        {
+            fprintf(stderr, "K4 VOX %s %s rc=%d status=%d sub=%d peer=%d\n",
+                    cases[i].mode, cases[i].reply, rc, status, sub, peer.status);
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -3675,20 +3955,17 @@ int main(void)
         goto cleanup;
     }
 
-    if (run_split_mode_set_case(0, RIG_MODE_PKTUSB) != 0
-            || run_split_mode_set_case(0, RIG_MODE_RTTYR) != 0)
+    if (run_k3_split_mode_set_case(RIG_MODE_PKTUSB) != 0
+            || run_k3_split_mode_set_case(RIG_MODE_RTTYR) != 0)
     {
         failed = 1;
         goto cleanup;
     }
 
-    if (run_split_mode_set_case(1, RIG_MODE_PKTUSB) != 0)
-    {
-        failed = 1;
-        goto cleanup;
-    }
-
-    failed = run_split_mode_set_case(1, RIG_MODE_RTTYR);
+    failed = test_k4_split_mode_only(RIG_SPLIT_OFF)
+             || test_k4_split_mode_only(RIG_SPLIT_ON)
+             || test_k4_receiver_functions()
+             || test_k4_vox();
 
     if (!failed) { failed = test_meters(); }
 

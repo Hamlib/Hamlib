@@ -203,6 +203,8 @@ static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
 static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int k4_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                   rmode_t mode, pbwidth_t width);
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width);
 static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
                          int both_vfos);
 static int k4_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo);
@@ -683,7 +685,7 @@ struct rig_caps k4_caps =
     .get_mode =     k3_get_mode,
     .set_vfo =      k3_set_vfo,
     .get_vfo =      elecraft_get_vfo_tq,
-    .set_split_mode =   k3_set_split_mode,
+    .set_split_mode =   k4_set_split_mode,
     .get_split_mode =   k3_get_split_mode,
     .set_split_vfo =    k4_set_split_vfo,
     .get_split_vfo =    k4_get_split_vfo,
@@ -1721,6 +1723,55 @@ static int k4_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
     return rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B);
 }
 
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width)
+{
+    split_t initial, observed;
+    vfo_t tx_vfo;
+    rmode_t actual = RIG_MODE_NONE;
+    pbwidth_t actual_width;
+    int err, restore;
+
+    if (mode == RIG_MODE_NONE && width == RIG_PASSBAND_NOCHANGE) { return RIG_OK; }
+
+    rig_lock(rig, 1);
+    err = k4_get_split_vfo(rig, RIG_VFO_A, &initial, &tx_vfo);
+
+    if (err == RIG_OK && mode == RIG_MODE_NONE)
+    {
+        err = k3_get_split_mode(rig, RIG_VFO_B, &mode, &actual_width);
+    }
+
+    if (err == RIG_OK)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_B);
+        err = k3_write_mode(rig, RIG_VFO_B, mode, width, 0);
+
+        if (err == RIG_OK)
+        {
+            err = k3_get_split_mode(rig, RIG_VFO_B, &actual, &actual_width);
+
+            if (err == RIG_OK && actual != mode) { err = -RIG_ERJCTED; }
+        }
+
+        /* The radio can cancel split while changing a mode. */
+        restore = k4_get_split_vfo(rig, RIG_VFO_A, &observed, &tx_vfo);
+
+        if (restore == RIG_OK && observed != initial)
+        {
+            restore = k4_set_split_vfo(rig, RIG_VFO_A, initial,
+                                       initial == RIG_SPLIT_ON ? RIG_VFO_B : RIG_VFO_A);
+        }
+
+        if (err == RIG_OK) { err = restore; }
+
+        if (err == RIG_OK) { rig_set_cache_mode(rig, RIG_VFO_B, actual, actual_width); }
+    }
+
+    rig_lock(rig, 0);
+    return err;
+}
+
 /* Elecraft rigs don't really know about swappings vfos.
  * We just emulate them so rigctl can work correctly.
  */
@@ -2060,9 +2111,7 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
     char buf[32];
     int kmode;
     int err;
-    char cmd_m[16];
     char dt = '\0';
-    const struct kenwood_priv_data *priv = STATE(rig)->priv;
     const int is_k3 = RIG_IS_K3 || RIG_IS_K3S;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -2071,93 +2120,22 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
     {
     case RIG_MODE_PKTLSB:
         dt = '0';
-        tx_mode = RIG_MODE_RTTYR; // "DT0" RIG_MODE_RTTY = LSB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT0;"); /* DATA A mode - DATA-R LSB, suppressed carrier */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$0;");
-        }
-
+        tx_mode = RIG_MODE_RTTYR;
         break;
 
     case RIG_MODE_PKTUSB:
         dt = '0';
-        tx_mode = RIG_MODE_RTTY; // "DT0" RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT0;"); /* DATA A mode - DATA on USB, suppressed carrier */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$0;");
-        }
-
+        tx_mode = RIG_MODE_RTTY;
         break;
 
     case RIG_MODE_RTTY:
-        dt = '2';
-        tx_mode = RIG_MODE_RTTY; // DT1" RIG_MODE_RTTY = LSB and RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT2;"); /* FSK D mode - direct FSK on LSB optimized for RTTY, VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$2;");
-        }
-
-        break;
-
     case RIG_MODE_RTTYR:
-        dt = '2';
-        tx_mode = RIG_MODE_RTTYR; // "DT2" RIG_MODE_RTTY = USB and RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT2;"); /* FSK D mode - direct FSK on USB optimized for RTTY, VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$2;");
-        }
-
-        break;
-
-    case RIG_MODE_PSK:
-        tx_mode = RIG_MODE_PSK;
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT3;FT1;"); /* PSK D Mode - direct PSK keying, USB is "normal", VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$3;");
-        }
-
+        dt = '0' + K3_MODE_FSK_D;
         break;
 
     default:
         break;
     }
-
-// Enabling this clause for just the K4 for now
-#if 1
-
-    if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-    {
-        /* Set data sub-mode.  K3 needs to be in a DATA mode before setting
-         * the sub-mode or switching to VFOB so we do this before the MD$ command.
-         */
-        if (tx_mode == RIG_MODE_PKTLSB || tx_mode == RIG_MODE_PKTUSB
-                || tx_mode == RIG_MODE_RTTY || tx_mode == RIG_MODE_RTTYR)
-        {
-            err = kenwood_transaction(rig, cmd_m, NULL, 0);
-
-            if (err != RIG_OK)
-            {
-                return err;
-            }
-        }
-    }
-
-#endif
 
     kmode = rmode2kenwood(tx_mode, caps->mode_table);
 
@@ -2236,17 +2214,6 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
 
         SNPRINTF(cmd_s, sizeof(cmd_s), "BW$%04ld", tx_width / 10);
         err = kenwood_transaction(rig, cmd_s, NULL, 0);
-
-        if (err != RIG_OK)
-        {
-            return err;
-        }
-    }
-
-    if ((priv->is_k4 || priv->is_k4d || priv->is_k4hd) && priv->split)
-    {
-        /* A K4 mode change can cancel split. */
-        err = kenwood_transaction(rig, "FT1", NULL, 0);
 
         if (err != RIG_OK)
         {
@@ -3190,6 +3157,93 @@ static int kx3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 }
 
 
+vfo_t k4_receiver_vfo(RIG *rig, vfo_t vfo)
+{
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
+    {
+        vfo = rig_get_current_vfo_state(rig);
+
+        if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE) { vfo = RIG_VFO_A; }
+    }
+
+    if (vfo == RIG_VFO_MAIN) { return RIG_VFO_A; }
+
+    if (vfo == RIG_VFO_SUB) { return RIG_VFO_B; }
+
+    return vfo;
+}
+
+static int k4_read_gain(RIG *rig, const char *query, int *value)
+{
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, query, reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    size_t prefix = strlen(query);
+
+    if (strlen(reply) != prefix + 3 || memcmp(reply, query, prefix)
+            || strspn(reply + prefix, "0123456789") != 3)
+    {
+        return -RIG_EPROTO;
+    }
+
+    *value = atoi(reply + prefix);
+    return *value <= 60 ? RIG_OK : -RIG_EPROTO;
+}
+
+static int k4_set_mute(RIG *rig, vfo_t vfo, int status)
+{
+    const char *query;
+    char command[5];
+    int gain, err = RIG_OK;
+
+    if (RIGPORT(rig)->type.rig != RIG_PORT_SERIAL
+            && RIGPORT(rig)->type.rig != RIG_PORT_NETWORK)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    rig_lock(rig, 1);
+    vfo = k4_receiver_vfo(rig, vfo);
+    query = vfo == RIG_VFO_B ? "AG$" : "AG";
+
+    if (vfo == RIG_VFO_B)
+    {
+        char reply[16];
+        err = kenwood_transaction_k4_read(rig, "BL", reply, sizeof(reply));
+
+        if (err == RIG_OK)
+        {
+            if (strlen(reply) != 6 || strncmp(reply, "BL", 2)
+                    || (reply[2] != '0' && reply[2] != '1')
+                    || (reply[3] != '+' && reply[3] != '-')
+                    || strspn(reply + 4, "0123456789") != 2
+                    || atoi(reply + 4) > 50)
+            {
+                err = -RIG_EPROTO;
+            }
+            else if (reply[2] == '1') { err = -RIG_ENAVAIL; }
+        }
+    }
+    else if (vfo != RIG_VFO_A) { err = -RIG_ENTARGET; }
+
+    if (err == RIG_OK) { err = k4_read_gain(rig, query, &gain); }
+
+    if (err == RIG_OK && ((gain == 0) != !!status))
+    {
+        SNPRINTF(command, sizeof(command), "%s%c", query, status ? '0' : '/');
+        err = kenwood_transaction_k4_set_once(rig, command);
+
+        if (err == RIG_OK) { err = k4_read_gain(rig, query, &gain); }
+
+        if (err == RIG_OK && ((gain == 0) != !!status)) { err = -RIG_ERJCTED; }
+    }
+
+    rig_lock(rig, 0);
+    return err;
+}
+
 static int k3_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
 {
     char buf[10];
@@ -3215,9 +3269,22 @@ static int k3_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         snprintf(buf, sizeof(buf), "KYW%c", status);
         break;
 
-    case RIG_FUNC_MUTE: // K4 Only that we know of
-        SNPRINTF(buf, sizeof(buf), "AG%c", (status == 0) ? '/' : '0');
-        break;
+    case RIG_FUNC_MUTE:
+        return RIG_IS_K4 ? k4_set_mute(rig, vfo, status) : -RIG_ENAVAIL;
+
+    case RIG_FUNC_NB:
+        if (RIG_IS_K4)
+        {
+            vfo = k4_receiver_vfo(rig, vfo);
+
+            if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_ENTARGET; }
+
+            SNPRINTF(buf, sizeof(buf), "%s%d", vfo == RIG_VFO_B ? "NB$" : "NB",
+                     !!status);
+            break;
+        }
+
+        return kenwood_set_func(rig, vfo, func, status);
 
     case RIG_FUNC_TUNER: // K2 KX2 K3 K3S KX3 K4
         SNPRINTF(buf, sizeof(buf), "SWT16");
@@ -3302,6 +3369,79 @@ static int k3_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     RETURNFUNC(kenwood_transaction(rig, buf, NULL, 0));
 }
 
+static int k4_vox_group(RIG *rig, char *group)
+{
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, "MD", reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    if (strlen(reply) != 3 || strncmp(reply, "MD", 2)) { return -RIG_EPROTO; }
+
+    switch (reply[2])
+    {
+    case '3':
+    case '7':
+        *group = 'C';
+        return RIG_OK;
+
+    case '1':
+    case '2':
+    case '4':
+    case '5':
+        *group = 'V';
+        return RIG_OK;
+
+    case '6':
+    case '9':
+        err = kenwood_transaction_k4_read(rig, "DT", reply, sizeof(reply));
+
+        if (err != RIG_OK) { return err; }
+
+        if (strlen(reply) != 3 || strncmp(reply, "DT", 2)
+                || reply[2] < '0' || reply[2] > '3')
+        {
+            return -RIG_EPROTO;
+        }
+
+        *group = reply[2] >= '0' + K3_MODE_FSK_D ? 'C' : 'D';
+        return RIG_OK;
+
+    default:
+        return -RIG_EPROTO;
+    }
+}
+
+static int k4_get_vox(RIG *rig, vfo_t vfo, int *status)
+{
+    char group, reply[16];
+    int err;
+
+    rig_lock(rig, 1);
+
+    /* VX has no VFO selector. Check its group against the main mode. */
+    if (k4_receiver_vfo(rig, vfo) != RIG_VFO_A) { err = -RIG_ENAVAIL; }
+    else { err = k4_vox_group(rig, &group); }
+
+    if (err == RIG_OK)
+    {
+        err = kenwood_transaction_k4_read(rig, "VX", reply, sizeof(reply));
+
+        if (err == RIG_OK)
+        {
+            if (strlen(reply) != 4 || strncmp(reply, "VX", 2)
+                    || reply[2] != group || (reply[3] != '0' && reply[3] != '1'))
+            {
+                err = -RIG_EPROTO;
+            }
+            else { *status = reply[3] - '0'; }
+        }
+    }
+
+    rig_lock(rig, 0);
+    return err;
+}
+
 /*
  * Some functions, notably RIT and XIT On/Off status, can be queried
  * on the K3.  Those functions are handled here and others are passed
@@ -3342,6 +3482,10 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         }
 
         return kenwood_get_func(rig, vfo, func, status);
+
+    case RIG_FUNC_VOX:
+        return RIG_IS_K4 ? k4_get_vox(rig, vfo, status)
+               : kenwood_get_func(rig, vfo, func, status);
 
     case RIG_FUNC_RIT:
         return get_kenwood_func(rig, "RT", status);

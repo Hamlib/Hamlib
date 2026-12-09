@@ -5278,7 +5278,8 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
  * from the current value or default for the mode determined by the
  * rig.
  *
- *  Sets the split(TX) mode.
+ *  Sets the split(TX) mode. On the Elecraft K4, this sets VFO B's mode
+ *  without changing the split enable state.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -5311,6 +5312,14 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
 
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
+    {
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     if (rig_has_fixed_k3_split(caps) && caps->set_split_mode
             && routing.ptt == RIG_PTT_OFF)
