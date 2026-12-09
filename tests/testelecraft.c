@@ -969,7 +969,7 @@ cleanup:
 static int run_meter_case(const char *name, setting_t level,
                           const char *command,
                           const char *response, int expected_retval,
-                          float expected_value)
+                          float expected_value, int has_pa)
 {
     const char *commands[] = { command, "ID;" };
     const char *responses[] = { response, "ID017;" };
@@ -1008,13 +1008,18 @@ static int run_meter_case(const char *name, setting_t level,
         return 1;
     }
 
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->has_kpa3 = has_pa;
+    STATE(rig)->comm_state = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
-    retval = rig->caps->get_level(rig, RIG_VFO_CURR, level, &value);
+    retval = rig_get_level(rig, RIG_VFO_CURR, level, &value);
 
+    STATE(rig)->comm_state = 0;
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
     close_test_socket(sockets[0]);
@@ -1022,8 +1027,8 @@ static int run_meter_case(const char *name, setting_t level,
     close_test_socket(sockets[1]);
 
     if (test.status != 0 || retval != expected_retval
-            || fabsf(value.f - (retval == RIG_OK ? expected_value : -1.0f))
-            > 0.00001f)
+            || !(fabsf(value.f - (retval == RIG_OK ? expected_value : -1.0f))
+                 <= 0.00001f))
     {
         fprintf(stderr, "%s: expected %d/%.4f, got %d/%.4f (peer %d)\n",
                 name, expected_retval, expected_value, retval, value.f,
@@ -1044,6 +1049,7 @@ static int test_meters(void)
         const char *response;
         int retval;
         float value;
+        int has_pa;
     } cases[] =
     {
         {
@@ -1060,19 +1066,39 @@ static int test_meters(void)
         },
         {
             "110w", RIG_LEVEL_RFPOWER_METER_WATTS,
-            "PO;", "PO1100;", RIG_OK, 110.0f
+            "PO;", "PO1100;", RIG_OK, 110.0f, 1
         },
         {
             "zero-output", RIG_LEVEL_RFPOWER_METER_WATTS,
             "PO;", "PO0000;", RIG_OK, 0.0f
         },
         {
-            "2w-normalized", RIG_LEVEL_RFPOWER_METER,
-            "PO;", "PO0020;", RIG_OK, 0.02f
+            "2w-normalized-qrp", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0020;", RIG_OK, 0.2f
         },
         {
-            "20w-normalized", RIG_LEVEL_RFPOWER_METER,
-            "PO;", "PO0200;", RIG_OK, 0.2f
+            "10w-normalized-qrp", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0100;", RIG_OK, 1.0f
+        },
+        {
+            "20w-normalized-qro", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0200;", RIG_OK, 20.0f / 110.0f, 1
+        },
+        {
+            "110w-normalized-qro", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO1100;", RIG_OK, 1.0f, 1
+        },
+        {
+            "relative-peak-above-nominal", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO1110;", RIG_OK, 1.0f, 1
+        },
+        {
+            "transverter-power-range", RIG_LEVEL_RFPOWER,
+            "PCX;", "PC050X;", -RIG_ENAVAIL, 0.0f
+        },
+        {
+            "malformed-configured-power", RIG_LEVEL_RFPOWER,
+            "PCX;", "PC0a0L;", -RIG_EPROTO, 0.0f
         },
         {
             "swr", RIG_LEVEL_SWR,
@@ -1104,13 +1130,102 @@ static int test_meters(void)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
         if (run_meter_case(cases[i].name, cases[i].level, cases[i].command,
-                           cases[i].response, cases[i].retval, cases[i].value))
+                           cases[i].response, cases[i].retval, cases[i].value,
+                           cases[i].has_pa))
         {
             return 1;
         }
     }
 
     return 0;
+}
+
+static int run_k4_power_control_case(int has_pa, unsigned int mw,
+                                     const char *command)
+{
+    const char *commands[] = {"PCX;", "ID;", command, "ID;", "PCX;", "ID;"};
+    const char *responses[] =
+    {
+        "PC010L;", "ID017;", NULL, "ID017;", command, "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    RIG *rig = rig_init(RIG_MODEL_K4);
+
+    if (!rig) { return 1; }
+
+    int sockets[2];
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+    pthread_t thread;
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->has_kpa3 = has_pa;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+
+    const freq_t freq = MHz(14.2);
+    const float expected = (float)mw / (has_pa ? 110000 : 10000);
+    value_t value = {.f = -1};
+    unsigned int converted = 0;
+    int failed = rig_mW2power(rig, &value.f, mw, freq, RIG_MODE_USB) != RIG_OK
+                 || !(fabsf(value.f - expected) <= 0.000001f)
+                 || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER,
+                                  value) != RIG_OK
+                 || rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER,
+                                  &value) != RIG_OK
+                 || !(fabsf(value.f - expected) <= 0.000001f)
+                 || rig_power2mW(rig, &converted, value.f, freq, RIG_MODE_USB)
+                 != RIG_OK || converted != mw;
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    close_test_socket(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+
+    if (failed || peer.status != 0)
+    {
+        fprintf(stderr, "K4 PA=%d: %u mW (%s) round-trip returned %u mW, peer %d\n",
+                has_pa, mw, command, converted, peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_power_control(void)
+{
+    return run_k4_power_control_case(0, 5000, "PC050L;")
+           || run_k4_power_control_case(0, 10000, "PC100L;")
+           || run_k4_power_control_case(1, 10000, "PC100L;")
+           || run_k4_power_control_case(1, 11000, "PC011H;")
+           || run_k4_power_control_case(1, 50000, "PC050H;")
+           || run_k4_power_control_case(1, 110000, "PC110H;");
 }
 
 static int run_k3_passband_readback(void)
@@ -3576,6 +3691,8 @@ int main(void)
     failed = run_split_mode_set_case(1, RIG_MODE_RTTYR);
 
     if (!failed) { failed = test_meters(); }
+
+    if (!failed) { failed = test_k4_power_control(); }
     if (!failed) { failed = run_setter_cases(); }
     if (!failed) { failed = run_query_cases(); }
     if (!failed) { failed = run_raw_exchange_cases(); }

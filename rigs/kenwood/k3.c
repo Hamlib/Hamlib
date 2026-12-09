@@ -61,6 +61,8 @@
 
 #define K3_ANTS (RIG_ANT_1|RIG_ANT_2)
 #define K4_ANTS (RIG_ANT_1|RIG_ANT_2|RIG_ANT_3|RIG_ANT_4)
+#define K4_QRP_MAX_MW 10000
+#define K4_QRO_MAX_MW 110000
 
 #define KX3_FUNC_ALL (RIG_FUNC_NB|RIG_FUNC_VOX|RIG_FUNC_APF|\
     RIG_FUNC_DUAL_WATCH|RIG_FUNC_LOCK|RIG_FUNC_RIT|RIG_FUNC_XIT)
@@ -189,9 +191,15 @@ static int k3_get_nb_level(RIG *rig, float *dsp_nb, float *if_nb);
 static int k3_get_bar_graph_level(RIG *rig, float *smeter, float *pwr,
                                   float *alc,
                                   int *mode_tx);
-static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc);
+static int k4_get_bar_graph_level(RIG *rig, float *swr, int *alc_bars);
 
 /* K4 functions */
+static int k4_power2mW(RIG *rig, unsigned int *mwpower, float power,
+                       freq_t freq, rmode_t mode);
+static int k4_mW2power(RIG *rig, float *power, unsigned int mwpower,
+                       freq_t freq, rmode_t mode);
+static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
+static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
 static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int k4_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                   rmode_t mode, pbwidth_t width);
@@ -690,8 +698,8 @@ struct rig_caps k4_caps =
     .get_func =     k3_get_func,
     .set_ext_parm =     kenwood_set_ext_parm,
     .get_ext_parm =     kenwood_get_ext_parm,
-    .set_level =        k3_set_level,
-    .get_level =        k3_get_level,
+    .set_level =        k4_set_level,
+    .get_level =        k4_get_level,
     .set_ext_level =    k3_set_ext_level,
     .get_ext_level =    k3_get_ext_level,
     .vfo_op =       k3_vfo_op,
@@ -706,7 +714,8 @@ struct rig_caps k4_caps =
     .stop_morse =       k4_stop_morse,
     .send_voice_mem =   kenwood_send_voice_mem,
     .stop_voice_mem =   kenwood_stop_voice_mem,
-    .power2mW =     k3_power2mW,
+    .power2mW =     k4_power2mW,
+    .mW2power =     k4_mW2power,
     .morse_qsize = 24,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
@@ -2433,6 +2442,108 @@ static int k3_power2mW(RIG *rig,
     return RIG_OK;
 }
 
+static unsigned int k4_nominal_max_mw(RIG *rig)
+{
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
+    return priv->has_kpa3 ? K4_QRO_MAX_MW : K4_QRP_MAX_MW;
+}
+
+static int k4_power2mW(RIG *rig, unsigned int *mwpower, float power,
+                       freq_t freq, rmode_t mode)
+{
+    if (!isfinite(power) || power < 0.0f || power > 1.0f)
+    {
+        return -RIG_EINVAL;
+    }
+
+    *mwpower = (unsigned int)lround((double)power * k4_nominal_max_mw(rig));
+    return RIG_OK;
+}
+
+static int k4_mW2power(RIG *rig, float *power, unsigned int mwpower,
+                       freq_t freq, rmode_t mode)
+{
+    unsigned int maximum = k4_nominal_max_mw(rig);
+    *power = fminf((float)mwpower / maximum, 1.0f);
+    return mwpower > maximum ? RIG_ETRUNC : RIG_OK;
+}
+
+static int k4_read_configured_power(RIG *rig, unsigned int *mwpower)
+{
+    char reply[16];
+    int rc = kenwood_transaction(rig, "PCX", reply, sizeof(reply));
+
+    if (rc != RIG_OK) { return rc; }
+
+    unsigned int units;
+
+    if (strlen(reply) != 6 || strspn(reply + 2, "0123456789") != 3
+            || sscanf(reply, "PC%3u", &units) != 1 || units == 0)
+    {
+        return -RIG_EPROTO;
+    }
+
+    switch (reply[5])
+    {
+    case 'L':
+        if (units * 100 > K4_QRP_MAX_MW) { return -RIG_EPROTO; }
+
+        *mwpower = units * 100;
+        return RIG_OK;
+
+    case 'H':
+        if (units * 1000 > k4_nominal_max_mw(rig)) { return -RIG_EPROTO; }
+
+        *mwpower = units * 1000;
+        return RIG_OK;
+
+    case 'X':
+        return units <= 100 ? -RIG_ENAVAIL : -RIG_EPROTO;
+
+    default:
+        return -RIG_EPROTO;
+    }
+}
+
+static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
+{
+    if (level != RIG_LEVEL_RFPOWER) { return k3_set_level(rig, vfo, level, val); }
+
+    unsigned int requested;
+    int rc = k4_power2mW(rig, &requested, val.f, 0, RIG_MODE_NONE);
+
+    if (rc != RIG_OK) { return rc; }
+
+    int low = requested <= K4_QRP_MAX_MW;
+    unsigned int units = low ? (requested + 50) / 100 : (requested + 500) / 1000;
+
+    if (units == 0) { return -RIG_EINVAL; }
+
+    /* Check the range before setting HF power on a transverter band. */
+    unsigned int current;
+    rc = k4_read_configured_power(rig, &current);
+
+    if (rc != RIG_OK) { return rc; }
+
+    char command[16];
+    SNPRINTF(command, sizeof(command), "PC%03u%c", units, low ? 'L' : 'H');
+    return kenwood_transaction_k4_set_once(rig, command);
+}
+
+static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
+{
+    if (level != RIG_LEVEL_RFPOWER) { return k3_get_level(rig, vfo, level, val); }
+
+    if (!val) { return -RIG_EINVAL; }
+
+    unsigned int mwpower;
+    int rc = k4_read_configured_power(rig, &mwpower);
+
+    if (rc != RIG_OK) { return rc; }
+
+    return k4_mW2power(rig, &val->f, mwpower, 0, RIG_MODE_NONE);
+}
+
 static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 {
     char levelbuf[16];
@@ -2623,13 +2734,15 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         if (RIG_IS_K4)
         {
-            retval = k4_get_bar_graph_level(rig, NULL, &alc);
-            tx_mode = 1;  // Assume ALC is zero when in Tx so we don't care about ptt status
+            int bars;
+            retval = k4_get_bar_graph_level(rig, NULL, &bars);
+
+            if (retval == RIG_OK) { val->f = bars; }
+
+            return retval;
         }
-        else
-        {
-            retval = k3_get_bar_graph_level(rig, NULL, NULL, &alc, &tx_mode);
-        }
+
+        retval = k3_get_bar_graph_level(rig, NULL, NULL, &alc, &tx_mode);
 
         if (retval != RIG_OK)
         {
@@ -2672,9 +2785,18 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
                 return -RIG_EPROTO;
             }
 
-            // PO reports tenths of a watt in both power ranges.
-            val->f = atoi(levelbuf + 2) /
-                     (level == RIG_LEVEL_RFPOWER_METER_WATTS ? 10.0f : 1000.0f);
+            unsigned int mwpower = atoi(levelbuf + 2) * 100;
+
+            if (level == RIG_LEVEL_RFPOWER_METER_WATTS)
+            {
+                val->f = mwpower / 1000.0f;
+            }
+            else
+            {
+                /* A relative reading saturates at nominal full scale. */
+                k4_mW2power(rig, &val->f, mwpower, 0, RIG_MODE_NONE);
+            }
+
             return RIG_OK;
         }
 
@@ -3370,10 +3492,10 @@ static int k3_get_nb_level(RIG *rig, float *dsp_nb, float *if_nb)
     return RIG_OK;
 }
 
-static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc)
+static int k4_get_bar_graph_level(RIG *rig, float *swr, int *alc_bars)
 {
     int retval;
-    int ialc, icmp, ifwd, iswr;
+    int ialc, iswr;
     char levelbuf[16];
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -3385,14 +3507,15 @@ static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc)
         return retval;
     }
 
-    if (sscanf(levelbuf, "TM%03d%03d%03d%03d", &ialc, &icmp, &ifwd, &iswr) != 4)
+    if (strspn(levelbuf + 2, "0123456789") != 12
+            || sscanf(levelbuf, "TM%3d%*3d%*3d%3d", &ialc, &iswr) != 2)
     {
         return -RIG_EPROTO;
     }
 
     if (swr) { *swr = iswr / 10.0; }
 
-    if (alc) { *alc = ialc; }
+    if (alc_bars) { *alc_bars = ialc; }
 
     return RIG_OK;
 }

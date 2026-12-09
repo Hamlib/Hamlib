@@ -1166,7 +1166,9 @@ static int k4_query_reply(RIG *rig, const char *command, char *reply,
         if (retval != RIG_OK) { return retval; }
     }
 
-    return k4_drain_marker(rig, command, reply, capacity, deadline, 0);
+    /* PCX requests a native-format reply in the PC family. */
+    const char *reply_prefix = strcmp(command, "PCX") == 0 ? "PC" : command;
+    return k4_drain_marker(rig, reply_prefix, reply, capacity, deadline, 0);
 }
 
 static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
