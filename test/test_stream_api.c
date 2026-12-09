@@ -3620,6 +3620,111 @@ static void *close_stream(void *arg)
     return NULL;
 }
 
+struct native_pcm_write
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    size_t accepted;
+    int result;
+    HAMLIB_ATOMIC int done;
+};
+
+static void *write_native_pcm_burst(void *arg)
+{
+    struct native_pcm_write *call = arg;
+    int16_t samples[64] = { 0 };
+    struct rig_stream_write_info info =
+    {
+        .flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB,
+    };
+    call->result = rig_stream_write(call->rig, call->stream, samples,
+                                    sizeof(samples), &call->accepted, -1, &info);
+    call->done = 1;
+    return NULL;
+}
+
+static void test_native_pcm_partial_write_and_drain(void)
+{
+    RIG *rig = setup_rig(&stub_caps_ratio_stream);
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_caps session = stub_ratio_stream_caps[1];
+    session.formats = RIG_STREAM_FORMAT_PCM_S16;
+    session.sample_rates[0] = 48000;
+    TEST_ASSERT(stream_set_session_caps(rig, &session, 1) == RIG_OK);
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    cfg->buffer_bytes = 64;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_ASSERT(stream->conv == NULL);
+
+    struct native_pcm_write write = { .rig = rig, .stream = stream };
+    struct drain_call drain = { .rig = rig, .stream = stream };
+    struct drain_call close = { .rig = rig, .stream = stream };
+    pthread_t writer, drainer, closer;
+    TEST_ASSERT(pthread_create(&writer, NULL, write_native_pcm_burst, &write) == 0);
+
+    int64_t deadline = api_now_ms() + 5000;
+
+    while (stream_ringbuf_available(&stream->ringbuf) < 64
+            && !write.done && api_now_ms() < deadline)
+    {
+        usleep(1000);
+    }
+
+    TEST_CHECK(stream_ringbuf_available(&stream->ringbuf) == 64);
+    TEST_CHECK(!write.done);
+    struct rig_stream_tx_target target;
+    TEST_CHECK(rig_stream_pop_tx_target(stream, 0, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB);
+    TEST_ASSERT(pthread_create(&drainer, NULL, blocking_drain, &drain) == 0);
+
+    /* The writer still owns a rejected suffix and the drainer cannot finish
+     * while the ring remains full. Only drain can publish EOB at this point. */
+    deadline = api_now_ms() + 5000;
+    int got_eob;
+
+    while (!(got_eob = rig_stream_pop_tx_target(stream, UINT64_MAX, &target))
+            && !drain.done && api_now_ms() < deadline)
+    {
+        usleep(1000);
+    }
+
+    TEST_CHECK(got_eob);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
+    TEST_CHECK(target.sample_index == 32);
+    TEST_CHECK(!drain.done);
+    TEST_CHECK(rig_stream_drain(rig, stream, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_stream_pop_tx_target(stream, UINT64_MAX, &target) == 0);
+
+    TEST_ASSERT(pthread_create(&closer, NULL, close_stream, &close) == 0);
+    deadline = api_now_ms() + 5000;
+
+    while ((!write.done || !drain.done) && api_now_ms() < deadline)
+    {
+        usleep(1000);
+    }
+
+    if (!TEST_CHECK_(write.done && drain.done, "close left a stream call blocked"))
+    {
+        exit(EXIT_FAILURE);
+    }
+
+    pthread_join(writer, NULL);
+    pthread_join(drainer, NULL);
+    pthread_join(closer, NULL);
+    TEST_CHECK(write.result == -RIG_ENAVAIL);
+    TEST_CHECK(write.accepted == 64);
+    TEST_CHECK(drain.result == -RIG_ENAVAIL);
+    TEST_CHECK(close.result == RIG_OK);
+    teardown_rig(rig);
+}
+
 static void check_close_releases_drain(RIG *rig, rig_stream_t *stream)
 {
     struct rig_stream_state *ss = STATE(rig)->stream_state;
@@ -4410,6 +4515,11 @@ static void test_tx_conv_drain_minimum_frame(void)
     TEST_ASSERT(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
                                  0, NULL) == RIG_OK);
     TEST_CHECK(written == sizeof(sample));
+    TEST_CHECK(stream_conv_pending_frames(tx->conv) == 0);
+    TEST_CHECK(tx->ringbuf.refill == NULL);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+    TEST_CHECK(stream_drain_passive(rig, tx, 0) == RIG_OK);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
     int16_t output[4];
     size_t bytes = 0;
 
@@ -4466,6 +4576,20 @@ static void test_tx_conv_drain_overlapping_calls(void)
         TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
                                     0, NULL) == -RIG_EINVAL);
         TEST_CHECK(written == 0);
+
+        struct rig_stream_write_info info =
+        {
+            .flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB,
+        };
+        TEST_CHECK(rig_stream_mute(rig, tx) == RIG_OK);
+        TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                    0, &info) == RIG_OK);
+        TEST_CHECK(written == sizeof(sample));
+        TEST_CHECK(!drain.done);
+        TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+        struct rig_stream_tx_target target;
+        TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+        TEST_CHECK(rig_stream_unmute(rig, tx) == RIG_OK);
     }
 
     hook.hold_first = 0;
@@ -5129,6 +5253,100 @@ static void test_tx_conv_muted_write_keeps_pacing(void)
     rig_stream_close(rig, tx);
     teardown_rig(rig);
 }
+
+struct passive_drain_args
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int timeout_ms;
+    int ret;
+};
+
+static void *passive_drain_worker(void *arg)
+{
+    struct passive_drain_args *a = arg;
+    a->ret = stream_drain_passive(a->rig, a->stream, a->timeout_ms);
+    return NULL;
+}
+
+static void test_passive_drain_does_not_block_resampled_eob(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000,
+                                    4096);
+    TEST_ASSERT(tx != NULL);
+
+    /* Fill the native ring and leave converted output retained on rb->refill
+     * so a passive drain must wait without taking conv_busy. */
+    int16_t input[1200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = 10000;
+    }
+
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                 0, NULL) == RIG_OK);
+    TEST_ASSERT(written > 0);
+    TEST_ASSERT(tx->ringbuf.refill != NULL);
+
+    struct passive_drain_args dargs = { rig, tx, 2000, -RIG_EINTERNAL };
+    pthread_t dtid;
+    TEST_ASSERT(pthread_create(&dtid, NULL, passive_drain_worker,
+                               &dargs) == 0);
+
+    struct rig_stream_state *ss = STATE(rig)->stream_state;
+    int64_t deadline = api_now_ms() + 2000;
+    int entered = 0;
+
+    while (!entered && api_now_ms() < deadline)
+    {
+        pthread_mutex_lock(&ss->stream_mutex);
+        entered = tx->in_use > 0;
+        pthread_mutex_unlock(&ss->stream_mutex);
+
+        if (!entered)
+        {
+            usleep(1000);
+        }
+    }
+
+    TEST_ASSERT(entered);
+    usleep(5000);
+
+    /* While passive drain waits on rb->refill, a zero-length EOB write with
+     * timeout 0 must still succeed instead of starving on conv_busy. */
+    struct rig_stream_write_info eob = { 0 };
+    eob.flags = RIG_STREAM_TIME_FLAG_EOB;
+    size_t marker_written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, input, 0, &marker_written, 0,
+                                &eob) == RIG_OK);
+    TEST_CHECK(marker_written == 0);
+
+    /* Consumer reads empty the ring and drive the sealed filter tail to
+     * completion, letting passive drain succeed. */
+    int16_t out[256];
+
+    while (stream_ringbuf_read(&tx->ringbuf, out, sizeof(out), 0) > 0)
+    {
+    }
+
+    pthread_join(dtid, NULL);
+    TEST_CHECK(dargs.ret == RIG_OK);
+    TEST_CHECK(tx->ringbuf.refill == NULL);
+
+    struct rig_stream_tx_target target;
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
+    TEST_CHECK(target.sample_index == rig_stream_get_samples_written(tx));
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
 #endif
 
 
@@ -5148,6 +5366,7 @@ TEST_LIST =
 #endif
     { "pcm_write_backpressure", test_pcm_write_backpressure },
     { "pcm_target_publication", test_pcm_target_publication },
+    { "native_pcm_partial_write_and_drain", test_native_pcm_partial_write_and_drain },
     { "pcm_partial_progress_on_failure", test_pcm_partial_progress_on_failure },
     { "converted_target_follows_pending_output", test_converted_target_follows_pending_output },
     { "caps_derived_channels",    test_caps_derived_channels },
@@ -5222,6 +5441,7 @@ TEST_LIST =
     { "tx_conv_drain_close_and_failed", test_tx_conv_drain_close_and_failed },
     { "resampled_tx_eob_waits_for_filter_tail", test_resampled_tx_eob_waits_for_filter_tail },
     { "tx_conv_muted_write_keeps_pacing", test_tx_conv_muted_write_keeps_pacing },
+    { "passive_drain_does_not_block_resampled_eob", test_passive_drain_does_not_block_resampled_eob },
 #endif
     { NULL, NULL }
 };

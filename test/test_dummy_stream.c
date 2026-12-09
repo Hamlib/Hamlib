@@ -3596,6 +3596,8 @@ struct dummy_burst_ptt_watch
     size_t avail_at_key;
     size_t avail_at_release;
     pthread_cond_t *hold_release;
+    uint64_t produced_at_release;
+    float first_at_key;
 };
 
 static int record_dummy_burst_ptt(RIG *rig, vfo_t vfo, ptt_t ptt,
@@ -3604,7 +3606,19 @@ static int record_dummy_burst_ptt(RIG *rig, vfo_t vfo, ptt_t ptt,
     (void)rig;
     (void)vfo;
     struct dummy_burst_ptt_watch *watch = arg;
-    size_t avail = stream_ringbuf_available(&watch->stream->ringbuf);
+    struct rig_stream_ringbuf *rb = &watch->stream->ringbuf;
+    pthread_mutex_lock(&rb->lock);
+    size_t avail = rb->count;
+    uint64_t produced = rb->write_total / watch->stream->frame_bytes;
+    float first = 0;
+
+    if (ptt != RIG_PTT_OFF && watch->stream->frame_bytes == sizeof(first)
+            && avail >= sizeof(first))
+    {
+        stream_ringbuf_peek_locked(rb, (unsigned char *)&first, sizeof(first));
+    }
+
+    pthread_mutex_unlock(&rb->lock);
 
     pthread_mutex_lock(&watch->lock);
 
@@ -3612,6 +3626,7 @@ static int record_dummy_burst_ptt(RIG *rig, vfo_t vfo, ptt_t ptt,
     {
         watch->releases++;
         watch->avail_at_release = avail;
+        watch->produced_at_release = produced;
 
         while (watch->hold_release)
         {
@@ -3623,10 +3638,144 @@ static int record_dummy_burst_ptt(RIG *rig, vfo_t vfo, ptt_t ptt,
     {
         watch->keys++;
         watch->avail_at_key = avail;
+        watch->first_at_key = first;
     }
 
     pthread_mutex_unlock(&watch->lock);
     return RIG_OK;
+}
+
+static rig_stream_t *open_paused_dummy_converted_tx(RIG *rig)
+{
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S8;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    cfg->buffer_bytes = 1024 * sizeof(float);
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_ASSERT(rig_stream_get_conversions(stream) == RIG_STREAM_CONV_FORMAT);
+    TEST_ASSERT(stream->backend_config.format == RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(rig_stream_pause(rig, stream) == RIG_OK);
+    return stream;
+}
+
+static void test_tx_sob_refills_retained_output(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_paused_dummy_converted_tx(rig);
+    struct dummy_burst_ptt_watch watch = { .stream = stream };
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+    int8_t earlier[1024] = { 0 };
+    size_t written;
+    TEST_ASSERT(rig_stream_write(rig, stream, earlier, sizeof(earlier),
+                                 &written, 0, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(earlier));
+    TEST_ASSERT(stream_ringbuf_available(&stream->ringbuf) == 1024 * sizeof(float));
+
+    int8_t sample = -64;
+    struct rig_stream_write_info info = { .flags = RIG_STREAM_TIME_FLAG_SOB };
+    TEST_ASSERT(rig_stream_write(rig, stream, &sample, sizeof(sample),
+                                 &written, 0, &info) == RIG_OK);
+    TEST_ASSERT(written == sizeof(sample));
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+
+    /* Dummy reports underrun only after consuming all available frames. */
+    struct rig_stream_write_status event = { 0 };
+    TEST_CHECK(rig_stream_wait_write_status(rig, stream, &event, 5000) == RIG_OK);
+    TEST_CHECK(event.event == RIG_STREAM_WRITE_EVENT_UNDERRUN);
+    TEST_CHECK(event.sample_index == 1025);
+    pthread_mutex_lock(&watch.lock);
+    TEST_CHECK(watch.keys == 1);
+    TEST_CHECK(watch.avail_at_key == sizeof(float));
+    TEST_CHECK(watch.first_at_key == -0.5f);
+    pthread_mutex_unlock(&watch.lock);
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
+static int wait_for_dummy_burst_release(struct dummy_burst_ptt_watch *watch,
+                                        int count)
+{
+    for (int i = 0; i < 500; ++i)
+    {
+        pthread_mutex_lock(&watch->lock);
+        int released = watch->releases;
+        pthread_mutex_unlock(&watch->lock);
+
+        if (released >= count)
+        {
+            return released == count;
+        }
+
+        hl_usleep(10000);
+    }
+
+    return 0;
+}
+
+static void test_tx_muted_suffix_ends_previous_burst(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_paused_dummy_converted_tx(rig);
+    struct dummy_burst_ptt_watch watch = { .stream = stream };
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_dummy_burst_ptt,
+                                     &watch) == RIG_OK);
+    int8_t input[2049];
+    memset(input, 32, sizeof(input));
+    struct rig_stream_write_info info =
+    {
+        .flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB,
+    };
+    size_t written;
+    TEST_ASSERT(rig_stream_write(rig, stream, input, sizeof(input),
+                                 &written, 0, &info) == RIG_OK);
+    TEST_ASSERT(written == 2048);
+
+    TEST_ASSERT(rig_stream_mute(rig, stream) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, stream, input + 2048, 1,
+                                 &written, 0, NULL) == RIG_OK);
+    TEST_CHECK(written == 1);
+    TEST_ASSERT(rig_stream_unmute(rig, stream) == RIG_OK);
+    TEST_ASSERT(rig_stream_resume(rig, stream) == RIG_OK);
+
+    if (TEST_CHECK_(wait_for_dummy_burst_release(&watch, 1),
+                    "muted retry did not end the previous burst"))
+    {
+        pthread_mutex_lock(&watch.lock);
+        TEST_CHECK(watch.keys == 1);
+        TEST_CHECK(watch.first_at_key == 0.25f);
+        TEST_CHECK(watch.avail_at_release == 0);
+        TEST_CHECK(watch.produced_at_release == 2048);
+        pthread_mutex_unlock(&watch.lock);
+
+        int8_t sample = -32;
+        TEST_ASSERT(rig_stream_write(rig, stream, &sample, sizeof(sample),
+                                     &written, 0, &info) == RIG_OK);
+        TEST_CHECK(written == sizeof(sample));
+        TEST_CHECK(wait_for_dummy_burst_release(&watch, 2));
+        pthread_mutex_lock(&watch.lock);
+        TEST_CHECK(watch.keys == 2);
+        TEST_CHECK(watch.first_at_key == -0.25f);
+        TEST_CHECK(watch.avail_at_release == 0);
+        TEST_CHECK(watch.produced_at_release == 2049);
+        pthread_mutex_unlock(&watch.lock);
+    }
+
+    rig_stream_close(rig, stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
 }
 
 /* A short sub-frame burst must key before its audio is read and release PTT
@@ -3635,14 +3784,12 @@ static void test_tx_burst_ptt_waits_for_audio_consumption(void)
 {
     RIG *rig = open_dummy();
     TEST_ASSERT(rig != NULL);
-
     struct rig_stream_config *cfg = rig_stream_config_alloc();
     TEST_ASSERT(cfg != NULL);
     cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
     cfg->format = RIG_STREAM_FORMAT_PCM_F32;
     cfg->sample_rate = 48000;
     cfg->channels = 1;
-
     rig_stream_t *stream = NULL;
     TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     rig_stream_config_free(cfg);
@@ -3829,7 +3976,6 @@ static void test_tx_burst_ptt_releases_after_overrun(void)
     int keys = 0, releases = 0;
     size_t avail_at_release = (size_t)-1;
     ptt_t ptt = RIG_PTT_ON;
-
     for (int i = 0; i < 300; i++)
     {
         pthread_mutex_lock(&watch.lock);
@@ -3846,10 +3992,12 @@ static void test_tx_burst_ptt_releases_after_overrun(void)
         }
 
         struct timespec ts = { 0, 10000000L }; /* 10 ms */
+
         nanosleep(&ts, NULL);
     }
 
     struct rig_stream_stats stats;
+
     TEST_ASSERT(rig_stream_get_stats(rig, stream, &stats) == RIG_OK);
     TEST_CHECK(stats.overruns >= 1);
     TEST_CHECK(keys == 1);
@@ -4029,6 +4177,7 @@ static void test_tx_burst_multichannel_iq_waits_for_all_frames(void)
     int keys = 0, releases = 0;
     size_t avail_at_key = 0, avail_at_release = (size_t)-1;
     ptt_t ptt = RIG_PTT_ON;
+
     for (int i = 0; i < 300; i++)
     {
         pthread_mutex_lock(&watch.lock);
@@ -4088,7 +4237,6 @@ static void test_tx_iq_overwrite_preserves_next_burst_boundary(void)
     float iq[2 * 3 * 2] = { 0 };
     size_t written = 0;
     struct rig_stream_write_info info = { .flags = RIG_STREAM_TIME_FLAG_SOB };
-
     for (int i = 0; i < 2; i++)
     {
         if (i == 0)
@@ -4235,6 +4383,7 @@ static void test_resampled_bursts_flush_and_release_ptt(void)
         }
 
         struct timespec ts = { 0, 10000000L }; /* 10 ms */
+
         nanosleep(&ts, NULL);
     }
 
@@ -4315,6 +4464,8 @@ TEST_LIST =
     { "tx_failed_pending_sob_never_keys", test_tx_failed_pending_sob_never_keys },
     { "timed_tx_rechecks_target_after_wait",   test_timed_tx_rechecks_target_after_wait },
     { "eob_plays_pending_conversion", test_eob_plays_pending_conversion },
+    { "tx_sob_refills_retained_output", test_tx_sob_refills_retained_output },
+    { "tx_muted_suffix_ends_previous_burst", test_tx_muted_suffix_ends_previous_burst },
     { "tx_burst_ptt_waits_for_audio_consumption", test_tx_burst_ptt_waits_for_audio_consumption },
     { "tx_burst_ptt_releases_after_overrun",   test_tx_burst_ptt_releases_after_overrun },
     { "failed_tx_releases_burst_ptt_before_close", test_failed_tx_releases_burst_ptt_before_close },
