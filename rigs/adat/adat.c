@@ -534,17 +534,6 @@ static adat_cmd_list_t adat_cmd_list_close_adat =
 };
 
 
-// -- ADAT SPECIAL: RECOVER FROM ERROR --
-
-static adat_cmd_list_t adat_cmd_list_recover_from_error =
-{
-    1,
-    {
-        &adat_cmd_display_on
-    }
-};
-
-
 // ---------------------------------------------------------------------------
 //    IMPLEMENTATION
 // ---------------------------------------------------------------------------
@@ -1544,62 +1533,6 @@ int adat_get_single_cmd_result(RIG *pRig)
 
 
 // ---------------------------------------------------------------------------
-// adat_cmd_recover_from_error
-// ---------------------------------------------------------------------------
-// Status: RELEASED
-int adat_cmd_recover_from_error(RIG *pRig, int nError)
-{
-    int nRC = RIG_OK;
-
-    gFnLevel++;
-
-    rig_debug(RIG_DEBUG_TRACE,
-              "*** ADAT: %d %s (%s:%d): ENTRY. Params: pRig = %p\n",
-              gFnLevel, __func__, __FILE__, __LINE__, pRig);
-
-    if (pRig == NULL)
-    {
-        nRC = -RIG_EARG;
-    }
-    else
-    {
-        adat_priv_data_ptr pPriv = (adat_priv_data_ptr) STATE(pRig)->priv;
-
-        // Recover from communication error
-
-        if ((nError == -RIG_ETIMEOUT)
-                || (nError == -RIG_EPROTO)
-                || (nError == -RIG_EIO))
-        {
-
-            rig_close(pRig);
-            sleep(ADAT_SLEEP_AFTER_RIG_CLOSE);
-
-            rig_open(pRig);
-        }
-
-        // Reset critical Priv values
-
-        pPriv->nRC = RIG_OK;
-
-        // Execute recovery commands
-
-        (void) adat_transaction(pRig, &adat_cmd_list_recover_from_error);
-    }
-
-    // Done !
-
-    rig_debug(RIG_DEBUG_TRACE,
-              "*** ADAT: %d %s (%s:%d): EXIT. Return Code = %d\n",
-              gFnLevel, __func__, __FILE__, __LINE__, nRC);
-
-    gFnLevel--;
-
-    return nRC;
-}
-
-
-// ---------------------------------------------------------------------------
 // adat_cmd_fn_get_callsign
 // ---------------------------------------------------------------------------
 // Status: RELEASED
@@ -2507,7 +2440,8 @@ int adat_transaction(RIG                *pRig,
 
                 if (nRC != RIG_OK)
                 {
-                    (void) adat_cmd_recover_from_error(pRig, nRC);
+                    // Restore the front panel without re-entering transaction recovery.
+                    (void) adat_send(pRig, ADAT_CMD_DEF_STRING_DISPLAY_ON);
                 }
 
                 nI++;
@@ -3221,16 +3155,9 @@ int adat_get_powerstat(RIG *pRig, powerstat_t *status)
     {
         nRC = adat_transaction(pRig, &adat_cmd_list_get_powerstatus);
 
-        // nRC < 0 -> Power is off.
-
         if (nRC == RIG_OK)
         {
             *status = RIG_POWER_ON;
-        }
-        else
-        {
-            *status = RIG_POWER_OFF;
-            nRC = RIG_OK;
         }
     }
 
