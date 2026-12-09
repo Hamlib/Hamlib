@@ -992,24 +992,37 @@ void ftx1_set_head_type(RIG *rig, int head_type)
 {
     struct rig_state *rs = STATE(rig);
     struct newcat_priv_data *priv = rs->priv;
+    struct freq_range_list tx_range_list[HAMLIB_FRQRANGESIZ];
+    gran_t rfpower_gran = rig->caps->level_gran[LVL_RFPOWER];
+
+    /*
+     * Start from the caps every time: the head can be detected again
+     * without ftx1_close() running in between (a reopen, or recovery in
+     * ftx1_read_power()), and the previous head's limits must not stay.
+     */
+    memcpy(tx_range_list, rig->caps->tx_range_list1, sizeof(tx_range_list));
 
     if (head_type != FTX1_HEAD_UNKNOWN && head_type != FTX1_HEAD_SPA1)
     {
         int high_power = ftx1_max_watts(head_type) * 1000;
 
         for (int i = 0; i < HAMLIB_FRQRANGESIZ
-                && !RIG_IS_FRNG_END(rs->tx_range_list[i]); i++)
+                && !RIG_IS_FRNG_END(tx_range_list[i]); i++)
         {
-            rs->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
-            rs->tx_range_list[i].high_power = high_power;
+            tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
+            tx_range_list[i].high_power = high_power;
         }
 
-        if (head_type == FTX1_HEAD_FIELD_BATTERY) {
+        if (head_type == FTX1_HEAD_FIELD_BATTERY)
+        {
             /* Adjust RF power level granularity for Battery head */
-            STATE(rig)->level_gran[LVL_RFPOWER].min.f = ftx1_watts_to_normalized(FTX1_POWER_MIN_FIELD, head_type);
-            STATE(rig)->level_gran[LVL_RFPOWER].step.f = 0.1f / FTX1_POWER_MAX_FIELD_BATTERY;
+            rfpower_gran.min.f = ftx1_watts_to_normalized(FTX1_POWER_MIN_FIELD, head_type);
+            rfpower_gran.step.f = 0.1f / FTX1_POWER_MAX_FIELD_BATTERY;
         }
     }
+
+    memcpy(rs->tx_range_list, tx_range_list, sizeof(tx_range_list));
+    rs->level_gran[LVL_RFPOWER] = rfpower_gran;
 
     __atomic_store_n(&priv->ftx1_head_type, head_type, __ATOMIC_RELEASE);
 }

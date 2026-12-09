@@ -756,6 +756,68 @@ static int test_ftx1_power_rounding(void)
                             set_ftx1_spa1_rounded_watts);
 }
 
+/* a second open without a close must not keep the battery head's limits */
+static int reopen_ftx1_as_spa1(RIG *rig)
+{
+    const int index = rig_setting2idx(RIG_LEVEL_RFPOWER);
+    const gran_t *gran = &STATE(rig)->level_gran[index];
+    const gran_t *caps = &rig->caps->level_gran[index];
+    const freq_range_t *vhf;
+    const freq_range_t *hf;
+    int ret;
+
+    if (gran->max.f != caps->max.f || gran->step.f == caps->step.f)
+    {
+        fprintf(stderr, "FTX-1 reopen: battery grid not set (%g/%g)\n",
+                gran->min.f, gran->step.f);
+        return -RIG_EPROTO;
+    }
+
+    ret = rig->caps->rig_open(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    vhf = rig_get_range(STATE(rig)->tx_range_list, MHz(145.29), RIG_MODE_FM);
+    hf = rig_get_range(STATE(rig)->tx_range_list, MHz(14.074), RIG_MODE_USB);
+
+    if (gran->min.f != caps->min.f || gran->step.f != caps->step.f
+            || vhf == NULL || vhf->high_power != 50000 || vhf->low_power != 5000
+            || hf == NULL || hf->high_power != 100000)
+    {
+        fprintf(stderr, "FTX-1 reopen: grid %g/%g, 2 m %d mW, HF %d mW\n",
+                gran->min.f, gran->step.f, vhf ? vhf->high_power : -1,
+                hf ? hf->high_power : -1);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int test_ftx1_head_change_on_reopen(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC1005;" },
+        { "PC;", "PC1005;" },
+        { "PC1008;", NULL },
+        { "PC;", "PC1006;" },
+        { "PC1005;", NULL },
+        { "VE4;", "?;" },
+        { "AI;", "AI0;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+    };
+
+    return run_ftx1_case("FTX-1 head change on reopen", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         reopen_ftx1_as_spa1);
+}
+
 int main(void)
 {
     int result;
@@ -806,7 +868,8 @@ int main(void)
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0
-             || test_ftx1_power_rounding() != 0;
+             || test_ftx1_power_rounding() != 0
+             || test_ftx1_head_change_on_reopen() != 0;
 
 #ifdef _WIN32
     WSACleanup();
