@@ -96,6 +96,10 @@
 #define setsockopt multicast_test_setsockopt
 #define rig_monotonic_ms multicast_test_monotonic_ms
 #define hl_usleep multicast_test_usleep
+#undef pthread_create
+#define pthread_create multicast_test_pthread_create
+#undef pthread_join
+#define pthread_join multicast_test_pthread_join
 #endif
 
 #ifdef __MINGW32__
@@ -913,6 +917,14 @@ static int multicast_publisher_read_record(const multicast_publisher_args
 
 #endif
 
+/* The publisher from when it is whole and its thread runs until that thread
+ * has ended, otherwise NULL */
+static multicast_publisher_priv_data *multicast_publisher_ready(RIG *rig)
+{
+    return __atomic_load_n(&STATE(rig)->multicast_publisher_priv_data,
+                           __ATOMIC_ACQUIRE);
+}
+
 /* A stop closes the queue, and a descriptor number that is closed can be given
  * to anything the application opens next.  So a thread counts itself in
  * before it hands over a record, and a stop waits until all have left. */
@@ -926,8 +938,7 @@ static multicast_publisher_priv_data *multicast_publisher_enter(RIG *rig)
     multicast_publisher_priv_data *mcast_publisher_priv;
 
     pthread_mutex_lock(&multicast_publisher_writers_lock);
-    mcast_publisher_priv = (multicast_publisher_priv_data *)
-                           STATE(rig)->multicast_publisher_priv_data;
+    mcast_publisher_priv = multicast_publisher_ready(rig);
 
     if (mcast_publisher_priv != NULL)
     {
@@ -1032,7 +1043,6 @@ static int multicast_publisher_write_record(RIG *rig, size_t length,
 
 int network_publish_rig_poll_data(RIG *rig)
 {
-    const struct rig_state *rs = STATE(rig);
     multicast_publisher_data_packet packet =
     {
         .type = MULTICAST_PUBLISHER_DATA_PACKET_TYPE_POLL,
@@ -1040,7 +1050,7 @@ int network_publish_rig_poll_data(RIG *rig)
         .data_length = 0,
     };
 
-    if (rs->multicast_publisher_priv_data == NULL)
+    if (multicast_publisher_ready(rig) == NULL)
     {
         // Silently ignore call if multicast publisher is not enabled
         return RIG_OK;
@@ -1052,7 +1062,6 @@ int network_publish_rig_poll_data(RIG *rig)
 
 int network_publish_rig_transceive_data(RIG *rig)
 {
-    const struct rig_state *rs = STATE(rig);
     multicast_publisher_data_packet packet =
     {
         .type = MULTICAST_PUBLISHER_DATA_PACKET_TYPE_TRANSCEIVE,
@@ -1060,7 +1069,7 @@ int network_publish_rig_transceive_data(RIG *rig)
         .data_length = 0,
     };
 
-    if (rs->multicast_publisher_priv_data == NULL)
+    if (multicast_publisher_ready(rig) == NULL)
     {
         // Silently ignore call if multicast publisher is not enabled
         return RIG_OK;
@@ -1073,7 +1082,6 @@ int network_publish_rig_transceive_data(RIG *rig)
 int network_publish_rig_spectrum_data(RIG *rig, struct rig_spectrum_line *line)
 {
     int result;
-    const struct rig_state *rs = STATE(rig);
     unsigned char record[MULTICAST_PUBLISHER_RECORD_SIZE];
     unsigned char *data = record;
     multicast_publisher_data_packet packet =
@@ -1083,7 +1091,7 @@ int network_publish_rig_spectrum_data(RIG *rig, struct rig_spectrum_line *line)
         .data_length = sizeof(struct rig_spectrum_line) + line->spectrum_data_length,
     };
 
-    if (rs->multicast_publisher_priv_data == NULL)
+    if (multicast_publisher_ready(rig) == NULL)
     {
         // Silently ignore call if multicast publisher is not enabled
         return RIG_OK;
@@ -1196,15 +1204,13 @@ static void *multicast_publisher(void *arg)
     char ip4[32];
 #endif
 
-    struct multicast_publisher_args_s *args = (struct multicast_publisher_args_s *)
-            arg;
+    /* Not in the rig state yet when this thread starts */
+    multicast_publisher_priv_data *mcast_publisher_priv = arg;
+    struct multicast_publisher_args_s *args = &mcast_publisher_priv->args;
     RIG *rig = args->rig;
     struct rig_state *rs = STATE(rig);
     struct rig_spectrum_line spectrum_line;
     uint8_t packet_type = MULTICAST_PUBLISHER_DATA_PACKET_TYPE_SPECTRUM;
-    multicast_publisher_priv_data *mcast_publisher_priv =
-        (multicast_publisher_priv_data *)
-        rs->multicast_publisher_priv_data;
 
     struct sockaddr_in dest_addr;
     int socket_fd = args->socket_fd;
@@ -1231,9 +1237,7 @@ static void *multicast_publisher(void *arg)
     dest_addr.sin_addr.s_addr = inet_addr(args->multicast_addr);
     dest_addr.sin_port = htons(args->multicast_port);
 
-    rs->multicast_publisher_run = 1;
-
-    while (rs->multicast_publisher_run)
+    while (__atomic_load_n(&rs->multicast_publisher_run, __ATOMIC_ACQUIRE))
     {
         int result;
 
@@ -1290,8 +1294,7 @@ static void *multicast_publisher(void *arg)
         }
     }
 
-    rs->multicast_publisher_run = 0;
-    mcast_publisher_priv->thread_id = 0;
+    __atomic_store_n(&rs->multicast_publisher_run, 0, __ATOMIC_RELEASE);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Stopped multicast publisher\n", __FILE__,
               __LINE__);
@@ -1756,7 +1759,8 @@ static void *multicast_receiver(void *arg)
 /**
  * \brief Start multicast publisher
  *
- * Start multicast publisher.
+ * Start multicast publisher.  Like rig_open() and rig_close(), which start and
+ * stop it, not for use concurrently with another start or stop on the rig.
  *
  * \param multicast_addr UDP address
  * \param multicast_port UDP socket port
@@ -1775,7 +1779,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
 
     ENTERFUNC;
 
-    if (rs->multicast_publisher_priv_data != NULL)
+    if (multicast_publisher_ready(rig) != NULL)
     {
         rig_debug(RIG_DEBUG_WARN, "%s(%d): multicast publisher already running\n",
                   __FILE__, __LINE__);
@@ -1867,19 +1871,16 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
     }
 
     rs->snapshot_packet_sequence_number = 0;
-    rs->multicast_publisher_run = 0;
-    rs->multicast_publisher_priv_data = calloc(1,
-                                        sizeof(multicast_publisher_priv_data));
+    __atomic_store_n(&rs->multicast_publisher_run, 0, __ATOMIC_RELEASE);
+    mcast_publisher_priv = calloc(1, sizeof(multicast_publisher_priv_data));
 
-    if (rs->multicast_publisher_priv_data == NULL)
+    if (mcast_publisher_priv == NULL)
     {
         close(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_ENOMEM);
     }
 
-    mcast_publisher_priv = (multicast_publisher_priv_data *)
-                           rs->multicast_publisher_priv_data;
     mcast_publisher_priv->args.socket_fd = socket_fd;
     mcast_publisher_priv->args.multicast_addr = multicast_addr;
     mcast_publisher_priv->args.multicast_port = multicast_port;
@@ -1889,8 +1890,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
 
     if (status < 0)
     {
-        free(rs->multicast_publisher_priv_data);
-        rs->multicast_publisher_priv_data = NULL;
+        free(mcast_publisher_priv);
         close(socket_fd);
         network_deinit();
         rig_debug(RIG_DEBUG_ERR,
@@ -1899,21 +1899,29 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
         RETURNFUNC(-RIG_EINTERNAL);
     }
 
+    /* Not left to the thread, which would undo a stop that came before it
+     * ran */
+    __atomic_store_n(&rs->multicast_publisher_run, 1, __ATOMIC_RELEASE);
     int err = pthread_create(&mcast_publisher_priv->thread_id, NULL,
                              multicast_publisher,
-                             &mcast_publisher_priv->args);
+                             mcast_publisher_priv);
 
     if (err)
     {
         rig_debug(RIG_DEBUG_ERR, "%s(%d) pthread_create error %s\n", __FILE__, __LINE__,
                   strerror(errno));
+        __atomic_store_n(&rs->multicast_publisher_run, 0, __ATOMIC_RELEASE);
         multicast_publisher_close_data_pipe(mcast_publisher_priv);
         free(mcast_publisher_priv);
-        rs->multicast_publisher_priv_data = NULL;
         close(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EINTERNAL);
     }
+
+    /* Other threads hand it their events from here on: it is whole and its
+     * thread reads the queue */
+    __atomic_store_n(&rs->multicast_publisher_priv_data, mcast_publisher_priv,
+                     __ATOMIC_RELEASE);
 
     RETURNFUNC(RIG_OK);
 }
@@ -1932,15 +1940,16 @@ int network_multicast_publisher_stop(RIG *rig)
 
     ENTERFUNC;
 
-    rs->multicast_publisher_run = 0;
-
-    mcast_publisher_priv = (multicast_publisher_priv_data *)
-                           rs->multicast_publisher_priv_data;
+    mcast_publisher_priv = multicast_publisher_ready(rig);
 
     if (mcast_publisher_priv == NULL)
     {
         RETURNFUNC(RIG_OK);
     }
+
+    /* Only now: with no publisher in the rig state the flag can belong to
+     * one that is being started */
+    __atomic_store_n(&rs->multicast_publisher_run, 0, __ATOMIC_RELEASE);
 
     if (mcast_publisher_priv->thread_id != 0)
     {
@@ -1965,10 +1974,12 @@ int network_multicast_publisher_stop(RIG *rig)
         mcast_publisher_priv->args.socket_fd = -1;
     }
 
-    /* Under the lock: a thread that looks for the publisher finds either
-     * none or one that is not freed yet */
+    /* In the rig state until here, so that a start is refused while the
+     * thread of this one still runs.  Under the lock: a thread that looks
+     * for the publisher finds either none or one that is not freed yet */
     pthread_mutex_lock(&multicast_publisher_writers_lock);
-    rs->multicast_publisher_priv_data = NULL;
+    __atomic_store_n(&rs->multicast_publisher_priv_data, NULL,
+                     __ATOMIC_RELEASE);
     pthread_mutex_unlock(&multicast_publisher_writers_lock);
     free(mcast_publisher_priv);
     /* the reference network_multicast_publisher_start() took */

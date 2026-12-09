@@ -25,7 +25,9 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@
 #include "event.h"
 #include "iofunc.h"
 #include "misc.h"
+#include "network.h"
 #include "rig_internal.h"
 
 /* A private model number avoids loading or modifying a production backend. */
@@ -817,6 +820,80 @@ static void test_reader_stopped_while_publishing_keeps_no_lock(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
 }
+
+static int publisher_queue_failed;
+static int publisher_seen_without_queue;
+
+/* Looks for the publisher where a thread with an event would, at the moment
+ * the start reports that it has no queue. */
+static int look_for_publisher_without_queue(enum rig_debug_level_e level,
+        rig_ptr_t arg, const char *fmt, va_list ap)
+{
+    RIG *rig = arg;
+
+    (void) level;
+    (void) ap;
+
+    /* The message of the queue itself: the start has not cleaned up yet. */
+    if (strstr(fmt, "data pipe creation failed with status=") != NULL)
+    {
+        publisher_queue_failed = 1;
+
+        if (STATE(rig)->multicast_publisher_priv_data != NULL)
+        {
+            publisher_seen_without_queue = 1;
+        }
+    }
+
+    return RIG_OK;
+}
+
+/* rig_open() starts the reader before the multicast publisher, so the reader
+ * can have an event while the publisher is set up.  An event goes to the
+ * publisher it finds in the rig state, so none may be there before its queue
+ * is.  Here the queue cannot be made at all. */
+static void test_publisher_without_a_queue_is_not_in_rig_state(void)
+{
+    RIG *rig = new_test_rig(1);
+    struct rlimit limit;
+    struct rlimit one_left;
+    int lowest_free;
+    int restored;
+    int status;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    lowest_free = open("/dev/null", O_RDONLY);
+    TEST_ASSERT(lowest_free >= 0);
+    close(lowest_free);
+    publisher_queue_failed = 0;
+    publisher_seen_without_queue = 0;
+    rig_set_debug(RIG_DEBUG_ERR);
+    rig_set_debug_callback(look_for_publisher_without_queue, rig);
+    /* One descriptor is left: the publisher's UDP socket takes it, and its
+     * queue gets none. */
+    one_left = limit;
+    one_left.rlim_cur = lowest_free + 1;
+    TEST_ASSERT(setrlimit(RLIMIT_NOFILE, &one_left) == 0);
+    status = network_multicast_publisher_start(rig, "127.0.0.1", 4532,
+             RIG_MULTICAST_TRANSCEIVE);
+    restored = setrlimit(RLIMIT_NOFILE, &limit);
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+
+    if (restored != 0)
+    {
+        fail_and_end_process("the descriptor limit was not restored");
+    }
+
+    TEST_CHECK(status == -RIG_EINTERNAL);
+    TEST_CHECK_(publisher_queue_failed, "the queue was made all the same");
+    TEST_CHECK_(!publisher_seen_without_queue,
+                "a publisher without its queue was in the rig state");
+    TEST_CHECK(STATE(rig)->multicast_publisher_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
 #endif
 #endif
 
@@ -850,6 +927,8 @@ TEST_LIST =
 #ifndef __ANDROID__
     { "reader_stopped_while_publishing_keeps_no_lock",
       test_reader_stopped_while_publishing_keeps_no_lock },
+    { "publisher_without_a_queue_is_not_in_rig_state",
+      test_publisher_without_a_queue_is_not_in_rig_state },
 #endif
 #endif
     { NULL, NULL }

@@ -1,7 +1,8 @@
 /*
  * Tests of the multicast publisher that need a system call to fail: the
  * program is built with its own copy of src/network.c, which calls the hooks
- * below in place of send(), setsockopt(), rig_monotonic_ms() and hl_usleep().
+ * below in place of send(), setsockopt(), rig_monotonic_ms(), hl_usleep(),
+ * pthread_create() and pthread_join().
  * Copyright (c) 2026 by Hamlib Team
  *
  * This library is free software; you can redistribute it and/or
@@ -61,6 +62,12 @@ static int writer_thread_known;
 static pthread_t stopping_thread;
 static int writer_sleeps;
 static int writer_let_go;
+/* Whether a new thread waits, before it runs anything, for the one that made
+ * it to join it. */
+static int new_thread_is_held;
+static int thread_let_go;
+static void *(*held_routine)(void *);
+static void *held_arg;
 
 static void reset_hooks(void)
 {
@@ -77,6 +84,8 @@ static void reset_hooks(void)
     __atomic_store_n(&writer_thread_known, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&writer_sleeps, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&writer_let_go, 0, __ATOMIC_RELEASE);
+    new_thread_is_held = 0;
+    __atomic_store_n(&thread_let_go, 0, __ATOMIC_RELEASE);
 }
 
 static int wait_for(const int *flag)
@@ -89,6 +98,38 @@ static int wait_for(const int *flag)
     }
 
     return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static void *held_thread(void *arg)
+{
+    (void) arg;
+
+    while (!__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE))
+    {
+        hl_usleep(1000);
+    }
+
+    return held_routine(held_arg);
+}
+
+int multicast_test_pthread_create(pthread_t *thread,
+                                  const pthread_attr_t *attr,
+                                  void *(*routine)(void *), void *arg)
+{
+    if (!new_thread_is_held)
+    {
+        return pthread_create(thread, attr, routine, arg);
+    }
+
+    held_routine = routine;
+    held_arg = arg;
+    return pthread_create(thread, attr, held_thread, NULL);
+}
+
+int multicast_test_pthread_join(pthread_t thread, void **result)
+{
+    __atomic_store_n(&thread_let_go, 1, __ATOMIC_RELEASE);
+    return pthread_join(thread, result);
 }
 
 ssize_t multicast_test_send(int fd, const void *data, size_t length, int flags)
@@ -380,6 +421,33 @@ static void test_publisher_starts_where_a_long_queue_is_refused(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
 }
+
+/* A stop can come before the publisher thread has run, and has to end that
+ * thread all the same: here the thread runs only once the stop waits for
+ * it. */
+static void test_publisher_stopped_before_its_thread_runs_ends(void)
+{
+    int listener;
+    RIG *rig;
+    int status;
+
+    reset_hooks();
+    new_thread_is_held = 1;
+    rig = rig_with_publisher(&listener);
+    new_thread_is_held = 0;
+    TEST_CHECK_(!__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE),
+                "the thread was not held");
+    /* A stop that waits for the thread for ever ends the process. */
+    alarm(5);
+    status = network_multicast_publisher_stop(rig);
+    alarm(0);
+    TEST_CHECK(status == RIG_OK);
+    TEST_CHECK_(__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE),
+                "the stop did not wait for the thread");
+    TEST_CHECK(STATE(rig)->multicast_publisher_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
 #else
 /* The cases need POSIX sockets and alarm(). */
 static void test_not_run_on_windows(void)
@@ -401,6 +469,8 @@ TEST_LIST =
       test_stop_does_not_wait_for_a_writer_that_logs },
     { "publisher_starts_where_a_long_queue_is_refused",
       test_publisher_starts_where_a_long_queue_is_refused },
+    { "publisher_stopped_before_its_thread_runs_ends",
+      test_publisher_stopped_before_its_thread_runs_ends },
 #endif
     { NULL, NULL }
 };
