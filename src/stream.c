@@ -1586,6 +1586,13 @@ static ssize_t codec_produce(struct rig_stream *stream, const void *buf,
     }
 
     pthread_mutex_lock(&stream->ringbuf.lock);
+
+    if (stream->ringbuf.closing)
+    {
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+        return account_drop ? 0 : -RIG_ENAVAIL;
+    }
+
     uint64_t idx = have_index ? start_index : stream->codec_pos;
 
     /* Muted RX producer: discard, but keep the index advancing so the
@@ -2180,6 +2187,7 @@ int HAMLIB_API rig_stream_write(RIG *rig,
 
             if (got < 0)
             {
+                *bytes_written = 0;
                 ret = (int)got;
                 goto out;
             }
