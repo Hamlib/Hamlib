@@ -37,7 +37,8 @@ testcookie.sh
 testctlparser
 testdebug
 testdummyparm
-testelecraftvfo
+testelapsed
+testelecraft
 testfreq
 testfreq.sh
 testft991idmeter

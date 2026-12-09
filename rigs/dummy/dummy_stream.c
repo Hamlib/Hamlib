@@ -726,6 +726,8 @@ static void *dummy_stream_tx_scheduler(void *arg)
         {
             had_data = 1;
             ds->tx_consumed += got / ((size_t)sample_size * channels);
+            rig_debug(RIG_DEBUG_TRACE, "%s: stream %d consumed %zu TX bytes\n",
+                      __func__, stream->id, got);
             nanosleep(&sleep_ts, NULL);   /* real-time pacing */
         }
         else if (had_data)
@@ -736,6 +738,9 @@ static void *dummy_stream_tx_scheduler(void *arg)
             memset(&ev, 0, sizeof(ev));
             ev.event = RIG_STREAM_WRITE_EVENT_UNDERRUN;
             ev.sample_index = ds->tx_consumed;
+            rig_debug(RIG_DEBUG_TRACE, "%s: stream %d TX underrun after %llu samples\n",
+                      __func__, stream->id,
+                      (unsigned long long)ds->tx_consumed);
             stream_record_write_status(stream, &ev, 0);
         }
     }

@@ -81,10 +81,9 @@ void test_session_handshake_and_civ_roundtrip(void)
         TEST_CHECK(memcmp(rx, mock_freq_resp, n) == 0);
     }
 
-    TEST_CHECK(mock.saw_civ_cmd == 1);
-
     icom_network_session_free(s);
     mock_stop(&mock);
+    TEST_CHECK(mock.saw_civ_cmd == 1);
 }
 
 
@@ -134,21 +133,32 @@ void test_session_stale_frame_drain(void)
 }
 
 
-/* test router: classify spectrum (cmd 0x27) frames as async and count them */
-static volatile int test_async_count;
-
+/* test router: classify spectrum (cmd 0x27) frames as async and store the
+ * length of the last one in the atomic_size_t behind ctx */
 static int test_async_router(void *ctx, const unsigned char *frame,
                              size_t length)
 {
-    (void)ctx;
-
     if (length >= 6 && frame[4] == 0x27)
     {
-        test_async_count++;
+        atomic_store((atomic_size_t *)ctx, length);
         return 1; /* consumed */
     }
 
     return 0; /* let the session queue it as a response */
+}
+
+/* The scope frame and the command's reply may come in either order: wait up
+ * to 1 s for the frame's length, 0 if none came. */
+static size_t wait_async_frame(atomic_size_t *length)
+{
+    int i;
+
+    for (i = 0; i < 100 && atomic_load(length) == 0; i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return atomic_load(length);
 }
 
 void test_session_async_routing(void)
@@ -158,9 +168,10 @@ void test_session_async_routing(void)
     struct icom_network_session *s;
     uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
     uint8_t rx[256];
+    atomic_size_t async_length;
     int n;
 
-    test_async_count = 0;
+    atomic_init(&async_length, 0);
     mock_start(&mock);
     mock.send_spectrum = 1; /* emit a spectrum frame before each response */
 
@@ -175,7 +186,7 @@ void test_session_async_routing(void)
 
     s = icom_network_session_alloc(&config);
     TEST_CHECK(s != NULL);
-    icom_network_session_set_async_cb(s, test_async_router, NULL);
+    icom_network_session_set_async_cb(s, test_async_router, &async_length);
 
     TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
     TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
@@ -190,7 +201,7 @@ void test_session_async_routing(void)
     }
 
     /* the spectrum frame was routed to the async callback, not queued */
-    TEST_CHECK(test_async_count >= 1);
+    TEST_CHECK(wait_async_frame(&async_length) > 0);
 
     icom_network_session_free(s);
     mock_stop(&mock);
@@ -564,6 +575,50 @@ void test_session_civ_reply_with_management_length(void)
     mock_stop(&mock);
 }
 
+/* Over the network a radio sends a whole scope line as one CI-V frame (27 00,
+ * division 01 of 01): 704 bytes of data on a 689-point scope (IC-7610), 711
+ * with the frame around them. The backend must get all of it. */
+void test_session_async_long_frame(void)
+{
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int after_reply;
+
+    for (after_reply = 0; after_reply <= 1; after_reply++)
+    {
+        struct mock_server mock;
+        struct icom_network_session_config config;
+        struct icom_network_session *s;
+        atomic_size_t async_length;
+        uint8_t rx[256];
+        size_t length;
+
+        TEST_CASE(after_reply ? "scope line after the reply"
+                  : "scope line before the reply");
+        atomic_init(&async_length, 0);
+        mock_start(&mock);
+        mock.send_spectrum = 1;
+        mock.spectrum_length = 711;
+        mock.spectrum_after_reply = after_reply;
+
+        capability_config(&config, &mock, "IC-7610");
+        s = icom_network_session_alloc(&config);
+        TEST_ASSERT(s != NULL);
+        icom_network_session_set_async_cb(s, test_async_router, &async_length);
+        TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        TEST_CHECK(icom_network_civ_recv(s, rx, sizeof(rx), 1000) > 0);
+
+        length = wait_async_frame(&async_length);
+        TEST_CHECK_(length == 711,
+                    "spectrum frame of %zu bytes reached the backend, 711 sent",
+                    length);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
 /* The radio numbers its CI-V-socket idles in the same sequence as its frames.
  * Tracking only the frames saw a gap for every idle and kept asking the radio
  * to resend idles (and resynced whenever idles outnumbered the window). */
@@ -671,6 +726,35 @@ void test_session_civ_silence_is_link_timeout(void)
     mock.civ_silent = 1;
     waited = wait_lost(s, 3000);
     TEST_CHECK_(waited >= 0, "still valid 3 s after CI-V went silent");
+    TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
+                "reason %u", icom_network_session_loss_reason(s));
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* A radio that has given up the CI-V stream still answers pings on its
+ * socket and sends nothing else. The IC-7760 and IC-9700 do that about 110 s
+ * after their link drops, to a session that reconnected meanwhile too. */
+void test_session_civ_pings_alone_are_link_timeout(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.liveness_timeout_ms = 1000;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+    TEST_CHECK(wait_lost(s, 1500) < 0);
+
+    mock.civ_pings_only = 1;
+    waited = wait_lost(s, 3000);
+    TEST_CHECK_(waited >= 0, "still valid 3 s after the CI-V stream stopped");
     TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
                 "reason %u", icom_network_session_loss_reason(s));
 
@@ -1214,6 +1298,50 @@ void test_session_failed_connect_releases_slot(void)
 }
 
 
+static void check_login_rejection(uint32_t error, int expected)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    mock.login_error = error;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == expected);
+
+    for (waited = 0; waited < 100 && !mock.saw_ctrl_disconnect; waited++)
+    {
+        usleep(10 * 1000);
+    }
+
+    TEST_CHECK(mock.saw_ctrl_disconnect >= 1);
+    TEST_CHECK(mock.saw_connection_info == 0);
+    TEST_CHECK(mock.saw_token_remove == 0);
+    icom_network_session_free(s);
+
+    mock.login_error = 0;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
+    TEST_CHECK(mock.saw_connection_info >= 1);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+void test_session_login_credentials_rejected(void)
+{
+    check_login_rejection(0xfeffffffu, -RIG_ESECURITY);
+}
+
+void test_session_login_unknown_rejection(void)
+{
+    check_login_rejection(0xffffffffu, -RIG_ERJCTED);
+    check_login_rejection(0xfffffffeu, -RIG_ERJCTED); /* wire fe ff ff ff */
+}
+
 /* ---- audio ordering and loss (reorder window) ---- */
 
 struct audio_rx_item
@@ -1676,6 +1804,165 @@ void test_session_retransmit_request(void)
     mock_stop(&mock);
 }
 
+/* The radio asks for a run of lost packets as one [first, last] entry; every
+ * packet in the run is replayed, not only the first. */
+void test_session_retransmit_range(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int i, waited, sequence;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+    /* the stream open is sequence 1, so these go out as 2, 3 and 4 */
+    for (i = 0; i < 3; i++)
+    {
+        TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    }
+
+    mock.retransmit_sequence = 2;
+    mock.retransmit_last = 4;
+    mock.ask_retransmit = 1;
+
+    /* each frame arrives once as sent and once more as a replay */
+    for (waited = 0; waited < 200; waited++)
+    {
+        if (mock.civ_frames_seen[2] >= 2 && mock.civ_frames_seen[3] >= 2
+                && mock.civ_frames_seen[4] >= 2)
+        {
+            break;
+        }
+
+        hl_usleep(10000);
+    }
+
+    for (sequence = 2; sequence <= 4; sequence++)
+    {
+        TEST_CHECK_(mock.civ_frames_seen[sequence] >= 2,
+                    "sequence %d arrived %d times, want a replay too", sequence,
+                    mock.civ_frames_seen[sequence]);
+    }
+
+    icom_network_session_disconnect(s);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* The radio asks for packets the session no longer holds, here pushed out of
+ * the transmit buffer by newer ones. Each is answered with an idle of its
+ * sequence: the radio holds back what came after it until it has every
+ * sequence, so without an answer it would wait for as long as the stream
+ * lasts. */
+void test_session_retransmit_dropped(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int i, answered = 0, waited, sequence;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+    /* The stream open is sequence 1 and the frames follow from 2; a full
+     * buffer later, 1 to 4 are no longer held. Each reply is read before the
+     * next frame goes out, as a client does: a burst of replies overflows a
+     * small socket buffer (Linux), and the request can be lost with them. */
+    for (i = 0; i < ICOM_NETWORK_SEQBUF_MAX + 3; i++)
+    {
+        uint8_t rx[64];
+
+        answered += icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd)
+                    && icom_network_civ_recv(s, rx, sizeof(rx), 1000) > 0;
+    }
+
+    TEST_CHECK(answered == ICOM_NETWORK_SEQBUF_MAX + 3);
+
+    mock.retransmit_sequence = 2;
+    mock.retransmit_last = 4;
+    mock.ask_retransmit = 1;
+
+    for (waited = 0; waited < 200; waited++)
+    {
+        if (mock.civ_idles_seen[2] && mock.civ_idles_seen[3]
+                && mock.civ_idles_seen[4])
+        {
+            break;
+        }
+
+        hl_usleep(10000);
+    }
+
+    for (sequence = 2; sequence <= 4; sequence++)
+    {
+        TEST_CHECK_(mock.civ_idles_seen[sequence] == 1,
+                    "sequence %d answered by %d idles, want 1", sequence,
+                    mock.civ_idles_seen[sequence]);
+    }
+
+    icom_network_session_disconnect(s);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+/* A request for packets not sent yet gets no idle: the radio would take it
+ * for that sequence and drop the real packet when it comes. */
+void test_session_retransmit_not_sent(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+    /* the stream open is sequence 1, so this goes out as 2 */
+    TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+
+    /* ask for 3 and 4 first, then for 2: once 2 is replayed, the answer to
+     * the first request has come too */
+    mock.retransmit_sequence = 3;
+    mock.retransmit_last = 4;
+    mock.ask_retransmit = 1;
+
+    for (waited = 0; waited < 200 && mock.ask_retransmit; waited++)
+    {
+        hl_usleep(10000);
+    }
+
+    mock.retransmit_sequence = 2;
+    mock.retransmit_last = 0;
+    mock.ask_retransmit = 1;
+
+    for (waited = 0; waited < 200 && mock.civ_frames_seen[2] < 2; waited++)
+    {
+        hl_usleep(10000);
+    }
+
+    TEST_CHECK_(mock.civ_frames_seen[2] >= 2, "sequence 2 not replayed");
+    TEST_CHECK_(mock.civ_idles_seen[3] == 0 && mock.civ_idles_seen[4] == 0,
+                "idles for unsent 3 and 4: %d and %d", mock.civ_idles_seen[3],
+                mock.civ_idles_seen[4]);
+
+    icom_network_session_disconnect(s);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 /* The radio pings the client; the client must answer, or the radio concludes
  * the session is gone. Only the reply direction was exercised before. */
 void test_session_ping_request(void)
@@ -2110,8 +2397,11 @@ TEST_LIST =
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
     { "stale_frame_drain",           test_session_stale_frame_drain },
     { "async_routing",               test_session_async_routing },
+    { "async_long_frame",            test_session_async_long_frame },
     { "audio_rx",                    test_session_audio_rx },
     { "failed_connect_releases_slot", test_session_failed_connect_releases_slot },
+    { "login_credentials_rejected", test_session_login_credentials_rejected },
+    { "login_unknown_rejection", test_session_login_unknown_rejection },
     { "handshake_recovers_lost_reply", test_session_handshake_recovers_lost_reply },
     { "handshake_recovers_lost_first_reply", test_session_handshake_recovers_lost_first_reply },
     { "audio_window0_gap",           test_session_audio_window0_gap },
@@ -2135,6 +2425,7 @@ TEST_LIST =
     { "civ_idles_not_requested",     test_session_civ_idles_not_requested },
     { "civ_duplicate_dropped",       test_session_civ_duplicate_dropped },
     { "civ_silence_is_link_timeout", test_session_civ_silence_is_link_timeout },
+    { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
     { "civ_port_refusing_is_socket_error", test_session_civ_port_refusing_is_socket_error },
     { "injected_socket_error_is_socket_error", test_session_injected_socket_error_is_socket_error },
     { "socket_error_wins_over_a_silent_link", test_session_socket_error_wins_over_a_silent_link },
@@ -2147,6 +2438,9 @@ TEST_LIST =
     { "starts_winsock",              test_session_starts_winsock },
 #endif
     { "retransmit_request",          test_session_retransmit_request },
+    { "retransmit_range",            test_session_retransmit_range },
+    { "retransmit_dropped",          test_session_retransmit_dropped },
+    { "retransmit_not_sent",         test_session_retransmit_not_sent },
     { "ping_request",                test_session_ping_request },
     { "reconnect_cycles",            test_session_reconnect_cycles },
     { "reconnect_after_dirty_close", test_session_reconnect_after_dirty_close },

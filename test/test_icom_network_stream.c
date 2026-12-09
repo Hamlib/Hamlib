@@ -139,6 +139,60 @@ void test_stream_rig_open_close(void)
     mock_stop(&mock);
 }
 
+/* async=1 asks for the frontend's reader thread, which waits on the rig port.
+ * A network rig's port has no descriptor: its CI-V comes through the session,
+ * which routes transceive and scope frames itself. The rig must still open
+ * and close. */
+void test_stream_async_conf_is_harmless(void)
+{
+    struct mock_server mock;
+    RIG *rig;
+    char val[16] = "";
+
+    mock_start(&mock);
+    rig = open_against_mock(&mock, "async=1");
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK_(STATE(rig)->async_data_handler_priv_data == NULL,
+                "no async reader thread on the rig port");
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "async"), val,
+                             sizeof(val)) == RIG_OK);
+    TEST_CHECK_(strcmp(val, "1") == 0,
+                "async reads back as %s after rig_open(), set to 1", val);
+
+    /* Long enough for a reader thread to be waiting on the port. */
+    usleep(200 * 1000);
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+/* A rig_open() that fails leaves the configuration as the application set it. */
+void test_stream_async_conf_survives_failed_open(void)
+{
+    RIG *rig = rig_init(RIG_MODEL_IC7760NET);
+    char address[300];
+    char val[16] = "";
+
+    TEST_ASSERT(rig != NULL);
+    memset(address, 'a', sizeof(address) - 1);
+    address[sizeof(address) - 1] = '\0';
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "async"), "1") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"),
+                            address) == RIG_OK);
+
+    /* The address is longer than a radio's host name may be. */
+    TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
+
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "async"), val,
+                             sizeof(val)) == RIG_OK);
+    TEST_CHECK_(strcmp(val, "1") == 0,
+                "async reads back as %s after a failed rig_open(), set to 1",
+                val);
+
+    rig_cleanup(rig);
+}
+
 /* Open and close every advertised stream type. Exercises the buffer
  * allocation, codec setup and thread start/stop in stream_open/stream_close. */
 void test_stream_open_close_each_type(void)
@@ -1452,6 +1506,8 @@ void test_second_rx_stream_refused(void)
 TEST_LIST =
 {
     { "rig_open_close",            test_stream_rig_open_close },
+    { "async_conf_is_harmless",    test_stream_async_conf_is_harmless },
+    { "async_conf_survives_failed_open", test_stream_async_conf_survives_failed_open },
     { "open_close_each_type",      test_stream_open_close_each_type },
     { "reopen",                    test_stream_reopen },
     { "open_rejects_bad_config",   test_stream_open_rejects_bad_config },

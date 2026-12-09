@@ -52,6 +52,11 @@ struct mock_server
     HAMLIB_ATOMIC int saw_civ_cmd;
     /* emit a spectrum frame before each response */
     HAMLIB_ATOMIC int send_spectrum;
+    /* Make that frame this many bytes long instead of the canned one (0 =
+     * canned), as a radio sends a whole scope line over the network. */
+    HAMLIB_ATOMIC int spectrum_length;
+    /* Send that frame after the response instead of before it. */
+    HAMLIB_ATOMIC int spectrum_after_reply;
     HAMLIB_ATOMIC int stale_nak;      /* flush a stale NAK at CI-V stream-open */
     /* Advance the CI-V sequence by this much before the next response, to
      * simulate a burst of loss larger than the replay window. */
@@ -69,7 +74,12 @@ struct mock_server
     uint32_t ctrl_client_id;
     HAMLIB_ATOMIC int ask_retransmit;     /* send a retransmit request for below */
     HAMLIB_ATOMIC int retransmit_sequence;
+    /* Above retransmit_sequence: ask for the whole run up to this one in a
+     * single [first, last] entry, as the IC-7760 and IC-9700 do. */
+    HAMLIB_ATOMIC int retransmit_last;
     HAMLIB_ATOMIC int saw_retransmit_reply;
+    HAMLIB_ATOMIC int civ_frames_seen[8];  /* CI-V frames by sequence, 0-7 */
+    HAMLIB_ATOMIC int civ_idles_seen[8];   /* idles by sequence, 0-7 */
     /* Report audio_port 0 in the status reply, as a radio with no audio
      * path would. Makes the backend's audio_start fail after stream_open
      * has already allocated its buffers. */
@@ -102,7 +112,7 @@ struct mock_server
      * answer retransmit requests. Off by default. */
     HAMLIB_ATOMIC int ctrl_tracked;
     uint16_t ctrl_sequence;
-    int ctrl_logged_in;         /* login reply sent: tracked idles may start */
+    int ctrl_logged_in;         /* login accepted: tracked idles may start */
     int64_t ctrl_last_idle_ms;
     struct
     {
@@ -117,6 +127,7 @@ struct mock_server
     HAMLIB_ATOMIC int drop_capabilities_replies;
     /* The same for login replies: the first tracked packet, sequence 0. */
     HAMLIB_ATOMIC int drop_login_replies;
+    HAMLIB_ATOMIC uint32_t login_error; /* login reply error, 0 = accepted */
     /* Ignore a login/token/connection-info request whose sequence was already
      * received, as the radio does with a resent packet. */
     HAMLIB_ATOMIC int ctrl_ignore_resends;
@@ -145,6 +156,10 @@ struct mock_server
      * while the control socket carries on, as a radio that stopped serving
      * the CI-V stream does. */
     HAMLIB_ATOMIC int civ_silent;
+    /* Stop serving the CI-V stream, a reopen of it included, but go on
+     * answering pings on its socket, as the IC-7760 and IC-9700 do with a
+     * stream they have given up. */
+    HAMLIB_ATOMIC int civ_pings_only;
     /* Never answer a ping on the CI-V socket. The client pings as soon as its
      * CI-V thread starts, so a reply is typically in flight while connect()
      * is still returning; a test that goes on to silence the stream cannot

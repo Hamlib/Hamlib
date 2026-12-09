@@ -99,6 +99,7 @@ extern int ftx1_set_agc(RIG *rig, vfo_t vfo, int val);
 extern int ftx1_get_agc(RIG *rig, vfo_t vfo, int *val);
 extern int ftx1_get_smeter(RIG *rig, vfo_t vfo, int *val);
 extern int ftx1_get_meter(RIG *rig, int meter_type, int *val);
+extern int ftx1_get_rfpower_meter(RIG *rig, bool in_watts, float *val);
 extern int ftx1_set_monitor_level(RIG *rig, vfo_t vfo, float val);
 extern int ftx1_get_monitor_level(RIG *rig, vfo_t vfo, float *val);
 extern int ftx1_set_amc_output(RIG *rig, float val);
@@ -544,6 +545,10 @@ int ftx1_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
             ret = ftx1_get_meter(rig, 4, &ival);  /* RM4=ALC */
             if (ret == RIG_OK) val->f = rig_raw2val_float(ival, &rig->caps->alc_cal);
             return ret;
+        case RIG_LEVEL_RFPOWER_METER_WATTS:
+        case RIG_LEVEL_RFPOWER_METER:
+            return ftx1_get_rfpower_meter(
+                       rig, level == RIG_LEVEL_RFPOWER_METER_WATTS, &val->f);
         case RIG_LEVEL_IF:
             {
                 int on, shift_hz;
