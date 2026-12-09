@@ -49,8 +49,8 @@
  * FTX-1 head type constants
  *
  * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W steps)
- *   FIELD_12V:     0.5W - 10W (0.5W steps)
+ *   FIELD_BATTERY: 0.5W - 6W (0.1W steps)
+ *   FIELD_12V:     0.5W - 10W (0.1W steps)
  *   SPA1:          5W - 100W (1W steps) - "Optima" when attached to Field
  */
 #define FTX1_HEAD_UNKNOWN       0
@@ -64,8 +64,8 @@
 
 /*
  * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
- *   FIELD_12V:     0.5W - 10W (0.5W increments)
+ *   FIELD_BATTERY: 0.5W - 6W (0.1W increments)
+ *   FIELD_12V:     0.5W - 10W (0.1W increments)
  *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
  */
 #define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */

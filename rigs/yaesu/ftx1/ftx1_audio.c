@@ -357,10 +357,14 @@ int ftx1_set_power(RIG *rig, float val)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
     int head_type;
-    float watts;
     int watts_int;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: val=%f\n", __func__, val);
+
+    if (!isfinite(val))
+    {
+        return -RIG_EINVAL;
+    }
 
     /*
      * Use pre-detected head type from ftx1_open() for better performance
@@ -384,26 +388,25 @@ int ftx1_set_power(RIG *rig, float val)
     if (head_type == FTX1_HEAD_SPA1)
     {
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
-        watts_int = (int)ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1);
+        watts_int = (int)lroundf(ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1));
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC2%03d;", watts_int);
     }
     else
     {
-        watts = ftx1_normalized_to_watts(val, head_type);
-        if (watts < FTX1_POWER_MIN_FIELD) watts = FTX1_POWER_MIN_FIELD;
+        /* Field head: 0.1 W steps; round first so 2.9999 W is sent as 3 W */
+        int tenths = (int)lroundf(ftx1_normalized_to_watts(val, head_type) * 10.0f);
+        if (tenths < (int)(FTX1_POWER_MIN_FIELD * 10.0f)) tenths = (int)(FTX1_POWER_MIN_FIELD * 10.0f);
 
-        /* Check if watts is essentially a whole number (within 0.05 tolerance) */
-        /* This avoids floating-point precision issues with direct equality */
-        if ((watts - (int)watts) < 0.05f)
+        if (tenths % 10 == 0)
         {
             /* Whole watts: use 3-digit zero-padded format */
-            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%03d;", (int)(watts + 0.5f));
+            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%03d;", tenths / 10);
         }
         else
         {
             /* Fractional watts: use decimal format */
-            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%.1f;", watts);
+            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%d.%d;", tenths / 10, tenths % 10);
         }
     }
 

@@ -10,6 +10,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 #ifdef _WIN32
 #include <winsock2.h>
@@ -658,6 +659,103 @@ static int test_ftx1_spa1_power_meter(void)
                             retry_ftx1_spa1_meter);
 }
 
+static int set_ftx1_power(RIG *rig, float power)
+{
+    value_t level = { .f = power };
+
+    return rig->caps->set_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, level);
+}
+
+/* 2 W and 5 W on the 6 W battery scale are repeating decimals */
+static int set_ftx1_battery_whole_watts(RIG *rig)
+{
+    int ret = set_ftx1_power(rig, 0.333333f);
+
+    return ret != RIG_OK ? ret : set_ftx1_power(rig, 0.833333f);
+}
+
+/*
+ * just below full scale, and a value stepped up from the minimum; a level
+ * that isn't a number sends nothing
+ */
+static int set_ftx1_12v_rounded_watts(RIG *rig)
+{
+    int ret = set_ftx1_power(rig, 0.999f);
+
+    ret = ret != RIG_OK ? ret : set_ftx1_power(rig, 0.05f + 25 * 0.01f);
+
+    if (ret == RIG_OK && set_ftx1_power(rig, NAN) != -RIG_EINVAL)
+    {
+        fprintf(stderr, "FTX-1 set NaN: expected -RIG_EINVAL\n");
+        ret = -RIG_EPROTO;
+    }
+
+    return ret;
+}
+
+/* stepped values a hair below a whole watt must not lose a watt */
+static int set_ftx1_spa1_rounded_watts(RIG *rig)
+{
+    int ret = set_ftx1_power(rig, 0.05f + 18 * 0.01f);
+
+    return ret != RIG_OK ? ret : set_ftx1_power(rig, 0.53f);
+}
+
+static int test_ftx1_power_rounding(void)
+{
+    static const struct cat_exchange battery[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC1005;" },
+        { "PC;", "PC1005;" },
+        { "PC1008;", NULL },
+        { "PC;", "PC1006;" },
+        { "PC1005;", NULL },
+        { "VE4;", "?;" },
+        { "PC1002;", NULL },
+        { "PC;", "PC1002;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+    };
+    static const struct cat_exchange field_12v[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC1005;" },
+        { "PC;", "PC1005;" },
+        { "PC1008;", NULL },
+        { "PC;", "PC1008;" },
+        { "PC1005;", NULL },
+        { "VE4;", "?;" },
+        { "PC1010;", NULL },
+        { "PC;", "PC1010;" },
+        { "PC1003;", NULL },
+        { "PC;", "PC1003;" },
+    };
+    static const struct cat_exchange spa1[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "PC2023;", NULL },
+        { "PC;", "PC2023;" },
+        { "PC2053;", NULL },
+        { "PC;", "PC2053;" },
+    };
+
+    return run_ftx1_case("FTX-1 battery whole watts", battery,
+                         sizeof(battery) / sizeof(battery[0]),
+                         set_ftx1_battery_whole_watts)
+           || run_ftx1_case("FTX-1 12 V power rounding", field_12v,
+                            sizeof(field_12v) / sizeof(field_12v[0]),
+                            set_ftx1_12v_rounded_watts)
+           || run_ftx1_case("FTX-1 SPA-1 power rounding", spa1,
+                            sizeof(spa1) / sizeof(spa1[0]),
+                            set_ftx1_spa1_rounded_watts);
+}
+
 int main(void)
 {
     int result;
@@ -707,7 +805,8 @@ int main(void)
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || test_ftx1_field_power_recovery() != 0
-             || test_ftx1_spa1_power_meter() != 0;
+             || test_ftx1_spa1_power_meter() != 0
+             || test_ftx1_power_rounding() != 0;
 
 #ifdef _WIN32
     WSACleanup();
