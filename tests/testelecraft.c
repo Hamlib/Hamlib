@@ -1789,6 +1789,8 @@ struct recovery_peer
     int generic_setter;
     const char *setter_rejection;
     int partial;
+    int started;
+    int waiting;
     int released;
     int status;
     pthread_mutex_t mutex;
@@ -1802,11 +1804,34 @@ static int expect_peer_command(int fd, const char *expected)
            && strcmp(command, expected) == 0 ? 0 : -1;
 }
 
+static void signal_peer_started(pthread_mutex_t *mutex,
+                                pthread_cond_t *condition, int *started)
+{
+    pthread_mutex_lock(mutex);
+    *started = 1;
+    pthread_cond_signal(condition);
+    pthread_mutex_unlock(mutex);
+}
+
+static void wait_peer_started(pthread_mutex_t *mutex,
+                              pthread_cond_t *condition, const int *started)
+{
+    pthread_mutex_lock(mutex);
+
+    while (!*started)
+    {
+        pthread_cond_wait(condition, mutex);
+    }
+
+    pthread_mutex_unlock(mutex);
+}
+
 static void *run_recovery_peer(void *arg)
 {
     struct recovery_peer *peer = arg;
 
     peer->status = 1;
+    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
     if (peer->generic_setter)
     {
@@ -1829,6 +1854,7 @@ static void *run_recovery_peer(void *arg)
     if (peer->partial && write_all(peer->fd, "FA000", 5) != 0) { return NULL; }
 
     pthread_mutex_lock(&peer->mutex);
+    peer->waiting = 1;
 
     while (!peer->released) { pthread_cond_wait(&peer->condition, &peer->mutex); }
 
@@ -1895,7 +1921,7 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 160;
+    RIGPORT(rig)->timeout = setter_rejection ? 1000 : 300;
 
     if (pthread_create(&thread, NULL, run_recovery_peer, &peer) != 0)
     {
@@ -1906,9 +1932,11 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
         return 1;
     }
 
+    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
     first = generic_setter ? kenwood_transaction(rig, "MD1", NULL, 0)
             : kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply));
     pthread_mutex_lock(&peer.mutex);
+    int waited = peer.waiting;
     peer.released = 1;
     pthread_cond_signal(&peer.condition);
     pthread_mutex_unlock(&peer.mutex);
@@ -1941,12 +1969,13 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     int expected_first = setter_rejection ? -RIG_ERJCTED : -RIG_ETIMEOUT;
 
     if (first != expected_first || second != expected_second
-            || strcmp(reply, expected_reply) != 0 || peer.status != 0)
+            || strcmp(reply, expected_reply) != 0 || peer.status != 0
+            || (!setter_rejection && !waited))
     {
         fprintf(stderr, "recovery getter=%d setter=%d rejection=%s partial=%d: "
-                "results %d/%d, reply=%s, peer=%d\n", reader, generic_setter,
-                setter_rejection ? setter_rejection : "none", partial,
-                first, second, reply, peer.status);
+                "results %d/%d, reply=%s, peer=%d, waiting=%d\n", reader,
+                generic_setter, setter_rejection ? setter_rejection : "none",
+                partial, first, second, reply, peer.status, waited);
         return 1;
     }
 
@@ -2067,6 +2096,8 @@ struct raw_exchange_peer
 {
     int fd;
     const struct raw_exchange_case *test;
+    int started;
+    int waiting;
     int released;
     int status;
     pthread_mutex_t mutex;
@@ -2079,6 +2110,8 @@ static void *run_raw_exchange_peer(void *arg)
     const struct raw_exchange_case *test = peer->test;
     char byte;
 
+    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
+
     for (size_t i = 0; i < strlen(test->command); i++)
     {
         if (read_test_socket(peer->fd, &byte, 1) != 1
@@ -2090,6 +2123,7 @@ static void *run_raw_exchange_peer(void *arg)
     { return NULL; }
 
     pthread_mutex_lock(&peer->mutex);
+    peer->waiting = 1;
 
     while (!peer->released)
     {
@@ -2129,6 +2163,7 @@ static void *run_raw_exchange_peer(void *arg)
             size_t prefix = strlen(boundary) - 2;
             if (write_all(peer->fd, boundary, prefix) != 0) { return NULL; }
             pthread_mutex_lock(&peer->mutex);
+            peer->waiting = 2;
             while (peer->released < 2) { pthread_cond_wait(&peer->condition, &peer->mutex); }
             pthread_mutex_unlock(&peer->mutex);
             boundary += prefix;
@@ -2170,7 +2205,7 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 160;
+    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 300 : 1000;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2187,6 +2222,8 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
         rig_cleanup(rig);
         return 1;
     }
+
+    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
 
     /* Rejected arguments must not create a raw exchange or poison the stream. */
     if (rig_send_raw(rig, (const unsigned char *)"ID;", 3, reply, 0,
@@ -2209,15 +2246,18 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     if (first > 0 && memcmp(reply, test->response, first) != 0) { failed = 1; }
 
     pthread_mutex_lock(&peer.mutex);
+    if (test->expected == -RIG_ETIMEOUT && !peer.waiting) { failed = 1; }
     peer.released = 1;
     pthread_cond_signal(&peer.condition);
     pthread_mutex_unlock(&peer.mutex);
     if (test->partial_marker)
     {
+        RIGPORT(rig)->timeout = 300;
         if (rig_send_raw(rig, (const unsigned char *)"MD;", 3, reply, sizeof(reply),
                          (unsigned char *)";") != -RIG_ETIMEOUT
                 || priv->k4_frame_length != strlen("RVM03.3")) { failed = 1; }
         pthread_mutex_lock(&peer.mutex);
+        if (peer.waiting < 2) { failed = 1; }
         peer.released = 2;
         pthread_cond_signal(&peer.condition);
         pthread_mutex_unlock(&peer.mutex);
@@ -2335,6 +2375,8 @@ struct query_failure_peer
     int tx;
     int setters;
     int failed;
+    int started;
+    int waiting;
     int released;
     freq_t frequency;
     pthread_mutex_t mutex;
@@ -2366,6 +2408,7 @@ static int query_failure_command(struct query_failure_peer *peer, const char *co
             if (!test->reply && !test->backlog)
             {
                 pthread_mutex_lock(&peer->mutex);
+                peer->waiting = 1;
                 while (!peer->released)
                 { pthread_cond_wait(&peer->condition, &peer->mutex); }
                 pthread_mutex_unlock(&peer->mutex);
@@ -2398,6 +2441,8 @@ static void *run_query_failure_peer(void *arg)
 {
     struct query_failure_peer *peer = arg;
     char command[64];
+
+    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
     while (read_command(peer->fd, command, sizeof(command)) == 0)
     {
@@ -2433,7 +2478,8 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = serial ? RIG_PORT_SERIAL : RIG_PORT_NETWORK;
     /* The backlog case must reach the frame limit before its time limit. */
-    RIGPORT(rig)->timeout = test->backlog ? 3000 : 160;
+    RIGPORT(rig)->timeout = test->backlog ? 3000
+                            : (test->expected == -RIG_ETIMEOUT ? 300 : 1000);
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2450,12 +2496,14 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         return 1;
     }
 
+    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
     int first = test->transmit ? rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_ON)
                 : rig_get_ptt(rig, RIG_VFO_A, &ptt);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     if (first != test->expected || priv->k4_stream_unusable) { failed = 1; }
 
     pthread_mutex_lock(&peer.mutex);
+    if (!test->reply && !test->backlog && !peer.waiting) { failed = 1; }
     peer.released = 1;
     pthread_cond_signal(&peer.condition);
     pthread_mutex_unlock(&peer.mutex);
@@ -2552,7 +2600,7 @@ static int run_query_contract_case(int power_retry)
     bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = 2000;
     RIGPORT(rig)->retry = 0;
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
