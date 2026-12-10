@@ -650,6 +650,77 @@ static void test_rig_close_stops_a_reader_waiting_in_an_event_callback(void)
 
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
+
+/* Set by a test, cleared by the callback that makes the call. */
+static int (*callback_calls)(RIG *rig);
+static int callback_call_status;
+static int callback_returned;
+
+/* An application's callback that calls a function on its own rig once. */
+static int call_from_mode_event(RIG *rig, vfo_t vfo, rmode_t mode,
+                                pbwidth_t width, rig_ptr_t arg)
+{
+    int (*call)(RIG *rig) = callback_calls;
+
+    (void) vfo;
+    (void) mode;
+    (void) width;
+    (void) arg;
+
+    if (call != NULL)
+    {
+        callback_calls = NULL;
+        __atomic_store_n(&callback_call_status, call(rig), __ATOMIC_RELEASE);
+    }
+
+    __atomic_store_n(&callback_returned, 1, __ATOMIC_RELEASE);
+    return RIG_OK;
+}
+
+/* A callback that the reader runs cannot open, close or release its own rig:
+ * the call returns -RIG_EINVAL, the reader handles the next frame, and the
+ * application closes the rig as usual. */
+static void check_callback_cannot_call(int (*call)(RIG *rig))
+{
+    RIG *rig = new_test_rig(1);
+
+    TEST_ASSERT(rig != NULL);
+    frame_sent = 1;
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_mode_callback(rig, call_from_mode_event, NULL)
+                == RIG_OK);
+
+    callback_calls = call;
+    __atomic_store_n(&callback_returned, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+    TEST_CHECK_(wait_for(&callback_returned),
+                "the call did not return to the callback");
+    TEST_CHECK(__atomic_load_n(&callback_call_status, __ATOMIC_ACQUIRE)
+               == -RIG_EINVAL);
+
+    __atomic_store_n(&callback_returned, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
+    TEST_CHECK_(wait_for(&callback_returned),
+                "the reader handles no next frame");
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+static void test_callback_cannot_open_its_own_rig(void)
+{
+    check_callback_cannot_call(rig_open);
+}
+
+static void test_callback_cannot_close_its_own_rig(void)
+{
+    check_callback_cannot_call(rig_close);
+}
+
+static void test_callback_cannot_clean_up_its_own_rig(void)
+{
+    check_callback_cannot_call(rig_cleanup);
+}
 #endif
 
 /* Configuration off means neither pipes nor a reader should be created. */
@@ -914,6 +985,12 @@ TEST_LIST =
       test_reader_stopped_in_a_cache_log_keeps_no_lock },
     { "rig_close_stops_a_reader_waiting_in_an_event_callback",
       test_rig_close_stops_a_reader_waiting_in_an_event_callback },
+    { "callback_cannot_open_its_own_rig",
+      test_callback_cannot_open_its_own_rig },
+    { "callback_cannot_close_its_own_rig",
+      test_callback_cannot_close_its_own_rig },
+    { "callback_cannot_clean_up_its_own_rig",
+      test_callback_cannot_clean_up_its_own_rig },
 #endif
     { "disabled_async_never_prepares_routing",
       test_disabled_async_never_prepares_routing },

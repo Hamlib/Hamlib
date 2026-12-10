@@ -306,11 +306,46 @@ typedef struct async_data_handler_priv_data_s
 {
     pthread_t thread_id;
     async_data_handler_args args;
+    pthread_t reader;   /* set by the thread itself, under async_reader_lock */
+    int reader_known;
 } async_data_handler_priv_data;
 
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg);
 static int async_data_handler_stop(RIG *rig);
 static void *async_data_handler(void *arg);
+
+/* The reader stores its own thread ID: pthread_create() can store thread_id
+ * after the thread has started (macOS does).  No thread-local variable or
+ * pthread key, as making one can fail or abort (emulated TLS). */
+static pthread_mutex_t async_reader_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Whether the caller is the rig's own async reader, which runs the
+ * application's callbacks.  rig_open(), rig_close() and rig_cleanup()
+ * refuse it: stopping the reader from the reader would cancel the caller. */
+static int called_by_own_reader(const RIG *rig)
+{
+    const async_data_handler_priv_data *priv;
+    int own;
+
+    if (rig == NULL || STATE(rig) == NULL)
+    {
+        return 0;
+    }
+
+    priv = (const async_data_handler_priv_data *)
+           STATE(rig)->async_data_handler_priv_data;
+
+    if (priv == NULL)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&async_reader_lock);
+    own = priv->reader_known && pthread_equal(pthread_self(), priv->reader);
+    pthread_mutex_unlock(&async_reader_lock);
+
+    return own;
+}
 
 typedef struct morse_data_handler_args_s
 {
@@ -1066,22 +1101,6 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
 }
 
 
-/**
- * \brief open the communication to the rig
- * \param rig   The #RIG handle of the radio to be opened
- *
- * Opens communication to a radio which \a RIG handle has been passed
- * by argument.
- *
- * \return RIG_OK if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- *
- * \retval -RIG_EINVAL   \a rig is NULL or inconsistent.
- * \retval -RIG_ENIMPL   port type communication is not implemented yet.
- *
- * \sa rig_init(), rig_close()
- */
 /* Report the rig's power state during open and clear auto_power_on when it is
  * already on. Split out of rig_open() because the probe has to run at
  * different points depending on who owns the transport: for an ordinary port
@@ -1124,6 +1143,24 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
     }
 }
 
+/**
+ * \brief open the communication to the rig
+ * \param rig   The #RIG handle of the radio to be opened
+ *
+ * Opens communication to a radio which \a RIG handle has been passed
+ * by argument.
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ * \retval -RIG_EINVAL   \a rig is NULL or inconsistent, or the call comes from
+ * a callback run by the reader thread that rig_open() starts for asynchronous
+ * data (nothing changes then).
+ * \retval -RIG_ENIMPL   port type communication is not implemented yet.
+ *
+ * \sa rig_init(), rig_close()
+ */
 int HAMLIB_API rig_open(RIG *rig)
 {
     struct rig_caps *caps;
@@ -1136,6 +1173,13 @@ int HAMLIB_API rig_open(RIG *rig)
     //unsigned int net1, net2, net3, net4, net5, net6, net7, net8, port;
     int is_network = 0;
     int retval = 0;
+
+    /* Before any logging: the application's debug callback runs under the
+     * debug lock and can call this from the reader too */
+    if (called_by_own_reader(rig))
+    {
+        return -RIG_EINVAL;
+    }
 
     ENTERFUNC2;
 
@@ -1815,6 +1859,12 @@ int HAMLIB_API rig_open(RIG *rig)
  * Closes communication to a radio which \a RIG handle has been passed
  * by argument that was previously open with rig_open().
  *
+ * Called from a callback run by the reader thread that rig_open() starts for
+ * asynchronous data, it returns -RIG_EINVAL and changes nothing.  Otherwise it
+ * waits for that reader to stop, also while the reader runs a callback, so
+ * the caller must not hold a lock that the callback needs to finish (on
+ * Android, where Hamlib cannot cancel a thread, the callback has to return).
+ *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
  * set appropriately).
@@ -1830,6 +1880,12 @@ int HAMLIB_API rig_close(RIG *rig)
     if (!rig || !rig->caps)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
+        return -RIG_EINVAL;
+    }
+
+    /* Before any logging, as in rig_open() */
+    if (called_by_own_reader(rig))
+    {
         return -RIG_EINVAL;
     }
 
@@ -1994,7 +2050,9 @@ int HAMLIB_API rig_close(RIG *rig)
  * \param rig   The #RIG handle of the radio to be closed
  *
  * Releases a rig struct which port has eventually been closed already
- * with rig_close().
+ * with rig_close().  Called from a callback run by the reader thread that
+ * rig_open() starts for asynchronous data, it returns -RIG_EINVAL and frees
+ * nothing.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -2007,6 +2065,11 @@ int HAMLIB_API rig_cleanup(RIG *rig)
     if (!rig || !rig->caps)
     {
         return (-RIG_EINVAL);
+    }
+
+    if (called_by_own_reader(rig))
+    {
+        return -RIG_EINVAL;
     }
 
     /*
@@ -8983,6 +9046,13 @@ static void *async_data_handler(void *arg)
     RIG *rig = args->rig;
     unsigned char frame[MAX_FRAME_LENGTH];
     struct rig_state *rs = STATE(rig);
+    async_data_handler_priv_data *priv = rs->async_data_handler_priv_data;
+
+    /* First, as already this log line can reach an application's callback */
+    pthread_mutex_lock(&async_reader_lock);
+    priv->reader = pthread_self();
+    priv->reader_known = 1;
+    pthread_mutex_unlock(&async_reader_lock);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: Starting async data handler thread\n",
               __func__);
