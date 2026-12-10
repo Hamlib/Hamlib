@@ -301,8 +301,7 @@ int ftx1_get_effective_tuner_type(RIG *rig, int *type)
     int ret, ant, item;
     int head_type = ftx1_get_head_type(rig);
 
-    if ((head_type == FTX1_HEAD_FIELD_BATTERY || head_type == FTX1_HEAD_FIELD_12V)
-            && !ftx1_has_spa1(rig)) {
+    if (head_type == FTX1_HEAD_FIELD && !ftx1_has_spa1(rig)) {
         int tuner_select;
         ret = ftx1_get_ex_menu(rig, 3, 1, 4, &tuner_select);
         if (ret != RIG_OK)

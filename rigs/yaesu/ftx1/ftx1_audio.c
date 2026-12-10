@@ -289,16 +289,7 @@ static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
         return -RIG_EPROTO;
     }
 
-    if (p1 == 1)
-    {
-        reply_head = detected_head == FTX1_HEAD_FIELD_BATTERY
-                     || detected_head == FTX1_HEAD_FIELD_12V
-                     ? detected_head : FTX1_HEAD_FIELD_UNKNOWN_SOURCE;
-    }
-    else
-    {
-        reply_head = FTX1_HEAD_SPA1;
-    }
+    reply_head = p1 == 1 ? FTX1_HEAD_FIELD : FTX1_HEAD_SPA1;
 
     if (detected_head == FTX1_HEAD_UNKNOWN)
     {
@@ -840,7 +831,7 @@ int ftx1_set_power(RIG *rig, float val)
     {
         if (ftx1_read_power(rig, &head_type, NULL) != RIG_OK)
         {
-            head_type = FTX1_HEAD_FIELD_UNKNOWN_SOURCE;
+            head_type = FTX1_HEAD_FIELD;
         }
 
         /* Small delay after query */

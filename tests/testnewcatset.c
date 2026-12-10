@@ -676,23 +676,17 @@ static int set_ftx1_power(RIG *rig, float power)
     return rig->caps->set_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, level);
 }
 
-/* 2 W and 5 W on the 6 W battery scale are repeating decimals */
-static int set_ftx1_battery_whole_watts(RIG *rig)
-{
-    int ret = set_ftx1_power(rig, 0.333333f);
-
-    return ret != RIG_OK ? ret : set_ftx1_power(rig, 0.833333f);
-}
-
 /*
- * just below full scale, and a value stepped up from the minimum; a level
- * that isn't a number sends nothing
+ * just below a whole watt, just below full scale, a value stepped up from
+ * the minimum and a fraction; a level that isn't a number sends nothing
  */
-static int set_ftx1_12v_rounded_watts(RIG *rig)
+static int set_ftx1_field_rounded_watts(RIG *rig)
 {
-    int ret = set_ftx1_power(rig, 0.999f);
+    int ret = set_ftx1_power(rig, 0.2999999f);
 
+    ret = ret != RIG_OK ? ret : set_ftx1_power(rig, 0.999f);
     ret = ret != RIG_OK ? ret : set_ftx1_power(rig, 0.05f + 25 * 0.01f);
+    ret = ret != RIG_OK ? ret : set_ftx1_power(rig, 0.116667f);
 
     if (ret == RIG_OK && set_ftx1_power(rig, NAN) != -RIG_EINVAL)
     {
@@ -713,38 +707,23 @@ static int set_ftx1_spa1_rounded_watts(RIG *rig)
 
 static int test_ftx1_power_rounding(void)
 {
-    static const struct cat_exchange battery[] =
+    static const struct cat_exchange field[] =
     {
         { "AI;", "AI0;" },
         { "ID;", "ID0840;" },
         { "PC;", "PC1005;" },
-        { "PC;", "PC1005;" },
-        { "PC1008;", NULL },
-        { "PC;", "PC1006;" },
-        { "PC1005;", NULL },
         { "VE4;", "?;" },
-        { "PC1002;", NULL },
-        { "PC;", "PC1002;" },
+        { "PC1003;", NULL },
+        { "PC;", "PC1003;" },
         { "ID;", "ID0840;" },
-        { "PC1005;", NULL },
-        { "PC;", "PC1005;" },
-        { "ID;", "ID0840;" },
-    };
-    static const struct cat_exchange field_12v[] =
-    {
-        { "AI;", "AI0;" },
-        { "ID;", "ID0840;" },
-        { "PC;", "PC1005;" },
-        { "PC;", "PC1005;" },
-        { "PC1008;", NULL },
-        { "PC;", "PC1008;" },
-        { "PC1005;", NULL },
-        { "VE4;", "?;" },
         { "PC1010;", NULL },
         { "PC;", "PC1010;" },
         { "ID;", "ID0840;" },
         { "PC1003;", NULL },
         { "PC;", "PC1003;" },
+        { "ID;", "ID0840;" },
+        { "PC11.2;", NULL },
+        { "PC;", "PC11.2;" },
         { "ID;", "ID0840;" },
     };
     static const struct cat_exchange spa1[] =
@@ -761,18 +740,15 @@ static int test_ftx1_power_rounding(void)
         { "ID;", "ID0840;" },
     };
 
-    return run_ftx1_case("FTX-1 battery whole watts", battery,
-                         sizeof(battery) / sizeof(battery[0]),
-                         set_ftx1_battery_whole_watts)
-           || run_ftx1_case("FTX-1 12 V power rounding", field_12v,
-                            sizeof(field_12v) / sizeof(field_12v[0]),
-                            set_ftx1_12v_rounded_watts)
+    return run_ftx1_case("FTX-1 Field power rounding", field,
+                         sizeof(field) / sizeof(field[0]),
+                         set_ftx1_field_rounded_watts)
            || run_ftx1_case("FTX-1 SPA-1 power rounding", spa1,
                             sizeof(spa1) / sizeof(spa1[0]),
                             set_ftx1_spa1_rounded_watts);
 }
 
-/* a second open without a close must not keep the battery head's limits */
+/* a second open without a close must not keep the Field head's limits */
 static int reopen_ftx1_as_spa1(RIG *rig)
 {
     const int index = rig_setting2idx(RIG_LEVEL_RFPOWER);
@@ -782,10 +758,12 @@ static int reopen_ftx1_as_spa1(RIG *rig)
     const freq_range_t *hf;
     int ret;
 
-    if (gran->max.f != caps->max.f || gran->step.f == caps->step.f)
+    hf = rig_get_range(STATE(rig)->tx_range_list, MHz(14.074), RIG_MODE_USB);
+
+    if (hf == NULL || hf->high_power != 10000 || hf->low_power != 500)
     {
-        fprintf(stderr, "FTX-1 reopen: battery grid not set (%g/%g)\n",
-                gran->min.f, gran->step.f);
+        fprintf(stderr, "FTX-1 reopen: Field limits not set (HF %d mW)\n",
+                hf ? hf->high_power : -1);
         return -RIG_EPROTO;
     }
 
@@ -819,10 +797,6 @@ static int test_ftx1_head_change_on_reopen(void)
         { "AI;", "AI0;" },
         { "ID;", "ID0840;" },
         { "PC;", "PC1005;" },
-        { "PC;", "PC1005;" },
-        { "PC1008;", NULL },
-        { "PC;", "PC1006;" },
-        { "PC1005;", NULL },
         { "VE4;", "?;" },
         { "AI;", "AI0;" },
         { "PC;", "PC2100;" },
@@ -834,15 +808,11 @@ static int test_ftx1_head_change_on_reopen(void)
                          reopen_ftx1_as_spa1);
 }
 
-/* a Field head the open-time probe finds on 12 V, at 5 W */
-#define FTX1_FIELD_12V_OPEN \
+/* a Field head at 5 W; the open writes nothing */
+#define FTX1_FIELD_OPEN \
         { "AI;", "AI0;" }, \
         { "ID;", "ID0840;" }, \
         { "PC;", "PC1005;" }, \
-        { "PC;", "PC1005;" }, \
-        { "PC1008;", NULL }, \
-        { "PC;", "PC1008;" }, \
-        { "PC1005;", NULL }, \
         { "VE4;", "?;" }
 
 #define FTX1_ID_REPLY { "ID;", "ID0840;" }
@@ -923,7 +893,7 @@ static int test_ftx1_power_replies(void)
 {
     static const struct cat_exchange accepted[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -931,7 +901,7 @@ static int test_ftx1_power_replies(void)
     /* ?; then the PC; reply: rejected, and nothing is left to read */
     static const struct cat_exchange rejected[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC10.5;", NULL },
         { "PC;", "?;PC1005;" },
         FTX1_ID_REPLY,
@@ -940,7 +910,7 @@ static int test_ftx1_power_replies(void)
     /* a stale PC1005; ahead of the replies must not pass for them */
     static const struct cat_exchange stale[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1005;", "PC1005;" },
         { "PC;", "?;PC1004;" },
         FTX1_ID_REPLY,
@@ -951,7 +921,7 @@ static int test_ftx1_power_replies(void)
     /* an unsolicited PC1006; ahead of the reply */
     static const struct cat_exchange unsolicited[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1005;", "PC1006;" },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -962,7 +932,7 @@ static int test_ftx1_power_replies(void)
     /* ?; and then nothing at all: the port's timeout, not a rejection */
     static const struct cat_exchange lost[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC10.5;", NULL },
         { "PC;", "?;" },
         { "ID;", NULL },
@@ -970,7 +940,7 @@ static int test_ftx1_power_replies(void)
     /* ?; followed by ?;, another head's reply, or a malformed one */
     static const struct cat_exchange double_reject[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC10.5;", NULL },
         { "PC;", "?;?;" },
         FTX1_ID_REPLY,
@@ -980,7 +950,7 @@ static int test_ftx1_power_replies(void)
     };
     static const struct cat_exchange other_head[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC10.5;", NULL },
         { "PC;", "?;PC2100;" },
         FTX1_ID_REPLY,
@@ -990,7 +960,7 @@ static int test_ftx1_power_replies(void)
     };
     static const struct cat_exchange malformed[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC10.5;", NULL },
         { "PC;", "?;PC1junk;" },
         FTX1_ID_REPLY,
@@ -1001,7 +971,7 @@ static int test_ftx1_power_replies(void)
     /* a clean readback of another value: the radio didn't take it */
     static const struct cat_exchange mismatch[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1005;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1009,7 +979,7 @@ static int test_ftx1_power_replies(void)
     /* the readback grammar is checked in full */
     static const struct cat_exchange strict[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC;", "PC2;" },
         { "PC;", "PC2junk;" },
         { "PC;", "PC1 5.0;" },
@@ -1107,16 +1077,16 @@ static int test_ftx1_power_limits(void)
     /* the 2 m MAX POWER menu at 8.0 W */
     static const struct cat_exchange band_menu[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1008;"),
         FTX1_TX_MAIN("145290000", "4"),
         FTX1_MENU("0506", "080"),
         FTX1_MENU("0502", "0"),
     };
-    /* 12 V unplugged since the open: the 6.0 W battery menu */
+    /* on battery: the 6.0 W battery menu, checked with one step above it */
     static const struct cat_exchange battery[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1006;"),
         FTX1_TX_MAIN("145290000", "4"),
         FTX1_MENU("0506", "100"),
@@ -1129,7 +1099,7 @@ static int test_ftx1_power_limits(void)
     /* on 12 V, 8 W lost and 6 W left over: the step shows 12 V, so resend */
     static const struct cat_exchange lost_on_12v[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1008;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1147,7 +1117,7 @@ static int test_ftx1_power_limits(void)
     /* ... and lost again */
     static const struct cat_exchange lost_twice[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         { "PC1008;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1168,7 +1138,7 @@ static int test_ftx1_power_limits(void)
      */
     static const struct cat_exchange am_split[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1002;"),
         { "FT;", "FT1;" },
         { "FB;", "FB014200000;" },
@@ -1179,7 +1149,7 @@ static int test_ftx1_power_limits(void)
     /* QRP MODE on, the 2 m menu at 8.0 W */
     static const struct cat_exchange qrp[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1005;"),
         FTX1_TX_MAIN("145290000", "4"),
         FTX1_MENU("0506", "080"),
@@ -1188,7 +1158,7 @@ static int test_ftx1_power_limits(void)
     /* a US 60 m channel is HF; DATA-U is not AM */
     static const struct cat_exchange sixty[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1009;"),
         FTX1_TX_MAIN("005332000", "C"),
         FTX1_MENU("0503", "090"),
@@ -1197,7 +1167,7 @@ static int test_ftx1_power_limits(void)
     /* 70 MHz FM: the 70 MHz menu */
     static const struct cat_exchange four_m[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1006;"),
         FTX1_TX_MAIN("070200000", "4"),
         FTX1_MENU("0505", "060"),
@@ -1206,21 +1176,21 @@ static int test_ftx1_power_limits(void)
     /* 70 MHz AM follows neither AM menu, so nothing explains it */
     static const struct cat_exchange four_m_am[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC11.2;"),
         FTX1_TX_MAIN("070200000", "5"),
     };
     /* transmitting outside the bands the menus cover */
     static const struct cat_exchange no_band[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1008;"),
         FTX1_TX_MAIN("118100000", "4"),
     };
     /* a lower readback the menus don't explain, below the battery menu too */
     static const struct cat_exchange unexplained[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC19.9;"),
         FTX1_TX_MAIN("145290000", "4"),
         FTX1_MENU("0506", "100"),
@@ -1272,7 +1242,7 @@ static int test_ftx1_power_limits(void)
     /* a menu reply that isn't three digits */
     static const struct cat_exchange bad_menu[] =
     {
-        FTX1_FIELD_12V_OPEN,
+        FTX1_FIELD_OPEN,
         FTX1_SET_10W("PC1008;"),
         FTX1_TX_MAIN("145290000", "4"),
         { "EX030506;", "EX030506+80;" },
@@ -1323,6 +1293,58 @@ static int test_ftx1_power_limits(void)
            || run_ftx1_case("FTX-1 malformed menu reply", bad_menu,
                             sizeof(bad_menu) / sizeof(bad_menu[0]),
                             set_ftx1_full_power_bad_menu);
+}
+
+static int check_ftx1_field_scale(RIG *rig)
+{
+    const freq_t frequency = 14074000;
+    const freq_range_t *range;
+    unsigned int mwpower = 0;
+    int ret = expect_ftx1_level(rig, RIG_OK, 0.6f);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    ret = rig_power2mW(rig, &mwpower, 1.0f, frequency, RIG_MODE_USB);
+    range = rig_get_range(STATE(rig)->tx_range_list, frequency, RIG_MODE_USB);
+
+    if (ret != RIG_OK || mwpower != 10000 || range == NULL
+            || range->high_power != 10000 || range->low_power != 500
+            || STATE(rig)->level_gran[rig_setting2idx(RIG_LEVEL_RFPOWER)].step.f
+            != 1.0f / 100.0f)
+    {
+        fprintf(stderr, "Field scale: power2mW(1.0) %u mW, range %d-%d mW\n",
+                mwpower, range ? range->low_power : -1,
+                range ? range->high_power : -1);
+        return -RIG_EPROTO;
+    }
+
+    return expect_ftx1_set(rig, 0.5f, RIG_OK);
+}
+
+/*
+ * A Field head at 6 W (its battery limit) opens without the radio's power
+ * being written, and 6 W reads as 0.6 of the head's 10 W.
+ */
+static int test_ftx1_field_scale(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC1006;" },
+        { "VE4;", "?;" },
+        { "PC;", "PC1006;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+
+    return run_ftx1_case("FTX-1 Field 10 W scale", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         check_ftx1_field_scale);
 }
 
 int main(void)
@@ -1378,7 +1400,8 @@ int main(void)
              || test_ftx1_power_rounding() != 0
              || test_ftx1_head_change_on_reopen() != 0
              || test_ftx1_power_replies() != 0
-             || test_ftx1_power_limits() != 0;
+             || test_ftx1_power_limits() != 0
+             || test_ftx1_field_scale() != 0;
 
 #ifdef _WIN32
     WSACleanup();
