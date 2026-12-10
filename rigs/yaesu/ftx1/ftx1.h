@@ -267,6 +267,7 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  */
 extern int ftx1_has_spa1(RIG *rig);
 extern int ftx1_get_head_type(RIG *rig);
+extern int ftx1_parse_power(const char *reply, int *p1, int *tenths);
 extern void ftx1_set_head_type(RIG *rig, int head_type);
 
 /*

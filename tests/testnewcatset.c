@@ -508,6 +508,15 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
         rig_cleanup(rig);
     }
 
+    /* every reply read, and nothing sent that the script didn't expect */
+    if (ret == RIG_OK && script.status == 0
+            && (!socket_is_empty(sockets[0]) || !socket_is_empty(sockets[1])))
+    {
+        fprintf(stderr, "%s: CAT data left unread (rig side %d, radio side %d)\n",
+                name, !socket_is_empty(sockets[0]), !socket_is_empty(sockets[1]));
+        ret = -RIG_EPROTO;
+    }
+
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
 
@@ -592,6 +601,7 @@ static int test_ftx1_field_power_recovery(void)
         { "PC;", "PC1005;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
+        { "ID;", "ID0840;" },
         { "RM5;", "RM5125000;" },
     };
 
@@ -715,8 +725,10 @@ static int test_ftx1_power_rounding(void)
         { "VE4;", "?;" },
         { "PC1002;", NULL },
         { "PC;", "PC1002;" },
+        { "ID;", "ID0840;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
+        { "ID;", "ID0840;" },
     };
     static const struct cat_exchange field_12v[] =
     {
@@ -730,8 +742,10 @@ static int test_ftx1_power_rounding(void)
         { "VE4;", "?;" },
         { "PC1010;", NULL },
         { "PC;", "PC1010;" },
+        { "ID;", "ID0840;" },
         { "PC1003;", NULL },
         { "PC;", "PC1003;" },
+        { "ID;", "ID0840;" },
     };
     static const struct cat_exchange spa1[] =
     {
@@ -741,8 +755,10 @@ static int test_ftx1_power_rounding(void)
         { "VE4;", "VE40110;" },
         { "PC2023;", NULL },
         { "PC;", "PC2023;" },
+        { "ID;", "ID0840;" },
         { "PC2053;", NULL },
         { "PC;", "PC2053;" },
+        { "ID;", "ID0840;" },
     };
 
     return run_ftx1_case("FTX-1 battery whole watts", battery,
@@ -818,6 +834,231 @@ static int test_ftx1_head_change_on_reopen(void)
                          reopen_ftx1_as_spa1);
 }
 
+/* a Field head the open-time probe finds on 12 V, at 5 W */
+#define FTX1_FIELD_12V_OPEN \
+        { "AI;", "AI0;" }, \
+        { "ID;", "ID0840;" }, \
+        { "PC;", "PC1005;" }, \
+        { "PC;", "PC1005;" }, \
+        { "PC1008;", NULL }, \
+        { "PC;", "PC1008;" }, \
+        { "PC1005;", NULL }, \
+        { "VE4;", "?;" }
+
+#define FTX1_ID_REPLY { "ID;", "ID0840;" }
+
+static int expect_ftx1_set(RIG *rig, float power, int expected)
+{
+    int ret = set_ftx1_power(rig, power);
+
+    if (ret != expected)
+    {
+        fprintf(stderr, "FTX-1 set %g: expected %d, got %d\n", power, expected,
+                ret);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int expect_ftx1_level(RIG *rig, int expected_ret, float expected)
+{
+    value_t level = { .f = -1.0f };
+    int ret = rig->caps->get_level(rig, RIG_VFO_MAIN, RIG_LEVEL_RFPOWER, &level);
+
+    if (ret != expected_ret || (ret == RIG_OK && level.f != expected))
+    {
+        fprintf(stderr, "FTX-1 get: expected %d/%g, got %d/%g\n", expected_ret,
+                expected, ret, level.f);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int set_ftx1_half_power(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.5f, RIG_OK);
+}
+
+/* a rejected setting, then a read that must get its own reply */
+static int reject_ftx1_power(RIG *rig)
+{
+    int ret = expect_ftx1_set(rig, 0.05f, -RIG_ERJCTED);
+
+    return ret != RIG_OK ? ret : expect_ftx1_level(rig, RIG_OK, 0.5f);
+}
+
+static int set_ftx1_power_no_reply(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.05f, -RIG_ETIMEOUT);
+}
+
+static int set_ftx1_power_garbled(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.05f, -RIG_EPROTO);
+}
+
+static int set_ftx1_power_mismatch(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.5f, -RIG_ERJCTED);
+}
+
+static int read_ftx1_power_strictly(RIG *rig)
+{
+    int ret = expect_ftx1_level(rig, -RIG_EPROTO, 0.0f);
+
+    ret = ret != RIG_OK ? ret : expect_ftx1_level(rig, -RIG_EPROTO, 0.0f);
+    ret = ret != RIG_OK ? ret : expect_ftx1_level(rig, -RIG_EPROTO, 0.0f);
+    return ret != RIG_OK ? ret : expect_ftx1_level(rig, RIG_OK, 0.05f);
+}
+
+static int open_ftx1_only(RIG *rig)
+{
+    (void) rig;
+    return RIG_OK;
+}
+
+static int test_ftx1_power_replies(void)
+{
+    static const struct cat_exchange accepted[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* ?; then the PC; reply: rejected, and nothing is left to read */
+    static const struct cat_exchange rejected[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC1005;" },
+        FTX1_ID_REPLY,
+        { "PC;", "PC1005;" },
+    };
+    /* a stale PC1005; ahead of the replies must not pass for them */
+    static const struct cat_exchange stale[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1005;", "PC1005;" },
+        { "PC;", "?;PC1004;" },
+        FTX1_ID_REPLY,
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* an unsolicited PC1006; ahead of the reply */
+    static const struct cat_exchange unsolicited[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1005;", "PC1006;" },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* ?; and then nothing at all: the port's timeout, not a rejection */
+    static const struct cat_exchange lost[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", "?;" },
+        { "ID;", NULL },
+    };
+    /* ?; followed by ?;, another head's reply, or a malformed one */
+    static const struct cat_exchange double_reject[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", "?;?;" },
+        FTX1_ID_REPLY,
+        { "PC10.5;", NULL },
+        { "PC;", "?;?;" },
+        FTX1_ID_REPLY,
+    };
+    static const struct cat_exchange other_head[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC2100;" },
+        FTX1_ID_REPLY,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC2100;" },
+        FTX1_ID_REPLY,
+    };
+    static const struct cat_exchange malformed[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC1junk;" },
+        FTX1_ID_REPLY,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC1 0.5;" },
+        FTX1_ID_REPLY,
+    };
+    /* a clean readback of another value: the radio didn't take it */
+    static const struct cat_exchange mismatch[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1005;", NULL },
+        { "PC;", "PC1006;" },
+        FTX1_ID_REPLY,
+    };
+    /* the readback grammar is checked in full */
+    static const struct cat_exchange strict[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC;", "PC2;" },
+        { "PC;", "PC2junk;" },
+        { "PC;", "PC1 5.0;" },
+        { "PC;", "PC10.5;" },
+    };
+    /* a malformed PC reply at open: no head, so no Field probe */
+    static const struct cat_exchange strict_open[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC1x05;" },
+        { "VE4;", "?;" },
+    };
+
+    return run_ftx1_case("FTX-1 accepted PC", accepted,
+                         sizeof(accepted) / sizeof(accepted[0]),
+                         set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 rejected PC", rejected,
+                            sizeof(rejected) / sizeof(rejected[0]),
+                            reject_ftx1_power)
+           || run_ftx1_case("FTX-1 stale PC reply", stale,
+                            sizeof(stale) / sizeof(stale[0]),
+                            set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 unsolicited PC reply", unsolicited,
+                            sizeof(unsolicited) / sizeof(unsolicited[0]),
+                            set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 rejected PC, no reply", lost,
+                            sizeof(lost) / sizeof(lost[0]),
+                            set_ftx1_power_no_reply)
+           || run_ftx1_case("FTX-1 rejected PC twice", double_reject,
+                            sizeof(double_reject) / sizeof(double_reject[0]),
+                            set_ftx1_power_garbled)
+           || run_ftx1_case("FTX-1 rejected PC, other head", other_head,
+                            sizeof(other_head) / sizeof(other_head[0]),
+                            set_ftx1_power_garbled)
+           || run_ftx1_case("FTX-1 rejected PC, malformed", malformed,
+                            sizeof(malformed) / sizeof(malformed[0]),
+                            set_ftx1_power_garbled)
+           || run_ftx1_case("FTX-1 PC readback differs", mismatch,
+                            sizeof(mismatch) / sizeof(mismatch[0]),
+                            set_ftx1_power_mismatch)
+           || run_ftx1_case("FTX-1 strict PC replies", strict,
+                            sizeof(strict) / sizeof(strict[0]),
+                            read_ftx1_power_strictly)
+           || run_ftx1_case("FTX-1 malformed PC at open", strict_open,
+                            sizeof(strict_open) / sizeof(strict_open[0]),
+                            open_ftx1_only);
+}
+
 int main(void)
 {
     int result;
@@ -869,7 +1110,8 @@ int main(void)
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0
              || test_ftx1_power_rounding() != 0
-             || test_ftx1_head_change_on_reopen() != 0;
+             || test_ftx1_head_change_on_reopen() != 0
+             || test_ftx1_power_replies() != 0;
 
 #ifdef _WIN32
     WSACleanup();

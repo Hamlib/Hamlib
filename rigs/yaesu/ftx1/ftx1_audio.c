@@ -20,11 +20,13 @@
  *   SD P1P2P3P4;     - CW Break-in Delay (0030-3000ms)
  */
 
+#include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <hamlib/rig.h>
 #include "cal.h"
+#include "iofunc.h"
 #include "misc.h"
 #include "yaesu.h"
 #include "newcat.h"
@@ -222,14 +224,55 @@ int ftx1_parse_smeter_response(const char *response, int p1, int *val)
     return RIG_OK;
 }
 
+static int ftx1_is_digit(char c)
+{
+    return isdigit((unsigned char) c);
+}
+
+/*
+ * Parse a PC reply. The radio sends exactly these forms:
+ *   PC1ddd;  Field head, whole watts (PC1005;)
+ *   PC1d.d;  Field head, tenths below 10 W (PC10.5;, PC17.1;)
+ *   PC2ddd;  SPA-1, whole watts (PC2050;)
+ * Anything else is a protocol error. The power is returned in tenths of a
+ * watt and the head as the P1 digit (1 or 2).
+ */
+int ftx1_parse_power(const char *reply, int *p1, int *tenths)
+{
+    if (strlen(reply) != 7 || reply[0] != 'P' || reply[1] != 'C'
+            || reply[6] != ';')
+    {
+        return -RIG_EPROTO;
+    }
+
+    if (reply[2] == '1' && ftx1_is_digit(reply[3]) && reply[4] == '.'
+            && ftx1_is_digit(reply[5]))
+    {
+        *p1 = 1;
+        *tenths = (reply[3] - '0') * 10 + (reply[5] - '0');
+        return RIG_OK;
+    }
+
+    if ((reply[2] == '1' || reply[2] == '2') && ftx1_is_digit(reply[3])
+            && ftx1_is_digit(reply[4]) && ftx1_is_digit(reply[5]))
+    {
+        *p1 = reply[2] - '0';
+        *tenths = ((reply[3] - '0') * 100 + (reply[4] - '0') * 10
+                   + (reply[5] - '0')) * 10;
+        return RIG_OK;
+    }
+
+    return -RIG_EPROTO;
+}
+
 static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
     int detected_head = ftx1_get_head_type(rig);
     int reply_head;
     int ret;
-    char *end;
-    float value;
+    int p1;
+    int tenths;
 
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
     ret = newcat_get_cmd(rig);
@@ -239,27 +282,22 @@ static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
         return ret;
     }
 
-    if (strncmp(priv->ret_data, "PC1", 3) == 0)
+    if (ftx1_parse_power(priv->ret_data, &p1, &tenths) != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed PC reply '%s'\n", __func__,
+                  priv->ret_data);
+        return -RIG_EPROTO;
+    }
+
+    if (p1 == 1)
     {
         reply_head = detected_head == FTX1_HEAD_FIELD_BATTERY
                      || detected_head == FTX1_HEAD_FIELD_12V
                      ? detected_head : FTX1_HEAD_FIELD_UNKNOWN_SOURCE;
     }
-    else if (strncmp(priv->ret_data, "PC2", 3) == 0)
-    {
-        reply_head = FTX1_HEAD_SPA1;
-    }
     else
     {
-        return -RIG_EPROTO;
-    }
-
-    value = strtof(priv->ret_data + 3, &end);
-
-    if (end == priv->ret_data + 3 || *end != ';' || end[1] != '\0'
-            || !isfinite(value) || value < 0.0f)
-    {
-        return -RIG_EPROTO;
+        reply_head = FTX1_HEAD_SPA1;
     }
 
     if (detected_head == FTX1_HEAD_UNKNOWN)
@@ -271,7 +309,7 @@ static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
 
     if (watts)
     {
-        *watts = value;
+        *watts = tenths / 10.0f;
     }
 
     return RIG_OK;
@@ -335,6 +373,126 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
     return RIG_OK;
 }
 
+static const char ftx1_cat_term = ';';
+
+#define FTX1_PC_FRAMES 4    /* most replies expected before the ID reply */
+
+/*
+ * Send a PC setting, PC; and ID;, and read every reply up to the one to ID;,
+ * so that nothing is left to answer a later command. The radio answers an
+ * accepted setting with nothing and a rejected one with ?;, so the replies
+ * before ID's are either the PC; reply alone or ?; and then the PC; reply.
+ *
+ * Returns RIG_OK with the PC readback in *reply_tenths, -RIG_ERJCTED if the
+ * radio rejected the setting, -RIG_EPROTO for any other set of replies, or
+ * the port error if the ID reply doesn't arrive.
+ */
+static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
+                               int *reply_tenths)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    char frames[FTX1_PC_FRAMES][NEWCAT_DATA_LEN];
+    char reply[NEWCAT_DATA_LEN];
+    int count = 0;
+    int reply_p1;
+    int ret;
+
+    rig_flush(rp);
+    rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", cmd);
+    ret = write_block(rp, (unsigned char *) cmd, strlen(cmd));
+
+    if (ret == RIG_OK)
+    {
+        ret = write_block(rp, (unsigned char *) "PC;", 3);
+    }
+
+    if (ret == RIG_OK)
+    {
+        ret = write_block(rp, (unsigned char *) "ID;", 3);
+    }
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    for (;;)
+    {
+        int n = read_string(rp, (unsigned char *) reply, sizeof(reply),
+                            &ftx1_cat_term, 1, 0, 1);
+
+        if (n <= 0)
+        {
+            ret = n < 0 ? n : -RIG_ETIMEOUT;
+            rig_debug(RIG_DEBUG_ERR, "%s: no ID reply after %s: %s\n", __func__,
+                      cmd, rigerror(ret));
+            return ret;
+        }
+
+        if (strcmp(reply, "ID" FTX1_RADIO_ID ";") == 0)
+        {
+            break;
+        }
+
+        if (count == FTX1_PC_FRAMES)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: too many replies to %s\n", __func__,
+                      cmd);
+            return -RIG_EPROTO;
+        }
+
+        SNPRINTF(frames[count], sizeof(frames[count]), "%s", reply);
+        count++;
+    }
+
+    if (count == 1 && ftx1_parse_power(frames[0], &reply_p1, reply_tenths)
+            == RIG_OK && reply_p1 == p1)
+    {
+        return RIG_OK;
+    }
+
+    if (count == 2 && strcmp(frames[0], "?;") == 0
+            && ftx1_parse_power(frames[1], &reply_p1, reply_tenths) == RIG_OK
+            && reply_p1 == p1)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s rejected\n", __func__, cmd);
+        return -RIG_ERJCTED;
+    }
+
+    rig_debug(RIG_DEBUG_ERR, "%s: unexpected replies to %s: %d, first '%s'\n",
+              __func__, cmd, count, count > 0 ? frames[0] : "");
+    return -RIG_EPROTO;
+}
+
+/*
+ * Set the power with the PC command in cmd and check the radio holds it. A
+ * reply that doesn't fit the exchange is tried once more.
+ */
+static int ftx1_send_power(RIG *rig, const char *cmd, int p1, int tenths)
+{
+    int reply_tenths;
+    int ret = -RIG_EPROTO;
+
+    for (int attempt = 0; attempt < 2 && ret == -RIG_EPROTO; attempt++)
+    {
+        ret = ftx1_power_exchange(rig, cmd, p1, &reply_tenths);
+    }
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (reply_tenths != tenths)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d.%d W\n", __func__, cmd,
+                  reply_tenths / 10, reply_tenths % 10);
+        return -RIG_ERJCTED;
+    }
+
+    return RIG_OK;
+}
+
 /*
  * ftx1_set_power - Set Power Control
  *
@@ -355,7 +513,7 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
  */
 int ftx1_set_power(RIG *rig, float val)
 {
-    struct newcat_priv_data *priv = STATE(rig)->priv;
+    char cmd[16];
     int head_type;
     int watts_int;
 
@@ -390,7 +548,8 @@ int ftx1_set_power(RIG *rig, float val)
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
         watts_int = (int)lroundf(ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1));
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
-        SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC2%03d;", watts_int);
+        SNPRINTF(cmd, sizeof(cmd), "PC2%03d;", watts_int);
+        return ftx1_send_power(rig, cmd, 2, watts_int * 10);
     }
     else
     {
@@ -401,16 +560,16 @@ int ftx1_set_power(RIG *rig, float val)
         if (tenths % 10 == 0)
         {
             /* Whole watts: use 3-digit zero-padded format */
-            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%03d;", tenths / 10);
+            SNPRINTF(cmd, sizeof(cmd), "PC1%03d;", tenths / 10);
         }
         else
         {
             /* Fractional watts: use decimal format */
-            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC1%d.%d;", tenths / 10, tenths % 10);
+            SNPRINTF(cmd, sizeof(cmd), "PC1%d.%d;", tenths / 10, tenths % 10);
         }
-    }
 
-    return newcat_set_cmd(rig);
+        return ftx1_send_power(rig, cmd, 1, tenths);
+    }
 }
 
 /*

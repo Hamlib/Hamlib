@@ -786,30 +786,25 @@ static int ftx1_detect_head_type(RIG *rig)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: PC response: %s\n", __func__, priv->ret_data);
 
     /* Response format: PC1xxx (Field) or PC2xxx (SPA-1) */
-    if (strlen(priv->ret_data) < 4)
+    int p1;
+    int tenths;
+
+    if (ftx1_parse_power(priv->ret_data, &p1, &tenths) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: PC response too short: %s\n",
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed PC reply '%s'\n",
                   __func__, priv->ret_data);
         return FTX1_HEAD_UNKNOWN;
     }
 
-    /* Check head type indicator (position 2) */
-    char head_code = priv->ret_data[2];
-
-    if (head_code == '1')
+    if (p1 == 1)
     {
         /* Field Head - probe to determine battery vs 12V */
         rig_debug(RIG_DEBUG_VERBOSE, "%s: Field Head detected, probing power source\n", __func__);
         return ftx1_probe_field_head_power(rig);
     }
-    else if (head_code == '2')
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: Optima/SPA-1 (5-100W) detected\n", __func__);
-        return FTX1_HEAD_SPA1;
-    }
 
-    rig_debug(RIG_DEBUG_WARN, "%s: unknown head type code: %c\n", __func__, head_code);
-    return FTX1_HEAD_UNKNOWN;
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: Optima/SPA-1 (5-100W) detected\n", __func__);
+    return FTX1_HEAD_SPA1;
 }
 
 /*
