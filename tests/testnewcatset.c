@@ -1059,6 +1059,272 @@ static int test_ftx1_power_replies(void)
                             open_ftx1_only);
 }
 
+static int set_ftx1_full_power(RIG *rig)
+{
+    return expect_ftx1_set(rig, 1.0f, RIG_OK);
+}
+
+static int set_ftx1_full_power_refused(RIG *rig)
+{
+    return expect_ftx1_set(rig, 1.0f, -RIG_ERJCTED);
+}
+
+static int set_ftx1_8w(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.8f, RIG_OK);
+}
+
+static int set_ftx1_8w_refused(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.8f, -RIG_ERJCTED);
+}
+
+static int set_ftx1_spa1_50w_refused(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.5f, -RIG_ERJCTED);
+}
+
+static int set_ftx1_full_power_bad_menu(RIG *rig)
+{
+    return expect_ftx1_set(rig, 1.0f, -RIG_EPROTO);
+}
+
+/* a Field head on 12 V asked for 10 W */
+#define FTX1_SET_10W(reply) \
+        { "PC1010;", NULL }, \
+        { "PC;", reply }, \
+        FTX1_ID_REPLY
+
+#define FTX1_TX_MAIN(freq, mode) \
+        { "FT;", "FT0;" }, \
+        { "FA;", "FA" freq ";" }, \
+        { "MD0;", "MD0" mode ";" }
+
+#define FTX1_MENU(item, value) { "EX03" item ";", "EX03" item value ";" }
+
+static int test_ftx1_power_limits(void)
+{
+    /* the 2 m MAX POWER menu at 8.0 W */
+    static const struct cat_exchange band_menu[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1008;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "080"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* 12 V unplugged since the open: the 6.0 W battery menu */
+    static const struct cat_exchange battery[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1006;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "100"),
+        FTX1_MENU("0502", "0"),
+        FTX1_MENU("0501", "060"),
+        { "PC16.1;", NULL },
+        { "PC;", "PC1006;" },
+        FTX1_ID_REPLY,
+    };
+    /* on 12 V, 8 W lost and 6 W left over: the step shows 12 V, so resend */
+    static const struct cat_exchange lost_on_12v[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1008;", NULL },
+        { "PC;", "PC1006;" },
+        FTX1_ID_REPLY,
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "100"),
+        FTX1_MENU("0502", "0"),
+        FTX1_MENU("0501", "060"),
+        { "PC16.1;", NULL },
+        { "PC;", "PC16.1;" },
+        FTX1_ID_REPLY,
+        { "PC1008;", NULL },
+        { "PC;", "PC1008;" },
+        FTX1_ID_REPLY,
+    };
+    /* ... and lost again */
+    static const struct cat_exchange lost_twice[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        { "PC1008;", NULL },
+        { "PC;", "PC1006;" },
+        FTX1_ID_REPLY,
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "100"),
+        FTX1_MENU("0502", "0"),
+        FTX1_MENU("0501", "060"),
+        { "PC16.1;", NULL },
+        { "PC;", "PC16.1;" },
+        FTX1_ID_REPLY,
+        { "PC1008;", NULL },
+        { "PC;", "PC16.1;" },
+        FTX1_ID_REPLY,
+    };
+    /*
+     * split, Sub transmitting AM on 20 m: the AM HF/50 menu at 2.0 W replaces
+     * the HF menu, even though that is lower
+     */
+    static const struct cat_exchange am_split[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1002;"),
+        { "FT;", "FT1;" },
+        { "FB;", "FB014200000;" },
+        { "MD1;", "MD1D;" },
+        FTX1_MENU("0508", "020"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* QRP MODE on, the 2 m menu at 8.0 W */
+    static const struct cat_exchange qrp[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1005;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "080"),
+        FTX1_MENU("0502", "1"),
+    };
+    /* a US 60 m channel is HF; DATA-U is not AM */
+    static const struct cat_exchange sixty[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1009;"),
+        FTX1_TX_MAIN("005332000", "C"),
+        FTX1_MENU("0503", "090"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* 70 MHz FM: the 70 MHz menu */
+    static const struct cat_exchange four_m[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1006;"),
+        FTX1_TX_MAIN("070200000", "4"),
+        FTX1_MENU("0505", "060"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* 70 MHz AM follows neither AM menu, so nothing explains it */
+    static const struct cat_exchange four_m_am[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC11.2;"),
+        FTX1_TX_MAIN("070200000", "5"),
+    };
+    /* transmitting outside the bands the menus cover */
+    static const struct cat_exchange no_band[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1008;"),
+        FTX1_TX_MAIN("118100000", "4"),
+    };
+    /* a lower readback the menus don't explain, below the battery menu too */
+    static const struct cat_exchange unexplained[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC19.9;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "100"),
+        FTX1_MENU("0502", "0"),
+        FTX1_MENU("0501", "060"),
+    };
+    /* the SPA-1 on 2 m: its 144 MHz menu at 50 W */
+    static const struct cat_exchange spa1[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "PC2100;", NULL },
+        { "PC;", "PC2050;" },
+        FTX1_ID_REPLY,
+        FTX1_TX_MAIN("145290000", "4"),
+        { "EX030708;", "EX030708050;" },
+        FTX1_MENU("0502", "0"),
+    };
+    /* the SPA-1 with QRP MODE on */
+    static const struct cat_exchange spa1_qrp[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "PC2100;", NULL },
+        { "PC;", "PC2005;" },
+        FTX1_ID_REPLY,
+        FTX1_TX_MAIN("145290000", "4"),
+        { "EX030708;", "EX030708050;" },
+        FTX1_MENU("0502", "1"),
+    };
+    /* the SPA-1 on 20 m USB asked for 50 W, still at 25 W: not a limit */
+    static const struct cat_exchange spa1_lost[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "PC2050;", NULL },
+        { "PC;", "PC2025;" },
+        FTX1_ID_REPLY,
+        FTX1_TX_MAIN("014200000", "2"),
+        { "EX030705;", "EX030705100;" },
+        FTX1_MENU("0502", "0"),
+    };
+    /* a menu reply that isn't three digits */
+    static const struct cat_exchange bad_menu[] =
+    {
+        FTX1_FIELD_12V_OPEN,
+        FTX1_SET_10W("PC1008;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        { "EX030506;", "EX030506+80;" },
+    };
+
+    return run_ftx1_case("FTX-1 2 m menu limit", band_menu,
+                         sizeof(band_menu) / sizeof(band_menu[0]),
+                         set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 battery limit", battery,
+                            sizeof(battery) / sizeof(battery[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 setting lost on 12 V", lost_on_12v,
+                            sizeof(lost_on_12v) / sizeof(lost_on_12v[0]),
+                            set_ftx1_8w)
+           || run_ftx1_case("FTX-1 setting lost twice", lost_twice,
+                            sizeof(lost_twice) / sizeof(lost_twice[0]),
+                            set_ftx1_8w_refused)
+           || run_ftx1_case("FTX-1 AM-N limit on the TX VFO", am_split,
+                            sizeof(am_split) / sizeof(am_split[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 QRP limit", qrp,
+                            sizeof(qrp) / sizeof(qrp[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 60 m limit", sixty,
+                            sizeof(sixty) / sizeof(sixty[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 70 MHz limit", four_m,
+                            sizeof(four_m) / sizeof(four_m[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 70 MHz AM", four_m_am,
+                            sizeof(four_m_am) / sizeof(four_m_am[0]),
+                            set_ftx1_full_power_refused)
+           || run_ftx1_case("FTX-1 limit outside the menu bands", no_band,
+                            sizeof(no_band) / sizeof(no_band[0]),
+                            set_ftx1_full_power_refused)
+           || run_ftx1_case("FTX-1 unexplained readback", unexplained,
+                            sizeof(unexplained) / sizeof(unexplained[0]),
+                            set_ftx1_full_power_refused)
+           || run_ftx1_case("FTX-1 SPA-1 2 m limit", spa1,
+                            sizeof(spa1) / sizeof(spa1[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 SPA-1 QRP limit", spa1_qrp,
+                            sizeof(spa1_qrp) / sizeof(spa1_qrp[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 SPA-1 lost setting", spa1_lost,
+                            sizeof(spa1_lost) / sizeof(spa1_lost[0]),
+                            set_ftx1_spa1_50w_refused)
+           || run_ftx1_case("FTX-1 malformed menu reply", bad_menu,
+                            sizeof(bad_menu) / sizeof(bad_menu[0]),
+                            set_ftx1_full_power_bad_menu);
+}
+
 int main(void)
 {
     int result;
@@ -1111,7 +1377,8 @@ int main(void)
              || test_ftx1_spa1_power_meter() != 0
              || test_ftx1_power_rounding() != 0
              || test_ftx1_head_change_on_reopen() != 0
-             || test_ftx1_power_replies() != 0;
+             || test_ftx1_power_replies() != 0
+             || test_ftx1_power_limits() != 0;
 
 #ifdef _WIN32
     WSACleanup();

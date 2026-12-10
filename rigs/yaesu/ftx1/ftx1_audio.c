@@ -465,17 +465,242 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
 }
 
 /*
- * Set the power with the PC command in cmd and check the radio holds it. A
- * reply that doesn't fit the exchange is tried once more.
+ * Format a PC setting: tenths of a watt for the Field head (P1 1), whole
+ * watts for the SPA-1.
  */
-static int ftx1_send_power(RIG *rig, const char *cmd, int p1, int tenths)
+static void ftx1_format_power(char *cmd, size_t size, int p1, int tenths)
 {
-    int reply_tenths;
-    int ret = -RIG_EPROTO;
-
-    for (int attempt = 0; attempt < 2 && ret == -RIG_EPROTO; attempt++)
+    if (p1 == 2)
     {
-        ret = ftx1_power_exchange(rig, cmd, p1, &reply_tenths);
+        SNPRINTF(cmd, size, "PC2%03d;", tenths / 10);
+    }
+    else if (tenths % 10 == 0)
+    {
+        SNPRINTF(cmd, size, "PC1%03d;", tenths / 10);
+    }
+    else
+    {
+        SNPRINTF(cmd, size, "PC1%d.%d;", tenths / 10, tenths % 10);
+    }
+}
+
+/* Run the exchange, trying a reply that doesn't fit it once more. */
+static int ftx1_power_exchange_retry(RIG *rig, const char *cmd, int p1,
+                                     int *reply_tenths)
+{
+    int ret = ftx1_power_exchange(rig, cmd, p1, reply_tenths);
+
+    return ret == -RIG_EPROTO ? ftx1_power_exchange(rig, cmd, p1, reply_tenths)
+           : ret;
+}
+
+/* Read EX03<section><item>; whose value is exactly ndigits digits. */
+static int ftx1_read_power_menu(RIG *rig, int section, int item, int ndigits,
+                                int *value)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    const char *data = priv->ret_data;
+    int ret;
+
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX03%02d%02d;", section,
+             item);
+    ret = newcat_get_cmd(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (strlen(data) != (size_t)(8 + ndigits + 1)
+            || strncmp(data, priv->cmd_str, 8) != 0 || data[8 + ndigits] != ';')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__, data);
+        return -RIG_EPROTO;
+    }
+
+    *value = 0;
+
+    for (int i = 0; i < ndigits; i++)
+    {
+        if (!ftx1_is_digit(data[8 + i]))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__,
+                      data);
+            return -RIG_EPROTO;
+        }
+
+        *value = *value * 10 + (data[8 + i] - '0');
+    }
+
+    return RIG_OK;
+}
+
+/* Read the transmitting VFO's frequency and whether it is in AM or AM-N. */
+static int ftx1_read_tx_state(RIG *rig, freq_t *freq, int *is_am)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    const char *data = priv->ret_data;
+    int side;
+    int ret;
+
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "FT;");
+    ret = newcat_get_cmd(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (strcmp(data, "FT0;") != 0 && strcmp(data, "FT1;") != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__, data);
+        return -RIG_EPROTO;
+    }
+
+    side = data[2] - '0';
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), side ? "FB;" : "FA;");
+    ret = newcat_get_cmd(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (strlen(data) != 12 || strncmp(data, priv->cmd_str, 2) != 0
+            || data[11] != ';')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__, data);
+        return -RIG_EPROTO;
+    }
+
+    *freq = 0;
+
+    for (int i = 2; i < 11; i++)
+    {
+        if (!ftx1_is_digit(data[i]))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__,
+                      data);
+            return -RIG_EPROTO;
+        }
+
+        *freq = *freq * 10 + (data[i] - '0');
+    }
+
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "MD%d;", side);
+    ret = newcat_get_cmd(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (strlen(data) != 5 || strncmp(data, priv->cmd_str, 3) != 0
+            || data[4] != ';')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed reply '%s'\n", __func__, data);
+        return -RIG_EPROTO;
+    }
+
+    /* 5 = AM, D = AM-N */
+    *is_am = data[3] == '5' || data[3] == 'D';
+    return RIG_OK;
+}
+
+#define FTX1_BAND_HF   0
+#define FTX1_BAND_50   1
+#define FTX1_BAND_70   2
+#define FTX1_BAND_144  3
+#define FTX1_BAND_430  4
+
+/* The band whose MAX POWER menu covers freq, or -1. */
+static int ftx1_power_band(freq_t freq)
+{
+    if (freq >= kHz(1800) && freq < MHz(30)) { return FTX1_BAND_HF; }
+
+    if (freq >= MHz(50) && freq < MHz(54)) { return FTX1_BAND_50; }
+
+    if (freq >= MHz(69.9) && freq < MHz(70.5)) { return FTX1_BAND_70; }
+
+    if (freq >= MHz(144) && freq < MHz(148)) { return FTX1_BAND_144; }
+
+    if (freq >= MHz(420) && freq < MHz(450)) { return FTX1_BAND_430; }
+
+    return -1;
+}
+
+/*
+ * A PC readback came back below the setting. The FTX-1 limits a setting to
+ * the MAX POWER menu for the transmitting VFO's band (EX0305xx on the Field
+ * head, in tenths of a watt; EX0307xx with the SPA-1, in watts), or in AM
+ * and AM-N to the AM MAX POWER menu for that band instead; to 5 W with QRP
+ * MODE on; and on battery to the battery MAX POWER menu as well. Read
+ * those, and return RIG_OK only if the readback is that limit, -RIG_ERJCTED
+ * if it isn't, or the error of a failed read.
+ *
+ * Hamlib can't tell battery from external DC, and the supply can change at
+ * any time. A readback at the battery limit is checked by setting one step
+ * above it: on battery the radio holds the battery limit, and on external DC
+ * it takes the step, which shows the first setting was lost, so that is sent
+ * again. The step never exceeds the setting asked for.
+ */
+static int ftx1_check_power_limit(RIG *rig, const char *cmd, int p1,
+                                  int tenths, int reply_tenths)
+{
+    static const int field_band_item[] = { 3, 4, 5, 6, 7 };
+    static const int spa1_band_item[] = { 5, 6, 7, 8, 9 };
+    char probe[16];
+    freq_t freq;
+    int is_am;
+    int band;
+    int limit;
+    int battery;
+    int value;
+    int ret = ftx1_read_tx_state(rig, &freq, &is_am);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    band = ftx1_power_band(freq);
+
+    /* AM on 70 MHz follows neither AM menu */
+    if (band < 0 || (is_am && band == FTX1_BAND_70))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d.%d W, no known limit "
+                  "at %.0f Hz%s\n", __func__, cmd, reply_tenths / 10,
+                  reply_tenths % 10, freq, is_am ? " in AM" : "");
+        return -RIG_ERJCTED;
+    }
+
+    if (p1 == 1)
+    {
+        ret = ftx1_read_power_menu(rig, 5,
+                                   is_am ? (band <= FTX1_BAND_50 ? 8 : 9)
+                                   : field_band_item[band], 3, &limit);
+    }
+    else
+    {
+        ret = ftx1_read_power_menu(rig, 7,
+                                   is_am ? (band <= FTX1_BAND_50 ? 10 : 11)
+                                   : spa1_band_item[band], 3, &limit);
+
+        if (ret == RIG_OK)
+        {
+            limit *= 10;
+        }
+    }
+
+    /* QRP MODE limits either head to 5 W */
+    if (ret == RIG_OK)
+    {
+        ret = ftx1_read_power_menu(rig, 5, 2, 1, &value);
+    }
+
+    if (ret == RIG_OK && value == 1 && limit > 50)
+    {
+        limit = 50;
     }
 
     if (ret != RIG_OK)
@@ -483,14 +708,95 @@ static int ftx1_send_power(RIG *rig, const char *cmd, int p1, int tenths)
         return ret;
     }
 
-    if (reply_tenths != tenths)
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: limit %d.%d W at %.0f Hz%s\n", __func__,
+              limit / 10, limit % 10, freq, is_am ? " in AM" : "");
+
+    if (reply_tenths == limit)
+    {
+        return RIG_OK;
+    }
+
+    if (p1 != 1)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d W\n", __func__, cmd,
+                  reply_tenths / 10);
+        return -RIG_ERJCTED;
+    }
+
+    ret = ftx1_read_power_menu(rig, 5, 1, 3, &battery);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (battery >= limit || reply_tenths != battery)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d.%d W\n", __func__, cmd,
                   reply_tenths / 10, reply_tenths % 10);
         return -RIG_ERJCTED;
     }
 
-    return RIG_OK;
+    ftx1_format_power(probe, sizeof(probe), p1, battery + 1);
+    ret = ftx1_power_exchange_retry(rig, probe, p1, &value);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (value == battery)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: battery limit %d.%d W\n", __func__,
+                  battery / 10, battery % 10);
+        return RIG_OK;
+    }
+
+    rig_debug(RIG_DEBUG_WARN, "%s: %s took %s, sending %s again\n", __func__,
+              cmd, probe, cmd);
+    ret = ftx1_power_exchange_retry(rig, cmd, p1, &value);
+
+    if (ret == RIG_OK && value != tenths && value != limit)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d.%d W\n", __func__, cmd,
+                  value / 10, value % 10);
+        ret = -RIG_ERJCTED;
+    }
+
+    return ret;
+}
+
+/*
+ * Set the power with the PC command in cmd and check the radio holds it, or
+ * holds the limit its MAX POWER menus set.
+ */
+static int ftx1_send_power(RIG *rig, const char *cmd, int p1, int tenths)
+{
+    int reply_tenths;
+    int ret = ftx1_power_exchange_retry(rig, cmd, p1, &reply_tenths);
+
+    if (ret != RIG_OK || reply_tenths == tenths)
+    {
+        return ret;
+    }
+
+    if (reply_tenths < tenths)
+    {
+        ret = ftx1_check_power_limit(rig, cmd, p1, tenths, reply_tenths);
+
+        if (ret == RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE,
+                      "%s: %s limited by the radio to %d.%d W\n", __func__, cmd,
+                      reply_tenths / 10, reply_tenths % 10);
+        }
+
+        return ret;
+    }
+
+    rig_debug(RIG_DEBUG_ERR, "%s: %s read back as %d.%d W\n", __func__, cmd,
+              reply_tenths / 10, reply_tenths % 10);
+    return -RIG_ERJCTED;
 }
 
 /*
@@ -548,7 +854,7 @@ int ftx1_set_power(RIG *rig, float val)
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
         watts_int = (int)lroundf(ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1));
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
-        SNPRINTF(cmd, sizeof(cmd), "PC2%03d;", watts_int);
+        ftx1_format_power(cmd, sizeof(cmd), 2, watts_int * 10);
         return ftx1_send_power(rig, cmd, 2, watts_int * 10);
     }
     else
@@ -557,17 +863,7 @@ int ftx1_set_power(RIG *rig, float val)
         int tenths = (int)lroundf(ftx1_normalized_to_watts(val, head_type) * 10.0f);
         if (tenths < (int)(FTX1_POWER_MIN_FIELD * 10.0f)) tenths = (int)(FTX1_POWER_MIN_FIELD * 10.0f);
 
-        if (tenths % 10 == 0)
-        {
-            /* Whole watts: use 3-digit zero-padded format */
-            SNPRINTF(cmd, sizeof(cmd), "PC1%03d;", tenths / 10);
-        }
-        else
-        {
-            /* Fractional watts: use decimal format */
-            SNPRINTF(cmd, sizeof(cmd), "PC1%d.%d;", tenths / 10, tenths % 10);
-        }
-
+        ftx1_format_power(cmd, sizeof(cmd), 1, tenths);
         return ftx1_send_power(rig, cmd, 1, tenths);
     }
 }
