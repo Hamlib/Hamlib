@@ -41,6 +41,8 @@
 
 #include "hamlib/rig.h"
 #include "hamlib/riglist.h"
+#include "stream.h"
+#include "network_proto.h"
 #include "icom.h"
 #include "icom_defs.h"
 
@@ -1502,6 +1504,424 @@ void test_second_rx_stream_refused(void)
     mock_stop(&mock);
 }
 
+static void wait_for_tx_packets(struct mock_server *mock, int want_packets)
+{
+    for (int i = 0; i < 500 && mock->audio_tx_packets < want_packets; i++)
+    {
+        usleep(1000);
+    }
+}
+
+static void assert_replay_replays_audio(struct mock_server *mock,
+                                        uint16_t sequence, int expected_bytes)
+{
+    int bytes_before = mock->audio_tx_bytes;
+    int target = bytes_before + expected_bytes;
+
+    mock_request_audio_replay(mock, sequence);
+
+    for (int i = 0; i < 500 && mock->audio_tx_bytes < target; i++)
+    {
+        usleep(1000);
+    }
+
+    TEST_CHECK(mock->audio_tx_bytes == target);
+}
+
+static void assert_replay_answers_idle(struct mock_server *mock,
+                                       uint16_t sequence)
+{
+    int bytes_before = mock->audio_tx_bytes;
+    int idles_before = mock->audio_idle_count;
+
+    mock_request_audio_replay(mock, sequence);
+
+    for (int i = 0; i < 500 && mock->audio_idle_count == idles_before; i++)
+    {
+        usleep(1000);
+    }
+
+    TEST_CHECK(mock->audio_idle_count > idles_before);
+    TEST_CHECK(mock->audio_idle_sequence == sequence);
+    TEST_CHECK(mock->audio_tx_bytes == bytes_before);
+}
+
+static int wait_for_ring_empty(struct rig_stream *stream)
+{
+    for (int i = 0; i < 500; i++)
+    {
+        if (stream_ringbuf_available(&stream->ringbuf) == 0)
+        {
+            return 1;
+        }
+
+        usleep(1000);
+    }
+
+    return 0;
+}
+
+static void test_tx_close_discards_replay_history(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *rx = NULL;
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &rx) == RIG_OK);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &tx) == RIG_OK);
+
+    int16_t frame[960];
+
+    for (size_t i = 0; i < 960; i++)
+    {
+        frame[i] = 1000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                20, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+
+    /* One 1920-byte LPCM16 frame travels as 1364 + 556 byte fragments. */
+    wait_for_tx_packets(&mock, 2);
+    TEST_ASSERT(mock.audio_tx_packets == 2);
+    TEST_ASSERT(mock.audio_tx_bytes == (int)sizeof(frame));
+
+    uint16_t seq0 = (uint16_t)mock.audio_tx_sequences[0];
+    uint16_t seq1 = (uint16_t)mock.audio_tx_sequences[1];
+
+    /* Both fragments replay while the TX stream is open. */
+    assert_replay_replays_audio(&mock, seq0, ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+    assert_replay_replays_audio(&mock, seq1,
+                                (int)sizeof(frame) - ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+
+    /* Closing TX while RX keeps the audio socket alive clears replay history:
+     * retransmit requests for both prior sequences get IDLE replies instead of
+     * replaying canceled TX audio. */
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    tx = NULL;
+
+    assert_replay_answers_idle(&mock, seq0);
+    assert_replay_answers_idle(&mock, seq1);
+
+    /* Reopening TX still rejects prior sequences and replays its own frames. */
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &tx) == RIG_OK);
+    assert_replay_answers_idle(&mock, seq0);
+    assert_replay_answers_idle(&mock, seq1);
+
+    int pkts_before = mock.audio_tx_packets;
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                20, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    wait_for_tx_packets(&mock, pkts_before + 2);
+    TEST_ASSERT(mock.audio_tx_packets == pkts_before + 2);
+
+    uint16_t new_seq0 = (uint16_t)mock.audio_tx_sequences[pkts_before];
+    uint16_t new_seq1 = (uint16_t)mock.audio_tx_sequences[pkts_before + 1];
+    assert_replay_replays_audio(&mock, new_seq0, ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+    assert_replay_replays_audio(&mock, new_seq1,
+                                (int)sizeof(frame) - ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+struct tx_close_context
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int result;
+};
+
+static void *close_tx_stream(void *arg)
+{
+    struct tx_close_context *ctx = arg;
+
+    ctx->result = rig_stream_close(ctx->rig, ctx->stream);
+    return NULL;
+}
+
+static void test_tx_overlap_reopen_discards_old_replay_history(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *rx = NULL;
+    rig_stream_t *old_tx = NULL;
+    rig_stream_t *new_tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &rx) == RIG_OK);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &old_tx) == RIG_OK);
+
+    int16_t frame[960];
+
+    for (size_t i = 0; i < 960; i++)
+    {
+        frame[i] = 1000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, old_tx, frame, sizeof(frame), &written,
+                                20, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    wait_for_tx_packets(&mock, 2);
+    TEST_ASSERT(mock.audio_tx_packets == 2);
+
+    uint16_t old_seq0 = (uint16_t)mock.audio_tx_sequences[0];
+    uint16_t old_seq1 = (uint16_t)mock.audio_tx_sequences[1];
+
+    /* Hold old_tx before its backend teardown so a replacement TX stream can
+     * open concurrently (overlapping audio_tx_users 1 -> 2 -> 1). */
+    struct rig_stream_state *state = STATE(rig)->stream_state;
+    pthread_mutex_lock(&state->stream_mutex);
+    old_tx->in_use++;
+    pthread_mutex_unlock(&state->stream_mutex);
+
+    struct tx_close_context ctx = { rig, old_tx, -999 };
+    pthread_t thread;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_tx_stream, &ctx) == 0);
+
+    int closing = 0;
+
+    for (int i = 0; i < 200 && !closing; i++)
+    {
+        pthread_mutex_lock(&old_tx->ringbuf.lock);
+        closing = old_tx->ringbuf.closing;
+        pthread_mutex_unlock(&old_tx->ringbuf.lock);
+
+        if (!closing) { usleep(1000); }
+    }
+
+    TEST_ASSERT(closing);
+
+    /* Replacement TX opens while old_tx is still closing. */
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &new_tx) == RIG_OK);
+
+    /* Old TX sequences must already be evicted. */
+    assert_replay_answers_idle(&mock, old_seq0);
+    assert_replay_answers_idle(&mock, old_seq1);
+
+    /* Send a frame on new_tx before old_tx finishes teardown. */
+    int pkts_before = mock.audio_tx_packets;
+    TEST_CHECK(rig_stream_write(rig, new_tx, frame, sizeof(frame), &written,
+                                20, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    wait_for_tx_packets(&mock, pkts_before + 2);
+    TEST_ASSERT(mock.audio_tx_packets == pkts_before + 2);
+
+    uint16_t new_seq0 = (uint16_t)mock.audio_tx_sequences[pkts_before];
+    uint16_t new_seq1 = (uint16_t)mock.audio_tx_sequences[pkts_before + 1];
+
+    /* Release old_tx teardown: it must neither resurrect old history nor wipe
+     * new_tx's live replay history. */
+    pthread_mutex_lock(&state->stream_mutex);
+    old_tx->in_use--;
+    pthread_cond_broadcast(&state->stream_idle);
+    pthread_mutex_unlock(&state->stream_mutex);
+    pthread_join(thread, NULL);
+    TEST_CHECK(ctx.result == RIG_OK);
+
+    assert_replay_answers_idle(&mock, old_seq0);
+    assert_replay_answers_idle(&mock, old_seq1);
+    assert_replay_replays_audio(&mock, new_seq0, ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+    assert_replay_replays_audio(&mock, new_seq1,
+                                (int)sizeof(frame) - ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+
+    TEST_CHECK(rig_stream_close(rig, new_tx) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_terminal_failure_discards_replay_history(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_liveness_timeout=1000");
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *rx = NULL;
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &rx) == RIG_OK);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &tx) == RIG_OK);
+
+    int16_t frame[960];
+
+    for (size_t i = 0; i < 960; i++)
+    {
+        frame[i] = 1000;
+    }
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                20, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    wait_for_tx_packets(&mock, 2);
+    TEST_ASSERT(mock.audio_tx_packets == 2);
+
+    uint16_t seq0 = (uint16_t)mock.audio_tx_sequences[0];
+    uint16_t seq1 = (uint16_t)mock.audio_tx_sequences[1];
+    assert_replay_replays_audio(&mock, seq0, ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+
+    /* Silence CI-V so the session liveness watchdog marks the session lost
+     * while the TX handle is still open. */
+    mock.civ_silent = 1;
+
+    int failed = 0;
+
+    for (int i = 0; i < 200; i++)
+    {
+        size_t w = 0;
+        int ret = rig_stream_write(rig, tx, frame, sizeof(int16_t), &w, 0, NULL);
+
+        if (ret == -RIG_EIO)
+        {
+            failed = 1;
+            break;
+        }
+
+        usleep(10 * 1000);
+    }
+
+    TEST_ASSERT(failed);
+
+    /* Even before rig_stream_close(), both prior sequences must answer IDLE
+     * rather than replay audio from the failed TX stream. */
+    assert_replay_answers_idle(&mock, seq0);
+    assert_replay_answers_idle(&mock, seq1);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_close_discards_partial_frame(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        rig_stream_t *tx = NULL;
+        TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                &tx) == RIG_OK);
+
+        int16_t sample = 1000;
+        size_t written = 0;
+        TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                    20, NULL) == RIG_OK);
+        TEST_CHECK(written == sizeof(sample));
+
+        /* Wait until the TX worker has actually dequeued the partial frame
+         * into its frame buffer and is waiting for the remaining bytes. */
+        TEST_ASSERT(wait_for_ring_empty(tx));
+
+        /* Hold teardown before icom_network_stream_close() so ringbuf.closing
+         * wakes the worker while st->running is still 1, and hold past the
+         * 100 ms underrun deadline to prove no padded frame is emitted. */
+        struct rig_stream_state *state = STATE(rig)->stream_state;
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use++;
+        pthread_mutex_unlock(&state->stream_mutex);
+
+        struct tx_close_context ctx = { rig, tx, -999 };
+        pthread_t thread;
+        TEST_ASSERT(pthread_create(&thread, NULL, close_tx_stream, &ctx) == 0);
+
+        int closing = 0;
+
+        for (int i = 0; i < 200 && !closing; i++)
+        {
+            pthread_mutex_lock(&tx->ringbuf.lock);
+            closing = tx->ringbuf.closing;
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+
+            if (!closing) { usleep(1000); }
+        }
+
+        TEST_ASSERT(closing);
+        usleep(120 * 1000);
+        TEST_CHECK(mock.audio_tx_bytes == 0);
+
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use--;
+        pthread_cond_broadcast(&state->stream_idle);
+        pthread_mutex_unlock(&state->stream_mutex);
+
+        pthread_join(thread, NULL);
+        TEST_CHECK(ctx.result == RIG_OK);
+    }
+
+    TEST_CHECK(mock.audio_tx_bytes == 0);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_failure_discards_partial_frame(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        rig_stream_t *tx = NULL;
+        TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                &tx) == RIG_OK);
+
+        int16_t sample = 1000;
+        size_t written = 0;
+        TEST_CHECK(rig_stream_write(rig, tx, &sample, sizeof(sample), &written,
+                                    20, NULL) == RIG_OK);
+        TEST_CHECK(written == sizeof(sample));
+
+        /* Confirm the worker owns the partial frame before failing the stream. */
+        TEST_ASSERT(wait_for_ring_empty(tx));
+
+        stream_mark_failed(tx, RIG_COMM_REASON_SOCKET_ERROR);
+        usleep(120 * 1000);
+        TEST_CHECK(mock.audio_tx_bytes == 0);
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    }
+
+    TEST_CHECK(mock.audio_tx_bytes == 0);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 
 TEST_LIST =
 {
@@ -1535,5 +1955,10 @@ TEST_LIST =
     { "require_native_rate_refuses_resampling", test_require_native_rate_refuses_resampling },
     { "require_native_channels_refuses_mapping", test_require_native_channels_refuses_mapping },
     { "require_native_all_opens_untouched", test_require_native_all_opens_untouched },
+    { "tx_close_discards_replay_history", test_tx_close_discards_replay_history },
+    { "tx_overlap_reopen_discards_old_replay_history", test_tx_overlap_reopen_discards_old_replay_history },
+    { "tx_terminal_failure_discards_replay_history", test_tx_terminal_failure_discards_replay_history },
+    { "tx_close_discards_partial_frame", test_tx_close_discards_partial_frame },
+    { "tx_failure_discards_partial_frame", test_tx_failure_discards_partial_frame },
     { NULL, NULL }
 };
