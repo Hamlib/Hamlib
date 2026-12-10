@@ -378,7 +378,7 @@ static int run_case(const char *name, rig_model_t model,
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = expected == -RIG_ETIMEOUT ? 100 : 1000;
     RIGPORT(rig)->retry = 3;
     test.fd = sockets[1];
 

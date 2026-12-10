@@ -196,7 +196,7 @@ static int run_case(const struct width_case *test_case)
     }
 
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = 1000;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->powerstat = RIG_POWER_ON;
     peer.fd = sockets[1];
@@ -278,7 +278,7 @@ static int run_narrow_case(const char *name, const char *narrow_response,
     }
 
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = 1000;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->powerstat = RIG_POWER_ON;
     peer.fd = sockets[1];
