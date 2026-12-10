@@ -2112,6 +2112,25 @@ void test_jumbo_datagram_received_intact(void)
     close(rx);
 }
 
+static ssize_t recv_udp_with_timeout(int sock, void *buf, size_t len,
+                                     int timeout_ms)
+{
+    fd_set fds;
+    struct timeval tv;
+
+    FD_ZERO(&fds);
+    FD_SET(sock, &fds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    if (select(sock + 1, &fds, NULL, NULL, &tv) <= 0)
+    {
+        return -1;
+    }
+
+    return recvfrom(sock, (char *)buf, len, 0, NULL, NULL);
+}
+
 void test_net_send_data_packet_format(void)
 {
     /* Create a UDP socket pair for testing */
@@ -2156,8 +2175,8 @@ void test_net_send_data_packet_format(void)
 
     /* Receive and verify */
     unsigned char buf[1500];
-    ssize_t n = recvfrom(recv_sock, (char *)buf, sizeof(buf), 0, NULL, NULL);
-    TEST_CHECK(n == RIG_STREAM_HEADER_SIZE + (ssize_t)sizeof(data));
+    ssize_t n = recv_udp_with_timeout(recv_sock, buf, sizeof(buf), 500);
+    TEST_ASSERT(n == RIG_STREAM_HEADER_SIZE + (ssize_t)sizeof(data));
 
     struct rig_stream_packet_header hdr;
     TEST_CHECK(stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0);
@@ -2174,6 +2193,28 @@ void test_net_send_data_packet_format(void)
 
     /* Verify seq incremented */
     TEST_CHECK(sess.tx_seq == 1);
+
+    /* Zero-length PCM marker write sends header + time block and advances seq
+     * without advancing tx_timestamp. */
+    struct rig_stream_write_info eob_info;
+    memset(&eob_info, 0, sizeof(eob_info));
+    eob_info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    uint64_t ts_before = sess.tx_timestamp;
+    ret = rig_stream_net_send_data(&sess, &stream, NULL, 0, &eob_info);
+    TEST_CHECK(ret == 0);
+    n = recv_udp_with_timeout(recv_sock, buf, sizeof(buf), 500);
+    TEST_ASSERT(n == RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE);
+    TEST_CHECK(stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0);
+    TEST_CHECK(hdr.seq == 1);
+    TEST_CHECK(hdr.control == RIG_STREAM_CTRL_TIME);
+    TEST_CHECK(hdr.payload_len == RIG_STREAM_TIME_BLOCK_SIZE);
+    struct rig_stream_time_anchor blk;
+    TEST_CHECK(stream_time_block_unpack(buf + RIG_STREAM_HEADER_SIZE,
+                                        (size_t)n - RIG_STREAM_HEADER_SIZE,
+                                        &blk) == 0);
+    TEST_CHECK(blk.flags == RIG_STREAM_TIME_FLAG_EOB);
+    TEST_CHECK(sess.tx_seq == 2);
+    TEST_CHECK(sess.tx_timestamp == ts_before);
 
     close(sess.udp_sock);
     close(recv_sock);

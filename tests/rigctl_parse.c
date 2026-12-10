@@ -2718,8 +2718,9 @@ readline_repeat:
     }
 
 
-    /* A completed stream close must report its backend error to the client. */
-    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2)
+    /* A completed stream close or drain must report its error to the client. */
+    if (retcode == -RIG_EIO && open_retcode == RIG_OK
+            && cmd != 0xb2 && cmd != 0xb9)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: RIG_EIO?\n", __func__);
 
@@ -2739,8 +2740,11 @@ readline_repeat:
             *ext_resp_ptr = 0;
             *resp_sep_ptr = '\n';
 
-            /* The close error is reported; do not reset the shared rig. */
-            if (cmd == 0xb2 && open_retcode == RIG_OK && retcode == -RIG_EIO)
+            /* The stream error is reported; do not reset the shared rig. */
+            if (open_retcode == RIG_OK
+                    && ((cmd == 0xb2 && retcode == -RIG_EIO)
+                        || (cmd == 0xb9 && (retcode == -RIG_EIO
+                                            || retcode == -RIG_ETIMEOUT))))
             {
                 retcode = RIG_OK;
             }
@@ -7805,7 +7809,9 @@ declare_proto_rig(stream_drain)
 
     if (!stream) { RETURNFUNC2(err); }
 
-    retval = rig_stream_drain(rig, stream->backend_stream, 1000);
+    /* The TCP command can arrive before the last UDP audio packet. It
+     * cannot declare a boundary in the feeder's conversion segment. */
+    retval = stream_drain_passive(rig, stream->backend_stream, 1000);
     rigctld_stream_registry_unlock(&g_stream_registry);
     RETURNFUNC2(retval);
 }

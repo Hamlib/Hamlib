@@ -167,6 +167,69 @@ size_t stream_ringbuf_write(struct rig_stream_ringbuf *rb,
 }
 
 
+size_t stream_ringbuf_write_bounded_locked(struct rig_stream_ringbuf *rb,
+                                           const void *data, size_t len,
+                                           size_t frame_bytes)
+{
+    if (!rb || !data || len == 0 || frame_bytes == 0)
+    {
+        return 0;
+    }
+
+    size_t room = rb->capacity - rb->count;
+
+    if (len > room)
+    {
+        len = room;
+    }
+
+    len -= len % frame_bytes;
+
+    if (rb->closing || rb->failed || len == 0)
+    {
+        return 0;
+    }
+
+    const unsigned char *src = (const unsigned char *)data;
+    size_t first = rb->capacity - rb->write_pos;
+
+    if (first >= len)
+    {
+        memcpy(rb->buffer + rb->write_pos, src, len);
+    }
+    else
+    {
+        memcpy(rb->buffer + rb->write_pos, src, first);
+        memcpy(rb->buffer, src + first, len - first);
+    }
+
+    rb->write_pos = (rb->write_pos + len) & (rb->capacity - 1);
+    rb->count += len;
+    rb->write_total += len;
+
+    pthread_cond_signal(&rb->data_available);
+
+    return len;
+}
+
+
+size_t stream_ringbuf_write_bounded(struct rig_stream_ringbuf *rb,
+                                    const void *data, size_t len,
+                                    size_t frame_bytes)
+{
+    if (!rb || !data || len == 0 || frame_bytes == 0)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&rb->lock);
+    len = stream_ringbuf_write_bounded_locked(rb, data, len, frame_bytes);
+    pthread_mutex_unlock(&rb->lock);
+
+    return len;
+}
+
+
 size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
                                    const void *hdr, size_t hdr_len,
                                    const void *payload, size_t len)
@@ -366,6 +429,11 @@ size_t stream_ringbuf_consume_locked(struct rig_stream_ringbuf *rb,
     rb->read_pos = (rb->read_pos + len) & (rb->capacity - 1);
     rb->count -= len;
 
+    if (len && rb->refill)
+    {
+        rb->refill(rb->refill_ctx, 0);
+    }
+
     return len;
 }
 
@@ -404,5 +472,11 @@ void stream_ringbuf_reset(struct rig_stream_ringbuf *rb)
     rb->read_pos = 0;
     rb->write_pos = 0;
     rb->count = 0;
+
+    if (rb->refill)
+    {
+        rb->refill(rb->refill_ctx, 1);
+    }
+
     pthread_mutex_unlock(&rb->lock);
 }

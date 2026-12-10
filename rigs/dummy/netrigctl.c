@@ -3524,6 +3524,26 @@ static int netrigctl_stream_write(RIG *rig, struct rig_stream *stream,
         return -RIG_EINVAL;
     }
 
+    /* A zero-length PCM write carrying burst flags or a timed target still
+     * emits one header+time-block datagram so EOB/SOB reaches the server. */
+    if (left == 0)
+    {
+        if (timed)
+        {
+            if (rig_stream_net_send_data(sess, stream, p, 0, info) < 0)
+            {
+                return -RIG_EIO;
+            }
+        }
+
+        if (bytes_written)
+        {
+            *bytes_written = 0;
+        }
+
+        return RIG_OK;
+    }
+
     while (left > 0)
     {
         size_t n = left < budget ? left : budget;

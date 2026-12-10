@@ -2287,6 +2287,83 @@ void test_tx_timed_burst_split_keeps_target(void)
     stop_rigctld(&proc);
 }
 
+/* A zero-length PCM write carrying EOB through netrigctl must emit a UDP
+ * marker datagram and release PTT on the server; a zero-length write without
+ * burst flags sends nothing. */
+void test_tx_zero_length_eob_sends_marker(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *stream = open_tx_f32(rig, 1);
+    TEST_ASSERT(stream != NULL);
+
+    struct rig_stream_net_session *sess =
+        (struct rig_stream_net_session *)stream->backend_priv;
+    TEST_ASSERT(sess != NULL);
+
+    float samples[480];
+    memset(samples, 0, sizeof(samples));
+    size_t written = 0;
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, samples, sizeof(samples),
+                                 &written, 1000, &winfo) == RIG_OK);
+    TEST_ASSERT(written == sizeof(samples));
+
+    ptt_t ptt = RIG_PTT_OFF;
+
+    for (int i = 0; i < 100 && ptt == RIG_PTT_OFF; i++)
+    {
+        usleep(20000);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_CHECK_(ptt != RIG_PTT_OFF, "PTT never keyed after SOB");
+
+    /* Zero-length write without flags sends no datagram. */
+    uint32_t seq_before = sess->tx_seq;
+    uint64_t ts_before = sess->tx_timestamp;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 0, &written,
+                                1000, NULL) == RIG_OK);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == seq_before);
+    TEST_CHECK(sess->tx_timestamp == ts_before);
+
+    /* Zero-length PCM write with EOB emits one marker datagram and releases PTT. */
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 0, &written,
+                                1000, &winfo) == RIG_OK);
+    TEST_CHECK(written == 0);
+    TEST_CHECK_(sess->tx_seq == seq_before + 1,
+                "tx_seq=%u, expected %u after zero-length EOB",
+                sess->tx_seq, seq_before + 1);
+    TEST_CHECK(sess->tx_timestamp == ts_before);
+
+    for (int i = 0; i < 100 && ptt != RIG_PTT_OFF; i++)
+    {
+        usleep(20000);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_CHECK_(ptt == RIG_PTT_OFF, "PTT did not release after zero-length EOB");
+
+    rig_stream_close(rig, stream);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 
 /* End-to-end write-status: a past-scheduled TX burst makes the server's dummy
  * backend detect a late burst, which must travel back as a WRITE_STATUS frame
@@ -4773,6 +4850,7 @@ TEST_LIST =
     { "write_tx_multi",            test_write_tx_multi },
     { "write_tx_larger_than_payload", test_write_tx_larger_than_payload },
     { "tx_timed_burst_split_keeps_target", test_tx_timed_burst_split_keeps_target },
+    { "tx_zero_length_eob_sends_marker",   test_tx_zero_length_eob_sends_marker },
     { "tx_write_status_e2e",       test_tx_write_status_e2e },
     { "tx_underrun_e2e",           test_tx_underrun_e2e },
     { "rx_data_received",          test_rx_data_received },
