@@ -4050,10 +4050,20 @@ rig_register(struct rig_caps *caps);
 extern HAMLIB_EXPORT(int)
 rig_unregister(rig_model_t rig_model);
 
+/**
+ * \brief Enumerate registered capabilities until the callback returns zero.
+ * \note A callback may unregister a model. Models removed before their turn
+ * are skipped while absent.
+ * \return RIG_OK, -RIG_EINVAL for a NULL callback, or -RIG_ENOMEM if a
+ * collision bucket could not be copied for enumeration.
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach(int (*cfunc)(const struct rig_caps *, rig_ptr_t),
                  rig_ptr_t data);
 
+/**
+ * \brief Enumerate registered model IDs with the rules of rig_list_foreach().
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach_model(int (*cfunc)(const rig_model_t rig_model, rig_ptr_t),
                        rig_ptr_t data);

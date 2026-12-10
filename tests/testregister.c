@@ -98,6 +98,55 @@ static int check_result(const char *operation, int actual, int expected)
     return 0;
 }
 
+static int remove_during_enumeration(rig_model_t model, rig_ptr_t data)
+{
+    struct enumeration *entries = data;
+
+    if (model == caps[2].rig_model)
+    {
+        entries->unexpected += check_result("unregister current model in callback",
+                                            rig_unregister(model), RIG_OK);
+        entries->unexpected += check_result("unregister next model in callback",
+                                            rig_unregister(caps[1].rig_model), RIG_OK);
+    }
+
+    return count_model(model, data);
+}
+
+static int remove_during_caps_enumeration(const struct rig_caps *entry,
+        rig_ptr_t data)
+{
+    return remove_during_enumeration(entry->rig_model, data);
+}
+
+static int test_callback_removal(int by_model)
+{
+    struct enumeration entries = { 0 };
+    int failed = 0;
+
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++)
+    {
+        failed |= check_result("register model for callback removal",
+                               rig_register(&caps[i]), RIG_OK);
+    }
+
+    int rc = by_model ? rig_list_foreach_model(remove_during_enumeration, &entries)
+             : rig_list_foreach(remove_during_caps_enumeration, &entries);
+    failed |= check_result("enumerate with callback removal", rc, RIG_OK);
+
+    if (entries.unexpected || entries.seen[0] != 1 || entries.seen[1] != 0
+            || entries.seen[2] != 1)
+    {
+        fprintf(stderr, "callback removal did not skip only the pending model\n");
+        failed = 1;
+    }
+
+    failed |= check_registry(1U);
+    failed |= check_result("cleanup remaining colliding model",
+                           rig_unregister(caps[0].rig_model), RIG_OK);
+    return failed;
+}
+
 struct backend_snapshot
 {
     const struct rig_caps *entries[MAX_MODELS_PER_BACKEND];
@@ -326,6 +375,8 @@ int main(void)
     failed |= check_result("cleanup replacement registration",
                            rig_unregister(duplicate.rig_model), RIG_OK);
     failed |= check_registry(0);
+    failed |= test_callback_removal(0);
+    failed |= test_callback_removal(1);
     failed |= test_repeated_loading();
     failed |= test_reload_preserves_caps(RIG_MODEL_IC705NET, RIG_MODEL_IC705);
     failed |= test_reload_preserves_caps(RIG_MODEL_FT450D, RIG_MODEL_FT450);

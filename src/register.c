@@ -388,73 +388,92 @@ int HAMLIB_API rig_unregister(rig_model_t rig_model)
 }
 //! @endcond
 
-/*
- * rig_list_foreach
- * executes cfunc on all the elements stored in the rig hash list
- */
 //! @cond Doxygen_Suppress
-int HAMLIB_API rig_list_foreach(int (*cfunc)(const struct rig_caps *,
-                                rig_ptr_t),
+static int rig_registry_foreach(int (*by_caps)(const struct rig_caps *,
+        rig_ptr_t),
+                                int (*by_model)(rig_model_t, rig_ptr_t),
                                 rig_ptr_t data)
 {
-    struct rig_list *p;
-
-    if (!cfunc)
+    if (!by_caps && !by_model)
     {
         return -RIG_EINVAL;
     }
 
     for (int i = 0; i < RIGLSTHASHSZ; i++)
     {
-        struct rig_list *next = NULL;
+        const struct rig_list *head = rig_hash_table[i];
 
-        for (p = rig_hash_table[i]; p; p = next)
+        if (!head)
         {
-            next = p->next;       /* read before call in case it is unregistered */
+            continue;
+        }
 
-            if ((*cfunc)(p->caps, data) == 0)
+        rig_model_t first = head->caps->rig_model;
+        rig_model_t *models = &first;
+        size_t count = 1;
+
+        /* A callback may remove any node, so keep IDs and resolve them again. */
+        if (head->next)
+        {
+            for (const struct rig_list *p = head->next; p; p = p->next)
             {
-                return RIG_OK;
+                count++;
             }
+
+            models = calloc(count, sizeof(*models));
+
+            if (!models)
+            {
+                return -RIG_ENOMEM;
+            }
+
+            size_t index = 0;
+
+            for (const struct rig_list *p = head; p; p = p->next)
+            {
+                models[index++] = p->caps->rig_model;
+            }
+        }
+
+        int keep_going = 1;
+
+        for (size_t index = 0; index < count && keep_going; index++)
+        {
+            const struct rig_caps *caps = rig_get_caps(models[index]);
+
+            if (caps)
+            {
+                keep_going = by_caps ? by_caps(caps, data)
+                             : by_model(models[index], data);
+            }
+        }
+
+        if (models != &first)
+        {
+            free(models);
+        }
+
+        if (!keep_going)
+        {
+            break;
         }
     }
 
     return RIG_OK;
 }
-//! @endcond
 
-/*
- * rig_list_foreach_model
- * executes cfunc on all the elements stored in the rig hash list
- */
-//! @cond Doxygen_Suppress
+int HAMLIB_API rig_list_foreach(int (*cfunc)(const struct rig_caps *,
+        rig_ptr_t),
+                                rig_ptr_t data)
+{
+    return rig_registry_foreach(cfunc, NULL, data);
+}
+
 int HAMLIB_API rig_list_foreach_model(int (*cfunc)(const rig_model_t rig_model,
-                                      rig_ptr_t),
+        rig_ptr_t),
                                       rig_ptr_t data)
 {
-    struct rig_list *p;
-
-    if (!cfunc)
-    {
-        return -RIG_EINVAL;
-    }
-
-    for (int i = 0; i < RIGLSTHASHSZ; i++)
-    {
-        struct rig_list *next = NULL;
-
-        for (p = rig_hash_table[i]; p; p = next)
-        {
-            next = p->next;       /* read before call in case it is unregistered */
-
-            if ((*cfunc)(p->caps->rig_model, data) == 0)
-            {
-                return RIG_OK;
-            }
-        }
-    }
-
-    return RIG_OK;
+    return rig_registry_foreach(NULL, cfunc, data);
 }
 //! @endcond
 
