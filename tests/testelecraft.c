@@ -2892,7 +2892,6 @@ static int test_k4_receiver_functions(void)
         "ID;", "AG;", "ID;",
         "ID;", "AG;", "ID;", "AG/;", "ID;", "ID;", "AG;", "ID;",
         "ID;", "AG;", "ID;",
-        "NB$1;", "ID;", "NB$0;", "ID;",
         "ID;", "BL;", "ID;",
         "ID;", "BL;", "ID;", "ID;", "AG$;", "ID;", "AG$/;", "ID;"
     };
@@ -2903,7 +2902,6 @@ static int test_k4_receiver_functions(void)
         "ID017;", "AG000;", "ID017;",
         "ID017;", "AG000;", "ID017;", NULL, "ID017;", "ID017;", "AG025;", "ID017;",
         "ID017;", "AG025;", "ID017;",
-        NULL, "ID017;", NULL, "ID017;",
         "ID017;", "BL1+00;", "ID017;",
         "ID017;", "BL0+00;", "ID017;", "ID017;", "AG$000;", "ID017;", NULL, NULL
     };
@@ -2924,8 +2922,6 @@ static int test_k4_receiver_functions(void)
                  || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
                  || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
                  || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
-                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
-                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
                  || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) != -RIG_ENAVAIL
                  || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) != -RIG_ETIMEOUT;
 
@@ -2935,6 +2931,72 @@ static int test_k4_receiver_functions(void)
     {
         fprintf(stderr, "K4 receiver functions failed=%d peer=%d\n", failed,
                 peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_noise_blanker(void)
+{
+    static const char *const commands[] =
+    {
+        "NB$1;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "NB$0;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;"
+    };
+    static const char *const responses[] =
+    {
+        NULL, "ID017;", "ID017;", "NB$1412;", "ID017;",
+        "ID017;", "NB1501;", "ID017;",
+        NULL, "ID017;", "ID017;", "NB$1402;", "ID017;",
+        "ID017;", "NB071;", "ID017;",
+        "ID017;", "NB10;", "ID017;",
+        "ID017;", "NB$1422;", "ID017;",
+        "ID017;", "NB0113;", "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+    if (!rig) { return 1; }
+
+    int status = -1;
+    int failed = rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_B, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1;
+
+    status = -1;
+    failed = failed
+             || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1;
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "K4 noise blanker failed=%d peer=%d\n", failed, peer.status);
         return 1;
     }
 
@@ -3965,6 +4027,7 @@ int main(void)
     failed = test_k4_split_mode_only(RIG_SPLIT_OFF)
              || test_k4_split_mode_only(RIG_SPLIT_ON)
              || test_k4_receiver_functions()
+             || test_k4_noise_blanker()
              || test_k4_vox();
 
     if (!failed) { failed = test_meters(); }
