@@ -1429,6 +1429,50 @@ static int test_ftx1_head_consistency(void)
                             read_ftx1_other_head);
 }
 
+/* the first set times out; its replies arrive during the second */
+static int set_ftx1_after_lost_replies(RIG *rig)
+{
+    int ret = expect_ftx1_set(rig, 0.05f, -RIG_ETIMEOUT);
+
+    return ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.05f, -RIG_ERJCTED);
+}
+
+static int test_ftx1_late_replies(void)
+{
+    static const struct cat_exchange late[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "PC10.5;", NULL },
+        { "PC;", NULL },
+        { "ID;", NULL },
+        /* the late PC10.5; and ID reply, then the radio rejecting this one */
+        { "PC10.5;", "PC10.5;ID0840;" },
+        { "PC;", "?;PC1005;" },
+        FTX1_ID_REPLY,
+        { "PC10.5;", NULL },
+        { "PC;", "?;PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* more replies than any exchange has, then a clean resend */
+    static const struct cat_exchange flood[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;PC1005;PC1005;PC1005;PC1005;" },
+        FTX1_ID_REPLY,
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+
+    return run_ftx1_case("FTX-1 late PC replies", late,
+                         sizeof(late) / sizeof(late[0]),
+                         set_ftx1_after_lost_replies)
+           || run_ftx1_case("FTX-1 too many PC replies", flood,
+                            sizeof(flood) / sizeof(flood[0]),
+                            set_ftx1_half_power);
+}
+
 int main(void)
 {
     int result;
@@ -1484,7 +1528,8 @@ int main(void)
              || test_ftx1_power_replies() != 0
              || test_ftx1_power_limits() != 0
              || test_ftx1_field_scale() != 0
-             || test_ftx1_head_consistency() != 0;
+             || test_ftx1_head_consistency() != 0
+             || test_ftx1_late_replies() != 0;
 
 #ifdef _WIN32
     WSACleanup();

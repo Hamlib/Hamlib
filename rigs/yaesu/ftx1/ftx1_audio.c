@@ -367,6 +367,34 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
 static const char ftx1_cat_term = ';';
 
 #define FTX1_PC_FRAMES 4    /* most replies expected before the ID reply */
+#define FTX1_QUIET_MS 50    /* a gap this long ends a drain */
+#define FTX1_DRAIN_FRAMES 16
+
+/*
+ * Read and discard replies until none arrives for FTX1_QUIET_MS, and return
+ * how many there were. Every PC exchange ends with the same ID reply, so a
+ * late reply to an earlier exchange could otherwise pass for part of a later
+ * one.
+ */
+static int ftx1_drain(hamlib_port_t *rp)
+{
+    char reply[NEWCAT_DATA_LEN];
+    int timeout = rp->timeout;
+    int count = 0;
+
+    rp->timeout = FTX1_QUIET_MS;
+
+    while (count < FTX1_DRAIN_FRAMES
+            && read_string(rp, (unsigned char *) reply, sizeof(reply),
+                           &ftx1_cat_term, 1, 0, 1) > 0)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: discarding '%s'\n", __func__, reply);
+        count++;
+    }
+
+    rp->timeout = timeout;
+    return count;
+}
 
 /*
  * Send a PC setting, PC; and ID;, and read every reply up to the one to ID;,
@@ -417,6 +445,7 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
             ret = n < 0 ? n : -RIG_ETIMEOUT;
             rig_debug(RIG_DEBUG_ERR, "%s: no ID reply after %s: %s\n", __func__,
                       cmd, rigerror(ret));
+            ftx1_drain(rp);
             return ret;
         }
 
@@ -429,11 +458,23 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
         {
             rig_debug(RIG_DEBUG_ERR, "%s: too many replies to %s\n", __func__,
                       cmd);
+            ftx1_drain(rp);
             return -RIG_EPROTO;
         }
 
         SNPRINTF(frames[count], sizeof(frames[count]), "%s", reply);
         count++;
+    }
+
+    /*
+     * Nothing should follow the ID reply. Anything that does means the
+     * replies above started with a late one from an earlier exchange.
+     */
+    if (ftx1_drain(rp) > 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: replies after the ID reply to %s\n",
+                  __func__, cmd);
+        return -RIG_EPROTO;
     }
 
     if (count == 1 && ftx1_parse_power(frames[0], &reply_p1, reply_tenths)
