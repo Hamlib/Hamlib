@@ -629,7 +629,8 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
-            || (caps->rig_model == RIG_MODEL_K4 && func == RIG_FUNC_VOX)
+            || (caps->rig_model == RIG_MODEL_K4
+                && (func == RIG_FUNC_NB || func == RIG_FUNC_VOX))
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
