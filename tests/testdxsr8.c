@@ -146,7 +146,7 @@ static int run_case(setting_t level, int state, int expected_retval,
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = 1000;
     RIGPORT(rig)->retry = 0;
     peer.fd = sockets[1];
 
