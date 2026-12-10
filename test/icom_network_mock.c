@@ -394,6 +394,8 @@ static void mock_reply_conninfo(struct mock_server *m, const uint8_t *buf, int n
         m->saw_connection_info = 1;
     }
 
+    if (m->hold_connection_info_reply) { return; }
+
     memset(stp, 0, sizeof(stp));
     icom_network_packet_build_header(stp, sizeof(stp), 0x50, 0, 0,
                                      MOCK_SERVER_ID, cli);
@@ -623,6 +625,18 @@ static void mock_audio_retransmit(struct mock_server *m, const uint8_t *buf,
 
 /* --- per-socket service --- */
 
+static int mock_request_replay(int fd, const uint8_t *packet, uint32_t client,
+                               struct sockaddr_in *peer, socklen_t peer_len)
+{
+    uint8_t request[ICOM_NETWORK_HEADER_LEN];
+    uint16_t seq = icom_network_get_le16(packet + ICOM_NETWORK_OFF_SEQUENCE);
+    int n = icom_network_packet_build_retransmit(request, sizeof(request),
+            &seq, 1, MOCK_SERVER_ID, client);
+
+    return n > 0 && mock_sendto(fd, request, n, 0, (struct sockaddr *)peer,
+                                peer_len) == n;
+}
+
 static void mock_service_control(struct mock_server *m, uint8_t *buf, int n,
                                  struct sockaddr_in *from,
                                  socklen_t from_length)
@@ -664,6 +678,13 @@ static void mock_service_control(struct mock_server *m, uint8_t *buf, int n,
             && buf[ICOM_NETWORK_REQ_OFF_REQUEST_TYPE] == ICOM_NETWORK_TOKEN_REMOVE)
     {
         m->saw_token_remove++;
+
+        if (m->request_token_remove_replay &&
+                mock_request_replay(m->ctrl_fd, buf, cli, from, from_length))
+        {
+            m->request_token_remove_replay = 0;
+        }
+
         return;
     }
 
@@ -709,7 +730,27 @@ static void mock_service_civ(struct mock_server *m, uint8_t *buf, int n,
             break;
 
         case ICOM_NETWORK_PACKET_KIND_OPENCLOSE:
-            mock_civ_stream_open(m, from, from_length, cli);
+            if (buf[ICOM_NETWORK_REQ_OFF_REQUEST_TYPE] == 0x04)
+            {
+                mock_civ_stream_open(m, from, from_length, cli);
+            }
+            else if (buf[ICOM_NETWORK_REQ_OFF_REQUEST_TYPE] == 0
+                     && n == (int)sizeof(m->civ_close))
+            {
+                if (m->request_civ_close_replay)
+                {
+                    memcpy(m->civ_close, buf, n);
+                    if (mock_request_replay(m->civ_fd, buf, cli, from, from_length))
+                    {
+                        m->request_civ_close_replay = 0;
+                    }
+                }
+                else if (memcmp(buf, m->civ_close, n) == 0)
+                {
+                    m->saw_civ_close_replay = 1;
+                }
+            }
+
             break;
 
         case ICOM_NETWORK_PACKET_KIND_CIV:

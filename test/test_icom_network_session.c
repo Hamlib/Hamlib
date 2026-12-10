@@ -32,6 +32,7 @@
 #include "network_proto.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <string.h>
 #include <stdint.h>
@@ -2332,6 +2333,91 @@ void test_session_auto_reconnect(void)
     mock_stop(&mock);
 }
 
+struct reconnect_observer
+{
+    struct mock_server *mock;
+    struct icom_network_session *session;
+    HAMLIB_ATOMIC unsigned lost_generation;
+    HAMLIB_ATOMIC unsigned recovered_generation;
+    unsigned interrupted_generation;
+    int recovery_after_loss;
+    int timed_out;
+};
+
+static void inject_immediate_disconnect(struct icom_network_session *s,
+        void *ctx)
+{
+    struct reconnect_observer *o = ctx;
+
+    if (o == NULL || o->interrupted_generation) { return; }
+
+    /* Hold this worker's pending recovery until the control worker has
+     * actually published a disconnect for the same connection. */
+    o->interrupted_generation = icom_network_session_generation(s);
+    o->mock->announce_disconnect = 1;
+
+    for (int i = 0; i < 500; i++)
+    {
+        if (o->lost_generation == o->interrupted_generation) { return; }
+
+        hl_usleep(10000);
+    }
+
+    o->timed_out = 1;
+}
+
+static void observe_reconnect(void *arg, unsigned reason)
+{
+    struct reconnect_observer *o = arg;
+    unsigned generation = icom_network_session_generation(o->session);
+
+    if (reason == RIG_COMM_REASON_PEER_DISCONNECT)
+    {
+        o->lost_generation = generation;
+    }
+    else if (reason == RIG_COMM_REASON_NONE)
+    {
+        if (generation == o->interrupted_generation) { o->recovery_after_loss = 1; }
+
+        o->recovered_generation = generation;
+    }
+}
+
+void test_session_recovery_after_immediate_disconnect(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct reconnect_observer observer = { .mock = &mock };
+    unsigned initial;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.auto_reconnect = 1;
+    observer.session = icom_network_session_alloc(&config);
+    TEST_ASSERT(observer.session != NULL);
+    icom_network_session_set_lost_cb(observer.session, observe_reconnect, &observer);
+    icom_network_session_test_set_before_recovery_cb(observer.session,
+            inject_immediate_disconnect, &observer);
+    TEST_ASSERT(icom_network_session_connect(observer.session) == RIG_OK);
+    initial = icom_network_session_generation(observer.session);
+    mock.announce_disconnect = 1;
+
+    /* Recovery of the following generation proves that the earlier
+     * reconnect finished dispatching all of its notifications. */
+    for (int i = 0; i < 1500 && observer.recovered_generation != initial + 2; i++)
+    {
+        hl_usleep(10000);
+    }
+
+    icom_network_session_free(observer.session);
+    mock_stop(&mock);
+    TEST_CHECK(!observer.timed_out);
+    TEST_CHECK(observer.interrupted_generation == initial + 1);
+    TEST_CHECK(observer.lost_generation == initial + 1);
+    TEST_CHECK(observer.recovered_generation == initial + 2);
+    TEST_CHECK(!observer.recovery_after_loss);
+}
+
 /* The lost callback reports recovery (RIG_COMM_REASON_NONE) once the reconnect
  * has finished and released the transport, which is when an application may
  * use the session again. */
@@ -2465,6 +2551,192 @@ void test_session_audio_users(void)
     mock_stop(&mock);
 }
 
+void test_session_failed_reconnect_does_not_send_stale_token_remove(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    icom_network_session_disconnect(s);
+
+    for (waited = 0; waited < 500 && !mock.saw_ctrl_disconnect; waited++)
+    {
+        hl_usleep(10000);
+    }
+
+    TEST_ASSERT(mock.saw_ctrl_disconnect == 1 && mock.saw_token_remove == 1);
+    mock.login_error = 0xfeffffffu;
+    TEST_CHECK(icom_network_session_connect(s) == -RIG_ESECURITY);
+
+    /* Each attempt ends by sending DISCONNECT on the same loopback socket
+     * as its removal. Let the mock consume both attempts before counting. */
+    for (waited = 0; waited < 500 && mock.saw_ctrl_disconnect < 2; waited++)
+    {
+        hl_usleep(10000);
+    }
+
+    TEST_CHECK(mock.saw_ctrl_disconnect == 2);
+    TEST_CHECK(mock.saw_token_remove == 1);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+void test_session_cancelled_reconnect_replays_token_remove(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int previous_removes;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.auto_reconnect = 1;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+    /* The next handshake owns a token, but cannot start its control worker
+     * until the mock grants the connection-info request. */
+    mock.saw_connection_info = 0;
+    mock.hold_connection_info_reply = 1;
+    mock.announce_disconnect = 1;
+
+    for (int i = 0; i < 1000 && !mock.saw_connection_info; i++)
+    {
+        hl_usleep(10000);
+    }
+
+    TEST_ASSERT(mock.saw_connection_info);
+    previous_removes = mock.saw_token_remove;
+    mock.request_token_remove_replay = 1;
+    icom_network_session_disconnect(s);
+
+    for (int i = 0; i < 500 && mock.saw_ctrl_disconnect < 2; i++)
+    {
+        hl_usleep(10000);
+    }
+
+    TEST_CHECK(mock.saw_ctrl_disconnect == 2);
+    TEST_CHECK(!mock.request_token_remove_replay);
+    TEST_CHECK(mock.saw_token_remove == previous_removes + 2);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+void test_session_startup_failure_replays_stream_and_token_close(void)
+{
+    for (int worker = 0; worker <= 2; worker++)
+    {
+        struct mock_server mock;
+        struct icom_network_session_config config;
+        struct icom_network_session *s;
+
+        mock_start(&mock);
+        capability_config(&config, &mock, "IC-7610");
+        s = icom_network_session_alloc(&config);
+        TEST_ASSERT(s != NULL);
+        mock.request_civ_close_replay = 1;
+        mock.request_token_remove_replay = 1;
+
+        if (worker == 1)
+        {
+            icom_network_session_test_fail_thread_start(s,
+                    ICOM_NETWORK_ROLE_CONTROL);
+        }
+        else if (worker == 2)
+        {
+            icom_network_session_test_fail_thread_start(s,
+                    ICOM_NETWORK_ROLE_CIV);
+        }
+
+        TEST_CHECK(icom_network_session_connect(s) == (worker ? -RIG_EIO : RIG_OK));
+        icom_network_session_free(s);
+
+        for (int i = 0; i < 500 &&
+                (!mock.saw_civ_close_replay || mock.saw_token_remove < 2); i++)
+        {
+            hl_usleep(10000);
+        }
+
+        mock_stop(&mock);
+        TEST_CHECK_(mock.saw_civ_close_replay, "CI-V close replay, worker %d", worker);
+        TEST_CHECK_(mock.saw_token_remove == 2, "token removal replay, worker %d", worker);
+    }
+}
+
+#ifndef _WIN32
+static void check_session_sockets(const struct mock_server *mock, unsigned expected)
+{
+    unsigned control = 0, civ = 0, audio = 0;
+    long fd_limit = sysconf(_SC_OPEN_MAX);
+
+    TEST_ASSERT(fd_limit > 0 && fd_limit <= INT_MAX);
+
+    for (int fd = 0; fd < fd_limit; fd++)
+    {
+        struct sockaddr_in peer;
+        socklen_t len = sizeof(peer);
+
+        if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0
+                || peer.sin_family != AF_INET
+                || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+        {
+            continue;
+        }
+
+        uint16_t port = ntohs(peer.sin_port);
+
+        if (port == mock->ctrl_port) { control++; }
+        else if (port == mock->civ_port) { civ++; }
+        else if (port == mock->audio_port) { audio++; }
+    }
+
+    TEST_CHECK_(control == expected, "%u control sockets, expected %u", control, expected);
+    TEST_CHECK_(civ == expected, "%u CI-V sockets, expected %u", civ, expected);
+    TEST_CHECK_(audio == expected, "%u audio sockets, expected %u", audio, expected);
+}
+
+void test_session_repeated_disconnect_and_failed_connect_do_not_leak_fds(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    check_session_sockets(&mock, 0);
+
+    for (int cycle = 0; cycle < 2; cycle++)
+    {
+        mock.status_error = 0;
+        TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+        check_session_sockets(&mock, 1);
+        icom_network_session_disconnect(s);
+        check_session_sockets(&mock, 0);
+
+        /* Before the status reply assigns the data ports, all three client
+         * sockets point at the mock's control port. */
+        mock.status_error = 0xffffffffu;
+        TEST_CHECK(icom_network_session_connect(s) == -RIG_EPROTO);
+        check_session_sockets(&mock, 0);
+    }
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+#endif
+
 TEST_LIST =
 {
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
@@ -2526,7 +2798,14 @@ TEST_LIST =
     { "liveness_disabled",           test_session_liveness_disabled },
     { "peer_disconnect",             test_session_peer_disconnect },
     { "auto_reconnect",              test_session_auto_reconnect },
+    { "recovery_after_immediate_disconnect", test_session_recovery_after_immediate_disconnect },
     { "reconnect_refuses_old_audio_users", test_session_reconnect_refuses_old_audio_users },
     { "audio_users",                 test_session_audio_users },
+    { "failed_reconnect_does_not_send_stale_token_remove", test_session_failed_reconnect_does_not_send_stale_token_remove },
+    { "cancelled_reconnect_replays_token_remove", test_session_cancelled_reconnect_replays_token_remove },
+    { "startup_failure_replays_stream_and_token_close", test_session_startup_failure_replays_stream_and_token_close },
+#ifndef _WIN32
+    { "repeated_disconnect_and_failed_connect_do_not_leak_fds", test_session_repeated_disconnect_and_failed_connect_do_not_leak_fds },
+#endif
     { NULL, NULL }
 };

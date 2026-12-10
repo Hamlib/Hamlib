@@ -115,7 +115,7 @@ unsigned icom_network_session_loss_reason(const struct icom_network_session *s);
 
 /* Whether the session is still usable. False once the radio has disconnected us
  * or gone silent past the liveness timeout. */
-int icom_network_session_is_valid(const struct icom_network_session *s);
+int icom_network_session_is_valid(struct icom_network_session *s);
 
 /* The current connection's number. Every successful connect, including one by
  * the background reconnect, starts a new one. */
@@ -126,7 +126,7 @@ unsigned icom_network_session_generation(const struct icom_network_session *s);
  * as open streams are not carried over to a new connection. When false and
  * reason is not NULL, *reason is why that connection ended
  * (RIG_COMM_REASON_*). */
-int icom_network_session_is_current(const struct icom_network_session *s,
+int icom_network_session_is_current(struct icom_network_session *s,
                                     unsigned generation, unsigned *reason);
 
 /* Number of receive-sequence resyncs on each data socket since connect. A
@@ -162,6 +162,22 @@ void icom_network_session_test_fail_socket(struct icom_network_session *s,
  * traffic to settle. */
 void icom_network_session_test_age_socket(struct icom_network_session *s,
         enum icom_network_socket_role role, int age_ms);
+
+/* Fail the control or CI-V worker start on the next connect, so a test can
+ * exercise partial-startup teardown and closing-packet replay. */
+void icom_network_session_test_fail_thread_start(
+    struct icom_network_session *s,
+    enum icom_network_socket_role role);
+
+/* Run on the reconnect thread after re-establishing a session and before
+ * delivering the recovery callback, so a test can inject a fresh disconnect
+ * in that window. */
+typedef void (*icom_network_before_recovery_cb)(
+    struct icom_network_session *s, void *ctx);
+
+void icom_network_session_test_set_before_recovery_cb(
+    struct icom_network_session *s,
+    icom_network_before_recovery_cb cb, void *ctx);
 
 /* Whether the selected radio advertises TX audio at the negotiated rate.
  * Valid only after a successful connect; a TX stream must not be opened when
