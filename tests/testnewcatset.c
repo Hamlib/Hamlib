@@ -1473,6 +1473,126 @@ static int test_ftx1_late_replies(void)
                             set_ftx1_half_power);
 }
 
+#define FTX1_SPA1_OPEN \
+        { "AI;", "AI0;" }, \
+        { "ID;", "ID0840;" }, \
+        { "PC;", "PC2100;" }, \
+        { "VE4;", "VE40110;" }
+
+/* a SPA-1 asked for 100 W */
+#define FTX1_SET_100W(reply) \
+        { "PC2100;", NULL }, \
+        { "PC;", reply }, \
+        FTX1_ID_REPLY
+
+static int test_ftx1_power_menus(void)
+{
+    /* the Field head's AM V/U menu on 70 cm */
+    static const struct cat_exchange am_uhf[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_SET_10W("PC12.5;"),
+        FTX1_TX_MAIN("433000000", "5"),
+        FTX1_MENU("0509", "025"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* the 50 MHz and 430 MHz menus */
+    static const struct cat_exchange six_m[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_SET_10W("PC1008;"),
+        FTX1_TX_MAIN("050200000", "2"),
+        FTX1_MENU("0504", "080"),
+        FTX1_MENU("0502", "0"),
+    };
+    static const struct cat_exchange seventy_cm[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_SET_10W("PC1009;"),
+        FTX1_TX_MAIN("446000000", "4"),
+        FTX1_MENU("0507", "090"),
+        FTX1_MENU("0502", "0"),
+    };
+    /* QRP MODE on battery: the battery menu at 4.0 W is the lower limit */
+    static const struct cat_exchange qrp_battery[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_SET_10W("PC1004;"),
+        FTX1_TX_MAIN("145290000", "4"),
+        FTX1_MENU("0506", "100"),
+        FTX1_MENU("0502", "1"),
+        FTX1_MENU("0501", "040"),
+        { "PC14.1;", NULL },
+        { "PC;", "PC1004;" },
+        FTX1_ID_REPLY,
+    };
+    /* AM on 2 m on battery: the battery menu at 2.0 W, below the AM menu */
+    static const struct cat_exchange am_battery[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_SET_10W("PC1002;"),
+        FTX1_TX_MAIN("145290000", "5"),
+        FTX1_MENU("0509", "025"),
+        FTX1_MENU("0502", "0"),
+        FTX1_MENU("0501", "020"),
+        { "PC12.1;", NULL },
+        { "PC;", "PC1002;" },
+        FTX1_ID_REPLY,
+    };
+    /* the SPA-1's AM menus on HF and 2 m, and its 430 MHz menu */
+    static const struct cat_exchange spa1_am_hf[] =
+    {
+        FTX1_SPA1_OPEN,
+        FTX1_SET_100W("PC2025;"),
+        FTX1_TX_MAIN("014200000", "5"),
+        { "EX030710;", "EX030710025;" },
+        FTX1_MENU("0502", "0"),
+    };
+    static const struct cat_exchange spa1_am_vhf[] =
+    {
+        FTX1_SPA1_OPEN,
+        FTX1_SET_100W("PC2013;"),
+        FTX1_TX_MAIN("145290000", "D"),
+        { "EX030711;", "EX030711013;" },
+        FTX1_MENU("0502", "0"),
+    };
+    static const struct cat_exchange spa1_uhf[] =
+    {
+        FTX1_SPA1_OPEN,
+        FTX1_SET_100W("PC2040;"),
+        { "FT;", "FT1;" },
+        { "FB;", "FB443350000;" },
+        { "MD1;", "MD14;" },
+        { "EX030709;", "EX030709040;" },
+        FTX1_MENU("0502", "0"),
+    };
+
+    return run_ftx1_case("FTX-1 AM V/U limit", am_uhf,
+                         sizeof(am_uhf) / sizeof(am_uhf[0]),
+                         set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 50 MHz limit", six_m,
+                            sizeof(six_m) / sizeof(six_m[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 430 MHz limit", seventy_cm,
+                            sizeof(seventy_cm) / sizeof(seventy_cm[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 QRP and battery limits", qrp_battery,
+                            sizeof(qrp_battery) / sizeof(qrp_battery[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 AM and battery limits", am_battery,
+                            sizeof(am_battery) / sizeof(am_battery[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 SPA-1 AM limit on HF", spa1_am_hf,
+                            sizeof(spa1_am_hf) / sizeof(spa1_am_hf[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 SPA-1 AM-N limit on 2 m", spa1_am_vhf,
+                            sizeof(spa1_am_vhf) / sizeof(spa1_am_vhf[0]),
+                            set_ftx1_full_power)
+           || run_ftx1_case("FTX-1 SPA-1 430 MHz limit", spa1_uhf,
+                            sizeof(spa1_uhf) / sizeof(spa1_uhf[0]),
+                            set_ftx1_full_power);
+}
+
 int main(void)
 {
     int result;
@@ -1529,7 +1649,8 @@ int main(void)
              || test_ftx1_power_limits() != 0
              || test_ftx1_field_scale() != 0
              || test_ftx1_head_consistency() != 0
-             || test_ftx1_late_replies() != 0;
+             || test_ftx1_late_replies() != 0
+             || test_ftx1_power_menus() != 0;
 
 #ifdef _WIN32
     WSACleanup();
