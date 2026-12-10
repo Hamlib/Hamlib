@@ -3412,6 +3412,57 @@ static int k4_vox_group(RIG *rig, char *group)
     }
 }
 
+static int k4_get_nb(RIG *rig, vfo_t vfo, int *status)
+{
+    vfo = k4_receiver_vfo(rig, vfo);
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_ENTARGET; }
+
+    const char *command = vfo == RIG_VFO_B ? "NB$" : "NB";
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, command, reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    size_t prefix = strlen(command);
+
+    if (strncmp(reply, command, prefix) != 0) { return -RIG_EPROTO; }
+
+    const char *fields = reply + prefix;
+    size_t len = strlen(fields);
+    char enabled;
+
+    switch (len)
+    {
+    case 1:
+    case 2:
+        if (len == 2 && fields[1] != '0') { return -RIG_EPROTO; }
+
+        enabled = fields[0];
+        break;
+
+    case 3:
+    case 4:
+        if (strspn(fields, "0123456789") != len
+                || (fields[0] - '0') * 10 + fields[1] - '0' > 15
+                || (len == 4 && fields[3] > '2'))
+        {
+            return -RIG_EPROTO;
+        }
+
+        enabled = fields[2];
+        break;
+
+    default:
+        return -RIG_EPROTO;
+    }
+
+    if (enabled != '0' && enabled != '1') { return -RIG_EPROTO; }
+
+    *status = enabled - '0';
+    return RIG_OK;
+}
+
 static int k4_get_vox(RIG *rig, vfo_t vfo, int *status)
 {
     char group, reply[16];
@@ -3459,6 +3510,8 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     switch (func)
     {
     case RIG_FUNC_NB:
+        if (RIG_IS_K4) { return k4_get_nb(rig, vfo, status); }
+
         if (RIG_IS_K3 || RIG_IS_K3S)
         {
             char buf[16];
