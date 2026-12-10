@@ -21,6 +21,9 @@
 #ifdef HAVE_SYS_SOCKET_H
 #  include <sys/socket.h>
 #endif
+#ifdef HAVE_NETINET_IN_H
+#  include <netinet/in.h>
+#endif
 #ifdef HAVE_SYS_TIME_H
 #  include <sys/time.h>
 #endif
@@ -30,6 +33,7 @@
 #include "hamlib/port.h"
 
 #include "iofunc.h"
+#include "misc.h"
 #include "daemon_client.h"
 #include "rigctl_parse.h"
 #include "rigctld_client.h"
@@ -525,6 +529,162 @@ static int check_client_wait_lock_scope(RIG *rig)
     rigctld_stream_registry_destroy(&g_stream_registry);
 
 done:
+    is_rigctld = saved_is_rigctld;
+    return result;
+}
+#endif
+
+#ifdef HAVE_SOCKETPAIR
+static int parse_secure_network_command_output(RIG *rig, const char *command,
+        struct handle_data *connection, char *response, size_t response_size);
+
+/* stream_open records the client's address for subscribe validation. It
+ * comes from the connection, not from the output stream, which rigctld now
+ * buffers rather than writing to the socket. */
+static int check_stream_client_address(RIG *rig)
+{
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    struct sockaddr_in *client = (struct sockaddr_in *)&connection.cli_addr;
+    struct rigctld_stream *stream;
+    int saved_is_rigctld = is_rigctld;
+    char response[512];
+    char *id_text;
+    int result = 1;
+    int stream_id = 0;
+    int ret;
+
+    client->sin_family = AF_INET;
+    client->sin_port = htons(54321);
+    client->sin_addr.s_addr = htonl(0x7f000005);  /* 127.0.0.5 */
+    connection.clilen = sizeof(*client);
+
+    is_rigctld = 1;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
+    rig_powerstat = RIG_POWER_ON;
+
+    if ((HAMLIB_STATE(rig)->comm_state == 0 && rig_open(rig) != RIG_OK)
+            || rigctld_stream_registry_init(&g_stream_registry) != 0)
+    {
+        is_rigctld = saved_is_rigctld;
+        return 1;
+    }
+
+    ret = parse_secure_network_command_output(rig,
+            "+\\stream_open AUDIO_RX PCM_S16 48000\n", &connection,
+            response, sizeof(response));
+    id_text = strstr(response, "stream_id: ");
+
+    if (ret != RIG_OK || id_text == NULL
+            || sscanf(id_text, "stream_id: %d", &stream_id) != 1)
+    {
+        fprintf(stderr, "stream_open failed: %d '%s'\n", ret, response);
+        goto done;
+    }
+
+    stream = rigctld_stream_registry_find_by_id(&g_stream_registry, stream_id);
+
+    if (stream == NULL)
+    {
+        fprintf(stderr, "stream %d not registered\n", stream_id);
+        goto done;
+    }
+
+    if (stream->tcp_client_addr.ss_family != AF_INET
+            || memcmp(&((struct sockaddr_in *)&stream->tcp_client_addr)->sin_addr,
+                      &client->sin_addr, sizeof(client->sin_addr)) != 0)
+    {
+        fprintf(stderr, "stream %d did not record the client's address\n",
+                stream_id);
+        goto done;
+    }
+
+    result = 0;
+
+done:
+    rigctld_stream_registry_close_all(&g_stream_registry);
+    rigctld_stream_registry_destroy(&g_stream_registry);
+    is_rigctld = saved_is_rigctld;
+    return result;
+}
+
+/* A stream command from a connection that does not own the stream is
+ * refused by the registry's ownership check: a failure of the request,
+ * which rigctld must report without reopening the rig. */
+static int check_stream_ownership_failure_flag(RIG *rig)
+{
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    struct rigctld_stream *stream;
+    int saved_is_rigctld = is_rigctld;
+    char command[64];
+    char response[512];
+    char *id_text;
+    int result = 1;
+    int stream_id = 0;
+    int ret;
+
+    is_rigctld = 1;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
+    rig_powerstat = RIG_POWER_ON;
+
+    if ((HAMLIB_STATE(rig)->comm_state == 0 && rig_open(rig) != RIG_OK)
+            || rigctld_stream_registry_init(&g_stream_registry) != 0)
+    {
+        is_rigctld = saved_is_rigctld;
+        return 1;
+    }
+
+    ret = parse_secure_network_command_output(rig,
+            "+\\stream_open AUDIO_RX PCM_S16 48000\n", &connection,
+            response, sizeof(response));
+    id_text = strstr(response, "stream_id: ");
+
+    if (ret != RIG_OK || id_text == NULL
+            || sscanf(id_text, "stream_id: %d", &stream_id) != 1)
+    {
+        fprintf(stderr, "stream_open failed: %d '%s'\n", ret, response);
+        goto done;
+    }
+
+    stream = rigctld_stream_registry_find_by_id(&g_stream_registry, stream_id);
+
+    if (stream == NULL)
+    {
+        fprintf(stderr, "stream %d not registered\n", stream_id);
+        goto done;
+    }
+
+    /* Another connection opened it. */
+    stream->client_id = rigctld_client_id_get() + 1;
+
+    snprintf(command, sizeof(command), "+\\stream_status %d\n", stream_id);
+    ret = parse_secure_network_command_output(rig, command, &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_EACCESS || !connection.request_failed)
+    {
+        fprintf(stderr, "stream_status of another client's stream: ret %d, "
+                "request_failed %d, response '%s'\n", ret,
+                connection.request_failed, response);
+        goto done;
+    }
+
+    snprintf(command, sizeof(command), "+\\stream_close %d\n", stream_id);
+    ret = parse_secure_network_command_output(rig, command, &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_EACCESS || !connection.request_failed)
+    {
+        fprintf(stderr, "stream_close of another client's stream: ret %d, "
+                "request_failed %d, response '%s'\n", ret,
+                connection.request_failed, response);
+        goto done;
+    }
+
+    result = 0;
+
+done:
+    rigctld_stream_registry_close_all(&g_stream_registry);
+    rigctld_stream_registry_destroy(&g_stream_registry);
     is_rigctld = saved_is_rigctld;
     return result;
 }
@@ -1116,6 +1276,168 @@ static int check_batch_password_redaction(RIG *rig)
     return 0;
 }
 
+#ifdef HAVE_SOCKETPAIR
+static int peer_has_data(int sock)
+{
+    char byte;
+
+    return recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1;
+}
+
+static int read_reply(int sock, char *buffer, size_t size)
+{
+    ssize_t length = recv(sock, buffer, size - 1, 0);
+
+    if (length < 0)
+    {
+        return -1;
+    }
+
+    buffer[length] = '\0';
+    return 0;
+}
+#endif
+
+/* A reply is prepared in a buffer and reaches the client only when it is
+ * sent, which rigctld does after releasing the rig lock. A client that no
+ * longer reads makes the send fail instead of blocking the daemon. */
+static int check_reply_buffering(void)
+{
+#ifdef HAVE_SOCKETPAIR
+    struct rigctld_reply reply;
+    FILE *fsockout;
+    int sockets[2];
+    char received[64];
+    char filler[4096];
+    int send_buffer = sizeof(filler);
+    struct timespec started;
+    int failed = 0;
+    int status;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+    {
+        return 1;
+    }
+
+    fsockout = fdopen(sockets[0], "w");
+
+    if (fsockout == NULL)
+    {
+        close(sockets[0]);
+        close(sockets[1]);
+        return 1;
+    }
+
+    if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        fprintf(stderr, "reply buffer could not be opened\n");
+        failed = 1;
+    }
+    else
+    {
+        fputs("RPRT 0\n", reply.stream);
+        fflush(reply.stream);
+#ifdef HAVE_OPEN_MEMSTREAM
+
+        if (peer_has_data(sockets[1]))
+        {
+            fprintf(stderr, "reply reached the client before it was sent\n");
+            failed = 1;
+        }
+
+#endif
+        status = rigctld_reply_send(&reply);
+
+        if (status != RIG_OK || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "RPRT 0\n") != 0)
+        {
+            fprintf(stderr, "reply send returned %d, client got '%s'\n", status,
+                    received);
+            failed = 1;
+        }
+    }
+
+    /* A command that prompts for input flushes the reply so far, and the
+     * rest of the reply is buffered again until it is sent. */
+    if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        failed = 1;
+    }
+    else
+    {
+        fputs("set_channel: 1\n", reply.stream);
+        status = rigctld_reply_flush(&reply);
+
+        if (status != RIG_OK || reply.stream == NULL
+                || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "set_channel: 1\n") != 0)
+        {
+            fprintf(stderr, "reply flush returned %d, client got '%s'\n",
+                    status, received);
+            failed = 1;
+        }
+
+        fputs("RPRT 0\n", reply.stream);
+        fflush(reply.stream);
+#ifdef HAVE_OPEN_MEMSTREAM
+
+        if (peer_has_data(sockets[1]))
+        {
+            fprintf(stderr, "reply after a flush reached the client early\n");
+            failed = 1;
+        }
+
+#endif
+        status = rigctld_reply_send(&reply);
+
+        if (status != RIG_OK
+                || read_reply(sockets[1], received, sizeof(received)) != 0
+                || strcmp(received, "RPRT 0\n") != 0)
+        {
+            fprintf(stderr, "reply after a flush: send returned %d, client got "
+                    "'%s'\n", status, received);
+            failed = 1;
+        }
+    }
+
+    /* The client stops reading: the send times out rather than blocking. */
+    memset(filler, 'x', sizeof(filler));
+    setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &send_buffer,
+               sizeof(send_buffer));
+    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
+
+    if (rigctld_socket_set_timeouts(sockets[0], 0, 1) != RIG_OK
+            || rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        failed = 1;
+    }
+    else
+    {
+        int i;
+
+        for (i = 0; i < 256; i++)
+        {
+            fwrite(filler, 1, sizeof(filler), reply.stream);
+        }
+
+        status = rigctld_reply_send(&reply);
+
+        if (status != -RIG_EIO || elapsed_ms(&started, HAMLIB_ELAPSED_GET) > 10000)
+        {
+            fprintf(stderr, "stalled reply: send returned %d after %f ms\n",
+                    status, elapsed_ms(&started, HAMLIB_ELAPSED_GET));
+            failed = 1;
+        }
+    }
+
+    fclose(fsockout);
+    close(sockets[1]);
+    return failed;
+#else
+    return 0;
+#endif
+}
+
 static int check_socket_timeouts(void)
 {
 #ifdef HAVE_SOCKETPAIR
@@ -1131,14 +1453,25 @@ static int check_socket_timeouts(void)
         return 1;
     }
 
-    failed = rigctld_socket_set_timeout(sockets[0], 1) != RIG_OK
+    failed = rigctld_socket_set_timeouts(sockets[0], 1, 1) != RIG_OK
              || getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
                            &receive_timeout, &receive_length) != 0
              || getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO,
                            &send_timeout, &send_length) != 0
              || (receive_timeout.tv_sec == 0 && receive_timeout.tv_usec == 0)
-             || (send_timeout.tv_sec == 0 && send_timeout.tv_usec == 0)
-             || rigctld_socket_set_timeout(sockets[0], 0) != RIG_OK;
+             || (send_timeout.tv_sec == 0 && send_timeout.tv_usec == 0);
+
+    /* After authentication reads wait forever, but writes stay bounded so a
+     * client that stops reading cannot hold the rig lock indefinitely. */
+    failed = failed
+             || rigctld_socket_set_timeouts(sockets[0], 0,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK
+             || getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
+                           &receive_timeout, &receive_length) != 0
+             || getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO,
+                           &send_timeout, &send_length) != 0
+             || receive_timeout.tv_sec != 0 || receive_timeout.tv_usec != 0
+             || send_timeout.tv_sec != RIGCTLD_SEND_TIMEOUT_SECONDS;
     rigctld_socket_close(sockets[0]);
     rigctld_socket_close(sockets[1]);
 
@@ -1151,6 +1484,125 @@ static int check_socket_timeouts(void)
 #endif
 
     return 0;
+}
+
+static int failing_get_ant_status = RIG_OK;
+
+/* get_ant has no cache in front of it, so every call reaches the backend. */
+static int failing_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
+                           ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
+{
+    (void)rig;
+    (void)vfo;
+    (void)ant;
+    option->i = 0;
+    *ant_curr = *ant_tx = *ant_rx = RIG_ANT_1;
+    return failing_get_ant_status;
+}
+
+static int check_reopen_policy(void)
+{
+    static const struct
+    {
+        int retcode;
+        int request_failed;
+        int reopen;
+    } cases[] =
+    {
+        { RIG_OK, 0, 0 },
+        { -RIG_EINVAL, 0, 0 },
+        /* A garbled reply or a dead link: only the rig can explain it. */
+        { -RIG_EPROTO, 0, 1 },
+        { -RIG_EIO, 0, 1 },
+        { -RIG_ETIMEOUT, 0, 1 },
+        /* The same codes caused by the request leave the rig alone. */
+        { -RIG_EPROTO, 1, 0 },
+        { -RIG_EIO, 1, 0 },
+        { -RIG_ENOMEM, 1, 0 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        if (rigctld_rig_failed(cases[i].retcode, cases[i].request_failed)
+                != cases[i].reopen)
+        {
+            fprintf(stderr, "retcode %d request_failed=%d: reopen should be %d\n",
+                    cases[i].retcode, cases[i].request_failed, cases[i].reopen);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* rigctl_parse() tells the daemon, through handle_data.request_failed,
+ * whether a hard error came from the request or from the rig, so the daemon
+ * can report the same status either way and reopen the rig only for the
+ * latter. */
+static int check_request_failure_flag(RIG *rig, struct rig_caps *caps)
+{
+    extern int is_rigctld;
+    int (*saved_get_ant)(RIG *, vfo_t, ant_t, value_t *, ant_t *, ant_t *,
+                         ant_t *) = caps->get_ant;
+    struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
+    char response[64];
+    int failed = 0;
+    int ret;
+
+    is_rigctld = 1;
+
+    /* A streaming command without '+' fails before it reaches the rig. */
+    ret = parse_secure_network_command_output(rig, "\\stream_caps\n",
+            &connection, response, sizeof(response));
+
+    if (ret != -RIG_EPROTO || !connection.request_failed
+            || strcmp(response, "RPRT -8\n") != 0)
+    {
+        fprintf(stderr, "stream_caps without '+': ret %d, request_failed %d, "
+                "response '%s'\n", ret, connection.request_failed, response);
+        failed = 1;
+    }
+
+    /* The same status from the rig is not a request failure, and the flag
+     * from the previous command does not linger. */
+    caps->get_ant = failing_get_ant;
+    failing_get_ant_status = -RIG_EPROTO;
+    ret = parse_secure_network_command(rig, "y 0\n", &connection);
+
+    if (ret != -RIG_EPROTO || connection.request_failed)
+    {
+        fprintf(stderr, "get_ant -RIG_EPROTO: ret %d, request_failed %d\n",
+                ret, connection.request_failed);
+        failed = 1;
+    }
+
+    failing_get_ant_status = -RIG_EIO;
+    ret = parse_secure_network_command(rig, "y 0\n", &connection);
+
+    if (ret != -RIG_EIO || connection.request_failed)
+    {
+        fprintf(stderr, "get_ant -RIG_EIO: ret %d, request_failed %d\n",
+                ret, connection.request_failed);
+        failed = 1;
+    }
+
+    /* set_channel on a channel the rig has no capabilities for fails in
+     * the parser, before any input is read or the rig is used. */
+    ret = parse_secure_network_command_output(rig, "H 5\n", &connection,
+            response, sizeof(response));
+
+    if (ret != -RIG_ECONF || !connection.request_failed
+            || strcmp(response, "RPRT -2\n") != 0)
+    {
+        fprintf(stderr, "set_channel without mem caps: ret %d, request_failed "
+                "%d, response '%s'\n", ret, connection.request_failed, response);
+        failed = 1;
+    }
+
+    caps->get_ant = saved_get_ant;
+    is_rigctld = 0;
+    return failed;
 }
 
 static int check_powerstat_refresh(RIG *rig)
@@ -1979,6 +2431,128 @@ static int check_decimal_command(RIG *rig, char *argv[], int argc,
     return 0;
 }
 
+static ant_t captured_set_ant = RIG_ANT_NONE;
+static ant_t captured_get_ant = RIG_ANT_NONE;
+
+static int capture_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
+{
+    (void)rig;
+    (void)vfo;
+    (void)option;
+    captured_set_ant = ant;
+    return RIG_OK;
+}
+
+static int capture_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
+                           ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
+{
+    (void)rig;
+    (void)vfo;
+    captured_get_ant = ant;
+    option->i = 0;
+    *ant_curr = *ant_tx = *ant_rx = RIG_ANT_1;
+    return RIG_OK;
+}
+
+/* Every number outside 1..32 (0..32 for get_ant) must be rejected before it
+ * reaches the backend: the backend stubs accept anything, so a number that
+ * slips through shows up in the captured argument. */
+static int check_antenna_rejected(RIG *rig, const char *number)
+{
+    char *set_argv[] = { "testctlparser", "Y", (char *)number, "0" };
+    char *get_argv[] = { "testctlparser", "y", (char *)number };
+
+    captured_set_ant = RIG_ANT_NONE;
+    captured_get_ant = RIG_ANT_NONE;
+
+    if (check_decimal_command(rig, set_argv, 4, -RIG_EINVAL, "set_ant") != 0
+            || check_decimal_command(rig, get_argv, 3, -RIG_EINVAL, "get_ant") != 0)
+    {
+        fprintf(stderr, "antenna '%s' was not rejected\n", number);
+        return 1;
+    }
+
+    if (captured_set_ant != RIG_ANT_NONE || captured_get_ant != RIG_ANT_NONE)
+    {
+        fprintf(stderr, "antenna '%s' reached the backend as set 0x%x get 0x%x\n",
+                number, captured_set_ant, captured_get_ant);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_antenna_passed(RIG *rig, const char *number, ant_t expected)
+{
+    char *set_argv[] = { "testctlparser", "Y", (char *)number, "0" };
+    char *get_argv[] = { "testctlparser", "y", (char *)number };
+    int rejected;
+
+    captured_set_ant = RIG_ANT_NONE;
+    captured_get_ant = RIG_ANT_NONE;
+    rejected = check_decimal_command(rig, get_argv, 3, RIG_OK, "get_ant") != 0;
+
+    /* set_ant has no "current antenna" form. */
+    if (expected != RIG_ANT_CURR)
+    {
+        rejected = rejected
+                   || check_decimal_command(rig, set_argv, 4, RIG_OK, "set_ant") != 0;
+    }
+
+    if (rejected)
+    {
+        fprintf(stderr, "antenna '%s' was rejected\n", number);
+        return 1;
+    }
+
+    if (captured_get_ant != expected
+            || (expected != RIG_ANT_CURR && captured_set_ant != expected))
+    {
+        fprintf(stderr, "antenna '%s' reached the backend as set 0x%x get 0x%x, "
+                "expected 0x%x\n", number, captured_set_ant, captured_get_ant,
+                expected);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_antenna_range(RIG *rig, struct rig_caps *caps)
+{
+    /* 2147483648 does not fit an int; the last one does not fit a long. */
+    static const char *const rejected[] =
+    {
+        "-5", "-1", "33", "2147483648", "99999999999999999999", "1x", "", "x"
+    };
+    int (*saved_set_ant)(RIG *, vfo_t, ant_t, value_t) = caps->set_ant;
+    int (*saved_get_ant)(RIG *, vfo_t, ant_t, value_t *, ant_t *, ant_t *,
+                         ant_t *) = caps->get_ant;
+    char *set_ant_zero[] = { "testctlparser", "Y", "0", "0" };
+    int failed = 0;
+    size_t i;
+
+    caps->set_ant = capture_set_ant;
+    caps->get_ant = capture_get_ant;
+
+    for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]) && !failed; i++)
+    {
+        failed = check_antenna_rejected(rig, rejected[i]) != 0;
+    }
+
+    captured_set_ant = RIG_ANT_NONE;
+    failed = failed
+             || check_decimal_command(rig, set_ant_zero, 4, -RIG_EINVAL,
+                                      "set_ant 0") != 0
+             || captured_set_ant != RIG_ANT_NONE
+             || check_antenna_passed(rig, "0", RIG_ANT_CURR) != 0
+             || check_antenna_passed(rig, "1", RIG_ANT_1) != 0
+             || check_antenna_passed(rig, "32", RIG_ANT_N(31)) != 0;
+
+    caps->set_ant = saved_set_ant;
+    caps->get_ant = saved_get_ant;
+    return failed ? 1 : 0;
+}
+
 static int check_get_clock_failure_response(RIG *rig, struct rig_caps *caps)
 {
     static const unsigned char expected[] = "RPRT -4\n";
@@ -2238,11 +2812,14 @@ int main(void)
             || check_startup_argument_redaction() != 0
             || check_batch_password_redaction(rig) != 0
             || check_socket_timeouts() != 0
+            || check_reply_buffering() != 0
             || check_powerstat_refresh(rig) != 0
             || check_password_authorization(rig) != 0
             || check_invalid_vfo_line_recovery(rig) != 0
 #ifdef HAVE_SOCKETPAIR
             || check_client_wait_lock_scope(rig) != 0
+            || check_stream_client_address(rig) != 0
+            || check_stream_ownership_failure_flag(rig) != 0
 #endif
        )
     {
@@ -2382,6 +2959,9 @@ int main(void)
                                          -RIG_EINVAL,
                                          "clock timestamp without decimal separator") != 0
                 || check_get_clock_failure_response(rig, &caps) != 0
+                || check_antenna_range(rig, &caps) != 0
+                || check_reopen_policy() != 0
+                || check_request_failure_flag(rig, &caps) != 0
                 || check_locale_decimal_output(rig) != 0)
         {
             rig_cleanup(rig);

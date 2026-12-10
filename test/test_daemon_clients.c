@@ -72,14 +72,17 @@ TEST_LIST =
 #else
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -531,9 +534,544 @@ void test_ampctld_sessions_survive_churn(void)
 }
 
 
+/* How long a query from a well-behaved client may take while another client
+ * has stopped reading its replies. The dummy backend answers in well under a
+ * millisecond; a reply that waits on the stalled client's send timeout
+ * (RIGCTLD_SEND_TIMEOUT_SECONDS, 2 s, once per blocked write) misses this. */
+#define STALLED_NEIGHBOUR_BUDGET_MS 1000
+
+/* At most this much command text is queued to the stalled client before
+ * giving up on filling its buffers. */
+#define STALL_FILL_LIMIT (32 * 1024 * 1024)
+
+/* The stalled client's unread replies must stop growing for this long, and
+ * must do so within the limit. */
+#define STALL_SETTLED_MS      300
+#define STALL_SETTLE_LIMIT_MS 10000
+
+static long now_ms(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000L + tv.tv_usec / 1000;
+}
+
+/* Unread reply bytes queued at this end of the socket. */
+static int unread_bytes(int sock)
+{
+    int count = 0;
+
+    if (ioctl(sock, FIONREAD, &count) != 0)
+    {
+        return -1;
+    }
+
+    return count;
+}
+
+/* Connect a client that never reads, and queue \\dump_caps requests to it
+ * until no more fit. Each reply is about 10 KB, so the daemon's writes to
+ * this client back up within a few dozen requests: once this end's receive
+ * buffer has stopped filling, the daemon can only be filling its own send
+ * buffer, which takes it a fraction of a second at most, and then it is
+ * blocked on the write. Returns the socket, or -1 if that state could not be
+ * reached. */
+static int connect_stalled_client(int port)
+{
+    char block[4096];
+    const char *request = "\\dump_caps\n";
+    size_t request_len = strlen(request);
+    size_t filled = 0;
+    long queued = 0;
+    int unread = 0;
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    long settled_since;
+    long started;
+
+    if (sock < 0)
+    {
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0
+            || fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK) != 0)
+    {
+        close(sock);
+        return -1;
+    }
+
+    while (filled + request_len <= sizeof(block))
+    {
+        memcpy(block + filled, request, request_len);
+        filled += request_len;
+    }
+
+    while (queued < STALL_FILL_LIMIT)
+    {
+        ssize_t n = send(sock, block, filled, 0);
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            break;
+        }
+
+        if (n < 0)
+        {
+            TEST_MSG("stalled client was disconnected after %ld bytes: %s",
+                     queued, strerror(errno));
+            close(sock);
+            return -1;
+        }
+
+        queued += n;
+    }
+
+    started = now_ms();
+    settled_since = started;
+
+    while (now_ms() - started < STALL_SETTLE_LIMIT_MS)
+    {
+        int now_unread = unread_bytes(sock);
+
+        if (now_unread < 0)
+        {
+            break;
+        }
+
+        if (now_unread != unread)
+        {
+            unread = now_unread;
+            settled_since = now_ms();
+        }
+        else if (unread > 0 && now_ms() - settled_since >= STALL_SETTLED_MS)
+        {
+            return sock;
+        }
+
+        usleep(10 * 1000);
+    }
+
+    TEST_MSG("replies to the stalled client did not settle: %d bytes unread",
+             unread);
+    close(sock);
+    return -1;
+}
+
+/* How long the daemon may take to give up on the stalled client and close
+ * its connection. The close is what RIGCTLD_SEND_TIMEOUT_SECONDS is for;
+ * this watchdog is deliberately not derived from it, so that a daemon that
+ * never closes fails the test rather than the test's own timing. */
+#define STALL_CLOSE_WATCHDOG_MS 15000
+
+/* Wait for the daemon to close the stalled connection, seen from this end
+ * as the socket reporting hang-up or an error (the daemon closes it with
+ * unread requests pending, which resets the connection), and then read it
+ * to the end. Nothing is read before that: reading would let the daemon's
+ * blocked write go through, and the daemon would carry on serving. Returns
+ * 0 once the connection has ended. */
+static int wait_for_daemon_close(int sock)
+{
+    long started = now_ms();
+    char discard[4096];
+
+    while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
+    {
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+
+        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
+        {
+            break;
+        }
+    }
+
+    if (now_ms() - started >= STALL_CLOSE_WATCHDOG_MS)
+    {
+        TEST_MSG("the daemon did not close the stalled connection within %d ms",
+                 STALL_CLOSE_WATCHDOG_MS);
+        return -1;
+    }
+
+    while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
+    {
+        ssize_t n = recv(sock, discard, sizeof(discard), MSG_DONTWAIT);
+
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                       && errno != EINTR))
+        {
+            return 0;
+        }
+
+        if (n < 0)
+        {
+            usleep(10 * 1000);
+        }
+    }
+
+    TEST_MSG("the stalled connection kept delivering replies after hang-up");
+    return -1;
+}
+
+/* A client that sends requests but never reads its replies must not hold up
+ * other clients: rigctld prepares each reply under the rig lock and sends it
+ * after releasing it, so only the stalled client's own thread blocks, and
+ * the daemon then closes that client's connection. */
+void test_rigctld_stalled_client_does_not_block_others(void)
+{
+    struct daemon_proc proc;
+    int stalled;
+    long started;
+    long elapsed;
+    enum session_result result;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    stalled = connect_stalled_client(proc.port);
+
+    if (!TEST_CHECK_(stalled >= 0, "could not stall a client"))
+    {
+        dump_log(&proc);
+        stop_daemon(&proc);
+        return;
+    }
+
+    started = now_ms();
+    result = session(proc.port, rigctld_spec.query);
+    elapsed = now_ms() - started;
+
+    TEST_CHECK_(result == SESSION_ANSWERED,
+                "the other client's query was not answered (%d)", result);
+    TEST_CHECK_(elapsed <= STALLED_NEIGHBOUR_BUDGET_MS,
+                "the other client waited %ld ms behind the stalled client",
+                elapsed);
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
+
+    if (result != SESSION_ANSWERED || elapsed > STALLED_NEIGHBOUR_BUDGET_MS)
+    {
+        dump_log(&proc);
+    }
+
+    if (!TEST_CHECK_(wait_for_daemon_close(stalled) == 0,
+                     "the daemon did not close the stalled connection"))
+    {
+        dump_log(&proc);
+    }
+
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
+    close(stalled);
+    stop_daemon(&proc);
+}
+
+
+/* Watchdog for each step of an exchange with the daemon: a prompt or a
+ * reply that does not arrive at all, which is the failure looked for. */
+#define EXCHANGE_TIMEOUT_MS 5000
+
+/* The prompts rigctl_parse() sends for a dummy memory channel in
+ * extended-response mode, in order, and the value each is answered with. */
+static const struct
+{
+    const char *prompt;
+    const char *value;
+} channel_fields[] =
+{
+    { "Bank Num: ", "0\n" },
+    { "ant: ", "1\n" },
+    { "Frequency: ", "14250000\n" },
+    { "mode (FM,LSB,etc...): ", "USB\n" },
+    { "width: ", "2400\n" },
+    { "tx freq: ", "14250000\n" },
+    { "tx mode (FM,LSB,etc...): ", "USB\n" },
+    { "tx width: ", "2400\n" },
+    { "split (0,1): ", "0\n" },
+    { "rptr shift (+-0): ", "0\n" },
+    { "rptr offset: ", "0\n" },
+    { "tuning step: ", "0\n" },
+    { "rit (Hz,0=off): ", "0\n" },
+    { "xit (Hz,0=off): ", "0\n" },
+    { "funcs: ", "0\n" },
+    { "ctcss tone freq in tenth of Hz (0=off): ", "0\n" },
+    { "ctcss sql freq in tenth of Hz (0=off): ", "0\n" },
+    { "dcs code: ", "0\n" },
+    { "dcs sql: ", "0\n" },
+    { "scan group: ", "0\n" },
+    { "flags: ", "0\n" },
+    { "channel desc: ", "prompted\n" },
+};
+
+/* Why the last read from the daemon gave up, for the check that reports it. */
+static char exchange_failure[256];
+
+/* Read from the daemon until `expected` has arrived after the text already
+ * consumed (the daemon may send several pieces in one segment), or the
+ * watchdog fires. Returns 0 when it has, with `*consumed` moved past it. */
+static int read_until(int sock, char *buf, size_t size, size_t *got,
+                      size_t *consumed, const char *expected)
+{
+    for (;;)
+    {
+        const char *found;
+        ssize_t n;
+
+        buf[*got] = '\0';
+        found = strstr(buf + *consumed, expected);
+
+        if (found != NULL)
+        {
+            *consumed = (size_t)(found - buf) + strlen(expected);
+            return 0;
+        }
+
+        if (*got >= size - 1)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "no room for the daemon's reply after %zu bytes", *got);
+            return -1;
+        }
+
+        n = recv(sock, buf + *got, size - 1 - *got, 0);
+
+        if (n <= 0)
+        {
+            buf[*got] = '\0';
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "waiting for '%s': %s after '%s'", expected,
+                     n == 0 ? "connection closed" : strerror(errno), buf);
+            return -1;
+        }
+
+        *got += (size_t)n;
+    }
+}
+
+/* A set_channel in extended-response mode prompts for each field of the
+ * channel, and a client sends each value only once it has seen the prompt.
+ * rigctld buffers replies until the rig lock is released, so the header and
+ * the prompts, written before the values are read, have to be delivered
+ * before the daemon waits for the client. */
+void test_rigctld_set_channel_prompts_reach_the_client(void)
+{
+    struct daemon_proc proc;
+    struct timeval tv = { EXCHANGE_TIMEOUT_MS / 1000,
+                          (EXCHANGE_TIMEOUT_MS % 1000) * 1000 };
+    const char *command = "+\\set_channel 1\n";
+    char buf[4096];
+    size_t got = 0;
+    size_t consumed = 0;
+    size_t i;
+    int sock;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    sock = connect_to(proc.port);
+
+    if (!TEST_CHECK_(sock >= 0, "could not connect to rigctld"))
+    {
+        stop_daemon(&proc);
+        return;
+    }
+
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    TEST_CHECK(send(sock, command, strlen(command), 0)
+               == (ssize_t)strlen(command));
+
+    if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed,
+                                "set_channel: 1\n") == 0,
+                     "the extended response header did not arrive: %s",
+                     exchange_failure))
+    {
+        dump_log(&proc);
+        close(sock);
+        stop_daemon(&proc);
+        return;
+    }
+
+    for (i = 0; i < sizeof(channel_fields) / sizeof(channel_fields[0]); i++)
+    {
+        const char *value = channel_fields[i].value;
+
+        if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed,
+                                    channel_fields[i].prompt) == 0,
+                         "prompt %zu '%s' did not arrive: %s", i,
+                         channel_fields[i].prompt, exchange_failure))
+        {
+            dump_log(&proc);
+            close(sock);
+            stop_daemon(&proc);
+            return;
+        }
+
+        TEST_CHECK(send(sock, value, strlen(value), 0) == (ssize_t)strlen(value));
+    }
+
+    /* Every value was read and the command ran: the dummy backend's own
+     * verdict on the channel (it wants ext_levels) is not the point here. */
+    got = 0;
+    consumed = 0;
+
+    if (!TEST_CHECK_(read_until(sock, buf, sizeof(buf), &got, &consumed, "\n") == 0
+                     && strncmp(buf, "RPRT ", 5) == 0,
+                     "set_channel was not answered with a status: '%s' %s",
+                     buf, exchange_failure))
+    {
+        dump_log(&proc);
+    }
+
+    close(sock);
+    stop_daemon(&proc);
+}
+
+
+/* Send one line and read the reply up to and including its "RPRT" line
+ * (extended-response replies have several lines before it). Returns 0 with
+ * the reply in `buf`. */
+static int exchange(int sock, const char *line, char *buf, size_t size)
+{
+    size_t got = 0;
+
+    if (send(sock, line, strlen(line), 0) != (ssize_t)strlen(line))
+    {
+        snprintf(exchange_failure, sizeof(exchange_failure), "send: %s",
+                 strerror(errno));
+        return -1;
+    }
+
+    buf[0] = '\0';
+
+    for (;;)
+    {
+        const char *rprt = strstr(buf, "RPRT ");
+        ssize_t n;
+
+        if (rprt != NULL && strchr(rprt, '\n') != NULL)
+        {
+            return 0;
+        }
+
+        if (got >= size - 1)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "no room for the daemon's reply after %zu bytes", got);
+            return -1;
+        }
+
+        n = recv(sock, buf + got, size - 1 - got, 0);
+
+        if (n <= 0)
+        {
+            snprintf(exchange_failure, sizeof(exchange_failure),
+                     "waiting for the status of '%s': %s", line,
+                     n == 0 ? "connection closed" : strerror(errno));
+            return -1;
+        }
+
+        got += (size_t)n;
+        buf[got] = '\0';
+    }
+}
+
+/* A request that fails in the daemon itself, here a set_channel on a channel
+ * the rig has no capabilities for, is reported to its client and nothing
+ * more: the rig is not reopened, so another client's stream, which a reopen
+ * would close, stays open. */
+void test_rigctld_request_failure_keeps_other_streams(void)
+{
+    struct daemon_proc proc;
+    struct timeval tv = { EXCHANGE_TIMEOUT_MS / 1000,
+                          (EXCHANGE_TIMEOUT_MS % 1000) * 1000 };
+    char reply[2048];
+    char status_command[64];
+    const char *id_text;
+    int stream_id = -1;
+    int streamer;
+    int other;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    if (start_daemon(&rigctld_spec, &proc) != 0)
+    {
+        stop_daemon(&proc);
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    streamer = connect_to(proc.port);
+    other = connect_to(proc.port);
+
+    if (!TEST_CHECK_(streamer >= 0 && other >= 0, "could not connect to rigctld"))
+    {
+        stop_daemon(&proc);
+        return;
+    }
+
+    setsockopt(streamer, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(other, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (!TEST_CHECK_(exchange(streamer, "+\\stream_open AUDIO_RX PCM_S16 48000\n",
+                              reply, sizeof(reply)) == 0
+                     && (id_text = strstr(reply, "stream_id: ")) != NULL
+                     && sscanf(id_text, "stream_id: %d", &stream_id) == 1,
+                     "stream_open failed: '%s' %s", reply, exchange_failure))
+    {
+        dump_log(&proc);
+        close(streamer);
+        close(other);
+        stop_daemon(&proc);
+        return;
+    }
+
+    TEST_CHECK_(exchange(other, "\\set_channel 99\n", reply, sizeof(reply)) == 0
+                && strcmp(reply, "RPRT -2\n") == 0,
+                "set_channel on an unknown channel got '%s' %s", reply,
+                exchange_failure);
+
+    snprintf(status_command, sizeof(status_command), "+\\stream_status %d\n",
+             stream_id);
+
+    if (!TEST_CHECK_(exchange(streamer, status_command, reply, sizeof(reply)) == 0
+                     && strstr(reply, "RPRT 0\n") != NULL,
+                     "the other client's stream %d did not survive: '%s' %s",
+                     stream_id, reply, exchange_failure))
+    {
+        dump_log(&proc);
+    }
+
+    TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
+    close(streamer);
+    close(other);
+    stop_daemon(&proc);
+}
+
+
 TEST_LIST =
 {
     { "rigctld_sessions_survive_churn", test_rigctld_sessions_survive_churn },
+    { "rigctld_stalled_client_does_not_block_others",
+      test_rigctld_stalled_client_does_not_block_others },
+    { "rigctld_set_channel_prompts_reach_the_client",
+      test_rigctld_set_channel_prompts_reach_the_client },
+    { "rigctld_request_failure_keeps_other_streams",
+      test_rigctld_request_failure_keeps_other_streams },
     { "rotctld_sessions_survive_churn", test_rotctld_sessions_survive_churn },
     { "ampctld_sessions_survive_churn", test_ampctld_sessions_survive_churn },
     { NULL, NULL }

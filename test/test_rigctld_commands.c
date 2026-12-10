@@ -5633,6 +5633,37 @@ void test_cmd_stream_open_multicast_bad_addr(void)
 }
 
 
+/* A repeated multicast= key: the last value is the one used. */
+void test_cmd_stream_open_multicast_last_key_wins(void)
+{
+    RIG *rig = stream_test_begin();
+    multicast_capture_begin(0);
+    char buf[1024];
+    char mcast_addr[64] = "";
+    int stream_id = -1, udp_port = -1;
+
+    /* The first value is not a multicast address and would be rejected on
+     * its own; the second belongs to this process. */
+    int ret = run_mcast_open(rig,
+                             "\\stream_open AUDIO_RX PCM_S16 48000 "
+                             "multicast=192.168.1.1:5000", 0, "",
+                             buf, sizeof(buf));
+    TEST_CHECK(ret == 0);
+    TEST_MSG("stream_open returned %d: '%s'", ret, buf);
+
+    TEST_CHECK(parse_open_response(buf, &stream_id, &udp_port) == 0);
+    TEST_CHECK(udp_port == mcast_port(0));
+    TEST_CHECK(parse_ext_str(buf, "multicast", mcast_addr,
+                             sizeof(mcast_addr)) == 0);
+    TEST_CHECK(strcmp(mcast_addr, MCAST_GROUP) == 0);
+    TEST_MSG("multicast: got '%s', expected '%s'", mcast_addr, MCAST_GROUP);
+
+    multicast_expect_progress(stream_id, 2);
+    multicast_close(rig, stream_id);
+    stream_test_end(rig);
+}
+
+
 void test_cmd_stream_open_multicast_duplicate(void)
 {
     RIG *rig = stream_test_begin();
@@ -7041,6 +7072,7 @@ TEST_LIST =
     { "cmd_stream_open_multicast_ipv4",     test_cmd_stream_open_multicast_ipv4 },
     { "cmd_stream_open_multicast_tx_rejected", test_cmd_stream_open_multicast_tx_rejected },
     { "cmd_stream_open_multicast_bad_addr", test_cmd_stream_open_multicast_bad_addr },
+    { "cmd_stream_open_multicast_last_key_wins", test_cmd_stream_open_multicast_last_key_wins },
     { "cmd_stream_open_multicast_duplicate", test_cmd_stream_open_multicast_duplicate },
     { "cmd_stream_open_multicast_ttl_override", test_cmd_stream_open_multicast_ttl_override },
     { "cmd_stream_status_multicast",        test_cmd_stream_status_multicast },

@@ -1421,9 +1421,10 @@ void *handle_socket(void *arg)
     int my_client_slot = handle_data_arg->client_slot;
     unsigned int clients;
 
-    if (auth_timeout_active
-            && rigctld_socket_set_timeout(handle_data_arg->sock,
-                                          RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+    if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                    auth_timeout_active
+                                    ? RIGCTLD_AUTH_TIMEOUT_SECONDS : 0,
+                                    RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
     {
         goto handle_exit;
     }
@@ -1471,14 +1472,30 @@ void *handle_socket(void *arg)
 
     do
     {
+        struct rigctld_reply reply;
+        int reply_status;
+
         rig_debug(RIG_DEBUG_TRACE, "%s: doing rigctl_parse vfo_mode=%d, secure=%d\n",
                   __func__, handle_data_arg->vfo_mode,
                   handle_data_arg->use_password);
-        retcode = rigctl_parse(handle_data_arg->rig, fsockin, fsockout, NULL, 0,
+
+        if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+        {
+            break;
+        }
+
+        /* The reply is prepared while rigctl_parse() holds the rig lock and
+         * sent once it has released it, so a client that has stopped reading
+         * stalls only its own thread. A command that prompts for more input
+         * flushes the reply so far through handle_data.reply. */
+        handle_data_arg->reply = &reply;
+        retcode = rigctl_parse(handle_data_arg->rig, fsockin, reply.stream, NULL, 0,
                                mutex_rigctld, 1, 0,
                                &handle_data_arg->vfo_mode, send_cmd_term,
                                &ext_resp, &my_resp_sep,
                                handle_data_arg->use_password);
+        handle_data_arg->reply = NULL;
+        reply_status = rigctld_reply_send(&reply);
 
         if (retcode != 0)
         {
@@ -1488,7 +1505,8 @@ void *handle_socket(void *arg)
 
         if (auth_timeout_active && handle_data_arg->is_passwordOK)
         {
-            if (rigctld_socket_set_timeout(handle_data_arg->sock, 0) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock, 0,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }
@@ -1508,8 +1526,9 @@ void *handle_socket(void *arg)
         {
             powerstat_refreshed = 0;
 
-            if (rigctld_socket_set_timeout(handle_data_arg->sock,
-                                           RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                            RIGCTLD_AUTH_TIMEOUT_SECONDS,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }
@@ -1563,10 +1582,21 @@ void *handle_socket(void *arg)
             }
         }
 
-        // if we get a hard error we try to reopen the rig again
+        // A hard error that rigctl_parse() traced to the request or to its
+        // own stream setup has been reported to the client; the rig is fine,
+        // so keep it open for the other clients and keep serving this one.
+        if (retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode)
+                && handle_data_arg->request_failed)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: request failed with %d; rig stays open\n",
+                      __func__, retcode);
+            retcode = RIG_OK;
+        }
+
+        // if we get a hard error from the rig we try to reopen it
         // this should cover short dropouts that can occur
         if ((!handle_data_arg->use_password || handle_data_arg->is_passwordOK)
-                && retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode))
+                && rigctld_rig_failed(retcode, handle_data_arg->request_failed))
         {
             int retry = 3;
             int rig_opened;
@@ -1609,6 +1639,15 @@ void *handle_socket(void *arg)
             }
             while (!ctrl_c && !rig_opened && retry-- > 0
                     && retcode != RIG_OK);
+        }
+
+        /* The client stopped reading or went away. Its command's result has
+         * been handled above for the shared rig; now close this connection. */
+        if (reply_status != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: write to client failed, closing connection\n",
+                      __func__);
+            break;
         }
     }
     while (!ctrl_c && (retcode == RIG_OK || RIG_IS_SOFT_ERRCODE(retcode)));
