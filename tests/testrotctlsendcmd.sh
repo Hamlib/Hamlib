@@ -98,14 +98,18 @@ then
         my ($listen, $daemon) = @ARGV;
         my $srv = IO::Socket::INET->new(LocalAddr => "127.0.0.1",
             LocalPort => $listen, Listen => 1, ReuseAddr => 1) or exit 1;
-        print STDOUT "ready\n"; STDOUT->flush;
+        $| = 1;
+        print STDOUT "ready\n";
         my $cli = $srv->accept or exit 1;
         my $up = IO::Socket::INET->new("127.0.0.1:$daemon") or exit 1;
         my $sel = IO::Select->new($cli, $up);
         while (my @r = $sel->can_read) {
             for my $fh (@r) {
                 sysread($fh, my $buf, 4096) or exit 0;
-                if ($fh == $cli && $buf =~ /^w /) { syswrite($cli, "RPRT -1\n"); }
+                if ($fh == $cli && $buf =~ /^w /) {
+                    print STDOUT "answered\n";
+                    syswrite($cli, "RPRT -1\n");
+                }
                 elsif ($fh == $cli) { syswrite($up, $buf); }
                 else { syswrite($cli, $buf); }
             }
@@ -113,23 +117,39 @@ then
     proxy=$!
     tries=0
 
-    while test $tries -lt 50 && ! grep -q ready "$log.proxy"
+    while test $tries -lt 50 && ! grep -q ready "$log.proxy" 2>/dev/null
     do
         sleep 0.1
         tries=$((tries + 1))
     done
 
-    status=0
-    out=$(./rotctl -m 2 -r "127.0.0.1:$pport" w 'HE LLO' 2>/dev/null) || status=$?
+    # Without the proxy (its port may be taken) there is nothing to check
+    if grep -q ready "$log.proxy" 2>/dev/null
+    then
+        status=0
+        out=$(./rotctl -m 2 -r "127.0.0.1:$pport" w 'HE LLO' 2>/dev/null) \
+            || status=$?
+
+        if ! grep -q answered "$log.proxy"
+        then
+            echo "send_cmd did not reach the proxy as a w command" >&2
+            exit 1
+        fi
+
+        if test $status -eq 0 || echo "$out" | grep -q RPRT
+        then
+            echo "an RPRT error from rotctld was not reported (exit $status): $out" >&2
+            exit 1
+        fi
+    else
+        echo "RPRT check skipped: the proxy did not start" >&2
+    fi
+
     kill "$proxy" 2>/dev/null || true
     wait "$proxy" 2>/dev/null || true
     proxy=
-
-    if test $status -eq 0 || echo "$out" | grep -q RPRT
-    then
-        echo "an RPRT error from rotctld was not reported (exit $status): $out" >&2
-        exit 1
-    fi
+else
+    echo "RPRT check skipped: no perl" >&2
 fi
 
 kill "$pid"

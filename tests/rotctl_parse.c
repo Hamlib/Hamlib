@@ -2548,6 +2548,7 @@ static int netrotctl_status(const char *line, int *status)
         return 0;
     }
 
+    errno = 0;
     val = strtol(p, &end, 10);
 
     while (*end == '\r' || *end == '\n')
@@ -2555,7 +2556,7 @@ static int netrotctl_status(const char *line, int *status)
         end++;
     }
 
-    if (*end != '\0' || val < INT_MIN || val > INT_MAX)
+    if (*end != '\0' || errno == ERANGE || val < INT_MIN || val > INT_MAX)
     {
         return 0;
     }
