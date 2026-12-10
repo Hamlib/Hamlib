@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef HAVE_LIBREADLINE
 #  if defined(HAVE_READLINE_READLINE_H)
@@ -2531,6 +2532,40 @@ declare_proto_rot(dump_state)
 
 
 /*
+ * Returns 1 and sets *status if line is exactly an "RPRT <status>" line
+ * of the rotctld protocol, else 0.
+ */
+static int netrotctl_status(const char *line, int *status)
+{
+    const char *p = line + strlen(NETROTCTL_RET);
+    char *end;
+    long val;
+
+    if (strncmp(line, NETROTCTL_RET, strlen(NETROTCTL_RET)) != 0
+            || !(isdigit((unsigned char) *p)
+                 || (*p == '-' && isdigit((unsigned char) p[1]))))
+    {
+        return 0;
+    }
+
+    val = strtol(p, &end, 10);
+
+    while (*end == '\r' || *end == '\n')
+    {
+        end++;
+    }
+
+    if (*end != '\0' || val < INT_MIN || val > INT_MAX)
+    {
+        return 0;
+    }
+
+    *status = (int) val;
+    return 1;
+}
+
+
+/*
  * Special debugging purpose send command display reply until there's a
  * timeout.
  *
@@ -2562,6 +2597,12 @@ declare_proto_rot(send_cmd)
          * line would be parsed as commands of its own.
          */
         if (arg1[0] == '\0' || strlen(arg1) > MAXARGSZ - 2)
+        {
+            return -RIG_EINVAL;
+        }
+
+        /* a literal newline would end the command early and start another */
+        if (strchr(arg1, '\n') != NULL)
         {
             return -RIG_EINVAL;
         }
@@ -2649,6 +2690,13 @@ declare_proto_rot(send_cmd)
         else
         {
             buf[BUFSZ - 1] = '\0';
+        }
+
+        /* rotctld reports a failed send_cmd as an "RPRT <status>" line */
+        if (rot->caps->rot_model == ROT_MODEL_NETROTCTL
+                && netrotctl_status((const char *) buf, &retval))
+        {
+            return retval;
         }
 
         fprintf(fout, "%s\n", buf);
