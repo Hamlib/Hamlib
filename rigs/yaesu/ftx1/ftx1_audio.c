@@ -829,9 +829,12 @@ int ftx1_set_power(RIG *rig, float val)
 
     if (head_type == FTX1_HEAD_UNKNOWN)
     {
-        if (ftx1_read_power(rig, &head_type, NULL) != RIG_OK)
+        /* without the head the setting's format and scale aren't known */
+        int ret = ftx1_read_power(rig, &head_type, NULL);
+
+        if (ret != RIG_OK)
         {
-            head_type = FTX1_HEAD_FIELD;
+            return ret;
         }
 
         /* Small delay after query */
@@ -875,16 +878,27 @@ int ftx1_set_power(RIG *rig, float val)
  */
 int ftx1_get_power(RIG *rig, float *val)
 {
+    int detected_head = ftx1_get_head_type(rig);
     int head_type;
     float watts;
     int ret = ftx1_read_power(rig, &head_type, &watts);
 
-    if (ret == RIG_OK)
+    if (ret != RIG_OK)
     {
-        *val = ftx1_watts_to_normalized(watts, head_type);
+        return ret;
     }
 
-    return ret;
+    /* the conversions use the detected head; don't mix two heads' scales */
+    if (detected_head != FTX1_HEAD_UNKNOWN && head_type != detected_head)
+    {
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: PC reply is from another head (%d, not %d)\n", __func__,
+                  head_type, detected_head);
+        return -RIG_EPROTO;
+    }
+
+    *val = ftx1_watts_to_normalized(watts, head_type);
+    return RIG_OK;
 }
 
 int ftx1_get_rfpower_meter(RIG *rig, bool in_watts, float *val)
@@ -1469,27 +1483,42 @@ int ftx1_stop_voice_msg(RIG *rig)
 int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
                     rmode_t mode)
 {
+    /* one read of the head picks the scale; it may run outside the rig lock */
+    int head_type = ftx1_get_head_type(rig);
+
     (void) freq;
     (void) mode;
 
-    ENTERFUNC;
+    ENTERFUNC2;
 
-    *mwpower = (unsigned int)(ftx1_normalized_to_watts(power, ftx1_get_head_type(rig)) * 1000.0 + 0.5);
+    if (head_type == FTX1_HEAD_UNKNOWN)
+    {
+        RETURNFUNC2(-RIG_ENAVAIL);
+    }
 
-    RETURNFUNC(RIG_OK);
+    *mwpower = (unsigned int)(ftx1_normalized_to_watts(power, head_type) * 1000.0 + 0.5);
+
+    RETURNFUNC2(RIG_OK);
 }
 
 
 int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
                     rmode_t mode)
 {
+    /* one read of the head picks the scale; it may run outside the rig lock */
+    int head_type = ftx1_get_head_type(rig);
 
     (void) freq;
     (void) mode;
 
-    ENTERFUNC;
+    ENTERFUNC2;
 
-    *power = ftx1_watts_to_normalized(mwpower / 1000.0, ftx1_get_head_type(rig));
+    if (head_type == FTX1_HEAD_UNKNOWN)
+    {
+        RETURNFUNC2(-RIG_ENAVAIL);
+    }
 
-    RETURNFUNC(RIG_OK);
+    *power = ftx1_watts_to_normalized(mwpower / 1000.0, head_type);
+
+    RETURNFUNC2(RIG_OK);
 }

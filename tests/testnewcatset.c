@@ -1347,6 +1347,88 @@ static int test_ftx1_field_scale(void)
                          check_ftx1_field_scale);
 }
 
+/* no head yet: no scale, until a PC reply gives one */
+static int convert_ftx1_unknown_head(RIG *rig)
+{
+    unsigned int mwpower = 0;
+    float power = -1.0f;
+    int ret;
+
+    if (rig_power2mW(rig, &mwpower, 0.5f, 14074000, RIG_MODE_USB) != -RIG_ENAVAIL
+            || rig_mW2power(rig, &power, 5000, 14074000, RIG_MODE_USB)
+            != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "FTX-1 unknown head: conversions didn't fail\n");
+        return -RIG_EPROTO;
+    }
+
+    ret = expect_ftx1_level(rig, RIG_OK, 0.5f);
+
+    if (ret == RIG_OK
+            && (rig_power2mW(rig, &mwpower, 0.5f, 14074000, RIG_MODE_USB) != RIG_OK
+                || mwpower != 5000))
+    {
+        fprintf(stderr, "FTX-1 recovered head: power2mW(0.5) %u mW\n", mwpower);
+        ret = -RIG_EPROTO;
+    }
+
+    return ret;
+}
+
+/* no head and no PC reply: nothing is set */
+static int set_ftx1_unknown_head(RIG *rig)
+{
+    int ret = set_ftx1_power(rig, 0.5f);
+
+    if (ret == RIG_OK)
+    {
+        fprintf(stderr, "FTX-1 unknown head: set succeeded\n");
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int read_ftx1_other_head(RIG *rig)
+{
+    return expect_ftx1_level(rig, -RIG_EPROTO, 0.0f);
+}
+
+static int test_ftx1_head_consistency(void)
+{
+    static const struct cat_exchange unknown[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "?;" },
+        { "VE4;", "?;" },
+        { "PC;", "PC1005;" },
+    };
+    static const struct cat_exchange unknown_set[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "?;" },
+        { "VE4;", "?;" },
+        { "PC;", "?;" },
+    };
+    static const struct cat_exchange other_head[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "PC;", "PC2050;" },
+    };
+
+    return run_ftx1_case("FTX-1 unknown head conversions", unknown,
+                         sizeof(unknown) / sizeof(unknown[0]),
+                         convert_ftx1_unknown_head)
+           || run_ftx1_case("FTX-1 unknown head set", unknown_set,
+                            sizeof(unknown_set) / sizeof(unknown_set[0]),
+                            set_ftx1_unknown_head)
+           || run_ftx1_case("FTX-1 PC reply from another head", other_head,
+                            sizeof(other_head) / sizeof(other_head[0]),
+                            read_ftx1_other_head);
+}
+
 int main(void)
 {
     int result;
@@ -1401,7 +1483,8 @@ int main(void)
              || test_ftx1_head_change_on_reopen() != 0
              || test_ftx1_power_replies() != 0
              || test_ftx1_power_limits() != 0
-             || test_ftx1_field_scale() != 0;
+             || test_ftx1_field_scale() != 0
+             || test_ftx1_head_consistency() != 0;
 
 #ifdef _WIN32
     WSACleanup();
