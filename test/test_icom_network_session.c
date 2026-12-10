@@ -715,15 +715,19 @@ void test_session_civ_silence_is_link_timeout(void)
 
     mock_start(&mock);
     capability_config(&config, &mock, "IC-7610");
-    config.liveness_timeout_ms = 1000;
+    config.liveness_timeout_ms = 60000;
+    /* Connection setup drains the handshake traffic, leaving no packet that
+     * can refresh the injected CI-V age. */
+    mock.civ_idle_ms = 0;
+    mock.civ_no_ping_reply = 1;
     s = icom_network_session_alloc(&config);
     TEST_ASSERT(s != NULL);
     TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
 
-    /* healthy for longer than the timeout first */
-    TEST_CHECK(wait_lost(s, 1500) < 0);
-
     mock.civ_silent = 1;
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CONTROL, 0);
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CIV,
+                                         config.liveness_timeout_ms + 1);
     waited = wait_lost(s, 3000);
     TEST_CHECK_(waited >= 0, "still valid 3 s after CI-V went silent");
     TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
@@ -745,16 +749,29 @@ void test_session_civ_pings_alone_are_link_timeout(void)
 
     mock_start(&mock);
     capability_config(&config, &mock, "IC-7610");
-    config.liveness_timeout_ms = 1000;
+    config.liveness_timeout_ms = 60000;
+    mock.civ_idle_ms = 0;
     s = icom_network_session_alloc(&config);
     TEST_ASSERT(s != NULL);
     TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
 
-    TEST_CHECK(wait_lost(s, 1500) < 0);
-
     mock.civ_pings_only = 1;
-    waited = wait_lost(s, 3000);
-    TEST_CHECK_(waited >= 0, "still valid 3 s after the CI-V stream stopped");
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CONTROL, 0);
+    /* Leave time for the ping round trip. A ping that wrongly refreshes
+     * liveness moves expiry a full 60 seconds away. */
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CIV,
+                                         config.liveness_timeout_ms - 5000);
+
+    mock.saw_ping_reply = 0;
+    mock.ask_ping = 1;
+    for (waited = 0; waited < 300 && !mock.saw_ping_reply; waited++)
+    {
+        hl_usleep(10000);
+    }
+    TEST_ASSERT_(mock.saw_ping_reply, "no CI-V ping reply within 3 s");
+
+    waited = wait_lost(s, 7000);
+    TEST_CHECK_(waited >= 0, "still valid 7 s after the CI-V stream stopped");
     TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
                 "reason %u", icom_network_session_loss_reason(s));
 
