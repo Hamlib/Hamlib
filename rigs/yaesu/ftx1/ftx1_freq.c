@@ -410,7 +410,7 @@ int ftx1_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs)
      * takes (use val.f for RIG_CONF_NUMERIC): 10 kHz on 28 and 50 MHz, 50 kHz
      * on 144 and 430 MHz. The radio itself would round an offset between
      * steps down, and the menu refuses one. */
-    step = multiplier * ftx1_menu_step(token);
+    step = (long) multiplier * ftx1_menu_step(token);
     val.f = (float)((offs / step + (offs % step >= (step + 1) / 2))
                     * (step / multiplier));
 
