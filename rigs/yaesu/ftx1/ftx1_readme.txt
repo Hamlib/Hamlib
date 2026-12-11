@@ -16,9 +16,14 @@ supporting three configurations:
 
   Configuration          Power Range    Detection
   ---------------------  -------------  ----------------------------------
-  Field Head (Battery)   0.5-6W         PC1xxx format, rejects 8W setting
-  Field Head (12V)       0.5-10W        PC1xxx format, accepts 8W setting
+  Field Head             0.5-10W        PC1xxx format (0.5-6W on battery)
   SPA-1/Optima           5-100W         PC2xxx format, VE4 returns version
+
+RF power is relative to the head's maximum: 1.0 is 10 W on the Field Head
+and 100 W on the SPA-1, in every band and mode. The radio limits a setting
+to its MAX POWER menus (per band, AM, QRP MODE, and on battery the battery
+menu), which can change while the rig is open; a setting the radio limits
+this way is reported as done.
 
 Note: Radio ID (ID;) always returns 0840 for ALL configurations.
 
@@ -73,19 +78,12 @@ Core Features:
 HEAD TYPE DETECTION
 ================================================================================
 
-Auto-detection on rig open uses two-stage process:
-
-Stage 1 - PC Command Format:
-  PC1xxx = Field Head (battery or 12V)
+Auto-detection on rig open reads the PC Command Format:
+  PC1xxx = Field Head (battery or external DC)
   PC2xxx = SPA-1/Optima
 
-Stage 2 - Power Probe (Field Head only):
-  Attempt to set 8W:
-  - If accepted (power >= 8W) → Field 12V (0.5-10W range)
-  - If rejected (stays <= 6W) → Field Battery (0.5-6W range)
-
-  The FTX-1 enforces hardware power limits based on actual power source.
-  Probe saves and restores original power setting.
+  The supply isn't detected: it can change while the rig is open, and the
+  radio enforces its battery limit itself.
 
 SPA-1 Confirmation:
   VE4 command returns firmware version if SPA-1 present, '?' if not.

@@ -30,17 +30,9 @@
  * FTX-1 rig ID constants
  *
  * The Radio ID command (ID;) always returns 0840 for ALL FTX-1 configurations.
- * Head type detection uses a two-stage process:
- *
- * Stage 1: PC Command Format
- *   PC1xxx = Field Head (battery or 12V)
+ * The head is detected from the PC reply's format:
+ *   PC1xxx = Field Head (battery or external DC)
  *   PC2xxx = Optima/SPA-1 (5-100W)
- *
- * Stage 2: Power Probe (Field Head Only)
- *   Attempt to set 8W power:
- *   - If radio accepts 8W → 12V power (0.5-10W range)
- *   - If radio rejects 8W (stays ≤6W) → Battery power (0.5-6W range)
- *   The probe saves and restores original power setting.
  */
 #define NC_RIGID_FTX1               0x840   /* Default rig model ID */
 #define FTX1_RADIO_ID               "0840"  /* Radio ID (same for all configs) */
@@ -48,43 +40,29 @@
 /*
  * FTX-1 head type constants
  *
- * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W steps)
- *   FIELD_12V:     0.5W - 10W (0.5W steps)
- *   SPA1:          5W - 100W (1W steps) - "Optima" when attached to Field
+ * The RF power scale depends only on the head, so 1.0 means the head's
+ * maximum in every band and mode:
+ *   FIELD: 10 W, in 0.1 W steps. On battery the radio itself limits the
+ *          Field head to its battery MAX POWER menu (6 W at most). The supply
+ *          can change while the rig is open (the radio lowers a stored 7.1 W
+ *          to 6 W the moment 12 V is unplugged) and the radio doesn't report
+ *          it, so the scale doesn't depend on it.
+ *   SPA1:  100 W, in 1 W steps ("Optima" when attached to the Field head).
  */
 #define FTX1_HEAD_UNKNOWN       0
-#define FTX1_HEAD_FIELD_BATTERY 1   /* Field Head on battery (0.5-6W) */
-#define FTX1_HEAD_FIELD_12V     2   /* Field Head on 12V (0.5-10W) */
+#define FTX1_HEAD_FIELD         2   /* Field Head, battery or external DC */
 #define FTX1_HEAD_SPA1          3   /* Optima/SPA-1 amplifier (5-100W) */
-#define FTX1_HEAD_FIELD_UNKNOWN_SOURCE 4
 
-/* Legacy alias for backwards compatibility */
-#define FTX1_HEAD_FIELD FTX1_HEAD_FIELD_12V
-
-/*
- * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
- *   FIELD_12V:     0.5W - 10W (0.5W increments)
- *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
- */
-#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
-#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
-#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
+#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum */
+#define FTX1_POWER_MAX_FIELD 10.0f        /* Field head maximum (external DC) */
 #define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
 #define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
 
 static inline float ftx1_max_watts(int head_type)
 {
-    if (head_type == FTX1_HEAD_FIELD_BATTERY)
+    if (head_type == FTX1_HEAD_FIELD)
     {
-        return FTX1_POWER_MAX_FIELD_BATTERY;
-    }
-
-    if (head_type == FTX1_HEAD_FIELD_12V
-            || head_type == FTX1_HEAD_FIELD_UNKNOWN_SOURCE)
-    {
-        return FTX1_POWER_MAX_FIELD_12V;
+        return FTX1_POWER_MAX_FIELD;
     }
 
     return FTX1_POWER_MAX_SPA1;
@@ -267,6 +245,7 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  */
 extern int ftx1_has_spa1(RIG *rig);
 extern int ftx1_get_head_type(RIG *rig);
+extern int ftx1_parse_power(const char *reply, int *p1, int *tenths);
 extern void ftx1_set_head_type(RIG *rig, int head_type);
 
 /*

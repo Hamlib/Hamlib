@@ -9,6 +9,13 @@ Please send Hamlib bug reports to hamlib-developer@lists.sourceforge.net
 
 
 Version 5.x -- future
+        * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
+          and the Field head now uses 10 W on battery as well (it was 6 W
+          on battery), so a stored RFPOWER level asks for more power on
+          battery than before (0.5 was 3 W and is now 5 W) and reads up to
+          0.6 there.  A setting the radio limits to its MAX POWER menus is
+          reported as done, and a rejected one as -RIG_ERJCTED.  GitHub
+          PR #2386.
         * Fix: Keep PTT overrides local to each rig instance without changing
           model capabilities. GitHub PR #2255.
         * rigctl/rigctld: Honor explicit PTT NONE selections and default to

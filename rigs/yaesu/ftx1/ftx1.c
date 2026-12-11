@@ -168,20 +168,12 @@ extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t fr
  *   1. Define token in ftx1_menu.h: #define TOK_XXX FTX1_TOKEN(g, s, i)
  *   2. Add entry to ftx1_menu_table[] in ftx1_menu.c with range/flags
  *   3. Add confparams entry here with matching token
- *
- * Known issues:
- *   - EX030601 (DIAL_SSB_CW_STEP) causes radio hang - do not expose
- *   - EX040108 (DISP_LED_DIMMER) causes radio hang - do not expose
  */
 static const struct confparams ftx1_ext_parms[] = {
     /*
      * NOTE: Signed parameters (Audio EQ, Contour Level) are NOT exposed here
      * because the FTX-1 locks up when queried with the signed format.
      * String parameters are also excluded (use direct EX commands).
-     *
-     * Excluded tokens that cause radio hangs:
-     *   - TOK_DIAL_SSB_CW_STEP (EX030601)
-     *   - TOK_DISP_LED_DIMMER (EX040108)
      */
 
     /* AM Settings */
@@ -623,148 +615,12 @@ static int ftx1_detect_spa1(RIG *rig)
 }
 
 /*
- * ftx1_probe_field_head_power - Probe Field Head power source (battery vs 12V)
+ * ftx1_detect_head_type - Detect head type from the PC reply's format
  *
- * The radio enforces hardware power limits based on actual power source.
- * On battery, the radio will not accept power settings above 6W.
- * This probe attempts to set 8W and checks if the radio accepts it.
- *
- * Returns: FTX1_HEAD_FIELD_BATTERY or FTX1_HEAD_FIELD_12V
- */
-static int ftx1_probe_field_head_power(RIG *rig)
-{
-    struct newcat_priv_data *priv = STATE(rig)->priv;
-    int ret;
-    char original_power[16];
-    int power_accepted;
-
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: probing Field Head power source\n", __func__);
-
-    /* Save current power setting */
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
-    ret = newcat_get_cmd(rig);
-
-    if (ret != RIG_OK || strlen(priv->ret_data) < 4)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: could not read current power\n", __func__);
-        return FTX1_HEAD_FIELD_BATTERY;  /* Default to battery (safer) */
-    }
-
-    strncpy(original_power, priv->ret_data, sizeof(original_power) - 1);
-    original_power[sizeof(original_power) - 1] = '\0';
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: original power: %s\n", __func__, original_power);
-
-    /*
-     * Try to set 8W (above battery max of 6W)
-     * Use write_block directly to bypass command validation.
-     * The radio will clamp to 6W on battery, and we detect this by reading back.
-     * If we used newcat_set_cmd, validation would fail (PC1008 != PC1006).
-     */
-    {
-        hamlib_port_t *rp = RIGPORT(rig);
-        ret = write_block(rp, (unsigned char *) "PC1008;", 7);
-
-        if (ret != RIG_OK)
-        {
-            rig_debug(RIG_DEBUG_WARN, "%s: could not send test power command\n",
-                      __func__);
-            return FTX1_HEAD_FIELD_BATTERY;
-        }
-
-        /* Small delay for radio to process the command */
-        hl_usleep(50 * 1000);
-    }
-
-    /* Read back to see if it was accepted */
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
-    ret = newcat_get_cmd(rig);
-
-    if (ret != RIG_OK || strlen(priv->ret_data) < 5)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: could not read back power\n", __func__);
-        power_accepted = 0;
-    }
-    else
-    {
-        /* Check if power is 8W or above (PC1008 or higher) */
-        /* Use strtof() for proper error handling (atof returns 0 on error) */
-        char *endptr;
-        float power_value = strtof(priv->ret_data + 3, &endptr);
-
-        /* Validate that we parsed at least one character */
-        if (endptr == priv->ret_data + 3)
-        {
-            rig_debug(RIG_DEBUG_WARN, "%s: failed to parse power value from '%s'\n",
-                      __func__, priv->ret_data);
-            power_accepted = 0;
-        }
-        else
-        {
-            power_accepted = (power_value >= 8.0f);
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: power readback: %.1f, accepted=%d\n",
-                      __func__, power_value, power_accepted);
-        }
-    }
-
-    /*
-     * Restore original power setting using write_block directly.
-     * We bypass validation here since we know the original value was valid.
-     */
-    {
-        hamlib_port_t *rp = RIGPORT(rig);
-        /* Remove trailing semicolon if present for strlen, then add it back */
-        size_t len = strlen(original_power);
-
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: restoring power to '%s'\n", __func__,
-                  original_power);
-        ret = write_block(rp, (unsigned char *) original_power, len);
-
-        if (ret != RIG_OK)
-        {
-            /* First attempt failed, wait and retry */
-            rig_debug(RIG_DEBUG_WARN, "%s: first restore attempt failed, retrying\n",
-                      __func__);
-            hl_usleep(100 * 1000);  /* 100ms delay */
-            ret = write_block(rp, (unsigned char *) original_power, len);
-
-            if (ret != RIG_OK)
-            {
-                rig_debug(RIG_DEBUG_ERR,
-                          "%s: CRITICAL - failed to restore original power setting '%s'\n",
-                          __func__, original_power);
-                /* Radio may be left at test power - log prominently but continue */
-            }
-        }
-
-        /* Small delay to let radio process the restore command */
-        hl_usleep(50 * 1000);
-    }
-
-    if (power_accepted)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: Field Head on 12V detected (accepted 8W)\n", __func__);
-        return FTX1_HEAD_FIELD_12V;
-    }
-    else
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: Field Head on battery detected (rejected 8W)\n", __func__);
-        return FTX1_HEAD_FIELD_BATTERY;
-    }
-}
-
-/*
- * ftx1_detect_head_type - Detect head type using PC command format and power probe
- *
- * Stage 1: PC command format identifies Field Head vs SPA-1
- *   PC1xxx = Field Head (battery or 12V)
+ *   PC1xxx = Field Head (battery or external DC)
  *   PC2xxx = Optima/SPA-1 (5-100W)
  *
- * Stage 2: For Field Head, power probe distinguishes battery vs 12V
- *   - Attempt to set 8W
- *   - If radio accepts 8W → 12V power (0.5-10W)
- *   - If radio rejects 8W → Battery power (0.5-6W)
- *
- * Returns: FTX1_HEAD_FIELD_BATTERY, FTX1_HEAD_FIELD_12V, FTX1_HEAD_SPA1, or FTX1_HEAD_UNKNOWN
+ * Returns: FTX1_HEAD_FIELD, FTX1_HEAD_SPA1, or FTX1_HEAD_UNKNOWN
  */
 static int ftx1_detect_head_type(RIG *rig)
 {
@@ -773,7 +629,7 @@ static int ftx1_detect_head_type(RIG *rig)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: detecting head type via PC command\n", __func__);
 
-    /* Stage 1: Read PC command to determine Field vs SPA-1 */
+    /* Read PC command to determine Field vs SPA-1 */
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
     ret = newcat_get_cmd(rig);
 
@@ -786,38 +642,31 @@ static int ftx1_detect_head_type(RIG *rig)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: PC response: %s\n", __func__, priv->ret_data);
 
     /* Response format: PC1xxx (Field) or PC2xxx (SPA-1) */
-    if (strlen(priv->ret_data) < 4)
+    int p1;
+    int tenths;
+
+    if (ftx1_parse_power(priv->ret_data, &p1, &tenths) != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: PC response too short: %s\n",
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed PC reply '%s'\n",
                   __func__, priv->ret_data);
         return FTX1_HEAD_UNKNOWN;
     }
 
-    /* Check head type indicator (position 2) */
-    char head_code = priv->ret_data[2];
-
-    if (head_code == '1')
+    if (p1 == 1)
     {
-        /* Field Head - probe to determine battery vs 12V */
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: Field Head detected, probing power source\n", __func__);
-        return ftx1_probe_field_head_power(rig);
-    }
-    else if (head_code == '2')
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: Optima/SPA-1 (5-100W) detected\n", __func__);
-        return FTX1_HEAD_SPA1;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: Field Head detected\n", __func__);
+        return FTX1_HEAD_FIELD;
     }
 
-    rig_debug(RIG_DEBUG_WARN, "%s: unknown head type code: %c\n", __func__, head_code);
-    return FTX1_HEAD_UNKNOWN;
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: Optima/SPA-1 (5-100W) detected\n", __func__);
+    return FTX1_HEAD_SPA1;
 }
 
 /*
  * ftx1_open - FTX-1 specific rig open with head type detection
  *
  * Calls newcat_open, then auto-detects the head configuration:
- *   Stage 1: PC command format (PC1xxx=Field, PC2xxx=SPA-1)
- *   Stage 2: Power probe for Field Head (battery vs 12V)
+ *   - PC command format (PC1xxx=Field, PC2xxx=SPA-1)
  *   - Also queries VE4 to confirm SPA-1 presence
  *   - Stores results for use by tuner and power control functions
  */
@@ -992,24 +841,29 @@ void ftx1_set_head_type(RIG *rig, int head_type)
 {
     struct rig_state *rs = STATE(rig);
     struct newcat_priv_data *priv = rs->priv;
+    struct freq_range_list tx_range_list[HAMLIB_FRQRANGESIZ];
 
-    if (head_type != FTX1_HEAD_UNKNOWN && head_type != FTX1_HEAD_SPA1)
+    /*
+     * Start from the caps every time: the head can be detected again
+     * without ftx1_close() running in between (a reopen, or recovery in
+     * ftx1_read_power()), and the previous head's limits must not stay.
+     * The caps' RFPOWER granularity (0.05 to 1.0 in steps of 0.01) fits
+     * both heads' scales, so only the TX range list changes.
+     */
+    memcpy(tx_range_list, rig->caps->tx_range_list1, sizeof(tx_range_list));
+
+    if (head_type == FTX1_HEAD_FIELD)
     {
-        int high_power = ftx1_max_watts(head_type) * 1000;
-
         for (int i = 0; i < HAMLIB_FRQRANGESIZ
-                && !RIG_IS_FRNG_END(rs->tx_range_list[i]); i++)
+                && !RIG_IS_FRNG_END(tx_range_list[i]); i++)
         {
-            rs->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
-            rs->tx_range_list[i].high_power = high_power;
-        }
-
-        if (head_type == FTX1_HEAD_FIELD_BATTERY) {
-            /* Adjust RF power level granularity for Battery head */
-            STATE(rig)->level_gran[LVL_RFPOWER].min.f = ftx1_watts_to_normalized(FTX1_POWER_MIN_FIELD, head_type);
-            STATE(rig)->level_gran[LVL_RFPOWER].step.f = 0.1f / FTX1_POWER_MAX_FIELD_BATTERY;
+            tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
+            tx_range_list[i].high_power = FTX1_POWER_MAX_FIELD * 1000;
         }
     }
+
+    memcpy(rs->tx_range_list, tx_range_list, sizeof(tx_range_list));
+    rs->level_gran[LVL_RFPOWER] = rig->caps->level_gran[LVL_RFPOWER];
 
     __atomic_store_n(&priv->ftx1_head_type, head_type, __ATOMIC_RELEASE);
 }
@@ -1118,15 +972,9 @@ struct rig_caps ftx1_caps = {
         [LVL_MICGAIN] = { .min = { .f = 0 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
         [LVL_VOXGAIN] = { .min = { .f = 0 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
         /*
-         * RFPOWER level_gran: FTX-1 power ranges vary by head configuration:
-         *   Field Battery: 0.5-6W   (min=0.083 normalized)
-         *   Field 12V:     0.5-10W  (min=0.05 normalized)
-         *   Optima/SPA-1:  5-100W   (min=0.05 normalized)
-         *
-         * Static level_gran cannot represent all three configs. Using SPA-1/12V
-         * minimum (0.05) as default. Actual power limits and step sizes are
-         * adjusted upon open in ftx1_open() and enforced at runtime
-         * in ftx1_set_power() and ftx1_get_power() based on detected head type.
+         * RFPOWER level_gran: 1.0 is the head's maximum, so 0.05 to 1.0 in
+         * steps of 0.01 is 0.5-10 W in 0.1 W steps on the Field head and
+         * 5-100 W in 1 W steps on the Optima/SPA-1.
          */
         [LVL_RFPOWER] = { .min = { .f = 0.05 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
         [LVL_MONITOR_GAIN] = { .min = { .f = 0 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
