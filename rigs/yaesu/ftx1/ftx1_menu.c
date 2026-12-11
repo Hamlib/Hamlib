@@ -237,11 +237,15 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_TX_P_EQ3_LEVEL,    "TX_P_EQ3_LEVEL",     3, -20, 10, FTX1_MENU_FLAG_SIGNED },
     { TOK_TX_P_EQ3_BWTH,     "TX_P_EQ3_BWTH",      2, 0, 10, 0 },
 
-    /* EX0305: TX GENERAL (Field Head) */
+    /*
+     * EX0305: TX GENERAL (Field Head). The MAX POWER menus are in tenths of a
+     * watt (060 = 6.0 W); the radio reads 100 for HF and 50M, although the
+     * CAT manual lists those two as 005-010.
+     */
     { TOK_TXGEN_MAX_PWR_BAT, "TXGEN_MAX_PWR_BAT",  3, 5, 60, 0 },
     { TOK_TXGEN_QRP_MODE,    "TXGEN_QRP_MODE",     1, 0, 1, 0 },
-    { TOK_TXGEN_HF_MAX_PWR,  "TXGEN_HF_MAX_PWR",   3, 5, 10, 0 },
-    { TOK_TXGEN_50M_MAX_PWR, "TXGEN_50M_MAX_PWR",  3, 5, 10, 0 },
+    { TOK_TXGEN_HF_MAX_PWR,  "TXGEN_HF_MAX_PWR",   3, 5, 100, 0 },
+    { TOK_TXGEN_50M_MAX_PWR, "TXGEN_50M_MAX_PWR",  3, 5, 100, 0 },
     { TOK_TXGEN_70M_MAX_PWR, "TXGEN_70M_MAX_PWR",  3, 5, 60, 0 },
     { TOK_TXGEN_144M_MAX_PWR,"TXGEN_144M_MAX_PWR", 3, 5, 100, 0 },
     { TOK_TXGEN_430M_MAX_PWR,"TXGEN_430M_MAX_PWR", 3, 5, 100, 0 },

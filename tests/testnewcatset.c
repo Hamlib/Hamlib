@@ -507,6 +507,15 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
         rig_cleanup(rig);
     }
 
+    /* every reply read, and nothing sent that the script didn't expect */
+    if (ret == RIG_OK && script.status == 0
+            && (!socket_is_empty(sockets[0]) || !socket_is_empty(sockets[1])))
+    {
+        fprintf(stderr, "%s: CAT data left unread (rig side %d, radio side %d)\n",
+                name, !socket_is_empty(sockets[0]), !socket_is_empty(sockets[1]));
+        ret = -RIG_EPROTO;
+    }
+
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
 
@@ -538,6 +547,102 @@ static int expect_ftx1_meter(RIG *rig, setting_t setting, float expected)
     }
 
     return RIG_OK;
+}
+
+static int set_ftx1_ext_parm(RIG *rig, const char *name, float value,
+                             int expected)
+{
+    const struct confparams *cfp = rig_ext_lookup(rig, name);
+    value_t val = { .f = value };
+    int ret;
+
+    if (cfp == NULL)
+    {
+        fprintf(stderr, "FTX-1 %s: no such ext parm\n", name);
+        return -RIG_EINVAL;
+    }
+
+    ret = rig->caps->set_ext_parm(rig, cfp->token, val);
+
+    if (ret != expected)
+    {
+        fprintf(stderr, "FTX-1 %s %g: expected %d, got %d\n", name, value,
+                expected, ret);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int get_ftx1_ext_parm(RIG *rig, const char *name, float expected)
+{
+    const struct confparams *cfp = rig_ext_lookup(rig, name);
+    value_t val = { .f = -1 };
+    int ret = cfp ? rig->caps->get_ext_parm(rig, cfp->token, &val)
+              : -RIG_EINVAL;
+
+    if (ret != RIG_OK || val.f != expected)
+    {
+        fprintf(stderr, "FTX-1 %s: expected %g, got %d/%g\n", name, expected,
+                ret, val.f);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * The Field head's MAX POWER menus take tenths of a watt, 5-100 on HF and
+ * 50 MHz; the 144 and 430 MHz repeater shifts take 50 kHz steps, 0-2000.
+ * Values out of range are refused without anything being sent.
+ */
+static int set_ftx1_ext_parm_units(RIG *rig)
+{
+    int ret = set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 100, RIG_OK);
+
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_50M_MAX_PWR", 90, RIG_OK);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 5, RIG_OK);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 101, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_50M_MAX_PWR", 101, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 4, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_50M_MAX_PWR", 4, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 100);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_RPT_SHIFT_144", 2000, RIG_OK);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_RPT_SHIFT_430", 2001, -RIG_EINVAL);
+    return ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "FM_RPT_SHIFT_144", 12);
+}
+
+/*
+ * The script opens as an SPA-1; the Field head's menus are writable whichever
+ * head is attached.
+ */
+static int test_ftx1_ext_parm_units(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "EX030503100;", NULL },
+        { "EX030504090;", NULL },
+        { "EX030503005;", NULL },
+        { "EX030503;", "EX030503100;" },
+        { "EX0103182000;", NULL },
+        { "EX010318;", "EX0103180012;" },
+    };
+
+    return run_ftx1_case("FTX-1 ext parm units", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         set_ftx1_ext_parm_units);
 }
 
 static int restore_ftx1_field_power(RIG *rig)
@@ -706,6 +811,7 @@ int main(void)
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
+             || test_ftx1_ext_parm_units() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
