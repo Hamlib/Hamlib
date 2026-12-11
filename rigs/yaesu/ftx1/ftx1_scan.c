@@ -625,5 +625,5 @@ static int ftx1_set_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t ts)
     rig_debug(RIG_DEBUG_TRACE, "%s: cmd=%s (setting=%d step=%d)\n",
               __func__, priv->cmd_str, setting_num, step_value);
 
-    return newcat_set_cmd(rig);
+    return ftx1_set_ex_checked(rig, 1);
 }

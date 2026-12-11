@@ -263,7 +263,7 @@ static const struct confparams ftx1_ext_parms[] = {
 
     /* DIAL Settings */
     { TOK_DIAL_RTTY_PSK_STEP, "DIAL_RTTY_PSK_STEP", "DIAL_RTTY_PSK_STEP", "DIAL_RTTY_PSK_STEP (0-2)", "1", RIG_CONF_NUMERIC, { .n = { 0, 2, 1 } } },
-    { TOK_DIAL_FM_STEP, "DIAL_FM_STEP", "DIAL_FM_STEP", "DIAL_FM_STEP (0-6)", "6", RIG_CONF_NUMERIC, { .n = { 0, 6, 1 } } },
+    { TOK_DIAL_FM_STEP, "DIAL_FM_STEP", "DIAL_FM_STEP", "DIAL_FM_STEP (0-6; 4-6 only from the radio's menu)", "6", RIG_CONF_NUMERIC, { .n = { 0, 6, 1 } } },
     { TOK_DIAL_CH_STEP, "DIAL_CH_STEP", "DIAL_CH_STEP", "DIAL_CH_STEP (0-3)", "3", RIG_CONF_NUMERIC, { .n = { 0, 3, 1 } } },
     { TOK_DIAL_AM_CH_STEP, "DIAL_AM_CH_STEP", "DIAL_AM_CH_STEP", "DIAL_AM_CH_STEP (0-5)", "1", RIG_CONF_NUMERIC, { .n = { 0, 5, 1 } } },
     { TOK_DIAL_FM_CH_STEP, "DIAL_FM_CH_STEP", "DIAL_FM_CH_STEP", "DIAL_FM_CH_STEP (0-5)", "0", RIG_CONF_NUMERIC, { .n = { 0, 5, 1 } } },

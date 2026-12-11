@@ -1308,6 +1308,74 @@ static int test_ftx1_ex_late_replies(void)
 
 #undef FTX1_EX_TIMEOUT
 
+/* set_ts writes the dial step menu for the mode, checked like other settings */
+static int set_ftx1_ts(RIG *rig)
+{
+    int ret;
+
+    static const struct
+    {
+        shortfreq_t ts;
+        int expected;
+    } cases[] =
+    {
+        { 20, RIG_OK },                 /* SSB: 20 Hz */
+        { 20000, -RIG_ERJCTED },        /* FM: 20 kHz, refused over CAT */
+        { 0, RIG_OK },                  /* FM: Auto, refused but held */
+    };
+
+    /*
+     * set_ts reads the mode through rig_get_mode(), which wants an open rig,
+     * and would answer the later cases from its cache
+     */
+    STATE(rig)->comm_state = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        ret = rig->caps->set_ts(rig, RIG_VFO_MAIN, cases[i].ts);
+
+        if (ret != cases[i].expected)
+        {
+            fprintf(stderr, "FTX-1 set_ts %ld: expected %d, got %d\n",
+                    (long) cases[i].ts, cases[i].expected, ret);
+            STATE(rig)->comm_state = 0;
+            return -RIG_EPROTO;
+        }
+    }
+
+    STATE(rig)->comm_state = 0;
+    return RIG_OK;
+}
+
+static int test_ftx1_set_ts(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "MD0;", "MD02;" },
+        { "SH0;", "SH0019;" },
+        FTX1_EX_SET("EX0306012;", "EX030601", "2"),
+        { "MD0;", "MD04;" },
+        { "NA0;", "NA00;" },
+        { "SH0;", "SH0019;" },
+        { "AI;", "AI0;" },
+        { "EX0306034;", "?;" },
+        { "EX030603;", "EX0306036;" },
+        { "ID;", "ID0840;" },
+        { "MD0;", "MD04;" },
+        { "NA0;", "NA00;" },
+        { "SH0;", "SH0019;" },
+        { "AI;", "AI0;" },
+        { "EX0306036;", "?;" },
+        { "EX030603;", "EX0306036;" },
+        { "ID;", "ID0840;" },
+    };
+
+    return run_ftx1_case("FTX-1 set_ts", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]), set_ftx1_ts);
+}
+
 static int restore_ftx1_field_power(RIG *rig)
 {
     const freq_t frequency = 14074000;
@@ -1479,6 +1547,7 @@ int main(void)
              || test_ftx1_text_values() != 0
              || test_ftx1_ex_set_checked() != 0
              || test_ftx1_ex_late_replies() != 0
+             || test_ftx1_set_ts() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
