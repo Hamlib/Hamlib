@@ -287,6 +287,13 @@ extern void ftx1_set_head_type(RIG *rig, int head_type);
 extern int ftx1_get_effective_tuner_type(RIG *rig, int *type);
 
 /*
+ * ftx1_set_ex_checked - send the EX setting in priv->cmd_str and check that
+ * the radio took it, reading the item back if readback is set (defined in
+ * ftx1_ext.c).
+ */
+extern int ftx1_set_ex_checked(RIG *rig, int readback);
+
+/*
  * FTX-1 antenna-tuner AC operations (defined in ftx1_tx.c).
  * ftx1_atas_ctrl action: 0=stop(AC120) 1=up(AC121) 2=down(AC122) 3=start(AC123).
  */

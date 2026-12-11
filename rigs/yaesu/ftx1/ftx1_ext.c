@@ -33,10 +33,230 @@
 #include <stdlib.h>
 #include <string.h>
 #include <hamlib/rig.h>
+#include "iofunc.h"
 #include "misc.h"
 #include "yaesu.h"
 #include "newcat.h"
 #include "ftx1.h"
+
+static const char ftx1_ex_term = ';';
+
+#define FTX1_EX_FRAMES 256      /* replies read before giving up on the last */
+#define FTX1_EX_UNREAD 1        /* the setting wasn't refused; its read was */
+
+/*
+ * Send an EX setting and check that the radio took it. The exchange is
+ * "AI; <setting> EX<address>; ID;", each command in its own write: the port's
+ * post-write delay after each one is the gap the radio needs between commands
+ * (at 115200 it loses a command sent straight after another). The replies
+ * come back in order:
+ *   - everything before the AI reply was left from earlier commands and is
+ *     skipped, since nothing of this exchange can come before it;
+ *   - ?; if the radio refuses the setting;
+ *   - the reply to the read: EX<address><value>;, or ?; if the radio won't
+ *     read the item;
+ *   - ID0840; ends the exchange.
+ * The setting took if the radio now holds the value sent: it rounds some
+ * values without any reply (an AGC delay down to its 20 ms step), and answers
+ * ?; to some values it already holds (FM DIAL STEP 4-6). With auto
+ * information on (AI1;) the radio also sends unrequested frames, which are
+ * skipped. Without readback the read is left out, and a ?; means the setting
+ * was refused.
+ *
+ * Returns FTX1_EX_UNREAD for one ?; and no value: the radio refused the read
+ * and not the setting, or refused the setting and the read's reply was lost.
+ */
+static int ftx1_ex_exchange(RIG *rig, const char *cmd, int readback)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    char reply[NEWCAT_DATA_LEN];
+    char query[16];
+    const char *const cmds[] = { "AI;", cmd, query, "ID;" };
+    char value[NEWCAT_DATA_LEN] = "";
+    const char *sent = cmd + 8;
+    size_t sent_len = strlen(sent) - 1;     /* without the ';' */
+    int fenced = 0;
+    int ai_on = 0;
+    int refusals = 0;
+    int unrequested = 0;
+    int ret;
+
+    /* "EXggssii" addresses the item; the value follows it */
+    SNPRINTF(query, sizeof(query), "%.8s;", cmd);
+
+    rig_flush(rp);
+
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
+    {
+        if (cmds[i] == query && !readback)
+        {
+            continue;
+        }
+
+        rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", cmds[i]);
+        ret = write_block(rp, (const unsigned char *) cmds[i], strlen(cmds[i]));
+
+        if (ret != RIG_OK)
+        {
+            return ret;
+        }
+    }
+
+    for (int frame = 0;; frame++)
+    {
+        int is_ai, is_id;
+        int n;
+
+        if (frame == FTX1_EX_FRAMES)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: too many replies to %s\n", __func__,
+                      cmd);
+            rig_flush(rp);
+            return -RIG_EPROTO;
+        }
+
+        n = read_string(rp, (unsigned char *) reply, sizeof(reply),
+                        &ftx1_ex_term, 1, 0, 1);
+
+        if (n <= 0)
+        {
+            ret = n < 0 ? n : -RIG_ETIMEOUT;
+            rig_debug(RIG_DEBUG_ERR, "%s: no reply to %s: %s\n", __func__, cmd,
+                      rigerror2(ret));
+            rig_flush(rp);
+            return ret;
+        }
+
+        is_ai = strcmp(reply, "AI0;") == 0 || strcmp(reply, "AI1;") == 0;
+        is_id = strcmp(reply, "ID" FTX1_RADIO_ID ";") == 0;
+
+        if (is_ai)
+        {
+            ai_on = reply[2] == '1';
+        }
+
+        if (!fenced)
+        {
+            if (is_ai)
+            {
+                fenced = 1;
+            }
+            else
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: skipping '%s'\n", __func__, reply);
+            }
+
+            continue;
+        }
+
+        if (is_id)
+        {
+            break;
+        }
+
+        if (strcmp(reply, "?;") == 0)
+        {
+            refusals++;
+        }
+        else if (readback && strncmp(reply, query, 8) == 0)
+        {
+            /* the reply to the read; with AI on, an echo of the change too */
+            SNPRINTF(value, sizeof(value), "%s", reply + 8);
+        }
+        else
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: unrequested '%s'\n", __func__, reply);
+            unrequested = 1;
+        }
+    }
+
+    if (unrequested && !ai_on)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: unexpected replies to %s\n", __func__,
+                  cmd);
+        return -RIG_EPROTO;
+    }
+
+    if (!readback || value[0] == '\0')
+    {
+        /* no value to go on: a ?; for the setting, if any, came first */
+        if (refusals > (readback ? 1 : 0))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: %s rejected\n", __func__, cmd);
+            return -RIG_ERJCTED;
+        }
+
+        if (readback && refusals == 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: no %s reply after %s\n", __func__,
+                      query, cmd);
+            return -RIG_EPROTO;
+        }
+
+        return readback ? FTX1_EX_UNREAD : RIG_OK;
+    }
+
+    if (strlen(value) != sent_len + 1 || strncmp(value, sent, sent_len) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: radio kept %.8s%s after %s\n", __func__,
+                  query, value, cmd);
+        return -RIG_ERJCTED;
+    }
+
+    if (refusals > 0)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: %s refused, but the radio holds that "
+                  "value\n", __func__, cmd);
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * Send the EX setting in priv->cmd_str and check that the radio took it:
+ * newcat_set_cmd() doesn't read anything after an EX setting, so a rejected
+ * one was reported as done. With readback the item is read back as well. A
+ * set of replies that doesn't fit is tried once more, and so is a read the
+ * radio refused: a refused setting whose read reply was lost looks the same
+ * once, but not twice.
+ */
+int ftx1_set_ex_checked(RIG *rig, int readback)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    char cmd[sizeof(priv->cmd_str)];
+    int first;
+    int ret;
+
+    SNPRINTF(cmd, sizeof(cmd), "%s", priv->cmd_str);
+
+    if (strncmp(cmd, "EX", 2) != 0 || strlen(cmd) < 10)
+    {
+        return -RIG_EINVAL;
+    }
+
+    first = ftx1_ex_exchange(rig, cmd, readback);
+
+    if (first != -RIG_EPROTO && first != FTX1_EX_UNREAD)
+    {
+        return first;
+    }
+
+    ret = ftx1_ex_exchange(rig, cmd, readback);
+
+    if (ret == FTX1_EX_UNREAD)
+    {
+        if (first != FTX1_EX_UNREAD)
+        {
+            return -RIG_EPROTO;
+        }
+
+        rig_debug(RIG_DEBUG_WARN, "%s: the radio won't read back %.8s; it "
+                  "didn't refuse %s\n", __func__, cmd, cmd);
+        return RIG_OK;
+    }
+
+    return ret;
+}
 
 /*
  * FTX-1 Specific EX Command Functions

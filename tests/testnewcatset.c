@@ -490,6 +490,8 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
         RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
         RIGPORT(rig)->timeout = 300;
         RIGPORT(rig)->retry = 0;
+        /* the script answers at once; the radio's 50 ms gap only slows it */
+        RIGPORT(rig)->post_write_delay = 5;
         STATE(rig)->auto_power_on = 0;
         script.fd = sockets[1];
 
@@ -639,6 +641,29 @@ static int set_ftx1_ext_parm_units(RIG *rig)
            : set_ftx1_ext_parm(rig, "SSB_AGC_FAST", 320, RIG_OK);
 }
 
+/* an EX setting the radio takes: AI fence, setting, readback, ID */
+#define FTX1_EX_SET(set, addr, value) \
+        { "AI;", "AI0;" }, \
+        { set, NULL }, \
+        { addr ";", addr value ";" }, \
+        { "ID;", "ID0840;" }
+
+#define FTX1_EX_SPA1_OPEN \
+        { "AI;", "AI0;" }, \
+        { "ID;", "ID0840;" }, \
+        { "PC;", "PC2100;" }, \
+        { "VE4;", "VE40110;" }
+
+/* 16 unrequested frames, and 256: more than an EX setting's exchange reads */
+#define FTX1_FA_FLOOD "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;"
+#define FTX1_FA_FLOOD256 FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD \
+        FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD \
+        FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD \
+        FTX1_FA_FLOOD FTX1_FA_FLOOD FTX1_FA_FLOOD
+
 /*
  * The script opens as an SPA-1; the Field head's menus are writable whichever
  * head is attached.
@@ -647,19 +672,16 @@ static int test_ftx1_ext_parm_units(void)
 {
     static const struct cat_exchange exchanges[] =
     {
-        { "AI;", "AI0;" },
-        { "ID;", "ID0840;" },
-        { "PC;", "PC2100;" },
-        { "VE4;", "VE40110;" },
-        { "EX030503100;", NULL },
-        { "EX030504090;", NULL },
-        { "EX030503005;", NULL },
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_SET("EX030503100;", "EX030503", "100"),
+        FTX1_EX_SET("EX030504090;", "EX030504", "090"),
+        FTX1_EX_SET("EX030503005;", "EX030503", "005"),
         { "EX030503;", "EX030503100;" },
-        { "EX0103182000;", NULL },
+        FTX1_EX_SET("EX0103182000;", "EX010318", "2000"),
         { "EX010318;", "EX0103180012;" },
-        { "EX010322005;", NULL },
-        { "EX04010704;", NULL },
-        { "EX0101040320;", NULL },
+        FTX1_EX_SET("EX010322005;", "EX010322", "005"),
+        FTX1_EX_SET("EX04010704;", "EX040107", "04"),
+        FTX1_EX_SET("EX0101040320;", "EX010104", "0320"),
     };
 
     return run_ftx1_case("FTX-1 ext parm units", exchanges,
@@ -691,16 +713,13 @@ static int test_ftx1_rptr_offs_steps(void)
 {
     static const struct cat_exchange exchanges[] =
     {
-        { "AI;", "AI0;" },
-        { "ID;", "ID0840;" },
-        { "PC;", "PC2100;" },
-        { "VE4;", "VE40110;" },
+        FTX1_EX_SPA1_OPEN,
         { "FA;", "FA029600000;" },
-        { "EX0103160110;", NULL },
+        FTX1_EX_SET("EX0103160110;", "EX010316", "0110"),
         { "FA;", "FA029600000;" },
-        { "EX0103160100;", NULL },
+        FTX1_EX_SET("EX0103160100;", "EX010316", "0100"),
         { "FA;", "FA051000000;" },
-        { "EX0103170520;", NULL },
+        FTX1_EX_SET("EX0103170520;", "EX010317", "0520"),
     };
 
     return run_ftx1_case("FTX-1 repeater offset steps", exchanges,
@@ -757,6 +776,353 @@ static int test_ftx1_text_values(void)
     return run_ftx1_case("FTX-1 text values", exchanges,
                          sizeof(exchanges) / sizeof(exchanges[0]),
                          set_ftx1_text_values);
+}
+
+static int set_ftx1_dcs(RIG *rig, int expected)
+{
+    return set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, expected);
+}
+
+static int set_ftx1_dcs_ok(RIG *rig)
+{
+    return set_ftx1_dcs(rig, RIG_OK);
+}
+
+static int set_ftx1_dcs_rejected(RIG *rig)
+{
+    return set_ftx1_dcs(rig, -RIG_ERJCTED);
+}
+
+static int set_ftx1_dcs_garbled(RIG *rig)
+{
+    return set_ftx1_dcs(rig, -RIG_EPROTO);
+}
+
+static int set_ftx1_dcs_no_reply(RIG *rig)
+{
+    return set_ftx1_dcs(rig, -RIG_ETIMEOUT);
+}
+
+static int set_ftx1_fm_step_auto(RIG *rig)
+{
+    return set_ftx1_ext_parm(rig, "DIAL_FM_STEP", 6, RIG_OK);
+}
+
+/* text and signed items get no readback */
+static int set_ftx1_text_and_signed(RIG *rig)
+{
+    value_t text = { .cs = "N0CALL" };
+    value_t level = { .f = -5 };
+    int ret = rig->caps->set_ext_parm(rig, 0x040101, text);  /* DISP_MY_CALL */
+
+    if (ret != RIG_OK)
+    {
+        fprintf(stderr, "FTX-1 DISP_MY_CALL: expected 0, got %d\n", ret);
+        return -RIG_EPROTO;
+    }
+
+    ret = rig->caps->set_ext_parm(rig, 0x010101, level);    /* SSB_AF_TREBLE */
+
+    if (ret != -RIG_ERJCTED)
+    {
+        fprintf(stderr, "FTX-1 SSB_AF_TREBLE: expected %d, got %d\n",
+                -RIG_ERJCTED, ret);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+/* the CAT port settings are sent unchecked */
+static int set_ftx1_cat_ports(RIG *rig)
+{
+    static const char *const names[] =
+    {
+        "GEN_TUN_LIN_PORT", "GEN_CAT1_RATE", "GEN_CAT1_STOP_BIT", "GEN_CAT2_RATE",
+        "GEN_CAT3_RATE", "PRE1_CAT1_RATE", "PRE1_STOP_BIT", "PRE2_CAT1_RATE",
+        "PRE2_STOP_BIT", "PRE3_CAT1_RATE", "PRE3_STOP_BIT", "PRE4_CAT1_RATE",
+        "PRE4_STOP_BIT", "PRE5_CAT1_RATE", "PRE5_STOP_BIT"
+    };
+    int ret = RIG_OK;
+
+    for (size_t i = 0; ret == RIG_OK && i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        ret = set_ftx1_ext_parm(rig, names[i], 0, RIG_OK);
+    }
+
+    return ret;
+}
+
+/* a repeater offset goes to the menu for the band of the frequency */
+static int set_ftx1_rptr_offs(RIG *rig)
+{
+    int ret = rig->caps->set_rptr_offs(rig, RIG_VFO_MAIN, 600000);
+
+    if (ret != RIG_OK)
+    {
+        fprintf(stderr, "FTX-1 set_rptr_offs: expected 0, got %d\n", ret);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * An EX setting is checked with "AI; <setting> EX<address>; ID;": replies
+ * before the AI reply are left from earlier commands, ?; is a rejection, the
+ * EX reply must hold the value sent, and ID ends the exchange.
+ */
+static int test_ftx1_ex_set_checked(void)
+{
+    static const struct cat_exchange rejected[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "?;" },
+        { "EX010322;", "EX010322000;" },
+        { "ID;", "ID0840;" },
+    };
+    /*
+     * refused, but the radio holds the value: it refuses FM DIAL STEP 4-6 over
+     * CAT, Auto (6) included, even when it is set to it
+     */
+    static const struct cat_exchange refused_held[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX0306036;", "?;" },
+        { "EX030603;", "EX0306036;" },
+        { "ID;", "ID0840;" },
+    };
+    /* the radio won't read the item back, twice, but didn't refuse the setting */
+    static const struct cat_exchange read_refused[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", "?;" },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", "?;" },
+        { "ID;", "ID0840;" },
+    };
+    /* a refused read counts only if it happens twice */
+    static const struct cat_exchange garbled_unread[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "FA014074000;" },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", "?;" },
+        { "ID;", "ID0840;" },
+    };
+    /* refused, and the read's reply lost: the same replies, but only once */
+    static const struct cat_exchange read_lost[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "?;" },
+        { "EX010322;", NULL },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010322005;", "?;" },
+        { "EX010322;", "EX010322000;" },
+        { "ID;", "ID0840;" },
+    };
+    /* it refused both */
+    static const struct cat_exchange both_refused[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "?;" },
+        { "EX010322;", "?;" },
+        { "ID;", "ID0840;" },
+    };
+    /* no error, but the radio holds another value */
+    static const struct cat_exchange ignored[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_SET("EX010322005;", "EX010322", "000"),
+    };
+    /* replies left from earlier commands come before the AI reply */
+    static const struct cat_exchange stale[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "?;ID0840;EX010322000;AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+    };
+    /* with auto information on, unrequested frames are skipped */
+    static const struct cat_exchange ai_on[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI1;" },
+        { "EX010322005;", "EX010322005;FA014074000;" },
+        { "EX010322;", "RM1112000;EX010322005;" },
+        { "ID;", "ID0840;" },
+    };
+    /* with it off, an unexpected reply is tried once more */
+    static const struct cat_exchange garbled_once[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "FA014074000;" },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+        FTX1_EX_SET("EX010322005;", "EX010322", "005"),
+    };
+    static const struct cat_exchange garbled_twice[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", "FA014074000;" },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010322005;", "FA014074000;" },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+    };
+    /* no reply to the readback, twice */
+    static const struct cat_exchange no_readback[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", NULL },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", NULL },
+        { "ID;", "ID0840;" },
+    };
+    /* a busy line with auto information on */
+    static const struct cat_exchange ai_busy[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI1;" },
+        { "EX010322005;", FTX1_FA_FLOOD },
+        { "EX010322;", FTX1_FA_FLOOD "EX010322005;" },
+        { "ID;", "ID0840;" },
+    };
+    /* more unrequested frames than an exchange reads, twice */
+    static const struct cat_exchange flood[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI1;" },
+        { "EX010322005;", FTX1_FA_FLOOD256 },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI1;" },
+        { "EX010322005;", FTX1_FA_FLOOD256 },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", "ID0840;" },
+    };
+    /* no ID reply: the port's timeout */
+    static const struct cat_exchange no_reply[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX010322005;", NULL },
+        { "EX010322;", "EX010322005;" },
+        { "ID;", NULL },
+    };
+    static const struct cat_exchange cat_ports[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "EX0301030;", NULL },
+        { "EX0301050;", NULL },
+        { "EX0301070;", NULL },
+        { "EX0301080;", NULL },
+        { "EX0301100;", NULL },
+        { "EX0901020;", NULL },
+        { "EX0901040;", NULL },
+        { "EX0902020;", NULL },
+        { "EX0902040;", NULL },
+        { "EX0903020;", NULL },
+        { "EX0903040;", NULL },
+        { "EX0904020;", NULL },
+        { "EX0904040;", NULL },
+        { "EX0905020;", NULL },
+        { "EX0905040;", NULL },
+    };
+    static const struct cat_exchange rptr_offs[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "FA;", "FA145290000;" },
+        FTX1_EX_SET("EX0103180012;", "EX010318", "0012"),
+    };
+    static const struct cat_exchange text_and_signed[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", "AI0;" },
+        { "EX040101N0CALL;", NULL },
+        { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
+        { "EX010101-005;", "?;" },
+        { "ID;", "ID0840;" },
+    };
+
+    return run_ftx1_case("FTX-1 rejected EX setting", rejected,
+                         sizeof(rejected) / sizeof(rejected[0]),
+                         set_ftx1_dcs_rejected)
+           || run_ftx1_case("FTX-1 refused EX setting, value held",
+                            refused_held,
+                            sizeof(refused_held) / sizeof(refused_held[0]),
+                            set_ftx1_fm_step_auto)
+           || run_ftx1_case("FTX-1 EX setting, read refused", read_refused,
+                            sizeof(read_refused) / sizeof(read_refused[0]),
+                            set_ftx1_dcs_ok)
+           || run_ftx1_case("FTX-1 EX setting garbled, then unread",
+                            garbled_unread,
+                            sizeof(garbled_unread) / sizeof(garbled_unread[0]),
+                            set_ftx1_dcs_garbled)
+           || run_ftx1_case("FTX-1 EX setting refused, read lost", read_lost,
+                            sizeof(read_lost) / sizeof(read_lost[0]),
+                            set_ftx1_dcs_rejected)
+           || run_ftx1_case("FTX-1 EX setting and read refused", both_refused,
+                            sizeof(both_refused) / sizeof(both_refused[0]),
+                            set_ftx1_dcs_rejected)
+           || run_ftx1_case("FTX-1 EX setting not held", ignored,
+                            sizeof(ignored) / sizeof(ignored[0]),
+                            set_ftx1_dcs_rejected)
+           || run_ftx1_case("FTX-1 EX setting, stale replies", stale,
+                            sizeof(stale) / sizeof(stale[0]), set_ftx1_dcs_ok)
+           || run_ftx1_case("FTX-1 EX setting, AI on", ai_on,
+                            sizeof(ai_on) / sizeof(ai_on[0]), set_ftx1_dcs_ok)
+           || run_ftx1_case("FTX-1 EX setting, garbled once", garbled_once,
+                            sizeof(garbled_once) / sizeof(garbled_once[0]),
+                            set_ftx1_dcs_ok)
+           || run_ftx1_case("FTX-1 EX setting, garbled twice", garbled_twice,
+                            sizeof(garbled_twice) / sizeof(garbled_twice[0]),
+                            set_ftx1_dcs_garbled)
+           || run_ftx1_case("FTX-1 EX setting, no readback", no_readback,
+                            sizeof(no_readback) / sizeof(no_readback[0]),
+                            set_ftx1_dcs_garbled)
+           || run_ftx1_case("FTX-1 EX setting, AI busy", ai_busy,
+                            sizeof(ai_busy) / sizeof(ai_busy[0]),
+                            set_ftx1_dcs_ok)
+           || run_ftx1_case("FTX-1 EX setting, flooded", flood,
+                            sizeof(flood) / sizeof(flood[0]),
+                            set_ftx1_dcs_garbled)
+           || run_ftx1_case("FTX-1 EX setting, no reply", no_reply,
+                            sizeof(no_reply) / sizeof(no_reply[0]),
+                            set_ftx1_dcs_no_reply)
+           || run_ftx1_case("FTX-1 CAT port settings", cat_ports,
+                            sizeof(cat_ports) / sizeof(cat_ports[0]),
+                            set_ftx1_cat_ports)
+           || run_ftx1_case("FTX-1 repeater offset", rptr_offs,
+                            sizeof(rptr_offs) / sizeof(rptr_offs[0]),
+                            set_ftx1_rptr_offs)
+           || run_ftx1_case("FTX-1 text and signed EX settings",
+                            text_and_signed,
+                            sizeof(text_and_signed) / sizeof(text_and_signed[0]),
+                            set_ftx1_text_and_signed);
 }
 
 static int restore_ftx1_field_power(RIG *rig)
@@ -928,6 +1294,7 @@ int main(void)
              || test_ftx1_ext_parm_units() != 0
              || test_ftx1_rptr_offs_steps() != 0
              || test_ftx1_text_values() != 0
+             || test_ftx1_ex_set_checked() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 

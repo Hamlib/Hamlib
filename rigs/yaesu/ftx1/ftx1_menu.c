@@ -732,7 +732,23 @@ int ftx1_menu_set_token(RIG *rig, token_t token, value_t val)
                  group, section, menu_item, int_val);
     }
 
-    return newcat_set_cmd(rig);
+    /*
+     * Settings for a CAT port (rates, stop bits, and the TUN/LIN jack, which
+     * can be CAT-3) can change the link a reply would come back on, so they
+     * are sent unchecked.
+     */
+    if (item->flags & FTX1_MENU_FLAG_LINK)
+    {
+        return newcat_set_cmd(rig);
+    }
+
+    /*
+     * Text and signed items aren't read back: the radio keeps text as sent,
+     * but only MY CALL has been tried, and reading a signed item is said to
+     * lock the radio up.
+     */
+    return ftx1_set_ex_checked(rig, !(item->flags & (FTX1_MENU_FLAG_STRING
+                                      | FTX1_MENU_FLAG_SIGNED)));
 }
 
 /*
