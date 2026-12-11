@@ -109,6 +109,16 @@ struct newcat_priv_caps
     struct newcat_roofing_filter roofing_filters[NEWCAT_ROOFING_FILTER_COUNT];
 };
 
+#define FTX1_CLARIFIER_VFO_COUNT 2
+
+/* FTX-1 CF P1 selects independent Main (0) and Sub (1) state. */
+struct ftx1_clarifier_cache
+{
+    bool valid;
+    char rx_on;
+    char tx_on;
+};
+
 /*
  * Private state for newcat rigs
  */
@@ -132,18 +142,20 @@ struct newcat_priv_data
     int split_st_command_missing; /* is ST command gone?  assume not until proven otherwise */
     int band_index;
     /* FTX-1 specific fields - per-rig instance storage */
-    int ftx1_head_type;          /* FTX1_HEAD_FIELD_BATTERY/12V/SPA1/UNKNOWN */
+    int ftx1_head_type;          /* FTX1_HEAD_* */
     int ftx1_spa1_detected;      /* 1 if SPA-1 confirmed via VE4 command */
     int ftx1_detection_done;     /* 1 if auto-detection has been performed */
     int ftx1_virtual_split;      /* Virtual split state (0=off, 1=on) */
     vfo_t ftx1_tx_vfo;           /* TX VFO for virtual split */
     int ftx1_cache_fix_needed;   /* 1 if Main cache needs restoration */
     freq_t ftx1_cache_fix_freq;  /* Saved Main freq for cache restoration */
-    int ftx1_clar_cached;        /* 1 if RX/TX CLAR states have been cached */
-    char ftx1_rx_clar_on;        /* Cached RX CLAR enable: '0' or '1' */
-    char ftx1_tx_clar_on;        /* Cached TX CLAR enable: '0' or '1' */
+    struct ftx1_clarifier_cache ftx1_clar_cache[FTX1_CLARIFIER_VFO_COUNT];
     int ftx1_in_memory_mode;     /* 1 if driver knows the Main-side is in Memory mode (VM011) */
 };
+
+void ftx1_cache_clar_state(struct newcat_priv_data *priv, char vfo_param,
+                           char rx_enabled, char tx_enabled);
+void ftx1_invalidate_clar_state(struct newcat_priv_data *priv, char vfo_param);
 
 /*
  * Functions considered to be Stable:

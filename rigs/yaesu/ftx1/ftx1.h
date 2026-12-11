@@ -54,9 +54,54 @@
 #define FTX1_HEAD_FIELD_BATTERY 1   /* Field Head on battery (0.5-6W) */
 #define FTX1_HEAD_FIELD_12V     2   /* Field Head on 12V (0.5-10W) */
 #define FTX1_HEAD_SPA1          3   /* Optima/SPA-1 amplifier (5-100W) */
+#define FTX1_HEAD_FIELD_UNKNOWN_SOURCE 4
 
 /* Legacy alias for backwards compatibility */
 #define FTX1_HEAD_FIELD FTX1_HEAD_FIELD_12V
+
+/*
+ * Power ranges by head type:
+ *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
+ *   FIELD_12V:     0.5W - 10W (0.5W increments)
+ *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
+ */
+#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
+#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
+#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
+#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
+#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
+
+static inline float ftx1_max_watts(int head_type)
+{
+    if (head_type == FTX1_HEAD_FIELD_BATTERY)
+    {
+        return FTX1_POWER_MAX_FIELD_BATTERY;
+    }
+
+    if (head_type == FTX1_HEAD_FIELD_12V
+            || head_type == FTX1_HEAD_FIELD_UNKNOWN_SOURCE)
+    {
+        return FTX1_POWER_MAX_FIELD_12V;
+    }
+
+    return FTX1_POWER_MAX_SPA1;
+}
+
+static inline float ftx1_watts_to_normalized(float watts, int head_type)
+{
+    float result = watts / ftx1_max_watts(head_type);
+
+    if (result > 1.0f)
+        result = 1.0f;
+
+    return result;
+}
+
+static inline float ftx1_normalized_to_watts(float normalized, int head_type)
+{
+    normalized = (normalized > 1.0f) ? 1.0f : normalized;
+    return normalized * ftx1_max_watts(head_type);
+}
 
 /*
  * FTX1_VFO_TO_P1 - Convert Hamlib VFO to FTX-1 P1 parameter
@@ -128,15 +173,14 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  * Maps raw RM5 (PO) values to watts (approximate)
  */
 #define FTX1_RFPOWER_METER_CAL { \
-    7, \
+    6, \
     { \
         {0, 0.0f}, \
-        {10, 0.8f}, \
-        {50, 8.0f}, \
-        {100, 26.0f}, \
-        {150, 54.0f}, \
-        {200, 92.0f}, \
-        {250, 140.0f}, \
+        {50, 5.0f}, \
+        {70, 10.0f}, \
+        {95, 20.0f}, \
+        {125, 40.0f}, \
+        {235, 150.0f}, \
     } \
 }
 
@@ -218,6 +262,7 @@ static inline int ftx1_vfo_to_p1(RIG *rig, vfo_t vfo)
  */
 extern int ftx1_has_spa1(RIG *rig);
 extern int ftx1_get_head_type(RIG *rig);
+extern void ftx1_set_head_type(RIG *rig, int head_type);
 
 /*
  * FTX-1 antenna tuner types (per-antenna, EX030701 for ANT1 / EX030702 for

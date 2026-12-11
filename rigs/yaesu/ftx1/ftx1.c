@@ -131,6 +131,12 @@ extern int ftx1_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq);
 extern int ftx1_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode, pbwidth_t tx_width);
 extern int ftx1_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode, pbwidth_t *tx_width);
 
+/* Externs from ftx1_audio.c */
+extern int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
+                    rmode_t mode);
+extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
+                    rmode_t mode);
+
 /*
  * Extended parameters (extparms) for Hamlib API access to EX menu items.
  *
@@ -806,6 +812,7 @@ static int ftx1_detect_head_type(RIG *rig)
 static int ftx1_open(RIG *rig)
 {
     struct newcat_priv_data *priv;
+    int head_type;
     int ret;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -825,21 +832,30 @@ static int ftx1_open(RIG *rig)
     }
 
     /* Auto-detect head type and SPA-1 presence - store in per-rig instance */
-    priv->ftx1_head_type = ftx1_detect_head_type(rig);
+    head_type = ftx1_detect_head_type(rig);
     priv->ftx1_spa1_detected = ftx1_detect_spa1(rig);
     priv->ftx1_detection_done = 1;
 
     rig_debug(RIG_DEBUG_VERBOSE,
               "%s: detection complete - head_type=%d spa1_detected=%d\n",
-              __func__, priv->ftx1_head_type, priv->ftx1_spa1_detected);
+              __func__, head_type, priv->ftx1_spa1_detected);
 
     /* Cross-check: if head_type is SPA-1, spa1_detected should also be true */
-    if (priv->ftx1_head_type == FTX1_HEAD_SPA1 && !priv->ftx1_spa1_detected)
+    if (head_type == FTX1_HEAD_SPA1 && !priv->ftx1_spa1_detected)
     {
         rig_debug(RIG_DEBUG_WARN,
                   "%s: PC reports SPA-1 but VE4 detection failed\n", __func__);
     }
 
+    if (head_type == FTX1_HEAD_UNKNOWN && priv->ftx1_spa1_detected)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unable to detect head type but SPA-1 was detected, assuming SPA-1\n",
+                  __func__);
+        head_type = FTX1_HEAD_SPA1;
+    }
+
+    ftx1_set_head_type(rig, head_type);
     return RIG_OK;
 }
 
@@ -859,9 +875,16 @@ static int ftx1_close(RIG *rig)
     if (priv)
     {
         /* Reset detection state for next open */
-        priv->ftx1_head_type = FTX1_HEAD_UNKNOWN;
+        __atomic_store_n(&priv->ftx1_head_type, FTX1_HEAD_UNKNOWN, __ATOMIC_RELAXED);
         priv->ftx1_spa1_detected = 0;
         priv->ftx1_detection_done = 0;
+
+        /* Resetting the TX power range list to the default values from the capabilities */
+        memcpy(STATE(rig)->tx_range_list, rig->caps->tx_range_list1,
+               sizeof(struct freq_range_list)*HAMLIB_FRQRANGESIZ);
+
+        /* Resetting RF power level granularity */
+        STATE(rig)->level_gran[LVL_RFPOWER] = rig->caps->level_gran[LVL_RFPOWER];
     }
 
     return newcat_close(rig);
@@ -926,14 +949,13 @@ int ftx1_has_spa1(RIG *rig)
     }
 
     return priv->ftx1_spa1_detected ||
-           priv->ftx1_head_type == FTX1_HEAD_SPA1;
+           ftx1_get_head_type(rig) == FTX1_HEAD_SPA1;
 }
 
 /*
  * ftx1_get_head_type - Get detected head type
  *
- * Returns FTX1_HEAD_FIELD_BATTERY, FTX1_HEAD_FIELD_12V, FTX1_HEAD_SPA1,
- * or FTX1_HEAD_UNKNOWN
+ * The Field head can be identified without knowing its power source.
  */
 int ftx1_get_head_type(RIG *rig)
 {
@@ -950,7 +972,34 @@ int ftx1_get_head_type(RIG *rig)
         return FTX1_HEAD_UNKNOWN;
     }
 
-    return priv->ftx1_head_type;
+    /* Power conversions can read the head type outside the rig API lock. */
+    return __atomic_load_n(&priv->ftx1_head_type, __ATOMIC_ACQUIRE);
+}
+
+void ftx1_set_head_type(RIG *rig, int head_type)
+{
+    struct rig_state *rs = STATE(rig);
+    struct newcat_priv_data *priv = rs->priv;
+
+    if (head_type != FTX1_HEAD_UNKNOWN && head_type != FTX1_HEAD_SPA1)
+    {
+        int high_power = ftx1_max_watts(head_type) * 1000;
+
+        for (int i = 0; i < HAMLIB_FRQRANGESIZ
+                && !RIG_IS_FRNG_END(rs->tx_range_list[i]); i++)
+        {
+            rs->tx_range_list[i].low_power = FTX1_POWER_MIN_FIELD * 1000;
+            rs->tx_range_list[i].high_power = high_power;
+        }
+
+        if (head_type == FTX1_HEAD_FIELD_BATTERY) {
+            /* Adjust RF power level granularity for Battery head */
+            STATE(rig)->level_gran[LVL_RFPOWER].min.f = ftx1_watts_to_normalized(FTX1_POWER_MIN_FIELD, head_type);
+            STATE(rig)->level_gran[LVL_RFPOWER].step.f = 0.1f / FTX1_POWER_MAX_FIELD_BATTERY;
+        }
+    }
+
+    __atomic_store_n(&priv->ftx1_head_type, head_type, __ATOMIC_RELEASE);
 }
 
 /*
@@ -1063,10 +1112,9 @@ struct rig_caps ftx1_caps = {
          *   Optima/SPA-1:  5-100W   (min=0.05 normalized)
          *
          * Static level_gran cannot represent all three configs. Using SPA-1/12V
-         * minimum (0.05) as default. Actual power limits are enforced at runtime
+         * minimum (0.05) as default. Actual power limits and step sizes are
+         * adjusted upon open in ftx1_open() and enforced at runtime
          * in ftx1_set_power() and ftx1_get_power() based on detected head type.
-         * Field Battery users may see 0.05 minimum in apps but hardware will
-         * clamp to 0.5W (0.083 normalized).
          */
         [LVL_RFPOWER] = { .min = { .f = 0.05 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
         [LVL_MONITOR_GAIN] = { .min = { .f = 0 }, .max = { .f = 1.0 }, .step = { .f = 1.0f / 100.0f } },
@@ -1150,7 +1198,7 @@ struct rig_caps ftx1_caps = {
         {MHz(28), MHz(29.7), FTX1_ALL_MODES, 5000, 100000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         {MHz(50), MHz(54), FTX1_ALL_MODES, 5000, 100000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         {MHz(144), MHz(148), FTX1_ALL_MODES, 5000, 50000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
-        {MHz(430), MHz(450), FTX1_ALL_MODES, 5000, 20000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
+        {MHz(430), MHz(450), FTX1_ALL_MODES, 5000, 50000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         RIG_FRNG_END,
     },
     .rx_range_list2 = {
@@ -1174,7 +1222,7 @@ struct rig_caps ftx1_caps = {
         {MHz(28), MHz(29.7), FTX1_ALL_MODES, 5000, 100000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         {MHz(50), MHz(54), FTX1_ALL_MODES, 5000, 100000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         {MHz(144), MHz(148), FTX1_ALL_MODES, 5000, 50000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
-        {MHz(430), MHz(450), FTX1_ALL_MODES, 5000, 20000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
+        {MHz(430), MHz(450), FTX1_ALL_MODES, 5000, 50000, RIG_VFO_MAIN | RIG_VFO_SUB, RIG_ANT_1},
         RIG_FRNG_END,
     },
     .tuning_steps = {
@@ -1295,8 +1343,8 @@ struct rig_caps ftx1_caps = {
     .set_split_mode = ftx1_set_split_mode,
     .get_split_mode = ftx1_get_split_mode,
     .get_info = newcat_get_info,
-    .power2mW = newcat_power2mW,
-    .mW2power = newcat_mW2power,
+    .power2mW = ftx1_power2mW,
+    .mW2power = ftx1_mW2power,
     .morse_qsize = 50,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
