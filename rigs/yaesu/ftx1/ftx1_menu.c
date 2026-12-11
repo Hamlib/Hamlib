@@ -865,7 +865,7 @@ static void ftx1_init_ext_parms(void)
             ftx1_ext_parms[i].type = RIG_CONF_NUMERIC;
             ftx1_ext_parms[i].u.n.min = item->min_val;
             ftx1_ext_parms[i].u.n.max = item->max_val;
-            ftx1_ext_parms[i].u.n.step = 1;
+            ftx1_ext_parms[i].u.n.step = ftx1_menu_step(item->token);
         }
     }
 

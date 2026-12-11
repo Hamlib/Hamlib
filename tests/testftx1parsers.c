@@ -35,8 +35,8 @@ static const struct confparams *find_caps_parm(const char *name)
 /*
  * The ext parms shown to users (caps.extparms) must match the menu table that
  * ftx1_menu_set_token() validates and formats with: same range and step, a
- * tooltip that states the range, a numeric default inside it, and a maximum
- * that fits the item's digit count. Every plain numeric menu item is exposed,
+ * range and default on the step, a tooltip that states the range, and a
+ * maximum that fits the item's digit count. Every plain numeric menu item is exposed,
  * except the two that hang the radio when read.
  */
 static int check_ext_parm_tables(void)
@@ -87,8 +87,10 @@ static int check_ext_parm_tables(void)
         snprintf(range, sizeof(range), "%g-%g", cfp->u.n.min, cfp->u.n.max);
         snprintf(last, sizeof(last), "%g=", cfp->u.n.max);
 
-        if (cfp->u.n.step != 1 || end == cfp->dflt || *end != '\0'
+        if (cfp->u.n.step < 1 || end == cfp->dflt || *end != '\0'
                 || dflt < cfp->u.n.min || dflt > cfp->u.n.max
+                || (long)(cfp->u.n.max - cfp->u.n.min) % (long)cfp->u.n.step != 0
+                || (dflt - (long)cfp->u.n.min) % (long)cfp->u.n.step != 0
                 || (!strstr(cfp->tooltip, range) && !strstr(cfp->tooltip, last)))
         {
             fprintf(stderr, "FTX-1 %s: step %g, default '%s', tooltip '%s' "
@@ -103,11 +105,13 @@ static int check_ext_parm_tables(void)
             continue;
         }
 
-        if (cfp->u.n.min != item->min_val || cfp->u.n.max != item->max_val)
+        if (cfp->u.n.min != item->min_val || cfp->u.n.max != item->max_val
+                || cfp->u.n.step != ftx1_menu_step(cfp->token))
         {
-            fprintf(stderr, "FTX-1 %s: shown as %g-%g, accepted %d-%d\n",
-                    cfp->name, cfp->u.n.min, cfp->u.n.max, item->min_val,
-                    item->max_val);
+            fprintf(stderr, "FTX-1 %s: shown as %g-%g step %g, accepted %d-%d "
+                    "step %d\n", cfp->name, cfp->u.n.min, cfp->u.n.max,
+                    cfp->u.n.step, item->min_val, item->max_val,
+                    ftx1_menu_step(cfp->token));
             failed = 1;
         }
 
