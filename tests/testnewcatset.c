@@ -1376,6 +1376,34 @@ static int test_ftx1_set_ts(void)
                          sizeof(exchanges) / sizeof(exchanges[0]), set_ftx1_ts);
 }
 
+/* the SSB/CW dial step and LED dimmer can be read and set like any other item */
+static int set_ftx1_dial_and_dimmer(RIG *rig)
+{
+    int ret = get_ftx1_ext_parm(rig, "DIAL_SSB_CW_STEP", 2);
+
+    ret = ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "DISP_LED_DIMMER", 20);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "DIAL_SSB_CW_STEP", 1, RIG_OK);
+    return ret != RIG_OK ? ret
+           : set_ftx1_ext_parm(rig, "DISP_LED_DIMMER", 5, RIG_OK);
+}
+
+static int test_ftx1_dial_and_dimmer(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "EX030601;", "EX0306012;" },
+        { "EX040108;", "EX04010820;" },
+        FTX1_EX_SET("EX0306011;", "EX030601", "1"),
+        FTX1_EX_SET("EX04010805;", "EX040108", "05"),
+    };
+
+    return run_ftx1_case("FTX-1 dial step and LED dimmer", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         set_ftx1_dial_and_dimmer);
+}
+
 static int restore_ftx1_field_power(RIG *rig)
 {
     const freq_t frequency = 14074000;
@@ -1548,6 +1576,7 @@ int main(void)
              || test_ftx1_ex_set_checked() != 0
              || test_ftx1_ex_late_replies() != 0
              || test_ftx1_set_ts() != 0
+             || test_ftx1_dial_and_dimmer() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 

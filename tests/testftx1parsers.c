@@ -36,15 +36,11 @@ static const struct confparams *find_caps_parm(const char *name)
  * The ext parms shown to users (caps.extparms) must match the menu table that
  * ftx1_menu_set_token() validates and formats with: same range and step, a
  * range and default on the step, a tooltip that states the range, and a
- * maximum that fits the item's digit count. Every plain numeric menu item is exposed,
- * except the two that hang the radio when read.
+ * maximum that fits the item's digit count. Every plain numeric menu item is
+ * exposed.
  */
 static int check_ext_parm_tables(void)
 {
-    static const char *const hidden[] =
-    {
-        "DIAL_SSB_CW_STEP", "DISP_LED_DIMMER"
-    };
     static const struct
     {
         const char *name;
@@ -76,6 +72,8 @@ static int check_ext_parm_tables(void)
         { "DISP_SCREEN_SAVER", 0, 6, "6" },
         { "APRS_TX_DELAY", 0, 6, "2" },
         { "RING_MY_PACKET", 0, 1, "1" },
+        { "DIAL_SSB_CW_STEP", 0, 2, "2" },
+        { "DISP_LED_DIMMER", 0, 20, "20" },
     };
     const struct confparams *menu = ftx1_get_ext_parms();
     int failed = 0;
@@ -147,16 +145,10 @@ static int check_ext_parm_tables(void)
     for (const struct confparams *m = menu; m && m->name; m++)
     {
         const struct ftx1_menu_item *item = ftx1_menu_find_token(m->token);
-        int is_hidden = 0;
-
-        for (size_t i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++)
-        {
-            is_hidden |= strcmp(m->name, hidden[i]) == 0;
-        }
 
         if (item && !(item->flags & (FTX1_MENU_FLAG_STRING
                                      | FTX1_MENU_FLAG_SIGNED))
-                && !is_hidden && find_caps_parm(m->name) == NULL)
+                && find_caps_parm(m->name) == NULL)
         {
             fprintf(stderr, "FTX-1 %s: not exposed as an ext parm\n", m->name);
             failed = 1;

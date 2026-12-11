@@ -169,20 +169,12 @@ extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t fr
  *   1. Define token in ftx1_menu.h: #define TOK_XXX FTX1_TOKEN(g, s, i)
  *   2. Add entry to ftx1_menu_table[] in ftx1_menu.c with range/flags
  *   3. Add confparams entry here with matching token
- *
- * Known issues:
- *   - EX030601 (DIAL_SSB_CW_STEP) causes radio hang - do not expose
- *   - EX040108 (DISP_LED_DIMMER) causes radio hang - do not expose
  */
 static const struct confparams ftx1_ext_parms[] = {
     /*
      * NOTE: Signed parameters (Audio EQ, Contour Level) are NOT exposed here
      * because the FTX-1 locks up when queried with the signed format.
      * String parameters are also excluded (use direct EX commands).
-     *
-     * Excluded tokens that cause radio hangs:
-     *   - TOK_DIAL_SSB_CW_STEP (EX030601)
-     *   - TOK_DISP_LED_DIMMER (EX040108)
      */
 
     /* AM Settings */
@@ -262,6 +254,7 @@ static const struct confparams ftx1_ext_parms[] = {
     { TOK_DATA_SHIFT_SSB, "DATA_SHIFT_SSB", "DATA_SHIFT_SSB", "DATA_SHIFT_SSB (0-3000)", "1500", RIG_CONF_NUMERIC, { .n = { 0, 3000, 10 } } },
 
     /* DIAL Settings */
+    { TOK_DIAL_SSB_CW_STEP, "DIAL_SSB_CW_STEP", "DIAL_SSB_CW_STEP", "DIAL_SSB_CW_STEP (0-2)", "2", RIG_CONF_NUMERIC, { .n = { 0, 2, 1 } } },
     { TOK_DIAL_RTTY_PSK_STEP, "DIAL_RTTY_PSK_STEP", "DIAL_RTTY_PSK_STEP", "DIAL_RTTY_PSK_STEP (0-2)", "1", RIG_CONF_NUMERIC, { .n = { 0, 2, 1 } } },
     { TOK_DIAL_FM_STEP, "DIAL_FM_STEP", "DIAL_FM_STEP", "DIAL_FM_STEP (0-6; 4-6 only from the radio's menu)", "6", RIG_CONF_NUMERIC, { .n = { 0, 6, 1 } } },
     { TOK_DIAL_CH_STEP, "DIAL_CH_STEP", "DIAL_CH_STEP", "DIAL_CH_STEP (0-3)", "3", RIG_CONF_NUMERIC, { .n = { 0, 3, 1 } } },
@@ -288,6 +281,7 @@ static const struct confparams ftx1_ext_parms[] = {
     { TOK_DISP_SAVER_BAT, "DISP_SAVER_BAT", "DISP_SAVER_BAT", "DISP_SAVER_BAT (0-6)", "3", RIG_CONF_NUMERIC, { .n = { 0, 6, 1 } } },
     { TOK_DISP_SAVER_TYPE, "DISP_SAVER_TYPE", "DISP_SAVER_TYPE", "DISP_SAVER_TYPE (0-2)", "2", RIG_CONF_NUMERIC, { .n = { 0, 2, 1 } } },
     { TOK_DISP_AUTO_PWR_OFF, "DISP_AUTO_PWR_OFF", "DISP_AUTO_PWR_OFF", "DISP_AUTO_PWR_OFF (0-24)", "0", RIG_CONF_NUMERIC, { .n = { 0, 24, 1 } } },
+    { TOK_DISP_LED_DIMMER, "DISP_LED_DIMMER", "DISP_LED_DIMMER", "DISP_LED_DIMMER (0-20)", "20", RIG_CONF_NUMERIC, { .n = { 0, 20, 1 } } },
 
     /* DSP Settings */
     { TOK_DSP_IF_NOTCH_W, "DSP_IF_NOTCH_W", "DSP_IF_NOTCH_W", "DSP_IF_NOTCH_W (0-1)", "1", RIG_CONF_NUMERIC, { .n = { 0, 1, 1 } } },
@@ -537,8 +531,6 @@ static const struct confparams ftx1_ext_parms[] = {
     { TOK_TXGEN_HF_MAX_PWR, "TXGEN_HF_MAX_PWR", "TXGEN_HF_MAX_PWR", "Field head HF max power in 0.1W units, 5-100 (0.5-10W)", "100", RIG_CONF_NUMERIC, { .n = { 5, 100, 1 } } },
     { TOK_TXGEN_50M_MAX_PWR, "TXGEN_50M_MAX_PWR", "TXGEN_50M_MAX_PWR", "Field head 50MHz max power in 0.1W units, 5-100 (0.5-10W)", "100", RIG_CONF_NUMERIC, { .n = { 5, 100, 1 } } },
     { TOK_TXGEN_70M_MAX_PWR, "TXGEN_70M_MAX_PWR", "TXGEN_70M_MAX_PWR", "Field head 70MHz max power in 0.1W units, 5-60 (0.5-6W)", "60", RIG_CONF_NUMERIC, { .n = { 5, 60, 1 } } },
-
-/* Total: 315 parameters */
     { TOK_TXGEN_144M_MAX_PWR, "TXGEN_144M_MAX_PWR", "TXGEN_144M_MAX_PWR", "Field head 144MHz max power in 0.1W units, 5-100 (0.5-10W)", "100", RIG_CONF_NUMERIC, { .n = { 5, 100, 1 } } },
     { TOK_TXGEN_430M_MAX_PWR, "TXGEN_430M_MAX_PWR", "TXGEN_430M_MAX_PWR", "Field head 430MHz max power in 0.1W units, 5-100 (0.5-10W)", "100", RIG_CONF_NUMERIC, { .n = { 5, 100, 1 } } },
     { TOK_TXGEN_AM_HF_MAX, "TXGEN_AM_HF_MAX", "TXGEN_AM_HF_MAX", "Field head AM HF/50MHz max power in 0.1W units, 5-25 (0.5-2.5W)", "25", RIG_CONF_NUMERIC, { .n = { 5, 25, 1 } } },
