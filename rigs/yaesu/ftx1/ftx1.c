@@ -161,7 +161,8 @@ extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t fr
  *
  * Implementation notes:
  *   - RIG_CONF_NUMERIC types use val->f (float), not val->i
- *   - Get/set functions in ftx1_menu.c: ftx1_get_ext_parm(), ftx1_set_ext_parm()
+ *   - Get/set functions: ftx1_set_ext_parm() and ftx1_get_ext_parm() below,
+ *     which call ftx1_menu_set_token() and ftx1_menu_get_token() in ftx1_menu.c
  *   - rig_caps.extparms points to this static array
  *
  * To add a new parameter:
