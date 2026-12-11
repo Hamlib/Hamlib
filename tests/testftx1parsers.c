@@ -66,6 +66,16 @@ static int check_ext_parm_tables(void)
         { "FM_RPT_SHIFT_50", 0, 4000, "500" },
         { "FM_RPT_SHIFT_144", 0, 2000, "12" },
         { "FM_RPT_SHIFT_430", 0, 2000, "100" },
+        /* a sample of the manuals' defaults, as raw menu values */
+        { "SSB_AGC_FAST", 20, 4000, "300" },
+        { "FM_RPT_SHIFT", 0, 3, "3" },
+        { "FM_TONE_FREQ", 0, 49, "12" },
+        { "KEYER_TYPE", 0, 5, "3" },
+        { "GEN_CAT1_RATE", 0, 4, "3" },
+        { "GEN_BEEP_LEVEL", 0, 100, "30" },
+        { "DISP_SCREEN_SAVER", 0, 6, "6" },
+        { "APRS_TX_DELAY", 0, 6, "2" },
+        { "RING_MY_PACKET", 0, 1, "1" },
     };
     const struct confparams *menu = ftx1_get_ext_parms();
     int failed = 0;
