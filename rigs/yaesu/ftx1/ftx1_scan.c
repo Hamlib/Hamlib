@@ -482,6 +482,12 @@ static int ftx1_get_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t *ts)
         return -RIG_EINVAL;
     }
 
+    /* after an exchange that stopped early, before the mode is read */
+    if (RIG_OK != (err = ftx1_ex_settle(rig)))
+    {
+        return err;
+    }
+
     /* Get current mode to determine which setting to query */
     if (RIG_OK != (err = rig_get_mode(rig, vfo, &mode, &width)))
     {
@@ -515,7 +521,8 @@ static int ftx1_get_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t *ts)
     strncpy(response, priv->ret_data, sizeof(response) - 1);
     response[sizeof(response) - 1] = '\0';
 
-    if (strlen(response) >= 9 && strncmp(response, "EX0306", 6) == 0)
+    /* the whole address: another EX0306 item's reply must not answer this */
+    if (strlen(response) >= 9 && strncmp(response, priv->cmd_str, 8) == 0)
     {
         /* Extract step value - last digit before semicolon */
         int len = strlen(response);
@@ -562,9 +569,9 @@ static int ftx1_get_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t *ts)
         return RIG_OK;
     }
 
-    /* Parsing failed, return default */
-    *ts = 10;
-    return RIG_OK;
+    rig_debug(RIG_DEBUG_ERR, "%s: reply '%s' to %s doesn't fit\n", __func__,
+              response, priv->cmd_str);
+    return -RIG_EPROTO;
 }
 
 /*
@@ -580,6 +587,12 @@ static int ftx1_set_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t ts)
     pbwidth_t width;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called with ts=%ld\n", __func__, (long)ts);
+
+    /* after an exchange that stopped early, before the mode is read */
+    if (RIG_OK != (err = ftx1_ex_settle(rig)))
+    {
+        return err;
+    }
 
     /* Get current mode to determine which setting to modify */
     if (RIG_OK != (err = rig_get_mode(rig, vfo, &mode, &width)))
@@ -625,5 +638,5 @@ static int ftx1_set_ts_ex(RIG *rig, vfo_t vfo, shortfreq_t ts)
     rig_debug(RIG_DEBUG_TRACE, "%s: cmd=%s (setting=%d step=%d)\n",
               __func__, priv->cmd_str, setting_num, step_value);
 
-    return newcat_set_cmd(rig);
+    return ftx1_set_ex_checked(rig, 1);
 }

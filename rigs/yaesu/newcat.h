@@ -153,6 +153,8 @@ struct newcat_priv_data
     int ftx1_cache_fix_needed;   /* 1 if Main cache needs restoration */
     freq_t ftx1_cache_fix_freq;  /* Saved Main freq for cache restoration */
     int ftx1_in_memory_mode;     /* 1 if driver knows the Main-side is in Memory mode (VM011) */
+    int ftx1_ex_unfinished;      /* 1 if an EX or PC exchange stopped before its last reply */
+    unsigned int ftx1_ex_resyncs; /* count of resyncs, to pick each one's marker */
 };
 
 /*

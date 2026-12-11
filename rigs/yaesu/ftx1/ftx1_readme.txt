@@ -33,7 +33,7 @@ CAT Commands (90/90 = 100%):
   for the complete command list with backend file mappings.
 
 Extended Parameters (ext_parm API):
-  329 EX menu parameters exposed via Hamlib's ext_parm API.
+  331 EX menu parameters exposed via Hamlib's ext_parm API.
   Access with: rigctl -m 1051 p PARAM_NAME   (get)
                rigctl -m 1051 P PARAM_NAME N (set)
 
@@ -98,12 +98,12 @@ Token Encoding:
   Tokens encode EX command addresses as 0xGGSSII (group/section/item).
   Example: TOK_KEYER_TYPE = 0x020201 = EX020201
 
-Menu Groups (402 items total, 329 exposed via ext_parm):
+Menu Groups (402 items total, 331 exposed via ext_parm):
   EX01  RADIO SETTING     Mode-specific audio (SSB/AM/FM/DATA/RTTY/DIGITAL)
   EX02  CW SETTING        Keyer type, weight, memories, QSK
   EX03  OPERATION         General, scan, DSP, TX audio, power, dial, SPA-1
   EX04  DISPLAY           My call, popup, screen saver, scope, colors
-  EX05  EXTENSION         Timezone, GPS time
+  EX05  EXTENSION         Timezone, GPS time, my position
   EX06  APRS SETTING      Modem, callsign, message templates
   EX07  APRS BEACON       Beacon set, SmartBeac, status text
   EX08  APRS FILTER       Station list, popup, ringer, message filter
