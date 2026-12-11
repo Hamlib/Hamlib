@@ -187,14 +187,14 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     /* EX0301: GENERAL */
     { TOK_GEN_BEEP_LEVEL,    "GEN_BEEP_LEVEL",     3, 0, 100, 0 },
     { TOK_GEN_RF_SQL_VR,     "GEN_RF_SQL_VR",      1, 0, 2, 0 },
-    { TOK_GEN_TUN_LIN_PORT,  "GEN_TUN_LIN_PORT",   1, 0, 3, 0 },
+    { TOK_GEN_TUN_LIN_PORT,  "GEN_TUN_LIN_PORT",   1, 0, 3, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_TUNER_SELECT,  "GEN_TUNER_SELECT",   1, 0, 1, 0 },  /* EX030104: 0=Option, 1=ATAS */
-    { TOK_GEN_CAT1_RATE,     "GEN_CAT1_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT1_RATE,     "GEN_CAT1_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT1_TIMEOUT,  "GEN_CAT1_TIMEOUT",   1, 0, 3, 0 },
-    { TOK_GEN_CAT1_STOP_BIT, "GEN_CAT1_STOP_BIT",  1, 0, 1, 0 },
-    { TOK_GEN_CAT2_RATE,     "GEN_CAT2_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT1_STOP_BIT, "GEN_CAT1_STOP_BIT",  1, 0, 1, FTX1_MENU_FLAG_LINK },
+    { TOK_GEN_CAT2_RATE,     "GEN_CAT2_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT2_TIMEOUT,  "GEN_CAT2_TIMEOUT",   1, 0, 3, 0 },
-    { TOK_GEN_CAT3_RATE,     "GEN_CAT3_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT3_RATE,     "GEN_CAT3_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT3_TIMEOUT,  "GEN_CAT3_TIMEOUT",   1, 0, 3, 0 },
     { TOK_GEN_TX_TIMEOUT,    "GEN_TX_TIMEOUT",     2, 0, 30, 0 },
     { TOK_GEN_REF_FREQ_ADJ,  "GEN_REF_FREQ_ADJ",   3, -25, 25, FTX1_MENU_FLAG_SIGNED },
@@ -445,9 +445,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
      * EX09: PRESET
      */
     { TOK_PRE1_NAME,         "PRE1_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE1_CAT1_RATE,    "PRE1_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE1_CAT1_RATE,    "PRE1_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE1_CAT1_TIMEOUT, "PRE1_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE1_STOP_BIT,     "PRE1_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE1_STOP_BIT,     "PRE1_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE1_AGC_FAST,     "PRE1_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE1_AGC_MID,      "PRE1_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE1_AGC_SLOW,     "PRE1_AGC_SLOW",      4, 20, 4000, 0 },
@@ -463,9 +463,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 2 */
     { TOK_PRE2_NAME,         "PRE2_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE2_CAT1_RATE,    "PRE2_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE2_CAT1_RATE,    "PRE2_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE2_CAT1_TIMEOUT, "PRE2_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE2_STOP_BIT,     "PRE2_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE2_STOP_BIT,     "PRE2_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE2_AGC_FAST,     "PRE2_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE2_AGC_MID,      "PRE2_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE2_AGC_SLOW,     "PRE2_AGC_SLOW",      4, 20, 4000, 0 },
@@ -481,9 +481,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 3 */
     { TOK_PRE3_NAME,         "PRE3_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE3_CAT1_RATE,    "PRE3_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE3_CAT1_RATE,    "PRE3_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE3_CAT1_TIMEOUT, "PRE3_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE3_STOP_BIT,     "PRE3_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE3_STOP_BIT,     "PRE3_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE3_AGC_FAST,     "PRE3_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE3_AGC_MID,      "PRE3_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE3_AGC_SLOW,     "PRE3_AGC_SLOW",      4, 20, 4000, 0 },
@@ -499,9 +499,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 4 */
     { TOK_PRE4_NAME,         "PRE4_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE4_CAT1_RATE,    "PRE4_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE4_CAT1_RATE,    "PRE4_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE4_CAT1_TIMEOUT, "PRE4_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE4_STOP_BIT,     "PRE4_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE4_STOP_BIT,     "PRE4_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE4_AGC_FAST,     "PRE4_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE4_AGC_MID,      "PRE4_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE4_AGC_SLOW,     "PRE4_AGC_SLOW",      4, 20, 4000, 0 },
@@ -517,9 +517,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 5 */
     { TOK_PRE5_NAME,         "PRE5_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE5_CAT1_RATE,    "PRE5_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE5_CAT1_RATE,    "PRE5_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE5_CAT1_TIMEOUT, "PRE5_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE5_STOP_BIT,     "PRE5_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE5_STOP_BIT,     "PRE5_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE5_AGC_FAST,     "PRE5_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE5_AGC_MID,      "PRE5_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE5_AGC_SLOW,     "PRE5_AGC_SLOW",      4, 20, 4000, 0 },

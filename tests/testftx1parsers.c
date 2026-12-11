@@ -328,6 +328,42 @@ static int expect_monitor(const char *response, int selector, int expected,
     return 0;
 }
 
+/*
+ * The menu items sent without checking the radio's replies, because they set
+ * a CAT port: these and no others.
+ */
+static int check_link_items(void)
+{
+    static const char *const ports[] =
+    {
+        "GEN_TUN_LIN_PORT", "GEN_CAT1_RATE", "GEN_CAT1_STOP_BIT", "GEN_CAT2_RATE",
+        "GEN_CAT3_RATE", "PRE1_CAT1_RATE", "PRE1_STOP_BIT", "PRE2_CAT1_RATE",
+        "PRE2_STOP_BIT", "PRE3_CAT1_RATE", "PRE3_STOP_BIT", "PRE4_CAT1_RATE",
+        "PRE4_STOP_BIT", "PRE5_CAT1_RATE", "PRE5_STOP_BIT"
+    };
+    int failed = 0;
+
+    for (const struct confparams *m = ftx1_get_ext_parms(); m && m->name; m++)
+    {
+        const struct ftx1_menu_item *item = ftx1_menu_find_token(m->token);
+        int port = 0;
+
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++)
+        {
+            port |= strcmp(m->name, ports[i]) == 0;
+        }
+
+        if (item && !(item->flags & FTX1_MENU_FLAG_LINK) != !port)
+        {
+            fprintf(stderr, "FTX-1 %s: %s marked as a CAT port setting\n",
+                    m->name, port ? "not" : "wrongly");
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
 int main(void)
 {
     static const char *invalid_states[] =
@@ -422,5 +458,5 @@ int main(void)
         return 1;
     }
 
-    return check_ext_parm_tables();
+    return check_ext_parm_tables() || check_link_items();
 }

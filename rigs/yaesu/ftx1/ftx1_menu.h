@@ -591,6 +591,7 @@ struct ftx1_menu_item {
 #define FTX1_MENU_FLAG_SPA1     0x01    /* Requires SPA-1 */
 #define FTX1_MENU_FLAG_STRING   0x02    /* Value is a string, not numeric */
 #define FTX1_MENU_FLAG_SIGNED   0x04    /* Value can be negative */
+#define FTX1_MENU_FLAG_LINK     0x08    /* Can change the CAT link */
 
 /*
  * Function prototypes
