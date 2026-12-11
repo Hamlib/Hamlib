@@ -798,6 +798,13 @@ int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s group=%d section=%d item=%d\n",
               __func__, item->name, group, section, menu_item);
 
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
     /* Build query command */
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX%02d%02d%02d;",
              group, section, menu_item);
@@ -806,6 +813,14 @@ int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val)
     if (ret != RIG_OK)
     {
         return ret;
+    }
+
+    /* newcat_get_cmd() only checks the reply's first two characters */
+    if (strncmp(priv->ret_data, priv->cmd_str, 8) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: reply '%s' to %s is for another item\n",
+                  __func__, priv->ret_data, priv->cmd_str);
+        return -RIG_EPROTO;
     }
 
     /*

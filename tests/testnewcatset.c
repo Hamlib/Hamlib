@@ -1306,6 +1306,78 @@ static int test_ftx1_ex_late_replies(void)
                             set_ftx1_dcs_after_write_error);
 }
 
+/* a late read-back from a timed-out setting doesn't answer a later read */
+static int read_ftx1_after_timeout(RIG *rig)
+{
+    int status = -1;
+    int ret;
+
+    RIGPORT(rig)->timeout = 100;
+    ret = set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+    ret = ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "DISP_AUTO_PWR_OFF", 0);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+
+    if (ret == RIG_OK)
+    {
+        /* the tuner type comes from the antenna's menu items */
+        ret = rig->caps->get_func(rig, RIG_VFO_MAIN, RIG_FUNC_TUNER, &status);
+
+        if (ret != RIG_OK || status != 1)
+        {
+            fprintf(stderr, "FTX-1 get_func TUNER: expected 0/1, got %d/%d\n",
+                    ret, status);
+            ret = -RIG_EPROTO;
+        }
+    }
+
+    return ret;
+}
+
+/* a reply for another menu item is an error, not its value */
+static int read_ftx1_wrong_item(RIG *rig)
+{
+    const struct confparams *cfp = rig_ext_lookup(rig, "DISP_AUTO_PWR_OFF");
+    value_t val = { .f = -1 };
+    int ret = rig->caps->get_ext_parm(rig, cfp->token, &val);
+
+    if (ret != -RIG_EPROTO)
+    {
+        fprintf(stderr, "FTX-1 DISP_AUTO_PWR_OFF: expected %d, got %d/%g\n",
+                -RIG_EPROTO, ret, val.f);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+static int test_ftx1_ex_reads(void)
+{
+    static const struct cat_exchange late[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI0;EX010322005;ID0840;EX0401021;" },
+        { "EX040107;", "EX04010700;" },
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040103;", "AI0;EX010322005;ID0840;EX0401031;" },
+        { "EX030704;", "EX0307040;" },
+        { "EX030701;", "EX0307013;" },
+    };
+    static const struct cat_exchange wrong_item[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "EX040107;", "EX010322005;" },
+    };
+
+    return run_ftx1_case("FTX-1 EX reads after a timeout", late,
+                         sizeof(late) / sizeof(late[0]),
+                         read_ftx1_after_timeout)
+           || run_ftx1_case("FTX-1 EX read, reply for another item", wrong_item,
+                            sizeof(wrong_item) / sizeof(wrong_item[0]),
+                            read_ftx1_wrong_item);
+}
+
 #undef FTX1_EX_TIMEOUT
 
 /* set_ts writes the dial step menu for the mode, checked like other settings */
@@ -1603,6 +1675,7 @@ int main(void)
              || test_ftx1_text_values() != 0
              || test_ftx1_ex_set_checked() != 0
              || test_ftx1_ex_late_replies() != 0
+             || test_ftx1_ex_reads() != 0
              || test_ftx1_set_ts() != 0
              || test_ftx1_dial_and_dimmer() != 0
              || test_ftx1_menu_addresses() != 0

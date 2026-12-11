@@ -284,22 +284,37 @@ static int ftx1_ex_resync(RIG *rig)
     return -RIG_EPROTO;
 }
 
+/*
+ * If an exchange stopped before its last reply, bring the replies back in
+ * step before the next command: its late EX read-back would otherwise answer
+ * a read of another menu item.
+ */
+int ftx1_ex_settle(RIG *rig)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    int ret;
+
+    if (!priv->ftx1_ex_unfinished)
+    {
+        return RIG_OK;
+    }
+
+    ret = ftx1_ex_resync(rig);
+
+    if (ret == RIG_OK)
+    {
+        priv->ftx1_ex_unfinished = 0;
+    }
+
+    return ret;
+}
+
 /* one exchange, after a resync if the last one stopped early */
 static int ftx1_ex_attempt(RIG *rig, const char *cmd, int readback)
 {
-    struct newcat_priv_data *priv = STATE(rig)->priv;
+    int ret = ftx1_ex_settle(rig);
 
-    if (priv->ftx1_ex_unfinished)
-    {
-        int ret = ftx1_ex_resync(rig);
-
-        if (ret != RIG_OK)
-        {
-            return ret;
-        }
-    }
-
-    return ftx1_ex_exchange(rig, cmd, readback);
+    return ret != RIG_OK ? ret : ftx1_ex_exchange(rig, cmd, readback);
 }
 
 /*
@@ -397,6 +412,13 @@ int ftx1_get_ex_menu(RIG *rig, int group, int section, int item, int *value)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: group=%d section=%d item=%d\n",
               __func__, group, section, item);
+
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
 
     /* Query format: EX P1 P2 P3; */
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX%02d%02d%02d;",
