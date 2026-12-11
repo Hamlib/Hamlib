@@ -1429,37 +1429,136 @@ static int test_ftx1_head_consistency(void)
                             read_ftx1_other_head);
 }
 
+/*
+ * After a PC exchange that stopped early, its replies can still arrive during
+ * the next one. The next setting is then preceded by the read of a marker
+ * item, a different one each time, and everything up to its reply is
+ * skipped: the radio answers in order.
+ */
+static int set_ftx1_power_after_timeouts(RIG *rig, float power,
+                                         int timeouts, int expected)
+{
+    int ret = RIG_OK;
+
+    RIGPORT(rig)->timeout = 100;
+
+    for (int i = 0; ret == RIG_OK && i < timeouts; i++)
+    {
+        ret = expect_ftx1_set(rig, power, -RIG_ETIMEOUT);
+    }
+
+    return ret != RIG_OK ? ret : expect_ftx1_set(rig, power, expected);
+}
+
 /* the first set times out; its replies arrive during the second */
 static int set_ftx1_after_lost_replies(RIG *rig)
 {
-    int ret = expect_ftx1_set(rig, 0.05f, -RIG_ETIMEOUT);
-
-    return ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.05f, -RIG_ERJCTED);
+    return set_ftx1_power_after_timeouts(rig, 0.05f, 1, -RIG_ERJCTED);
 }
+
+static int set_ftx1_half_after_timeout(RIG *rig)
+{
+    return set_ftx1_power_after_timeouts(rig, 0.5f, 1, RIG_OK);
+}
+
+static int set_ftx1_half_after_two_timeouts(RIG *rig)
+{
+    return set_ftx1_power_after_timeouts(rig, 0.5f, 2, RIG_OK);
+}
+
+static int set_ftx1_half_after_three_timeouts(RIG *rig)
+{
+    return set_ftx1_power_after_timeouts(rig, 0.5f, 3, RIG_OK);
+}
+
+/* a write that fails also leaves the replies out of step */
+static int set_ftx1_half_after_write_error(RIG *rig)
+{
+    int fd = RIGPORT(rig)->fd;
+    int ret;
+
+    RIGPORT(rig)->fd = -1;
+    ret = expect_ftx1_set(rig, 0.5f, -RIG_EIO);
+    RIGPORT(rig)->fd = fd;
+    return ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.5f, RIG_OK);
+}
+
+#define FTX1_PC_TIMEOUT(set) \
+        { set, NULL }, \
+        { "PC;", NULL }, \
+        { "ID;", NULL }
 
 static int test_ftx1_late_replies(void)
 {
+    /* the late PC10.5; and ID reply, then the radio rejecting this one */
     static const struct cat_exchange late[] =
     {
         FTX1_FIELD_OPEN,
-        { "PC10.5;", NULL },
-        { "PC;", NULL },
-        { "ID;", NULL },
-        /* the late PC10.5; and ID reply, then the radio rejecting this one */
-        { "PC10.5;", "PC10.5;ID0840;" },
-        { "PC;", "?;PC1005;" },
-        FTX1_ID_REPLY,
+        FTX1_PC_TIMEOUT("PC10.5;"),
+        { "EX040102;", "PC10.5;ID0840;EX0401021;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC1005;" },
         FTX1_ID_REPLY,
     };
-    /* more replies than any exchange has, then a clean resend */
+    /* no late replies */
+    static const struct cat_exchange quiet[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_PC_TIMEOUT("PC1005;"),
+        { "EX040102;", "EX0401021;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* with auto information on, unrequested frames among the late ones */
+    static const struct cat_exchange late_ai_on[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_PC_TIMEOUT("PC1005;"),
+        { "EX040102;", "PC1005;FA014074000;ID0840;EX0401021;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* the resync stops early too; its marker reply comes during the next */
+    static const struct cat_exchange late_twice[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_PC_TIMEOUT("PC1005;"),
+        { "EX040102;", "PC1005;ID0840;" },
+        { "EX040103;", "EX0401021;EX0401031;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* an earlier resync's late marker reply doesn't end this one */
+    static const struct cat_exchange stale_marker[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_PC_TIMEOUT("PC1005;"),
+        { "EX040102;", "PC1005;ID0840;" },
+        { "EX040103;", "EX0401021;" },
+        { "EX040104;", "EX0401031;EX0401046;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* more replies than any exchange has, then a resync and a clean resend */
     static const struct cat_exchange flood[] =
     {
         FTX1_FIELD_OPEN,
         { "PC1005;", NULL },
         { "PC;", "PC1005;PC1005;PC1005;PC1005;PC1005;" },
         FTX1_ID_REPLY,
+        { "EX040102;", "EX0401021;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    static const struct cat_exchange write_error[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "EX040102;", "EX0401021;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1468,10 +1567,27 @@ static int test_ftx1_late_replies(void)
     return run_ftx1_case("FTX-1 late PC replies", late,
                          sizeof(late) / sizeof(late[0]),
                          set_ftx1_after_lost_replies)
+           || run_ftx1_case("FTX-1 PC set after a timeout", quiet,
+                            sizeof(quiet) / sizeof(quiet[0]),
+                            set_ftx1_half_after_timeout)
+           || run_ftx1_case("FTX-1 late PC replies, AI on", late_ai_on,
+                            sizeof(late_ai_on) / sizeof(late_ai_on[0]),
+                            set_ftx1_half_after_timeout)
+           || run_ftx1_case("FTX-1 late PC replies twice", late_twice,
+                            sizeof(late_twice) / sizeof(late_twice[0]),
+                            set_ftx1_half_after_two_timeouts)
+           || run_ftx1_case("FTX-1 PC set, stale marker", stale_marker,
+                            sizeof(stale_marker) / sizeof(stale_marker[0]),
+                            set_ftx1_half_after_three_timeouts)
            || run_ftx1_case("FTX-1 too many PC replies", flood,
                             sizeof(flood) / sizeof(flood[0]),
-                            set_ftx1_half_power);
+                            set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 PC set after a write error", write_error,
+                            sizeof(write_error) / sizeof(write_error[0]),
+                            set_ftx1_half_after_write_error);
 }
+
+#undef FTX1_PC_TIMEOUT
 
 #define FTX1_SPA1_OPEN \
         { "AI;", "AI0;" }, \
