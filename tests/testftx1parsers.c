@@ -34,9 +34,10 @@ static const struct confparams *find_caps_parm(const char *name)
 
 /*
  * The ext parms shown to users (caps.extparms) must match the menu table that
- * ftx1_menu_set_token() validates: same range and step, a tooltip that
- * states the range, and a numeric default inside it. Every plain numeric menu
- * item is exposed, except the two that hang the radio when read.
+ * ftx1_menu_set_token() validates and formats with: same range and step, a
+ * tooltip that states the range, a numeric default inside it, and a maximum
+ * that fits the item's digit count. Every plain numeric menu item is exposed,
+ * except the two that hang the radio when read.
  */
 static int check_ext_parm_tables(void)
 {
@@ -108,6 +109,23 @@ static int check_ext_parm_tables(void)
                     cfp->name, cfp->u.n.min, cfp->u.n.max, item->min_val,
                     item->max_val);
             failed = 1;
+        }
+
+        if (!(item->flags & (FTX1_MENU_FLAG_STRING | FTX1_MENU_FLAG_SIGNED)))
+        {
+            long limit = 1;
+
+            for (int d = 0; d < item->digits; d++)
+            {
+                limit *= 10;
+            }
+
+            if (item->max_val >= limit)
+            {
+                fprintf(stderr, "FTX-1 %s: maximum %d needs more than %d "
+                        "digits\n", cfp->name, item->max_val, item->digits);
+                failed = 1;
+            }
         }
     }
 
