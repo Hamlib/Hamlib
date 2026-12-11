@@ -68,6 +68,7 @@ static const char ftx1_ex_term = ';';
  */
 static int ftx1_ex_exchange(RIG *rig, const char *cmd, int readback)
 {
+    struct newcat_priv_data *priv = STATE(rig)->priv;
     hamlib_port_t *rp = RIGPORT(rig);
     char reply[NEWCAT_DATA_LEN];
     char query[16];
@@ -85,6 +86,9 @@ static int ftx1_ex_exchange(RIG *rig, const char *cmd, int readback)
     SNPRINTF(query, sizeof(query), "%.8s;", cmd);
 
     rig_flush(rp);
+
+    /* until its last reply is read, this exchange's replies may come late */
+    priv->ftx1_ex_unfinished = 1;
 
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     {
@@ -170,6 +174,9 @@ static int ftx1_ex_exchange(RIG *rig, const char *cmd, int readback)
         }
     }
 
+    /* every reply to this exchange has been read */
+    priv->ftx1_ex_unfinished = 0;
+
     if (unrequested && !ai_on)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: unexpected replies to %s\n", __func__,
@@ -213,6 +220,89 @@ static int ftx1_ex_exchange(RIG *rig, const char *cmd, int readback)
 }
 
 /*
+ * Menu items read to mark a resync's own reply: any item the radio reads at
+ * once will do. A different one each time, so that a resync can't stop at an
+ * earlier one's late reply unless all of the last eight stopped early.
+ */
+static const char *const ftx1_ex_markers[] =
+{
+    "EX040102;", "EX040103;", "EX040104;", "EX040105;",
+    "EX040106;", "EX040107;", "EX040108;", "EX040201;"
+};
+
+/*
+ * Every exchange opens with the same AI reply and closes with the same ID
+ * reply, so after one that stopped before its last reply, its replies could
+ * still come and pass for the next one's. Before the next one, read a marker
+ * item and skip everything up to its reply: the radio answers in order, so
+ * every late reply to an earlier command comes before it. A marker reply
+ * holds no AI or ID reply, so a late one can't open or close an exchange.
+ */
+static int ftx1_ex_resync(RIG *rig)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    hamlib_port_t *rp = RIGPORT(rig);
+    const char *marker = ftx1_ex_markers[priv->ftx1_ex_resyncs++
+                                         % (sizeof(ftx1_ex_markers)
+                                            / sizeof(ftx1_ex_markers[0]))];
+    char reply[NEWCAT_DATA_LEN];
+    int ret;
+
+    rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", marker);
+    ret = write_block(rp, (const unsigned char *) marker, strlen(marker));
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    for (int frame = 0; frame < FTX1_EX_FRAMES; frame++)
+    {
+        int n = read_string(rp, (unsigned char *) reply, sizeof(reply),
+                            &ftx1_ex_term, 1, 0, 1);
+
+        if (n <= 0)
+        {
+            ret = n < 0 ? n : -RIG_ETIMEOUT;
+            rig_debug(RIG_DEBUG_ERR, "%s: no reply to %s: %s\n", __func__,
+                      marker, rigerror2(ret));
+            rig_flush(rp);
+            return ret;
+        }
+
+        if (strncmp(reply, marker, 8) == 0)
+        {
+            return RIG_OK;
+        }
+
+        rig_debug(RIG_DEBUG_WARN, "%s: skipping '%s'\n", __func__, reply);
+    }
+
+    rig_debug(RIG_DEBUG_ERR, "%s: too many replies before %s's\n", __func__,
+              marker);
+    rig_flush(rp);
+    return -RIG_EPROTO;
+}
+
+/* one exchange, after a resync if the last one stopped early */
+static int ftx1_ex_attempt(RIG *rig, const char *cmd, int readback)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+
+    if (priv->ftx1_ex_unfinished)
+    {
+        int ret = ftx1_ex_resync(rig);
+
+        if (ret != RIG_OK)
+        {
+            return ret;
+        }
+    }
+
+    return ftx1_ex_exchange(rig, cmd, readback);
+}
+
+/*
  * Send the EX setting in priv->cmd_str and check that the radio took it:
  * newcat_set_cmd() doesn't read anything after an EX setting, so a rejected
  * one was reported as done. With readback the item is read back as well. A
@@ -234,14 +324,14 @@ int ftx1_set_ex_checked(RIG *rig, int readback)
         return -RIG_EINVAL;
     }
 
-    first = ftx1_ex_exchange(rig, cmd, readback);
+    first = ftx1_ex_attempt(rig, cmd, readback);
 
     if (first != -RIG_EPROTO && first != FTX1_EX_UNREAD)
     {
         return first;
     }
 
-    ret = ftx1_ex_exchange(rig, cmd, readback);
+    ret = ftx1_ex_attempt(rig, cmd, readback);
 
     if (ret == FTX1_EX_UNREAD)
     {

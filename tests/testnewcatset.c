@@ -1018,6 +1018,8 @@ static int test_ftx1_ex_set_checked(void)
         { "EX010322005;", FTX1_FA_FLOOD256 },
         { "EX010322;", "EX010322005;" },
         { "ID;", "ID0840;" },
+        /* stopped early, so the replies are brought back in step first */
+        { "EX040102;", "EX0401021;" },
         { "AI;", "AI1;" },
         { "EX010322005;", FTX1_FA_FLOOD256 },
         { "EX010322;", "EX010322005;" },
@@ -1124,6 +1126,187 @@ static int test_ftx1_ex_set_checked(void)
                             sizeof(text_and_signed) / sizeof(text_and_signed[0]),
                             set_ftx1_text_and_signed);
 }
+
+/*
+ * After an exchange that stopped early, its replies can still arrive during
+ * the next one. The next setting is then preceded by the read of a marker
+ * item, a different one each time, and everything up to its reply is
+ * skipped: the radio answers in order.
+ */
+static int set_ftx1_after_timeouts(RIG *rig, const char *name, int timeouts,
+                                   int expected)
+{
+    int ret = RIG_OK;
+
+    RIGPORT(rig)->timeout = 100;
+
+    for (int i = 0; ret == RIG_OK && i < timeouts; i++)
+    {
+        ret = set_ftx1_ext_parm(rig, name, 5, -RIG_ETIMEOUT);
+    }
+
+    return ret != RIG_OK ? ret : set_ftx1_ext_parm(rig, name, 7, expected);
+}
+
+static int set_ftx1_dcs_after_timeout(RIG *rig)
+{
+    return set_ftx1_after_timeouts(rig, "FM_DCS_CODE", 1, RIG_OK);
+}
+
+static int set_ftx1_dcs_after_two_timeouts(RIG *rig)
+{
+    return set_ftx1_after_timeouts(rig, "FM_DCS_CODE", 2, RIG_OK);
+}
+
+static int set_ftx1_dcs_after_three_timeouts(RIG *rig)
+{
+    return set_ftx1_after_timeouts(rig, "FM_DCS_CODE", 3, RIG_OK);
+}
+
+/* a text item, not read back, refused after three timeouts */
+static int set_ftx1_text_after_three_timeouts(RIG *rig)
+{
+    value_t text = { .cs = "N0CALL" };
+    int ret;
+
+    RIGPORT(rig)->timeout = 100;
+
+    for (int i = 0; i < 3; i++)
+    {
+        ret = rig->caps->set_ext_parm(rig, 0x040101, text);  /* DISP_MY_CALL */
+
+        if (ret != -RIG_ETIMEOUT)
+        {
+            fprintf(stderr, "FTX-1 DISP_MY_CALL: expected %d, got %d\n",
+                    -RIG_ETIMEOUT, ret);
+            return -RIG_EPROTO;
+        }
+    }
+
+    ret = rig->caps->set_ext_parm(rig, 0x040101, text);
+
+    if (ret != -RIG_ERJCTED)
+    {
+        fprintf(stderr, "FTX-1 DISP_MY_CALL: expected %d, got %d\n",
+                -RIG_ERJCTED, ret);
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+/* a write that fails also leaves the replies out of step */
+static int set_ftx1_dcs_after_write_error(RIG *rig)
+{
+    int fd = RIGPORT(rig)->fd;
+    int ret;
+
+    RIGPORT(rig)->fd = -1;
+    ret = set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_EIO);
+    RIGPORT(rig)->fd = fd;
+    return ret != RIG_OK ? ret
+           : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 7, RIG_OK);
+}
+
+#define FTX1_EX_TIMEOUT(set, addr) \
+        { "AI;", NULL }, \
+        { set, NULL }, \
+        { addr ";", NULL }, \
+        { "ID;", NULL }
+
+static int test_ftx1_ex_late_replies(void)
+{
+    /* the first exchange's replies, late, then the marker's */
+    static const struct cat_exchange late[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI0;EX010322005;ID0840;EX0401021;" },
+        FTX1_EX_SET("EX010322007;", "EX010322", "007"),
+    };
+    /* no late replies */
+    static const struct cat_exchange quiet[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "EX0401021;" },
+        FTX1_EX_SET("EX010322007;", "EX010322", "007"),
+    };
+    /* with auto information on, unrequested frames among them */
+    static const struct cat_exchange late_ai_on[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI1;EX010322005;ID0840;FA014074000;EX0401021;" },
+        { "AI;", "AI1;" },
+        { "EX010322007;", NULL },
+        { "EX010322;", "EX010322007;FA014074000;" },
+        { "ID;", "ID0840;" },
+    };
+    /* the resync stops early too; its marker reply comes during the next */
+    static const struct cat_exchange late_twice[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI0;EX010322005;ID0840;" },
+        { "EX040103;", "EX0401021;EX0401031;" },
+        FTX1_EX_SET("EX010322007;", "EX010322", "007"),
+    };
+    /* an earlier resync's late marker reply doesn't end this one */
+    static const struct cat_exchange stale_marker[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI0;EX010322005;ID0840;" },
+        { "EX040103;", "EX0401021;" },
+        { "EX040104;", "EX0401031;EX0401046;" },
+        FTX1_EX_SET("EX010322007;", "EX010322", "007"),
+    };
+    /* three timeouts in a row, then a text item the radio refuses */
+    static const struct cat_exchange late_text[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "AI;", NULL },
+        { "EX040101N0CALL;", NULL },
+        { "ID;", NULL },
+        { "EX040102;", "AI0;ID0840;" },
+        { "EX040103;", NULL },
+        { "EX040104;", "EX0401021;EX0401031;EX0401046;" },
+        { "AI;", "AI0;" },
+        { "EX040101N0CALL;", "?;" },
+        { "ID;", "ID0840;" },
+    };
+    static const struct cat_exchange write_error[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "EX040102;", "EX0401021;" },
+        FTX1_EX_SET("EX010322007;", "EX010322", "007"),
+    };
+
+    return run_ftx1_case("FTX-1 EX setting, late replies", late,
+                         sizeof(late) / sizeof(late[0]),
+                         set_ftx1_dcs_after_timeout)
+           || run_ftx1_case("FTX-1 EX setting after a timeout", quiet,
+                            sizeof(quiet) / sizeof(quiet[0]),
+                            set_ftx1_dcs_after_timeout)
+           || run_ftx1_case("FTX-1 EX setting, late, AI on", late_ai_on,
+                            sizeof(late_ai_on) / sizeof(late_ai_on[0]),
+                            set_ftx1_dcs_after_timeout)
+           || run_ftx1_case("FTX-1 EX setting, late replies twice", late_twice,
+                            sizeof(late_twice) / sizeof(late_twice[0]),
+                            set_ftx1_dcs_after_two_timeouts)
+           || run_ftx1_case("FTX-1 EX setting, stale marker", stale_marker,
+                            sizeof(stale_marker) / sizeof(stale_marker[0]),
+                            set_ftx1_dcs_after_three_timeouts)
+           || run_ftx1_case("FTX-1 text setting after three timeouts",
+                            late_text, sizeof(late_text) / sizeof(late_text[0]),
+                            set_ftx1_text_after_three_timeouts)
+           || run_ftx1_case("FTX-1 EX setting after a write error", write_error,
+                            sizeof(write_error) / sizeof(write_error[0]),
+                            set_ftx1_dcs_after_write_error);
+}
+
+#undef FTX1_EX_TIMEOUT
 
 static int restore_ftx1_field_power(RIG *rig)
 {
@@ -1295,6 +1478,7 @@ int main(void)
              || test_ftx1_rptr_offs_steps() != 0
              || test_ftx1_text_values() != 0
              || test_ftx1_ex_set_checked() != 0
+             || test_ftx1_ex_late_replies() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
