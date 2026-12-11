@@ -599,6 +599,7 @@ static int test_ftx1_field_power_recovery(void)
         { "PC;", "?;" },
         { "VE4;", "?;" },
         { "PC;", "PC1005;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         { "ID;", "ID0840;" },
@@ -713,15 +714,19 @@ static int test_ftx1_power_rounding(void)
         { "ID;", "ID0840;" },
         { "PC;", "PC1005;" },
         { "VE4;", "?;" },
+        { "AI;", "AI0;" },
         { "PC1003;", NULL },
         { "PC;", "PC1003;" },
         { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
         { "PC1010;", NULL },
         { "PC;", "PC1010;" },
         { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
         { "PC1003;", NULL },
         { "PC;", "PC1003;" },
         { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
         { "PC11.2;", NULL },
         { "PC;", "PC11.2;" },
         { "ID;", "ID0840;" },
@@ -732,9 +737,11 @@ static int test_ftx1_power_rounding(void)
         { "ID;", "ID0840;" },
         { "PC;", "PC2100;" },
         { "VE4;", "VE40110;" },
+        { "AI;", "AI0;" },
         { "PC2023;", NULL },
         { "PC;", "PC2023;" },
         { "ID;", "ID0840;" },
+        { "AI;", "AI0;" },
         { "PC2053;", NULL },
         { "PC;", "PC2053;" },
         { "ID;", "ID0840;" },
@@ -894,6 +901,7 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange accepted[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -902,6 +910,7 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange rejected[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC1005;" },
         FTX1_ID_REPLY,
@@ -911,9 +920,11 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange stale[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1005;", "PC1005;" },
         { "PC;", "?;PC1004;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -922,9 +933,11 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange unsolicited[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1005;", "PC1006;" },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -933,6 +946,7 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange lost[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;" },
         { "ID;", NULL },
@@ -941,9 +955,11 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange double_reject[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;?;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;?;" },
         FTX1_ID_REPLY,
@@ -951,9 +967,11 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange other_head[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC2100;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC2100;" },
         FTX1_ID_REPLY,
@@ -961,9 +979,11 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange malformed[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC1junk;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC1 0.5;" },
         FTX1_ID_REPLY,
@@ -972,6 +992,7 @@ static int test_ftx1_power_replies(void)
     static const struct cat_exchange mismatch[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1061,6 +1082,7 @@ static int set_ftx1_full_power_bad_menu(RIG *rig)
 
 /* a Field head on 12 V asked for 10 W */
 #define FTX1_SET_10W(reply) \
+        { "AI;", "AI0;" }, \
         { "PC1010;", NULL }, \
         { "PC;", reply }, \
         FTX1_ID_REPLY
@@ -1092,6 +1114,7 @@ static int test_ftx1_power_limits(void)
         FTX1_MENU("0506", "100"),
         FTX1_MENU("0502", "0"),
         FTX1_MENU("0501", "060"),
+        { "AI;", "AI0;" },
         { "PC16.1;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1100,6 +1123,7 @@ static int test_ftx1_power_limits(void)
     static const struct cat_exchange lost_on_12v[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1008;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1107,9 +1131,11 @@ static int test_ftx1_power_limits(void)
         FTX1_MENU("0506", "100"),
         FTX1_MENU("0502", "0"),
         FTX1_MENU("0501", "060"),
+        { "AI;", "AI0;" },
         { "PC16.1;", NULL },
         { "PC;", "PC16.1;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC1008;", NULL },
         { "PC;", "PC1008;" },
         FTX1_ID_REPLY,
@@ -1118,6 +1144,7 @@ static int test_ftx1_power_limits(void)
     static const struct cat_exchange lost_twice[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1008;", NULL },
         { "PC;", "PC1006;" },
         FTX1_ID_REPLY,
@@ -1125,9 +1152,11 @@ static int test_ftx1_power_limits(void)
         FTX1_MENU("0506", "100"),
         FTX1_MENU("0502", "0"),
         FTX1_MENU("0501", "060"),
+        { "AI;", "AI0;" },
         { "PC16.1;", NULL },
         { "PC;", "PC16.1;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC1008;", NULL },
         { "PC;", "PC16.1;" },
         FTX1_ID_REPLY,
@@ -1204,6 +1233,7 @@ static int test_ftx1_power_limits(void)
         { "ID;", "ID0840;" },
         { "PC;", "PC2100;" },
         { "VE4;", "VE40110;" },
+        { "AI;", "AI0;" },
         { "PC2100;", NULL },
         { "PC;", "PC2050;" },
         FTX1_ID_REPLY,
@@ -1218,6 +1248,7 @@ static int test_ftx1_power_limits(void)
         { "ID;", "ID0840;" },
         { "PC;", "PC2100;" },
         { "VE4;", "VE40110;" },
+        { "AI;", "AI0;" },
         { "PC2100;", NULL },
         { "PC;", "PC2005;" },
         FTX1_ID_REPLY,
@@ -1232,6 +1263,7 @@ static int test_ftx1_power_limits(void)
         { "ID;", "ID0840;" },
         { "PC;", "PC2100;" },
         { "VE4;", "VE40110;" },
+        { "AI;", "AI0;" },
         { "PC2050;", NULL },
         { "PC;", "PC2025;" },
         FTX1_ID_REPLY,
@@ -1337,6 +1369,7 @@ static int test_ftx1_field_scale(void)
         { "PC;", "PC1006;" },
         { "VE4;", "?;" },
         { "PC;", "PC1006;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1483,7 +1516,32 @@ static int set_ftx1_half_after_write_error(RIG *rig)
     return ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.5f, RIG_OK);
 }
 
+/* 256 unrequested frames, more than an exchange reads */
+#define FTX1_PC_FLOOD16 "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;" \
+        "FA014074000;FA014074000;FA014074000;FA014074000;"
+#define FTX1_PC_FLOOD256 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 \
+        FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 \
+        FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 \
+        FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 FTX1_PC_FLOOD16 \
+        FTX1_PC_FLOOD16
+
+static int set_ftx1_three_half_powers(RIG *rig)
+{
+    int ret = expect_ftx1_set(rig, 0.5f, RIG_OK);
+
+    ret = ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.5f, RIG_OK);
+    return ret != RIG_OK ? ret : expect_ftx1_set(rig, 0.5f, RIG_OK);
+}
+
+static int set_ftx1_half_refused(RIG *rig)
+{
+    return expect_ftx1_set(rig, 0.5f, -RIG_ERJCTED);
+}
+
 #define FTX1_PC_TIMEOUT(set) \
+        { "AI;", NULL }, \
         { set, NULL }, \
         { "PC;", NULL }, \
         { "ID;", NULL }
@@ -1496,6 +1554,7 @@ static int test_ftx1_late_replies(void)
         FTX1_FIELD_OPEN,
         FTX1_PC_TIMEOUT("PC10.5;"),
         { "EX040102;", "PC10.5;ID0840;EX0401021;" },
+        { "AI;", "AI0;" },
         { "PC10.5;", NULL },
         { "PC;", "?;PC1005;" },
         FTX1_ID_REPLY,
@@ -1506,6 +1565,7 @@ static int test_ftx1_late_replies(void)
         FTX1_FIELD_OPEN,
         FTX1_PC_TIMEOUT("PC1005;"),
         { "EX040102;", "EX0401021;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1516,6 +1576,7 @@ static int test_ftx1_late_replies(void)
         FTX1_FIELD_OPEN,
         FTX1_PC_TIMEOUT("PC1005;"),
         { "EX040102;", "PC1005;FA014074000;ID0840;EX0401021;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1527,6 +1588,7 @@ static int test_ftx1_late_replies(void)
         FTX1_PC_TIMEOUT("PC1005;"),
         { "EX040102;", "PC1005;ID0840;" },
         { "EX040103;", "EX0401021;EX0401031;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1539,18 +1601,96 @@ static int test_ftx1_late_replies(void)
         { "EX040102;", "PC1005;ID0840;" },
         { "EX040103;", "EX0401021;" },
         { "EX040104;", "EX0401031;EX0401046;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
     };
-    /* more replies than any exchange has, then a resync and a clean resend */
-    static const struct cat_exchange flood[] =
+    /* with auto information off, more PC replies than the exchange has */
+    static const struct cat_exchange extra[] =
     {
         FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;PC1005;PC1005;PC1005;PC1005;" },
         FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* more replies than an exchange reads, then a resync and a clean resend */
+    static const struct cat_exchange flood[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "AI;", "AI1;" },
+        { "PC1005;", NULL },
+        { "PC;", FTX1_PC_FLOOD256 },
+        FTX1_ID_REPLY,
         { "EX040102;", "EX0401021;" },
+        { "AI;", "AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* replies left from other commands come before the AI reply */
+    static const struct cat_exchange stale[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "AI;", "ID0840;?;PC1003;AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /*
+     * with auto information on, a change of power is echoed first, here after
+     * a turn of the power knob; the last PC frame is the read-back
+     */
+    static const struct cat_exchange ai_on[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "AI;", "AI1;" },
+        { "PC1005;", "PC1003;PC1005;FA014074000;" },
+        { "PC;", "RM1112000;PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /* refused, though the radio already holds that power */
+    static const struct cat_exchange refused_held[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
+        { "PC1005;", "?;" },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+    };
+    /*
+     * with auto information off: an unrequested frame, a ?; after the PC
+     * reply, or two ?; don't fit, and the setting is sent once more
+     */
+    static const struct cat_exchange misfits[] =
+    {
+        FTX1_FIELD_OPEN,
+        { "AI;", "AI0;" },
+        { "PC1005;", "FA014074000;" },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;?;" },
+        FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
+        { "PC1005;", NULL },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
+        { "PC1005;", "?;?;" },
+        { "PC;", "PC1005;" },
+        FTX1_ID_REPLY,
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1559,6 +1699,7 @@ static int test_ftx1_late_replies(void)
     {
         FTX1_FIELD_OPEN,
         { "EX040102;", "EX0401021;" },
+        { "AI;", "AI0;" },
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
@@ -1579,15 +1720,32 @@ static int test_ftx1_late_replies(void)
            || run_ftx1_case("FTX-1 PC set, stale marker", stale_marker,
                             sizeof(stale_marker) / sizeof(stale_marker[0]),
                             set_ftx1_half_after_three_timeouts)
+           || run_ftx1_case("FTX-1 extra PC replies", extra,
+                            sizeof(extra) / sizeof(extra[0]),
+                            set_ftx1_half_power)
            || run_ftx1_case("FTX-1 too many PC replies", flood,
                             sizeof(flood) / sizeof(flood[0]),
                             set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 PC set, stale replies", stale,
+                            sizeof(stale) / sizeof(stale[0]),
+                            set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 PC set, AI on", ai_on,
+                            sizeof(ai_on) / sizeof(ai_on[0]),
+                            set_ftx1_half_power)
+           || run_ftx1_case("FTX-1 PC set refused, power held", refused_held,
+                            sizeof(refused_held) / sizeof(refused_held[0]),
+                            set_ftx1_half_refused)
+           || run_ftx1_case("FTX-1 PC replies that don't fit", misfits,
+                            sizeof(misfits) / sizeof(misfits[0]),
+                            set_ftx1_three_half_powers)
            || run_ftx1_case("FTX-1 PC set after a write error", write_error,
                             sizeof(write_error) / sizeof(write_error[0]),
                             set_ftx1_half_after_write_error);
 }
 
 #undef FTX1_PC_TIMEOUT
+#undef FTX1_PC_FLOOD256
+#undef FTX1_PC_FLOOD16
 
 #define FTX1_SPA1_OPEN \
         { "AI;", "AI0;" }, \
@@ -1597,6 +1755,7 @@ static int test_ftx1_late_replies(void)
 
 /* a SPA-1 asked for 100 W */
 #define FTX1_SET_100W(reply) \
+        { "AI;", "AI0;" }, \
         { "PC2100;", NULL }, \
         { "PC;", reply }, \
         FTX1_ID_REPLY
@@ -1638,6 +1797,7 @@ static int test_ftx1_power_menus(void)
         FTX1_MENU("0506", "100"),
         FTX1_MENU("0502", "1"),
         FTX1_MENU("0501", "040"),
+        { "AI;", "AI0;" },
         { "PC14.1;", NULL },
         { "PC;", "PC1004;" },
         FTX1_ID_REPLY,
@@ -1651,6 +1811,7 @@ static int test_ftx1_power_menus(void)
         FTX1_MENU("0509", "025"),
         FTX1_MENU("0502", "0"),
         FTX1_MENU("0501", "020"),
+        { "AI;", "AI0;" },
         { "PC12.1;", NULL },
         { "PC;", "PC1002;" },
         FTX1_ID_REPLY,

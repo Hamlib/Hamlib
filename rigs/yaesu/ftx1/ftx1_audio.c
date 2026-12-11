@@ -366,7 +366,7 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
 
 static const char ftx1_cat_term = ';';
 
-#define FTX1_PC_FRAMES 4    /* most replies expected before the ID reply */
+#define FTX1_PC_FRAMES 256      /* replies read before giving up on the last */
 #define FTX1_RESYNC_FRAMES 256  /* replies a resync reads before giving up */
 
 /*
@@ -435,10 +435,14 @@ static int ftx1_power_resync(RIG *rig)
 }
 
 /*
- * Send a PC setting, PC; and ID;, and read every reply up to the one to ID;,
- * so that nothing is left to answer a later command. The radio answers an
- * accepted setting with nothing and a rejected one with ?;, so the replies
- * before ID's are either the PC; reply alone or ?; and then the PC; reply.
+ * Send AI;, a PC setting, PC; and ID;, each in its own write (the port's
+ * post-write delay is the gap the radio needs between commands), and read
+ * every reply up to the one to ID;, so that nothing is left to answer a later
+ * command. Replies before the AI reply were left from earlier commands and
+ * are skipped. After it come ?; if the radio refused the setting, the PC;
+ * reply, and the ID reply. With auto information on (AI1;) the radio also
+ * sends unrequested frames, and echoes a change of power as a PC frame before
+ * the PC; reply: those are skipped, and the last PC frame is the read-back.
  *
  * Returns RIG_OK with the PC readback in *reply_tenths, -RIG_ERJCTED if the
  * radio rejected the setting, -RIG_EPROTO for any other set of replies, or
@@ -449,9 +453,15 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
     hamlib_port_t *rp = RIGPORT(rig);
-    char frames[FTX1_PC_FRAMES][NEWCAT_DATA_LEN];
+    const char *const cmds[] = { "AI;", cmd, "PC;", "ID;" };
     char reply[NEWCAT_DATA_LEN];
-    int count = 0;
+    char power[NEWCAT_DATA_LEN] = "";
+    int fenced = 0;
+    int ai_on = 0;
+    int refusals = 0;
+    int powers = 0;
+    int unrequested = 0;
+    int out_of_order = 0;
     int reply_p1;
     int ret;
 
@@ -460,28 +470,31 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
     /* until its ID reply is read, this exchange's replies may come late */
     priv->ftx1_ex_unfinished = 1;
 
-    rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", cmd);
-    ret = write_block(rp, (unsigned char *) cmd, strlen(cmd));
-
-    if (ret == RIG_OK)
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     {
-        ret = write_block(rp, (unsigned char *) "PC;", 3);
+        rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", cmds[i]);
+        ret = write_block(rp, (const unsigned char *) cmds[i], strlen(cmds[i]));
+
+        if (ret != RIG_OK)
+        {
+            return ret;
+        }
     }
 
-    if (ret == RIG_OK)
+    for (int frame = 0;; frame++)
     {
-        ret = write_block(rp, (unsigned char *) "ID;", 3);
-    }
+        int n;
 
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
+        if (frame == FTX1_PC_FRAMES)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: too many replies to %s\n", __func__,
+                      cmd);
+            rig_flush(rp);
+            return -RIG_EPROTO;
+        }
 
-    for (;;)
-    {
-        int n = read_string(rp, (unsigned char *) reply, sizeof(reply),
-                            &ftx1_cat_term, 1, 0, 1);
+        n = read_string(rp, (unsigned char *) reply, sizeof(reply),
+                        &ftx1_cat_term, 1, 0, 1);
 
         if (n <= 0)
         {
@@ -492,43 +505,64 @@ static int ftx1_power_exchange(RIG *rig, const char *cmd, int p1,
             return ret;
         }
 
+        if (!fenced)
+        {
+            if (strcmp(reply, "AI0;") == 0 || strcmp(reply, "AI1;") == 0)
+            {
+                fenced = 1;
+                ai_on = reply[2] == '1';
+            }
+            else
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: skipping '%s'\n", __func__, reply);
+            }
+
+            continue;
+        }
+
         if (strcmp(reply, "ID" FTX1_RADIO_ID ";") == 0)
         {
             break;
         }
 
-        if (count == FTX1_PC_FRAMES)
+        if (strcmp(reply, "?;") == 0)
         {
-            rig_debug(RIG_DEBUG_ERR, "%s: too many replies to %s\n", __func__,
-                      cmd);
-            rig_flush(rp);
-            return -RIG_EPROTO;
+            /* the setting's ?; comes before the PC; reply */
+            out_of_order |= powers > 0;
+            refusals++;
         }
-
-        SNPRINTF(frames[count], sizeof(frames[count]), "%s", reply);
-        count++;
+        else if (strncmp(reply, "PC", 2) == 0)
+        {
+            SNPRINTF(power, sizeof(power), "%s", reply);
+            powers++;
+        }
+        else
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: unrequested '%s'\n", __func__, reply);
+            unrequested = 1;
+        }
     }
 
     /* every reply to this exchange has been read */
     priv->ftx1_ex_unfinished = 0;
 
-    if (count == 1 && ftx1_parse_power(frames[0], &reply_p1, reply_tenths)
-            == RIG_OK && reply_p1 == p1)
+    if (out_of_order || refusals > 1 || powers == 0
+            || (!ai_on && (unrequested || powers > 1))
+            || ftx1_parse_power(power, &reply_p1, reply_tenths) != RIG_OK
+            || reply_p1 != p1)
     {
-        return RIG_OK;
+        rig_debug(RIG_DEBUG_ERR, "%s: unexpected replies to %s: %d PC, %d ?;, "
+                  "last '%s'\n", __func__, cmd, powers, refusals, power);
+        return -RIG_EPROTO;
     }
 
-    if (count == 2 && strcmp(frames[0], "?;") == 0
-            && ftx1_parse_power(frames[1], &reply_p1, reply_tenths) == RIG_OK
-            && reply_p1 == p1)
+    if (refusals > 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: %s rejected\n", __func__, cmd);
         return -RIG_ERJCTED;
     }
 
-    rig_debug(RIG_DEBUG_ERR, "%s: unexpected replies to %s: %d, first '%s'\n",
-              __func__, cmd, count, count > 0 ? frames[0] : "");
-    return -RIG_EPROTO;
+    return RIG_OK;
 }
 
 /*
