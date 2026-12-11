@@ -1378,6 +1378,118 @@ static int test_ftx1_ex_reads(void)
                             read_ftx1_wrong_item);
 }
 
+/*
+ * get_ts, set_ts and the repeater offsets read the mode or frequency first,
+ * so they bring the replies back in step before that; and get_ts takes only
+ * its own menu item's reply.
+ */
+static int ts_offs_ftx1_after_timeouts(RIG *rig)
+{
+    shortfreq_t ts = -1;
+    int ret;
+
+    RIGPORT(rig)->timeout = 100;
+    /* get_ts and set_ts read the mode through rig_get_mode() */
+    STATE(rig)->comm_state = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    ret = set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+
+    if (ret == RIG_OK && ((ret = rig->caps->get_ts(rig, RIG_VFO_MAIN, &ts))
+                          != RIG_OK || ts != 20))
+    {
+        fprintf(stderr, "FTX-1 get_ts: expected 0/20, got %d/%ld\n", ret,
+                (long) ts);
+        ret = -RIG_EPROTO;
+    }
+
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+
+    if (ret == RIG_OK
+            && (ret = rig->caps->set_ts(rig, RIG_VFO_MAIN, 20)) != RIG_OK)
+    {
+        fprintf(stderr, "FTX-1 set_ts: expected 0, got %d\n", ret);
+        ret = -RIG_EPROTO;
+    }
+
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+
+    if (ret == RIG_OK && (ret = rig->caps->set_rptr_offs(rig, RIG_VFO_MAIN,
+                                600000)) != RIG_OK)
+    {
+        fprintf(stderr, "FTX-1 set_rptr_offs: expected 0, got %d\n", ret);
+        ret = -RIG_EPROTO;
+    }
+
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, -RIG_ETIMEOUT);
+
+    if (ret == RIG_OK)
+    {
+        shortfreq_t offs = -1;
+
+        ret = rig->caps->get_rptr_offs(rig, RIG_VFO_MAIN, &offs);
+
+        if (ret != RIG_OK || offs != 600000)
+        {
+            fprintf(stderr, "FTX-1 get_rptr_offs: expected 0/600000, got %d/%ld\n",
+                    ret, (long) offs);
+            ret = -RIG_EPROTO;
+        }
+    }
+
+    /* a reply for another dial step item is an error, not its value */
+    if (ret == RIG_OK && (ret = rig->caps->get_ts(rig, RIG_VFO_MAIN, &ts))
+            != -RIG_EPROTO)
+    {
+        fprintf(stderr, "FTX-1 get_ts: expected %d, got %d/%ld\n", -RIG_EPROTO,
+                ret, (long) ts);
+        ret = -RIG_EPROTO;
+    }
+    else if (ret == -RIG_EPROTO)
+    {
+        ret = RIG_OK;
+    }
+
+    STATE(rig)->comm_state = 0;
+    return ret;
+}
+
+static int test_ftx1_ts_offs_after_timeouts(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040102;", "AI0;EX010322005;ID0840;EX0401021;" },
+        { "MD0;", "MD02;" },
+        { "SH0;", "SH0019;" },
+        { "EX030601;", "EX0306012;" },
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040103;", "AI0;EX010322005;ID0840;EX0401031;" },
+        { "MD0;", "MD02;" },
+        { "SH0;", "SH0019;" },
+        FTX1_EX_SET("EX0306012;", "EX030601", "2"),
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040104;", "AI0;EX010322005;ID0840;EX0401046;" },
+        { "FA;", "FA145290000;" },
+        FTX1_EX_SET("EX0103180012;", "EX010318", "0012"),
+        FTX1_EX_TIMEOUT("EX010322005;", "EX010322"),
+        { "EX040105;", "AI0;EX010322005;ID0840;EX0401053;" },
+        { "FA;", "FA145290000;" },
+        { "EX010318;", "EX0103180012;" },
+        { "MD0;", "MD02;" },
+        { "SH0;", "SH0019;" },
+        { "EX030601;", "EX0306036;" },
+    };
+
+    return run_ftx1_case("FTX-1 dial step and offsets after timeouts",
+                         exchanges, sizeof(exchanges) / sizeof(exchanges[0]),
+                         ts_offs_ftx1_after_timeouts);
+}
+
 #undef FTX1_EX_TIMEOUT
 
 /* set_ts writes the dial step menu for the mode, checked like other settings */
@@ -1676,6 +1788,7 @@ int main(void)
              || test_ftx1_ex_set_checked() != 0
              || test_ftx1_ex_late_replies() != 0
              || test_ftx1_ex_reads() != 0
+             || test_ftx1_ts_offs_after_timeouts() != 0
              || test_ftx1_set_ts() != 0
              || test_ftx1_dial_and_dimmer() != 0
              || test_ftx1_menu_addresses() != 0

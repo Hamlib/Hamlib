@@ -379,6 +379,14 @@ int ftx1_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s offs=%ld\n",
               __func__, rig_strvfo(vfo), offs);
 
+    /* after an exchange that stopped early, before the frequency is read */
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
     /* Get current frequency to determine band */
     ret = ftx1_get_freq(rig, vfo, &freq);
     if (ret != RIG_OK)
@@ -436,6 +444,14 @@ int ftx1_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *offs)
     value_t val;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s\n", __func__, rig_strvfo(vfo));
+
+    /* after an exchange that stopped early, before the frequency is read */
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
 
     /* Get current frequency to determine band */
     ret = ftx1_get_freq(rig, vfo, &freq);
