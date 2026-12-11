@@ -12,6 +12,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -131,6 +132,129 @@ static int test_transport_reply(const char *name,
     return 0;
 }
 
+/* A CI-V reply too long for the caller's buffer is read to its end before
+ * it is refused, so the next command on the connection gets its own reply,
+ * sent once that command has come. On a custom port the flush after the
+ * refusal drops nothing, as the Windows sync-pipe flush does, so what the
+ * reader leaves stays for the next command. */
+static int test_icom_reply_after_one_exceeding_capacity(void)
+{
+    static const unsigned char request[] =
+    {
+        0xfe, 0xfe, 0x94, 0xe0, 0x03, 0xfd
+    };
+    static const unsigned char response[] =
+    {
+        0xfe, 0xfe, 0xe0, 0x94, 0x03, 0, 0, 0, 0, 0, 0xfd
+    };
+    static const unsigned char next[] =
+    {
+        0xfe, 0xfe, 0xe0, 0x94, 0xfb, 0xfd
+    };
+    const char *name = "Icom reply after one exceeding capacity";
+    unsigned char term[] = {0xfd};
+    unsigned char reply[12];
+    int sockets[2];
+    int failed = 0;
+    int status;
+    pid_t pid;
+    RIG *rig;
+    int count;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+    {
+        perror("socketpair");
+        return 1;
+    }
+
+    rig = rig_init(RIG_MODEL_FT991);
+
+    if (rig == NULL
+            || write(sockets[1], response, sizeof(response))
+            != (ssize_t)sizeof(response))
+    {
+        rig_cleanup(rig);
+        close(sockets[0]);
+        close(sockets[1]);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_CUSTOM;
+    RIGPORT(rig)->rig = rig;
+    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->retry = 0;
+
+    pid = fork();
+
+    if (pid == 0)
+    {
+        unsigned char commands[2 * sizeof(request)];
+        size_t got = 0;
+
+        alarm(10);
+        close(sockets[0]);
+
+        while (got < sizeof(commands))
+        {
+            ssize_t n = read(sockets[1], commands + got,
+                             sizeof(commands) - got);
+
+            if (n <= 0)
+            {
+                _exit(1);
+            }
+
+            got += (size_t)n;
+        }
+
+        _exit(write(sockets[1], next, sizeof(next)) == (ssize_t)sizeof(next)
+              ? 0 : 1);
+    }
+
+    if (pid < 0)
+    {
+        perror("fork");
+        failed = 1;
+    }
+    else
+    {
+        count = rig_send_raw(rig, request, sizeof(request), reply, 5, term);
+
+        if (count != -RIG_EINVAL)
+        {
+            fprintf(stderr, "%s: expected %d for the first reply, got %d\n",
+                    name, -RIG_EINVAL, count);
+            failed = 1;
+        }
+
+        count = rig_send_raw(rig, request, sizeof(request), reply,
+                             sizeof(reply), term);
+
+        if (count != (int)sizeof(next)
+                || memcmp(next, reply, sizeof(next)) != 0)
+        {
+            fprintf(stderr, "%s: expected the %zu-byte next reply, got %d\n",
+                    name, sizeof(next), count);
+            failed = 1;
+        }
+
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)
+                || WEXITSTATUS(status) != 0)
+        {
+            fprintf(stderr, "%s: the radio did not answer both commands\n",
+                    name);
+            failed = 1;
+        }
+    }
+
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    close(sockets[0]);
+    close(sockets[1]);
+    return failed;
+}
+
 static int test_transport_replies(void)
 {
     static const unsigned char response[] = "FA014074000;";
@@ -141,6 +265,7 @@ static int test_transport_replies(void)
     unsigned char term[] = ";";
     unsigned char icom_term[] = {0xfd};
     unsigned char large_response[512];
+    unsigned char large_icom_response[300];
     int failed = 0;
 
     failed |= test_transport_reply("terminated reply exceeds capacity",
@@ -174,9 +299,18 @@ static int test_transport_replies(void)
     failed |= test_transport_reply("Icom reply exceeds capacity",
                                    icom_response, sizeof(icom_response),
                                    5, icom_term, -RIG_EINVAL);
+    failed |= test_icom_reply_after_one_exceeding_capacity();
     failed |= test_transport_reply("Icom reply fits capacity",
                                    icom_response, sizeof(icom_response),
                                    12, icom_term, 11);
+
+    memset(large_icom_response, 0, sizeof(large_icom_response));
+    memcpy(large_icom_response, icom_response, 5);
+    large_icom_response[sizeof(large_icom_response) - 1] = 0xfd;
+    failed |= test_transport_reply("Icom reply longer than 199 bytes",
+                                   large_icom_response,
+                                   sizeof(large_icom_response), 513,
+                                   icom_term, 300);
     return failed;
 }
 #endif

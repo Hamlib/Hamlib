@@ -3781,12 +3781,14 @@ rig_stream_write(RIG *rig,
                  const struct rig_stream_write_info *info);
 
 /*!
- * \brief Block until the TX ring drains or \a timeout_ms elapses.
+ * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 returns immediately. Default
- * implementation polls the ring; a backend may flush a hardware FIFO instead.
+ * \a timeout_ms > 0 bounds the wait; 0 checks immediately. A backend
+ * may provide its own drain operation. Completion need not include radio playout.
  *
- * \return RIG_OK when drained, -RIG_ETIMEOUT otherwise, -RIG_EINVAL on bad args.
+ * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
+ *         when TX is closing, -RIG_EIO on a reported TX delivery failure,
+ *         or -RIG_EINVAL on bad arguments.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,

@@ -178,6 +178,14 @@ struct kenwood_priv_data
     bool is_k4;
     bool is_k4d;
     bool is_k4hd;
+    bool k4_stream_unusable;
+    bool k4_marker_pending;
+    const char *k4_raw_fence;
+    unsigned k4_raw_ids_needed;
+    bool k4_raw_fence_sent;
+    bool k4_raw_frame_aligned;
+    size_t k4_frame_length;
+    char k4_frame[KENWOOD_MAX_BUF_LEN];
     int no_id;  // if true will not send ID; with every set command
     //int opened; // true once rig_open is called to avoid setting VFOA every open call
     rmode_t modeA;
@@ -204,6 +212,13 @@ extern tone_t kenwood38_ctcss_list[];
 extern tone_t kenwood42_ctcss_list[];
 extern tone_t kenwood51_ctcss_list[];
 
+int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr);
+void kenwood_k4_reset(RIG *rig);
+int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
+                                size_t datasize);
+/* A zero deadline gives stream recovery and the read their own port timeouts. */
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline);
 int kenwood_transaction(RIG *rig, const char *cmdstr, char *data, size_t datasize);
 int kenwood_safe_transaction(RIG *rig, const char *cmd, char *buf,
                              size_t buf_size, size_t expected);
@@ -304,6 +319,7 @@ extern struct rig_caps k3s_caps;
 extern struct rig_caps kx2_caps;
 extern struct rig_caps kx3_caps;
 extern struct rig_caps k4_caps;
+vfo_t k4_receiver_vfo(RIG *rig, vfo_t vfo);
 extern struct rig_caps xg3_caps;
 extern struct rig_caps trc80_caps;
 extern struct rig_caps sdrconsole_caps;
@@ -341,6 +357,13 @@ extern struct rig_caps pt8000a_caps;
 extern struct rig_caps malachite_caps;
 extern struct rig_caps tx500_caps;
 extern struct rig_caps sdruno_caps;
+/* Shared QRP Labs helpers implemented in qmx.c. */
+int qrplabs_open(RIG *rig);
+int qrplabs_get_clock(RIG *rig, int *year, int *month, int *day, int *hour,
+                      int *min, int *sec, double *msec, int *utc_offset);
+int qrplabs_set_clock(RIG *rig, int year, int month, int day, int hour, int min,
+                      int sec, double msec, int utc_offset);
+
 extern struct rig_caps qrplabs_caps;
 extern struct rig_caps qrplabs_qmx_caps;
 extern struct rig_caps fx4_caps;

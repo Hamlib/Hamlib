@@ -33,6 +33,7 @@
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream_proto.h"
+#include "network_proto.h"
 
 #define MOCK_SERVER_ID 0xA1A2A3A4u
 
@@ -52,6 +53,11 @@ struct mock_server
     HAMLIB_ATOMIC int saw_civ_cmd;
     /* emit a spectrum frame before each response */
     HAMLIB_ATOMIC int send_spectrum;
+    /* Make that frame this many bytes long instead of the canned one (0 =
+     * canned), as a radio sends a whole scope line over the network. */
+    HAMLIB_ATOMIC int spectrum_length;
+    /* Send that frame after the response instead of before it. */
+    HAMLIB_ATOMIC int spectrum_after_reply;
     HAMLIB_ATOMIC int stale_nak;      /* flush a stale NAK at CI-V stream-open */
     /* Advance the CI-V sequence by this much before the next response, to
      * simulate a burst of loss larger than the replay window. */
@@ -107,7 +113,7 @@ struct mock_server
      * answer retransmit requests. Off by default. */
     HAMLIB_ATOMIC int ctrl_tracked;
     uint16_t ctrl_sequence;
-    int ctrl_logged_in;         /* login reply sent: tracked idles may start */
+    int ctrl_logged_in;         /* login accepted: tracked idles may start */
     int64_t ctrl_last_idle_ms;
     struct
     {
@@ -122,6 +128,7 @@ struct mock_server
     HAMLIB_ATOMIC int drop_capabilities_replies;
     /* The same for login replies: the first tracked packet, sequence 0. */
     HAMLIB_ATOMIC int drop_login_replies;
+    HAMLIB_ATOMIC uint32_t login_error; /* login reply error, 0 = accepted */
     /* Ignore a login/token/connection-info request whose sequence was already
      * received, as the radio does with a resent packet. */
     HAMLIB_ATOMIC int ctrl_ignore_resends;
@@ -164,6 +171,10 @@ struct mock_server
     HAMLIB_ATOMIC int close_civ;
     /* Datagrams received on any socket, silent or not. */
     HAMLIB_ATOMIC int rx_packets;
+
+    /* First two client TX packets, indexed by their audio send sequence. */
+    uint8_t tx_audio[2][ICOM_NETWORK_AUDIO_MAX_PAYLOAD];
+    HAMLIB_ATOMIC size_t tx_audio_length[2];
 
     /* Scripted audio. Setting audio_script_go sends audio_script_count data
      * packets, in the order listed, with the sequence numbers in audio_script;

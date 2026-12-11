@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 
 #include "mutex.h"
 #include "serial.h"
@@ -205,7 +206,16 @@ static void morse_busy_store(struct rig_state *rs, bool busy)
 struct rig_private
 {
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
+    rig_raw_prepare_t raw_prepare;
+    rig_raw_complete_t raw_complete;
 };
+
+void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
+                       rig_raw_complete_t complete)
+{
+    rig->private_addr->raw_prepare = prepare;
+    rig->private_addr->raw_complete = complete;
+}
 
 static void no_get_vfo_set(RIG *rig)
 {
@@ -1580,11 +1590,12 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (caps->rig_open != NULL)
     {
-        /* A RIG_PORT_CUSTOM backend owns its transport and only opens it in
-         * caps->rig_open(), so its power probe has to wait until after that. */
-        int custom_port = (rp->type.rig == RIG_PORT_CUSTOM);
+        /* Custom transports open in the backend; K4 restores stream accounting
+         * there before any query on a reopened connection. */
+        int probe_after_open = rp->type.rig == RIG_PORT_CUSTOM
+                               || caps->rig_model == RIG_MODEL_K4;
 
-        if (!custom_port)
+        if (!probe_after_open)
         {
             rig_open_check_powerstat(rig, skip_init);
         }
@@ -1600,7 +1611,7 @@ int HAMLIB_API rig_open(RIG *rig)
             RETURNFUNC2(status);
         }
 
-        if (custom_port)
+        if (probe_after_open)
         {
             rig_open_check_powerstat(rig, skip_init);
         }
@@ -2200,6 +2211,11 @@ static int skip_freq(RIG *rig, vfo_t vfo)
 }
 
 
+static double freq_last_two_digits(freq_t freq)
+{
+    return fmod(trunc(freq), 100.0);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2239,6 +2255,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         return -RIG_EINVAL;
     }
 
+    if (!isfinite(freq)) { return -RIG_EINVAL; }
+
     rs = STATE(rig);
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2276,13 +2294,15 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (rs->doppler == 0)
     {
+        int last_two_digits = (int)freq_last_two_digits(freq);
+
         if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN || (vfo == RIG_VFO_CURR
                 && routing.current_vfo == RIG_VFO_A))
         {
             rig_get_cache_freq(rig, RIG_VFO_A, &cached_freq, NULL);
 
-            if (cached_freq != freq && (((int)freq % 10) != 0)
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2297,8 +2317,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         {
             rig_get_cache_freq(rig, RIG_VFO_B, &cached_freq, NULL);
 
-            if (cached_freq != freq && ((int)freq % 10) != 0
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2500,8 +2520,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         // verify our freq to ensure HZ mods are seen
         // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
         // we'll try this all the time and if it works out OK eliminate the #else
-        if (((unsigned long long)freq % 100 != 0 // only need to do if < 100Hz interval
-                || freq > 100e6))  // or if we are in the VHF and up range
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
@@ -2708,7 +2727,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     // WSJT-X senses rig precision with 55 and 56 Hz values
     // We do not want to allow cache response with these values
-    int wsjtx_special = ((long) * freq % 100) == 55 || ((long) * freq % 100) == 56;
+    double last_two_digits = freq_last_two_digits(*freq);
+    int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
     int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
     if (!rig_special && !wsjtx_special && *freq != 0 && (cache_ms_freq < cache_timeout_ms
@@ -4845,6 +4865,11 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 }
 
 
+static bool rig_has_fixed_k3_split(const struct rig_caps *caps)
+{
+    return caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S;
+}
+
 /**
  * \brief set the split frequencies
  * \param rig   The rig handle
@@ -4882,6 +4907,15 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s, curr_vfo=%s, tx_freq=%.0f\n",
               __func__,
               rig_strvfo(vfo), rig_strvfo(routing.current_vfo), tx_freq);
+
+    if (rig_has_fixed_k3_split(caps) && caps->set_split_freq_mode
+            && routing.ptt == RIG_PTT_OFF)
+    {
+        retcode = caps->set_split_freq_mode(rig, RIG_VFO_B, tx_freq,
+                                             RIG_MODE_NONE, RIG_PASSBAND_NOCHANGE);
+        ELAPSED2;
+        RETURNFUNC2(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5037,6 +5071,26 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 }
 
 
+static bool rig_has_k3_split_readback(const RIG *rig)
+{
+    return rig->caps->rig_model == RIG_MODEL_K3
+           || rig->caps->rig_model == RIG_MODEL_K3S;
+}
+
+static int rig_get_split_read_routing(
+    RIG *rig, vfo_t vfo, struct rig_cache_routing_snapshot *routing)
+{
+    rig_get_cache_routing_snapshot(rig, routing);
+
+    if (rig_has_k3_split_readback(rig))
+    {
+        return rig_get_split_vfo(rig, vfo, &routing->split, &routing->tx_vfo);
+    }
+
+    return RIG_OK;
+}
+
+
 /**
  * \brief get the current split frequencies
  * \param rig   The rig handle
@@ -5074,7 +5128,13 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5218,7 +5278,8 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
  * from the current value or default for the mode determined by the
  * rig.
  *
- *  Sets the split(TX) mode.
+ *  Sets the split(TX) mode. On the Elecraft K4, this sets VFO B's mode
+ *  without changing the split enable state.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -5251,6 +5312,35 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
 
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
+    {
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (rig_has_fixed_k3_split(caps) && caps->set_split_mode
+            && routing.ptt == RIG_PTT_OFF)
+    {
+        if (tx_mode == RIG_MODE_NONE)
+        {
+            retcode = caps->get_split_mode(rig, RIG_VFO_B, &tx_mode, &cache_width);
+
+            if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+        }
+
+        retcode = caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B);
+        }
+
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5481,7 +5571,13 @@ int HAMLIB_API rig_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5642,6 +5738,22 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
+    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4) && caps->set_split_freq_mode)
+    {
+        /* These rigs can address B directly before split is possible. */
+        if (routing.ptt == RIG_PTT_OFF)
+        {
+            retcode = caps->set_split_freq_mode(rig, RIG_VFO_B, tx_freq,
+                                                 tx_mode, tx_width);
+        }
+        else
+        {
+            retcode = rig_set_split_freq(rig, vfo, tx_freq);
+        }
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
@@ -5787,7 +5899,13 @@ int HAMLIB_API rig_get_split_freq_mode(RIG *rig,
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5890,6 +6008,36 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         RETURNFUNC(-RIG_EINVAL);
     }
 
+    if (rig_has_fixed_k3_split(caps))
+    {
+        /* The backend checks FT and publishes the actual fixed A/B routing. */
+        if (tx_vfo == RIG_VFO_CURR || tx_vfo == RIG_VFO_TX
+                || tx_vfo == RIG_VFO_OTHER)
+        {
+            tx_vfo = split == RIG_SPLIT_ON ? RIG_VFO_B : RIG_VFO_A;
+        }
+        else if (tx_vfo == RIG_VFO_SUB)
+        {
+            tx_vfo = RIG_VFO_B;
+        }
+
+        retcode = caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (caps->rig_model == RIG_MODEL_K4)
+    {
+        /* K4 verifies fixed physical routing independently of its emulated VFO. */
+        LOCK(1);
+        rig_get_cache_routing_snapshot(rig, &routing);
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     // We fix up vfos for non-satmode rigs only
     if (caps->has_get_func & RIG_FUNC_SATMODE)
     {
@@ -5981,7 +6129,6 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
     // Check if RX VFO is the currently active VFO and we don't need to change the VFO
     if (rx_vfo == RIG_VFO_CURR || rx_vfo == routing.current_vfo)
     {
-        // for non-targetable VFOs we will not set split again
         if (routing.split == split && routing.split_vfo == tx_vfo)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split already on, ignoring\n", __func__,
@@ -6074,6 +6221,9 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
 }
 
 
+static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
+                                       vfo_t *tx_vfo);
+
 /**
  * \brief get the current split mode
  * \param rig   The rig handle
@@ -6093,6 +6243,21 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
                                  vfo_t vfo,
                                  split_t *split,
                                  vfo_t *tx_vfo)
+{
+    int retcode;
+    int lock_k4;
+
+    if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
+
+    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4;
+    if (lock_k4) { rig_lock(rig, 1); }
+    retcode = rig_get_split_vfo_unlocked(rig, vfo, split, tx_vfo);
+    if (lock_k4) { rig_lock(rig, 0); }
+    return retcode;
+}
+
+static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
+                                       vfo_t *tx_vfo)
 {
     const struct rig_caps *caps;
     struct rig_state *rs;
@@ -6136,7 +6301,10 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
 
     rig_debug(RIG_DEBUG_TRACE, "%s: cache check age=%dms\n", __func__, cache_ms);
 
-    if (cache_ms < cache_timeout_ms)
+    /* A newly initialized or reopened K3 has no known split routing. */
+    if (cache_ms < cache_timeout_ms
+            && (!rig_has_k3_split_readback(rig)
+                || (*tx_vfo != RIG_VFO_NONE && *tx_vfo != RIG_VFO_CURR)))
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age=%dms, split=%d, tx_vfo=%s\n",
                   __func__, cache_ms, *split, rig_strvfo(*tx_vfo));
@@ -6173,7 +6341,9 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
  * \param vfo   The target VFO
  * \param rit   The RIT offset to adjust to
  *
- *  Sets the current RIT offset. A value of 0 for \a rit disables RIT.
+ *  Sets the RIT offset in Hz. Zero clears the offset. The effect on
+ *  RIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_RIT to enable or disable RIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -6323,7 +6493,9 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
  * \param vfo   The target VFO
  * \param xit   The XIT offset to adjust to
  *
- *  Sets the current XIT offset. A value of 0 for \a xit disables XIT.
+ *  Sets the XIT offset in Hz. Zero clears the offset. The effect on
+ *  XIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_XIT to enable or disable XIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -8603,6 +8775,13 @@ int rig_async_data_handler_start(RIG *rig,
         RETURNFUNC(RIG_OK);
     }
 
+    /* A backend without read_frame_direct() takes the frames the rig sends on
+     * its own itself (e.g. the Icom network session). */
+    if (rig->caps->read_frame_direct == NULL)
+    {
+        RETURNFUNC(RIG_OK);
+    }
+
     sleep(2);  // give other things a chance to finish opening up the rig
 
     status = port_prepare_async(RIGPORT(rig));
@@ -9053,25 +9232,9 @@ extern int read_icom_frame(hamlib_port_t *p, const unsigned char rxbuffer[],
                            size_t rxbuffer_len);
 
 
-/**
- * \brief Send verbatim data
- *
- * \a reply_len should be max bytes expected + 1
- *
- * If \a term is NULL then will read \a reply_len bytes exactly and reply will not be '\0' terminated.
- * \param rig The rig handle
- * \param send The buffer containing the data to be sent
- * \param send_len The length of send buffer
- * \param reply The buffer that will contain the data to be received
- * \param reply_len The length of the reply buffer
- * \param term The optional 1-char string that will terminate the read
- *
- * \return the number of bytes read if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- */
-HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
-                                int send_len, unsigned char *reply, int reply_len, unsigned char *term)
+static int rig_send_raw_unlocked(RIG *rig, const unsigned char *send,
+                                 int send_len, unsigned char *reply, int reply_len, unsigned char *term,
+                                 int *write_result)
 {
     int nbytes;
     int retval;
@@ -9101,6 +9264,7 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
     else
     {
         retval = write_block(rp, send, send_len);
+        *write_result = retval;
 
         if (retval < 0)
         {
@@ -9159,7 +9323,10 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
             else if (*term == 0xfd) // then we want an Icom frame
             {
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: reading icom frame\n", __func__);
-                retval = read_icom_frame(rp, buf, reply_len);
+                /* all of the scratch buffer, so a frame too long for reply
+                 * is read to its end if it has at most 199 bytes */
+                retval = read_icom_frame(rp, buf,
+                                         buffer_allocated ? buf_len : sizeof(stack_buf));
             }
             else // we'll assume the provided terminator works
             {
@@ -9213,6 +9380,54 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
     ELAPSED2;
 
     RETURNFUNC(nbytes >= 0 ? nbytes : -RIG_EPROTO);
+}
+
+/**
+ * \brief Send verbatim data
+ *
+ * \a reply_len should be max bytes expected + 1
+ *
+ * If \a term is NULL then will read \a reply_len bytes exactly and reply will not be '\0' terminated.
+ * \param rig The rig handle
+ * \param send The buffer containing the data to be sent
+ * \param send_len The length of send buffer
+ * \param reply The buffer that will contain the data to be received
+ * \param reply_len The length of the reply buffer
+ * \param term The optional 1-char string that will terminate the read
+ *
+ * \return the number of bytes read if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ */
+HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
+                                int send_len, unsigned char *reply, int reply_len,
+                                unsigned char *term)
+{
+    int retval = RIG_OK;
+    int write_result = RIG_OK;
+    rig_raw_complete_t complete = rig->private_addr->raw_complete;
+    rig_raw_prepare_t prepare = rig->private_addr->raw_prepare;
+
+    if (reply != NULL && reply_len < 1) { return -RIG_EINVAL; }
+
+    if (prepare || complete) { rig_lock(rig, 1); }
+
+    if (prepare) { retval = prepare(rig, send, send_len); }
+
+    if (retval == RIG_OK)
+    {
+        retval = rig_send_raw_unlocked(rig, send, send_len, reply, reply_len,
+                                       term, &write_result);
+
+        if (complete)
+        {
+            complete(rig, write_result);
+        }
+    }
+
+    if (prepare || complete) { rig_lock(rig, 0); }
+
+    return retval;
 }
 
 HAMLIB_EXPORT(int) rig_set_lock_mode(RIG *rig, int mode)

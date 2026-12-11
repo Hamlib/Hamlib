@@ -37,6 +37,7 @@ testcookie.sh
 testctlparser
 testdebug
 testdummyparm
+testelapsed
 testelecraft
 testfreq
 testfreq.sh
@@ -63,6 +64,7 @@ testmW2power
 testnetrigctl
 testnetrigctl.sh
 testnetrigctllocale.sh
+testqmx
 testrig
 testrig.sh
 testrigcaps

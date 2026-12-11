@@ -20,9 +20,11 @@
  *   SD P1P2P3P4;     - CW Break-in Delay (0030-3000ms)
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <hamlib/rig.h>
+#include "cal.h"
 #include "misc.h"
 #include "yaesu.h"
 #include "newcat.h"
@@ -36,18 +38,6 @@
 #define FTX1_MIC_GAIN_MIN 0
 #define FTX1_MIC_GAIN_MAX 100
 #define FTX1_SMETER_MAX 255
-
-/*
- * Power ranges by head type:
- *   FIELD_BATTERY: 0.5W - 6W (0.5W increments)
- *   FIELD_12V:     0.5W - 10W (0.5W increments)
- *   SPA1:          5W - 100W (1W increments) - "Optima" when attached to Field
- */
-#define FTX1_POWER_MIN_FIELD 0.5f         /* Field head minimum (both modes) */
-#define FTX1_POWER_MAX_FIELD_BATTERY 6.0f /* Field head on battery maximum */
-#define FTX1_POWER_MAX_FIELD_12V 10.0f    /* Field head on 12V maximum */
-#define FTX1_POWER_MIN_SPA1 5             /* Optima/SPA-1 minimum */
-#define FTX1_POWER_MAX_SPA1 100           /* Optima/SPA-1 maximum */
 
 /* Set AF Gain (AG P1 P2P3P4;) */
 int ftx1_set_af_gain(RIG *rig, vfo_t vfo, float val)
@@ -232,6 +222,61 @@ int ftx1_parse_smeter_response(const char *response, int p1, int *val)
     return RIG_OK;
 }
 
+static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
+{
+    struct newcat_priv_data *priv = STATE(rig)->priv;
+    int detected_head = ftx1_get_head_type(rig);
+    int reply_head;
+    int ret;
+    char *end;
+    float value;
+
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
+    ret = newcat_get_cmd(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (strncmp(priv->ret_data, "PC1", 3) == 0)
+    {
+        reply_head = detected_head == FTX1_HEAD_FIELD_BATTERY
+                     || detected_head == FTX1_HEAD_FIELD_12V
+                     ? detected_head : FTX1_HEAD_FIELD_UNKNOWN_SOURCE;
+    }
+    else if (strncmp(priv->ret_data, "PC2", 3) == 0)
+    {
+        reply_head = FTX1_HEAD_SPA1;
+    }
+    else
+    {
+        return -RIG_EPROTO;
+    }
+
+    value = strtof(priv->ret_data + 3, &end);
+
+    if (end == priv->ret_data + 3 || *end != ';' || end[1] != '\0'
+            || !isfinite(value) || value < 0.0f)
+    {
+        return -RIG_EPROTO;
+    }
+
+    if (detected_head == FTX1_HEAD_UNKNOWN)
+    {
+        ftx1_set_head_type(rig, reply_head);
+    }
+
+    *head_type = reply_head;
+
+    if (watts)
+    {
+        *watts = value;
+    }
+
+    return RIG_OK;
+}
+
 /* Get S-Meter (SM P1;) */
 int ftx1_get_smeter(RIG *rig, vfo_t vfo, int *val)
 {
@@ -311,10 +356,8 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
 int ftx1_set_power(RIG *rig, float val)
 {
     struct newcat_priv_data *priv = STATE(rig)->priv;
-    int ret;
     int head_type;
     float watts;
-    float max_power;
     int watts_int;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: val=%f\n", __func__, val);
@@ -327,25 +370,11 @@ int ftx1_set_power(RIG *rig, float val)
 
     if (head_type == FTX1_HEAD_UNKNOWN)
     {
-        /* Fallback: Query current PC to detect head type if not already known */
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: head type unknown, querying PC\n", __func__);
-        SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
-        ret = newcat_get_cmd(rig);
-        if (ret == RIG_OK && strlen(priv->ret_data) >= 3)
+        if (ftx1_read_power(rig, &head_type, NULL) != RIG_OK)
         {
-            if (strncmp(priv->ret_data, "PC2", 3) == 0)
-            {
-                head_type = FTX1_HEAD_SPA1;
-            }
-            else
-            {
-                head_type = FTX1_HEAD_FIELD_12V;  /* Default to 12V if unknown */
-            }
+            head_type = FTX1_HEAD_FIELD_UNKNOWN_SOURCE;
         }
-        if (head_type == FTX1_HEAD_UNKNOWN)
-        {
-            head_type = FTX1_HEAD_FIELD_12V;  /* Default to field head 12V */
-        }
+
         /* Small delay after query */
         hl_usleep(50 * 1000);
     }
@@ -355,30 +384,14 @@ int ftx1_set_power(RIG *rig, float val)
     if (head_type == FTX1_HEAD_SPA1)
     {
         /* Optima/SPA-1: 5-100W, always 3-digit zero-padded whole watts */
-        watts_int = (int)(val * FTX1_POWER_MAX_SPA1);
+        watts_int = (int)ftx1_normalized_to_watts(val, FTX1_HEAD_SPA1);
         if (watts_int < FTX1_POWER_MIN_SPA1) watts_int = FTX1_POWER_MIN_SPA1;
-        if (watts_int > FTX1_POWER_MAX_SPA1) watts_int = FTX1_POWER_MAX_SPA1;
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC2%03d;", watts_int);
     }
     else
     {
-        /*
-         * Field head power ranges:
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
-        {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
-        }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-
-        watts = val * max_power;
+        watts = ftx1_normalized_to_watts(val, head_type);
         if (watts < FTX1_POWER_MIN_FIELD) watts = FTX1_POWER_MIN_FIELD;
-        if (watts > max_power) watts = max_power;
 
         /* Check if watts is essentially a whole number (within 0.05 tolerance) */
         /* This avoids floating-point precision issues with direct equality */
@@ -413,71 +426,50 @@ int ftx1_set_power(RIG *rig, float val)
  */
 int ftx1_get_power(RIG *rig, float *val)
 {
-    struct newcat_priv_data *priv = STATE(rig)->priv;
-    int ret;
-    int p1;
     int head_type;
     float watts;
-    float max_power;
+    int ret = ftx1_read_power(rig, &head_type, &watts);
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s\n", __func__);
-
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
-
-    ret = newcat_get_cmd(rig);
-    if (ret != RIG_OK) return ret;
-
-    /* Response: PC P1 P2... where P2 can be 3-digit or decimal */
-    /* Try to parse P1 first (always 1 digit) */
-    if (sscanf(priv->ret_data + 2, "%1d", &p1) != 1)
+    if (ret == RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: failed to parse P1 from '%s'\n", __func__,
-                  priv->ret_data);
-        return -RIG_EPROTO;
+        *val = ftx1_watts_to_normalized(watts, head_type);
     }
 
-    /* Now parse the power value - could be decimal (0.5, 1.5, 5.1) or integer (001, 005, 010) */
-    if (sscanf(priv->ret_data + 3, "%f", &watts) != 1)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: failed to parse watts from '%s'\n", __func__,
-                  priv->ret_data);
-        return -RIG_EPROTO;
-    }
+    return ret;
+}
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: p1=%d watts=%.1f\n", __func__, p1, watts);
+int ftx1_get_rfpower_meter(RIG *rig, bool in_watts, float *val)
+{
+    int head_type = ftx1_has_spa1(rig) ? FTX1_HEAD_SPA1 : ftx1_get_head_type(rig);
+    int raw;
+    int ret;
+    float watts;
 
-    /* Get detected head type for proper scaling */
-    head_type = ftx1_get_head_type(rig);
+    if (head_type == FTX1_HEAD_UNKNOWN)
+    {
+        ret = ftx1_read_power(rig, &head_type, NULL);
 
-    /* Convert watts to 0.0-1.0 range based on head type */
-    if (p1 == 2)
-    {
-        /* Optima/SPA-1: 5-100W maps to 0.05-1.0 */
-        *val = watts / (float)FTX1_POWER_MAX_SPA1;
-    }
-    else if (p1 == 1)
-    {
-        /*
-         * Field head: scale based on detected power source
-         *   FIELD_BATTERY: 0.5-6W
-         *   FIELD_12V:     0.5-10W
-         */
-        if (head_type == FTX1_HEAD_FIELD_BATTERY)
+        if (ret != RIG_OK)
         {
-            max_power = FTX1_POWER_MAX_FIELD_BATTERY;
+            return ret;
         }
-        else
-        {
-            max_power = FTX1_POWER_MAX_FIELD_12V;
-        }
-        *val = watts / max_power;
-    }
-    else
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: unexpected P1=%d\n", __func__, p1);
-        *val = watts / FTX1_POWER_MAX_FIELD_12V;  /* Default to field head 12V */
     }
 
+    ret = ftx1_get_meter(rig, 5, &raw);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    watts = rig_raw2val_float(raw, &rig->caps->rfpower_meter_cal);
+
+    if (head_type != FTX1_HEAD_SPA1)
+    {
+        watts /= 10;
+    }
+
+    *val = in_watts ? watts : ftx1_watts_to_normalized(watts, head_type);
     return RIG_OK;
 }
 
@@ -1023,4 +1015,32 @@ int ftx1_get_voice_msg_status(RIG *rig, int *channel)
 int ftx1_stop_voice_msg(RIG *rig)
 {
     return ftx1_play_voice_msg(rig, FTX1_PB_STOP);
+}
+
+int ftx1_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
+                    rmode_t mode)
+{
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *mwpower = (unsigned int)(ftx1_normalized_to_watts(power, ftx1_get_head_type(rig)) * 1000.0 + 0.5);
+
+    RETURNFUNC(RIG_OK);
+}
+
+
+int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
+                    rmode_t mode)
+{
+
+    (void) freq;
+    (void) mode;
+
+    ENTERFUNC;
+
+    *power = ftx1_watts_to_normalized(mwpower / 1000.0, ftx1_get_head_type(rig));
+
+    RETURNFUNC(RIG_OK);
 }
