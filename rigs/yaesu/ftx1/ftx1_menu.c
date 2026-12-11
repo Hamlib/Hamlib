@@ -6,6 +6,7 @@
  * Based on Yaesu FTX-1 CAT Operation Reference Manual Rev 2508-C, Table 3.
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -84,7 +85,7 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_FM_RPT_SHIFT_430,  "FM_RPT_SHIFT_430",   4, 0, 2000, 0 },
     { TOK_FM_SQL_TYPE,       "FM_SQL_TYPE",        1, 0, 5, 0 },
     { TOK_FM_TONE_FREQ,      "FM_TONE_FREQ",       2, 0, 49, 0 },
-    { TOK_FM_DCS_CODE,       "FM_DCS_CODE",        2, 0, 103, 0 },
+    { TOK_FM_DCS_CODE,       "FM_DCS_CODE",        3, 0, 103, 0 },  /* CAT manual says 2 digits; the radio uses 3 */
     { TOK_FM_DCS_RX_REV,     "FM_DCS_RX_REV",      1, 0, 2, 0 },
     { TOK_FM_DCS_TX_REV,     "FM_DCS_TX_REV",      1, 0, 1, 0 },
     { TOK_FM_PR_FREQ,        "FM_PR_FREQ",         4, 300, 3000, 0 },
@@ -300,7 +301,7 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_DISP_SCREEN_SAVER, "DISP_SCREEN_SAVER",  1, 0, 6, 0 },
     { TOK_DISP_SAVER_BAT,    "DISP_SAVER_BAT",     1, 0, 6, 0 },
     { TOK_DISP_SAVER_TYPE,   "DISP_SAVER_TYPE",    1, 0, 2, 0 },
-    { TOK_DISP_AUTO_PWR_OFF, "DISP_AUTO_PWR_OFF",  1, 0, 24, 0 },
+    { TOK_DISP_AUTO_PWR_OFF, "DISP_AUTO_PWR_OFF",  2, 0, 24, 0 },  /* CAT manual says 1 digit; the radio uses 2 */
     { TOK_DISP_LED_DIMMER,   "DISP_LED_DIMMER",    2, 0, 20, 0 },
 
     /* EX0402: UNIT */
@@ -607,29 +608,59 @@ int ftx1_menu_set_token(RIG *rig, token_t token, value_t val)
     section = FTX1_TOKEN_SECTION(token);
     menu_item = FTX1_TOKEN_ITEM(token);
 
-    /* For numeric types, val.f is used; convert to int for validation/command */
+    /*
+     * For numeric types, val.f is used. Every menu value is a whole number,
+     * so refuse a fraction rather than truncate it (9.5 would send 9).
+     */
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (!isfinite(val.f) || val.f != floorf(val.f)))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s value %g is not a whole number\n",
+                  __func__, item->name, val.f);
+        return -RIG_EINVAL;
+    }
+
+    /* check the range before converting, so a huge value can't overflow */
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (val.f < item->min_val || val.f > item->max_val))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: value %g out of range [%d, %d]\n",
+                  __func__, val.f, item->min_val, item->max_val);
+        return -RIG_EINVAL;
+    }
+
     int int_val = (item->flags & FTX1_MENU_FLAG_STRING) ? 0 : (int)val.f;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s group=%d section=%d item=%d val=%d\n",
               __func__, item->name, group, section, menu_item, int_val);
 
-    /* Validate value */
-    if (!(item->flags & FTX1_MENU_FLAG_STRING))
-    {
-        if (int_val < item->min_val || int_val > item->max_val)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: value %d out of range [%d, %d]\n",
-                      __func__, int_val, item->min_val, item->max_val);
-            return -RIG_EINVAL;
-        }
-    }
-
     /* Build command string */
     if (item->flags & FTX1_MENU_FLAG_STRING)
     {
         /* String parameter - value is a string pointer */
+        const char *text = val.cs ? val.cs : "";
+
+        /* a ; would end the command early, and the item holds digits chars */
+        if (strlen(text) > (size_t) item->digits || strchr(text, ';'))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: %s can't hold '%s'\n", __func__,
+                      item->name, text);
+            return -RIG_EINVAL;
+        }
+
+        for (const char *c = text; *c; c++)
+        {
+            /* plain ASCII: isprint() would pass other bytes in some locales */
+            if ((unsigned char) *c < 0x20 || (unsigned char) *c > 0x7e)
+            {
+                rig_debug(RIG_DEBUG_ERR, "%s: %s can't hold an unprintable "
+                          "character\n", __func__, item->name);
+                return -RIG_EINVAL;
+            }
+        }
+
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX%02d%02d%02d%s;",
-                 group, section, menu_item, val.cs ? val.cs : "");
+                 group, section, menu_item, text);
     }
     else if (item->flags & FTX1_MENU_FLAG_SIGNED)
     {

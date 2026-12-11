@@ -8,6 +8,8 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#include <locale.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -617,7 +619,19 @@ static int set_ftx1_ext_parm_units(RIG *rig)
           : set_ftx1_ext_parm(rig, "FM_RPT_SHIFT_144", 2000, RIG_OK);
     ret = ret != RIG_OK ? ret
           : set_ftx1_ext_parm(rig, "FM_RPT_SHIFT_430", 2001, -RIG_EINVAL);
-    return ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "FM_RPT_SHIFT_144", 12);
+    ret = ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "FM_RPT_SHIFT_144", 12);
+    /* a value in watts, or no number at all, is refused, not truncated */
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 9.5f, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", 1e10f, -RIG_EINVAL);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "TXGEN_HF_MAX_PWR", NAN, -RIG_EINVAL);
+    /* the radio takes 3 digits for the DCS code and 2 for auto power off */
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, RIG_OK);
+    return ret != RIG_OK ? ret
+           : set_ftx1_ext_parm(rig, "DISP_AUTO_PWR_OFF", 4, RIG_OK);
 }
 
 /*
@@ -638,11 +652,64 @@ static int test_ftx1_ext_parm_units(void)
         { "EX030503;", "EX030503100;" },
         { "EX0103182000;", NULL },
         { "EX010318;", "EX0103180012;" },
+        { "EX010322005;", NULL },
+        { "EX04010704;", NULL },
     };
 
     return run_ftx1_case("FTX-1 ext parm units", exchanges,
                          sizeof(exchanges) / sizeof(exchanges[0]),
                          set_ftx1_ext_parm_units);
+}
+
+/* a text value can't carry a ; or more characters than the item holds */
+static int set_ftx1_text_values(RIG *rig)
+{
+    static const char *const values[] =
+    {
+        "AB;C", "ABCDEFGHIJK", "AB\tC", "AB\x7f", "AB\xe9"
+    };
+    char saved[64];
+    int ret = RIG_OK;
+
+    /* in a UTF-8 locale isprint() passes bytes like 0xE9; the check mustn't */
+    snprintf(saved, sizeof(saved), "%s", setlocale(LC_CTYPE, NULL));
+
+    if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL)
+    {
+        setlocale(LC_CTYPE, "C.UTF-8");
+    }
+
+    for (size_t i = 0; ret == RIG_OK && i < sizeof(values) / sizeof(values[0]);
+            i++)
+    {
+        value_t text = { .cs = values[i] };
+        int set = rig->caps->set_ext_parm(rig, 0x040101, text);  /* DISP_MY_CALL */
+
+        if (set != -RIG_EINVAL)
+        {
+            fprintf(stderr, "FTX-1 DISP_MY_CALL '%s': expected %d, got %d\n",
+                    values[i], -RIG_EINVAL, set);
+            ret = -RIG_EPROTO;
+        }
+    }
+
+    setlocale(LC_CTYPE, saved);
+    return ret;
+}
+
+static int test_ftx1_text_values(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+    };
+
+    return run_ftx1_case("FTX-1 text values", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         set_ftx1_text_values);
 }
 
 static int restore_ftx1_field_power(RIG *rig)
@@ -812,6 +879,7 @@ int main(void)
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || test_ftx1_ext_parm_units() != 0
+             || test_ftx1_text_values() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
