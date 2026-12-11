@@ -18,11 +18,11 @@
  *            - INT and INT(FAST) require the SPA-1 amplifier
  *   EX030704 HF ANT SELECT: 0=ANT1, 1=ANT2
  *
- * SPA-1 Specific Settings:
- *   EX030503-09 TX GENERAL (field head power limits):
- *            - HF/50M: 5-10W, V/U: 5-100W (field head only)
- *   EX030705-11 OPTION (SPA-1 power limits):
- *            - HF/50M: 5-100W, V/U: 5-50W (SPA-1 only)
+ * MAX POWER menus:
+ *   EX030501, EX030503-09 TX GENERAL (Field head), in tenths of a watt:
+ *            - BAT and 70M: 5-60, HF/50M/144M/430M: 5-100, AM: 5-25
+ *   EX030705-11 OPTION (SPA-1 only), in watts:
+ *            - HF/50M: 5-100, 70M/144M/430M: 5-50, AM: 5-25, AM V/U: 5-13
  *
  * NOTE: Extended menu structure is radio-specific and may vary by firmware.
  *       Refer to CAT manual for exact menu numbers and parameter ranges.
