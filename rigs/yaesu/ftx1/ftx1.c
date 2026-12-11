@@ -168,20 +168,12 @@ extern int ftx1_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t fr
  *   1. Define token in ftx1_menu.h: #define TOK_XXX FTX1_TOKEN(g, s, i)
  *   2. Add entry to ftx1_menu_table[] in ftx1_menu.c with range/flags
  *   3. Add confparams entry here with matching token
- *
- * Known issues:
- *   - EX030601 (DIAL_SSB_CW_STEP) causes radio hang - do not expose
- *   - EX040108 (DISP_LED_DIMMER) causes radio hang - do not expose
  */
 static const struct confparams ftx1_ext_parms[] = {
     /*
      * NOTE: Signed parameters (Audio EQ, Contour Level) are NOT exposed here
      * because the FTX-1 locks up when queried with the signed format.
      * String parameters are also excluded (use direct EX commands).
-     *
-     * Excluded tokens that cause radio hangs:
-     *   - TOK_DIAL_SSB_CW_STEP (EX030601)
-     *   - TOK_DISP_LED_DIMMER (EX040108)
      */
 
     /* AM Settings */
