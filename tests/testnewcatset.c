@@ -1404,6 +1404,34 @@ static int test_ftx1_dial_and_dimmer(void)
                          set_ftx1_dial_and_dimmer);
 }
 
+static int read_ftx1_menu_addresses(RIG *rig)
+{
+    int ret = get_ftx1_ext_parm(rig, "DT_MY_POSITION", 0);
+
+    ret = ret != RIG_OK ? ret : get_ftx1_ext_parm(rig, "RING_MY_PACKET", 1);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "DT_MY_POSITION", 1, RIG_OK);
+    return ret != RIG_OK ? ret
+           : set_ftx1_ext_parm(rig, "RING_MY_PACKET", 0, RIG_OK);
+}
+
+/* MY POSITION and MY PACKET are where the radio has them, not the manual */
+static int test_ftx1_menu_addresses(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        FTX1_EX_SPA1_OPEN,
+        { "EX050201;", "EX0502010;" },
+        { "EX080405;", "EX0804051;" },
+        FTX1_EX_SET("EX0502011;", "EX050201", "1"),
+        FTX1_EX_SET("EX0804050;", "EX080405", "0"),
+    };
+
+    return run_ftx1_case("FTX-1 menu addresses", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         read_ftx1_menu_addresses);
+}
+
 static int restore_ftx1_field_power(RIG *rig)
 {
     const freq_t frequency = 14074000;
@@ -1577,6 +1605,7 @@ int main(void)
              || test_ftx1_ex_late_replies() != 0
              || test_ftx1_set_ts() != 0
              || test_ftx1_dial_and_dimmer() != 0
+             || test_ftx1_menu_addresses() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 

@@ -331,6 +331,8 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     /* EX0501: DATE&TIME */
     { TOK_DT_TIMEZONE,       "DT_TIMEZONE",        4, -120, 140, FTX1_MENU_FLAG_SIGNED },
     { TOK_DT_GPS_TIME_SET,   "DT_GPS_TIME_SET",    1, 0, 1, 0 },
+
+    /* EX0502: MY POSITION (the CAT manual lists it as EX050108) */
     { TOK_DT_MY_POSITION,    "DT_MY_POSITION",     1, 0, 1, 0 },
 
     /*

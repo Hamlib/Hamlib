@@ -103,7 +103,7 @@ Menu Groups (402 items total, 331 exposed via ext_parm):
   EX02  CW SETTING        Keyer type, weight, memories, QSK
   EX03  OPERATION         General, scan, DSP, TX audio, power, dial, SPA-1
   EX04  DISPLAY           My call, popup, screen saver, scope, colors
-  EX05  EXTENSION         Timezone, GPS time
+  EX05  EXTENSION         Timezone, GPS time, my position
   EX06  APRS SETTING      Modem, callsign, message templates
   EX07  APRS BEACON       Beacon set, SmartBeac, status text
   EX08  APRS FILTER       Station list, popup, ringer, message filter
