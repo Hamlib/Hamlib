@@ -630,8 +630,13 @@ static int set_ftx1_ext_parm_units(RIG *rig)
     /* the radio takes 3 digits for the DCS code and 2 for auto power off */
     ret = ret != RIG_OK ? ret
           : set_ftx1_ext_parm(rig, "FM_DCS_CODE", 5, RIG_OK);
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "DISP_AUTO_PWR_OFF", 4, RIG_OK);
+    /* the radio rounds an AGC delay down to its 20 ms step; refused here */
+    ret = ret != RIG_OK ? ret
+          : set_ftx1_ext_parm(rig, "SSB_AGC_FAST", 310, -RIG_EINVAL);
     return ret != RIG_OK ? ret
-           : set_ftx1_ext_parm(rig, "DISP_AUTO_PWR_OFF", 4, RIG_OK);
+           : set_ftx1_ext_parm(rig, "SSB_AGC_FAST", 320, RIG_OK);
 }
 
 /*
@@ -654,11 +659,53 @@ static int test_ftx1_ext_parm_units(void)
         { "EX010318;", "EX0103180012;" },
         { "EX010322005;", NULL },
         { "EX04010704;", NULL },
+        { "EX0101040320;", NULL },
     };
 
     return run_ftx1_case("FTX-1 ext parm units", exchanges,
                          sizeof(exchanges) / sizeof(exchanges[0]),
                          set_ftx1_ext_parm_units);
+}
+
+/* a repeater offset is rounded to the step of the band's shift menu */
+static int set_ftx1_rptr_offs_steps(RIG *rig)
+{
+    static const shortfreq_t offs[] = { 105000, 104999, 519000 };
+
+    for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); i++)
+    {
+        int ret = rig->caps->set_rptr_offs(rig, RIG_VFO_MAIN, offs[i]);
+
+        if (ret != RIG_OK)
+        {
+            fprintf(stderr, "FTX-1 set_rptr_offs %ld: expected 0, got %d\n",
+                    (long) offs[i], ret);
+            return -RIG_EPROTO;
+        }
+    }
+
+    return RIG_OK;
+}
+
+static int test_ftx1_rptr_offs_steps(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" },
+        { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" },
+        { "VE4;", "VE40110;" },
+        { "FA;", "FA029600000;" },
+        { "EX0103160110;", NULL },
+        { "FA;", "FA029600000;" },
+        { "EX0103160100;", NULL },
+        { "FA;", "FA051000000;" },
+        { "EX0103170520;", NULL },
+    };
+
+    return run_ftx1_case("FTX-1 repeater offset steps", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         set_ftx1_rptr_offs_steps);
 }
 
 /* a text value can't carry a ; or more characters than the item holds */
@@ -879,6 +926,7 @@ int main(void)
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || test_ftx1_ext_parm_units() != 0
+             || test_ftx1_rptr_offs_steps() != 0
              || test_ftx1_text_values() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;

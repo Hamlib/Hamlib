@@ -598,6 +598,7 @@ struct ftx1_menu_item {
 extern int ftx1_menu_set_token(RIG *rig, token_t token, value_t val);
 extern int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val);
 extern const struct ftx1_menu_item *ftx1_menu_find_token(token_t token);
+extern int ftx1_menu_step(token_t token);
 extern const struct confparams *ftx1_get_ext_parms(void);
 extern int ftx1_get_ext_parm_count(void);
 

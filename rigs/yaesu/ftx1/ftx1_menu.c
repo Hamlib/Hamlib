@@ -543,6 +543,47 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 #define FTX1_MENU_TABLE_SIZE (sizeof(ftx1_menu_table) / sizeof(ftx1_menu_table[0]))
 
 /*
+ * Menu values that step by more than 1. The radio rounds a value off the step
+ * down to it without an error (EX0101040339; sets an AGC delay of 320 ms), so
+ * ftx1_menu_set_token() refuses one rather than set a value nobody asked for.
+ */
+static const struct
+{
+    token_t token;
+    int step;
+} ftx1_menu_steps[] =
+{
+    { TOK_SSB_AGC_FAST, 20 }, { TOK_SSB_AGC_MID, 20 }, { TOK_SSB_AGC_SLOW, 20 },
+    { TOK_AM_AGC_FAST, 20 }, { TOK_AM_AGC_MID, 20 }, { TOK_AM_AGC_SLOW, 20 },
+    { TOK_FM_AGC_FAST, 20 }, { TOK_FM_AGC_MID, 20 }, { TOK_FM_AGC_SLOW, 20 },
+    { TOK_DATA_AGC_FAST, 20 }, { TOK_DATA_AGC_MID, 20 }, { TOK_DATA_AGC_SLOW, 20 },
+    { TOK_RTTY_AGC_FAST, 20 }, { TOK_RTTY_AGC_MID, 20 }, { TOK_RTTY_AGC_SLOW, 20 },
+    { TOK_CW_AGC_FAST, 20 }, { TOK_CW_AGC_MID, 20 }, { TOK_CW_AGC_SLOW, 20 },
+    { TOK_PRE1_AGC_FAST, 20 }, { TOK_PRE1_AGC_MID, 20 }, { TOK_PRE1_AGC_SLOW, 20 },
+    { TOK_PRE2_AGC_FAST, 20 }, { TOK_PRE2_AGC_MID, 20 }, { TOK_PRE2_AGC_SLOW, 20 },
+    { TOK_PRE3_AGC_FAST, 20 }, { TOK_PRE3_AGC_MID, 20 }, { TOK_PRE3_AGC_SLOW, 20 },
+    { TOK_PRE4_AGC_FAST, 20 }, { TOK_PRE4_AGC_MID, 20 }, { TOK_PRE4_AGC_SLOW, 20 },
+    { TOK_PRE5_AGC_FAST, 20 }, { TOK_PRE5_AGC_MID, 20 }, { TOK_PRE5_AGC_SLOW, 20 },
+    { TOK_FM_RPT_SHIFT_28, 10 }, { TOK_FM_RPT_SHIFT_50, 10 },
+    { TOK_FM_PR_FREQ, 100 }, { TOK_DATA_SHIFT_SSB, 10 },
+};
+
+/* the step of a menu item's value: 1 unless listed above */
+int ftx1_menu_step(token_t token)
+{
+    for (size_t i = 0; i < sizeof(ftx1_menu_steps) / sizeof(ftx1_menu_steps[0]);
+            i++)
+    {
+        if (ftx1_menu_steps[i].token == token)
+        {
+            return ftx1_menu_steps[i].step;
+        }
+    }
+
+    return 1;
+}
+
+/*
  * Find a menu item by token
  */
 const struct ftx1_menu_item *ftx1_menu_find_token(token_t token)
@@ -630,6 +671,15 @@ int ftx1_menu_set_token(RIG *rig, token_t token, value_t val)
     }
 
     int int_val = (item->flags & FTX1_MENU_FLAG_STRING) ? 0 : (int)val.f;
+
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (int_val - item->min_val) % ftx1_menu_step(token) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s value %d is not a multiple of %d from %d\n",
+                  __func__, item->name, int_val, ftx1_menu_step(token),
+                  item->min_val);
+        return -RIG_EINVAL;
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s group=%d section=%d item=%d val=%d\n",
               __func__, item->name, group, section, menu_item, int_val);
