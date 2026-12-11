@@ -167,6 +167,7 @@ EXTRA_DIST = \
 	testctlptt.sh \
 	testroutingaccess.sh \
 	testrotctld.pl \
+	testrotctlsendcmd.sh \
 	make/README.md
 
 # Support 'make check' target for simple tests
@@ -178,6 +179,7 @@ check_SCRIPTS = \
 	testctlbounds.sh \
 	testctlptt.sh \
 	testroutingaccess.sh \
+	testrotctlsendcmd.sh \
 	$(GENERATED_TEST_WRAPPERS)
 
 TESTS = $(check_SCRIPTS)
