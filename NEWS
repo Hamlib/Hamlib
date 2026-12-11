@@ -18,6 +18,17 @@ Version 5.x -- future
           SW and PC CAT commands.  The power meter full scale (6W stock,
           12W with the PA0RDT PA modification) is read from the radio at
           open time.
+        * FTX-1: The EX menu ext parms (p/P) now match the radio: Field
+          head MAX POWER menus in tenths of a watt (HF and 50 MHz up to
+          100), repeater shifts in the radio's units, FM_DCS_CODE and
+          DISP_AUTO_PWR_OFF sent with the widths the radio takes, values
+          off an item's step refused, factory defaults in rigctl -u, and
+          DT_MY_POSITION and RING_MY_PACKET at the radio's addresses.
+          DIAL_SSB_CW_STEP and DISP_LED_DIMMER are now exposed.  A menu
+          setting the radio refuses now returns -RIG_ERJCTED instead of
+          success, and so does a numeric one it doesn't hold afterwards;
+          CAT port settings are still sent unchecked.  set_ts is checked
+          the same way, and set_rptr_offs rounds to the menu's step.
         * New data streaming subsystem (experimental): audio and I/Q streams
           between a backend and an application through the rig_stream_* API,
           or over the network from rigctld via a UDP wire protocol.  Includes
