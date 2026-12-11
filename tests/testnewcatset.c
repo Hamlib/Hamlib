@@ -568,6 +568,48 @@ static int expect_ftx1_meter(RIG *rig, setting_t setting, float expected)
     return RIG_OK;
 }
 
+static int read_ftx1_menu_addresses(RIG *rig)
+{
+    const struct confparams *position = rig_ext_lookup(rig, "DT_MY_POSITION");
+    const struct confparams *packet = rig_ext_lookup(rig, "RING_MY_PACKET");
+    value_t value = { .f = -1 };
+
+    if (!position || !packet)
+    {
+        return -RIG_EINVAL;
+    }
+
+    if (rig->caps->get_ext_parm(rig, position->token, &value) != RIG_OK
+            || value.f != 0
+            || rig->caps->get_ext_parm(rig, packet->token, &value) != RIG_OK
+            || value.f != 1)
+    {
+        return -RIG_EPROTO;
+    }
+
+    value.f = 1;
+    int ret = rig->caps->set_ext_parm(rig, position->token, value);
+    value.f = 0;
+    return ret != RIG_OK ? ret : rig->caps->set_ext_parm(rig, packet->token, value);
+}
+
+static int test_ftx1_menu_addresses(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" }, { "ID;", "ID0840;" },
+        { "PC;", "PC2100;" }, { "VE4;", "VE40110;" },
+        { "EX050201;", "EX0502010;" },
+        { "EX080405;", "EX0804051;" },
+        { "EX0502011;", NULL },
+        { "EX0804050;", NULL },
+    };
+
+    return run_ftx1_case("FTX-1 menu addresses", exchanges,
+                         sizeof(exchanges) / sizeof(exchanges[0]),
+                         read_ftx1_menu_addresses);
+}
+
 static int restore_ftx1_field_power(RIG *rig)
 {
     const freq_t frequency = 14074000;
@@ -735,6 +777,7 @@ int main(void)
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || test_ft991_clock() != 0
+             || test_ftx1_menu_addresses() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
