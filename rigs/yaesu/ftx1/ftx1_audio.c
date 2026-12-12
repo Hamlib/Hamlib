@@ -367,72 +367,6 @@ int ftx1_get_meter(RIG *rig, int meter_type, int *val)
 static const char ftx1_cat_term = ';';
 
 #define FTX1_PC_FRAMES 256      /* replies read before giving up on the last */
-#define FTX1_RESYNC_FRAMES 256  /* replies a resync reads before giving up */
-
-/*
- * Menu items read to mark a resync's own reply: any item the radio reads at
- * once will do. A different one each time, so that a resync can't stop at an
- * earlier one's late reply unless all of the last eight stopped early.
- */
-static const char *const ftx1_resync_markers[] =
-{
-    "EX040102;", "EX040103;", "EX040104;", "EX040105;",
-    "EX040106;", "EX040107;", "EX040108;", "EX040201;"
-};
-
-/*
- * Every PC exchange ends with the same ID reply, so after one that stopped
- * before it, its replies could still come and pass for the next one's. Before
- * the next one, read a marker item and skip everything up to its reply: the
- * radio answers in order, so every late reply to an earlier command comes
- * before it. A marker reply holds no PC or ID reply, so a late one can't pass
- * for part of an exchange.
- */
-static int ftx1_power_resync(RIG *rig)
-{
-    struct newcat_priv_data *priv = STATE(rig)->priv;
-    hamlib_port_t *rp = RIGPORT(rig);
-    const char *marker = ftx1_resync_markers[priv->ftx1_ex_resyncs++
-                                             % (sizeof(ftx1_resync_markers)
-                                                / sizeof(ftx1_resync_markers[0]))];
-    char reply[NEWCAT_DATA_LEN];
-    int ret;
-
-    rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s\n", marker);
-    ret = write_block(rp, (const unsigned char *) marker, strlen(marker));
-
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
-
-    for (int frame = 0; frame < FTX1_RESYNC_FRAMES; frame++)
-    {
-        int n = read_string(rp, (unsigned char *) reply, sizeof(reply),
-                            &ftx1_cat_term, 1, 0, 1);
-
-        if (n <= 0)
-        {
-            ret = n < 0 ? n : -RIG_ETIMEOUT;
-            rig_debug(RIG_DEBUG_ERR, "%s: no reply to %s: %s\n", __func__,
-                      marker, rigerror2(ret));
-            rig_flush(rp);
-            return ret;
-        }
-
-        if (strncmp(reply, marker, 8) == 0)
-        {
-            return RIG_OK;
-        }
-
-        rig_debug(RIG_DEBUG_WARN, "%s: skipping '%s'\n", __func__, reply);
-    }
-
-    rig_debug(RIG_DEBUG_ERR, "%s: too many replies before %s's\n", __func__,
-              marker);
-    rig_flush(rp);
-    return -RIG_EPROTO;
-}
 
 /*
  * Send AI;, a PC setting, PC; and ID;, each in its own write (the port's
@@ -589,19 +523,10 @@ static void ftx1_format_power(char *cmd, size_t size, int p1, int tenths)
 static int ftx1_power_attempt(RIG *rig, const char *cmd, int p1,
                               int *reply_tenths)
 {
-    struct newcat_priv_data *priv = STATE(rig)->priv;
+    int ret = ftx1_ex_settle(rig);
 
-    if (priv->ftx1_ex_unfinished)
-    {
-        int ret = ftx1_power_resync(rig);
-
-        if (ret != RIG_OK)
-        {
-            return ret;
-        }
-    }
-
-    return ftx1_power_exchange(rig, cmd, p1, reply_tenths);
+    return ret != RIG_OK ? ret
+           : ftx1_power_exchange(rig, cmd, p1, reply_tenths);
 }
 
 /* Run the exchange, trying a reply that doesn't fit it once more. */
