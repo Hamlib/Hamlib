@@ -105,6 +105,12 @@ test_icom_frame_SOURCES = test_icom_frame.c
 test_icom_frame_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 test_icom_frame_LDADD = $(LDADD)
 
+check_PROGRAMS += test_icom_level_codes
+test_icom_level_codes_SOURCES = test_icom_level_codes.c $(top_srcdir)/tests/testicomsock.c
+test_icom_level_codes_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom -I$(top_srcdir)/tests
+test_icom_level_codes_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_icom_level_codes_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(top_builddir)/rigs/icom/libhamlib-icom.la $(LDADD)
+
 test_icom_network_proto_SOURCES = test_icom_network_proto.c
 test_icom_network_proto_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 test_icom_network_proto_LDADD = $(LDADD)
@@ -144,7 +150,12 @@ EXTRA_DIST = acutest.h test_debug.h
 checkprogs: $(check_PROGRAMS)
 .PHONY: checkprogs
 
+BACKEND_ARCHIVES = $(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS)
+
 include $(top_srcdir)/src/hamlib-library.am
+
+$(BACKEND_ARCHIVES): update-hamlib-library
+	@test -f "$@"
 
 $(top_builddir)/simulators/simflex$(EXEEXT): update-hamlib-library
 	$(MAKE) -C $(top_builddir)/simulators simflex$(EXEEXT)
