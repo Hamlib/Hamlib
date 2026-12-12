@@ -1,0 +1,301 @@
+/*
+ * Hamlib PSTRotator backend tests, run over loopback UDP.
+ *
+ * The backend listens on UDP port 12001 for position reports.  Reports from
+ * the host the command socket is connected to update the position; reports
+ * from any other address are dropped and counted.  A report that fills the
+ * receive buffer is read and applied.  An open
+ * that fails before its receiver thread starts still closes cleanly.
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#ifdef HAVE_CONFIG_H
+#  include "hamlib/config.h"
+#endif
+
+#include "acutest.h"
+#include "test_debug.h"
+
+#ifdef _WIN32
+
+static void test_requires_posix_host(void)
+{
+    TEST_MSG("these tests bind loopback addresses other than 127.0.0.1");
+}
+
+TEST_LIST =
+{
+    { "requires_posix_host", test_requires_posix_host },
+    { NULL, NULL }
+};
+
+#else
+
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "hamlib/rotator.h"
+#include "hamlib/rot_state.h"
+#include "misc.h"
+#include "rot_pstrotator.h"
+
+/* Fixed in the backend: PSTRotator replies to its control port + 1. */
+#define PSTROTATOR_REPLY_PORT 12001
+
+/* send_report() results */
+#define REPORT_SENT 0
+#define REPORT_SOURCE_UNUSABLE -1   /* the source address cannot be bound here */
+#define REPORT_SEND_FAILED -2
+
+static ROT *open_pstrotator(void)
+{
+    ROT *rot = rot_init(ROT_MODEL_PSTROTATOR);
+
+    if (rot == NULL)
+    {
+        return NULL;
+    }
+
+    rot_set_conf(rot, rot_token_lookup(rot, "rot_pathname"), "127.0.0.1:12000");
+
+    if (rot_open(rot) != RIG_OK)
+    {
+        rot_cleanup(rot);
+        return NULL;
+    }
+
+    return rot;
+}
+
+static int send_report(const char *source, const void *msg, size_t len)
+{
+    struct sockaddr_in from = { 0 };
+    struct sockaddr_in to = { 0 };
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    int rc;
+
+    if (sock < 0)
+    {
+        return REPORT_SEND_FAILED;
+    }
+
+    from.sin_family = AF_INET;
+    inet_pton(AF_INET, source, &from.sin_addr);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(PSTROTATOR_REPLY_PORT);
+    inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+
+    if (bind(sock, (struct sockaddr *)&from, sizeof(from)) != 0)
+    {
+        rc = REPORT_SOURCE_UNUSABLE;
+    }
+    else if (sendto(sock, msg, len, 0, (struct sockaddr *)&to, sizeof(to))
+             != (ssize_t) len)
+    {
+        rc = REPORT_SEND_FAILED;
+    }
+    else
+    {
+        rc = REPORT_SENT;
+    }
+
+    close(sock);
+    return rc;
+}
+
+static int can_bind(const char *source)
+{
+    struct sockaddr_in addr = { 0 };
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    int ok;
+
+    if (sock < 0)
+    {
+        return 0;
+    }
+
+    addr.sin_family = AF_INET;
+    inet_pton(AF_INET, source, &addr.sin_addr);
+    ok = bind(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    close(sock);
+    return ok;
+}
+
+/* Finds a local IPv4 address other than 127.0.0.1 that reports can be sent
+ * from: 127.0.0.2 where the whole loopback block is configured (Linux), else
+ * any other interface's address.  Returns 0 if there is none. */
+static int find_other_source(char *source, size_t source_len)
+{
+    struct ifaddrs *addrs;
+    struct ifaddrs *ifa;
+    int found = 0;
+
+    if (can_bind("127.0.0.2"))
+    {
+        snprintf(source, source_len, "127.0.0.2");
+        return 1;
+    }
+
+    if (getifaddrs(&addrs) != 0)
+    {
+        return 0;
+    }
+
+    for (ifa = addrs; ifa != NULL && !found; ifa = ifa->ifa_next)
+    {
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+        {
+            continue;
+        }
+
+        inet_ntop(AF_INET, &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr,
+                  source, (socklen_t) source_len);
+        found = strcmp(source, "127.0.0.1") != 0 && can_bind(source);
+    }
+
+    freeifaddrs(addrs);
+    return found;
+}
+
+static unsigned long dropped_reports(ROT *rot)
+{
+    const struct pstrotator_rot_priv_data *priv = ROTSTATE(rot)->priv;
+
+    return __atomic_load_n(&priv->dropped_reports, __ATOMIC_ACQUIRE);
+}
+
+static int wait_for_dropped_reports(ROT *rot, unsigned long expected)
+{
+    for (int i = 0; i < 300; i++)
+    {
+        if (dropped_reports(rot) == expected)
+        {
+            return 1;
+        }
+
+        hl_usleep(10 * 1000);
+    }
+
+    TEST_MSG("%lu reports dropped, expected %lu", dropped_reports(rot), expected);
+    return 0;
+}
+
+static int wait_for_azimuth(ROT *rot, azimuth_t expected)
+{
+    azimuth_t az = -1;
+    elevation_t el;
+
+    for (int i = 0; i < 300; i++)
+    {
+        if (rot_get_position(rot, &az, &el) == RIG_OK && az == expected)
+        {
+            return 1;
+        }
+
+        hl_usleep(10 * 1000);
+    }
+
+    TEST_MSG("azimuth %.1f, expected %.1f", az, expected);
+    return 0;
+}
+
+static void test_report_from_pstrotator_updates_position(void)
+{
+    ROT *rot = open_pstrotator();
+
+    TEST_ASSERT(rot != NULL);
+    TEST_ASSERT(send_report("127.0.0.1", "AZ:123", 6) == REPORT_SENT);
+    TEST_CHECK(wait_for_azimuth(rot, 123));
+    TEST_CHECK(dropped_reports(rot) == 0);
+    TEST_CHECK(rot_close(rot) == RIG_OK);
+    rot_cleanup(rot);
+}
+
+static void test_report_from_another_host_is_dropped(void)
+{
+    char other[INET_ADDRSTRLEN];
+    ROT *rot = open_pstrotator();
+    azimuth_t az;
+    elevation_t el;
+
+    TEST_ASSERT(rot != NULL);
+    TEST_ASSERT(send_report("127.0.0.1", "AZ:10", 5) == REPORT_SENT);
+    TEST_ASSERT(wait_for_azimuth(rot, 10));
+
+    if (!find_other_source(other, sizeof(other)))
+    {
+        TEST_MSG("no second local IPv4 address on this host; check skipped");
+    }
+    else
+    {
+        TEST_ASSERT(send_report(other, "AZ:200", 6) == REPORT_SENT);
+        /* The receiver publishes the drop once it is done with the report,
+         * so once the count shows, the azimuth is what the report left. */
+        TEST_CHECK(wait_for_dropped_reports(rot, 1));
+        TEST_CHECK(rot_get_position(rot, &az, &el) == RIG_OK);
+        TEST_CHECK_(az == 10, "azimuth from %s was applied (az %.1f)", other, az);
+    }
+
+    TEST_CHECK(rot_close(rot) == RIG_OK);
+    rot_cleanup(rot);
+}
+
+/* The report is as long as the receiver's buffer and carries the azimuth
+ * itself, so the position only changes if that report was read. */
+static void test_report_filling_the_buffer_is_applied(void)
+{
+    char full[256];
+    ROT *rot = open_pstrotator();
+
+    TEST_ASSERT(rot != NULL);
+    memset(full, ' ', sizeof(full));
+    memcpy(full, "AZ:30", 5);
+    TEST_ASSERT(send_report("127.0.0.1", full, sizeof(full)) == REPORT_SENT);
+    TEST_CHECK(wait_for_azimuth(rot, 30));
+    TEST_CHECK(dropped_reports(rot) == 0);
+    TEST_CHECK(rot_close(rot) == RIG_OK);
+    rot_cleanup(rot);
+}
+
+/* With the reply port taken, the backend's open fails after the rotator
+ * port is already open, so rot_open() leaves the rotator open; the close
+ * that follows finds no receiver thread and must not touch one. */
+static void test_close_after_the_reply_port_was_taken(void)
+{
+    struct sockaddr_in addr = { 0 };
+    int taken = socket(AF_INET, SOCK_DGRAM, 0);
+    ROT *rot = rot_init(ROT_MODEL_PSTROTATOR);
+
+    TEST_ASSERT(taken >= 0);
+    TEST_ASSERT(rot != NULL);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(PSTROTATOR_REPLY_PORT);
+    TEST_ASSERT(bind(taken, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+    rot_set_conf(rot, rot_token_lookup(rot, "rot_pathname"), "127.0.0.1:12000");
+    TEST_CHECK(rot_open(rot) == -RIG_EINTERNAL);
+    TEST_CHECK(rot_close(rot) == RIG_OK);
+    rot_cleanup(rot);
+    close(taken);
+}
+
+TEST_LIST =
+{
+    { "report_from_pstrotator_updates_position",
+      test_report_from_pstrotator_updates_position },
+    { "report_from_another_host_is_dropped",
+      test_report_from_another_host_is_dropped },
+    { "report_filling_the_buffer_is_applied",
+      test_report_filling_the_buffer_is_applied },
+    { "close_after_the_reply_port_was_taken",
+      test_close_after_the_reply_port_was_taken },
+    { NULL, NULL }
+};
+
+#endif

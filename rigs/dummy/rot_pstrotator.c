@@ -55,23 +55,6 @@
 #define PSTROTATOR_ROT_STATUS (ROT_STATUS_MOVING | ROT_STATUS_MOVING_AZ | ROT_STATUS_MOVING_LEFT | ROT_STATUS_MOVING_RIGHT | \
         ROT_STATUS_MOVING_EL | ROT_STATUS_MOVING_UP | ROT_STATUS_MOVING_DOWN )
 
-struct pstrotator_rot_priv_data
-{
-    azimuth_t az;
-    elevation_t el;
-
-    struct timeval tv;  /* time last az/el update */
-    azimuth_t target_az;
-    elevation_t target_el;
-    rot_status_t status;
-
-    int sockfd2; // the reply port for PSTRotator which is port+1
-
-    pthread_t threadid;
-
-    int receiving; // true if we are receiving az/el data
-};
-
 static int write_transaction(ROT *rot, char *cmd)
 {
 
@@ -129,10 +112,25 @@ static void set_timeout(int fd, int sec, int usec)
     }
 }
 
-static void readPacket(int sockfd, char *buf, int buf_len, int expected)
+/* The reply socket is created outside network_open(), so it is closed the
+ * same way network_close() closes its sockets. */
+static void close_reply_socket(int sockfd)
+{
+#ifdef __MINGW32__
+    closesocket(sockfd);
+#else
+    close(sockfd);
+#endif
+}
+
+/* Reads one report into buf.  Returns -1 for a report from a host other than
+ * peer, which is dropped and leaves buf empty; otherwise 0. */
+static int readPacket(int sockfd, char *buf, int buf_len, int expected,
+                      const struct in_addr *peer)
 {
     struct sockaddr_in serverAddr;
     socklen_t addrLen = sizeof(serverAddr);
+    int dropped = 0;
 
     buf[0] = 0;
 
@@ -145,8 +143,9 @@ static void readPacket(int sockfd, char *buf, int buf_len, int expected)
         set_timeout(sockfd, 0, 0);
     }
 
-    ssize_t n = recvfrom(sockfd, buf, buf_len, 0, (struct sockaddr *)&serverAddr,
-                         &addrLen);
+    // leave room for the terminating NUL
+    ssize_t n = recvfrom(sockfd, buf, buf_len - 1, 0,
+                         (struct sockaddr *)&serverAddr, &addrLen);
 
     if (n < 0)
     {
@@ -185,11 +184,19 @@ static void readPacket(int sockfd, char *buf, int buf_len, int expected)
 #endif
         n = 0;
     }
+    else if (peer != NULL && serverAddr.sin_addr.s_addr != peer->s_addr)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: dropping packet from unexpected host %s\n",
+                  __func__, inet_ntoa(serverAddr.sin_addr));
+        n = 0;
+        dropped = -1;
+    }
 
     buf[n] = '\0'; // Null-terminate the received data
-    strtok(buf, "\r\n"); // get rid of CRs and such
+    buf[strcspn(buf, "\r\n")] = '\0'; // get rid of CRs and such
 
     //if (n > 0) { rig_debug(RIG_DEBUG_VERBOSE, "%s: buf=%s\n", __func__, buf); }
+    return dropped;
 }
 
 #if 0
@@ -210,28 +217,24 @@ static void *pstrotator_handler_start(void *arg)
     ROT *rot = (ROT *)arg;
     struct rot_state *rs = ROTSTATE(rot);
     struct pstrotator_rot_priv_data *priv = rs->priv;
-    pstrotator_handler_priv_data *pstrotator_handler_priv;
+    pstrotator_handler_priv_data *pstrotator_handler_priv =
+        (pstrotator_handler_priv_data *) rs->pstrotator_handler_priv_data;
 
-    rs->pstrotator_handler_priv_data = calloc(1,
-                                       sizeof(pstrotator_handler_priv_data));
-
-    if (rs->pstrotator_handler_priv_data == NULL)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: priv is NULL?\n", __func__);
-        return NULL;
-    }
-
-    pstrotator_handler_priv = (pstrotator_handler_priv_data *)
-                              rs->pstrotator_handler_priv_data;
-    pstrotator_handler_priv->args.rot = rot;
-    pstrotator_handler_priv->pstrotator_handler_thread_run = 1;
     priv->receiving = 0;
 
     while (pstrotator_handler_priv->pstrotator_handler_thread_run)
     {
         int az = 0, el = 0;
         char buf[256];
-        readPacket(priv->sockfd2, buf, sizeof(buf), 1);
+
+        if (readPacket(priv->sockfd2, buf, sizeof(buf), 1,
+                       priv->have_peer ? &priv->peer : NULL) < 0)
+        {
+            /* The report is done with, and nothing of it reached the
+             * position, so a reader that sees this count can rely on that. */
+            __atomic_add_fetch(&priv->dropped_reports, 1, __ATOMIC_RELEASE);
+            continue;
+        }
 
         if (strlen(buf) == 0)
         {
@@ -300,11 +303,42 @@ static int pstrotator_rot_cleanup(ROT *rot)
     return RIG_OK;
 }
 
+/* PSTRotator replies from the host the command socket is connected to.
+ * network_open() has already resolved and connected it, so the peer address
+ * comes from the socket itself rather than from parsing the pathname again.
+ * The reply socket is IPv4, so a peer of any other family leaves the filter
+ * off, as does a pathname that could not be connected. */
+static void set_peer_from_command_socket(ROT *rot)
+{
+    struct pstrotator_rot_priv_data *priv = ROTSTATE(rot)->priv;
+    struct sockaddr_storage addr;
+    socklen_t addr_len = sizeof(addr);
+
+    priv->have_peer = 0;
+
+    if (getpeername(ROTPORT(rot)->fd, (struct sockaddr *)&addr, &addr_len) != 0)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: getpeername failed: %s; accepting replies from any host\n",
+                  __func__, strerror(errno));
+        return;
+    }
+
+    if (addr.ss_family != AF_INET)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: '%s' is not an IPv4 peer; accepting replies from any host\n",
+                  __func__, ROTPORT(rot)->pathname);
+        return;
+    }
+
+    priv->peer = ((struct sockaddr_in *)&addr)->sin_addr;
+    priv->have_peer = 1;
+}
+
 static int pstrotator_rot_open(ROT *rot)
 {
     struct pstrotator_rot_priv_data *priv;
-    int port = 0;
-    int n1, n2, n3, n4;
     int sockfd;
     int retval;
     struct sockaddr_in clientAddr;
@@ -314,16 +348,12 @@ static int pstrotator_rot_open(ROT *rot)
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
     priv = (struct pstrotator_rot_priv_data *)rs->priv;
-    //priv->port2 = rs->rotport;
-    //priv->port2.type.rig = RIG_PORT_UDP_NETWORK;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: pathname=%s\n", __func__,
               ROTPORT(rot)->pathname);
-    sscanf(ROTPORT(rot)->pathname, "%d.%d.%d.%d:%d", &n1, &n2, &n3, &n4, &port);
-    //sprintf(priv->port2.pathname, "%d.%d.%d.%d:%d", n1, n2, n3, n4, port+1);
-    //rig_debug(RIG_DEBUG_VERBOSE, "%s: port2 pathname=%s\n", __func__, priv->port2.pathname);
+    set_peer_from_command_socket(rot);
+    __atomic_store_n(&priv->dropped_reports, 0, __ATOMIC_RELEASE);
 
-    //network_open(&priv->port2, port+1);
     if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: socket failed: %s\n", __func__, strerror(errno));
@@ -339,20 +369,40 @@ static int pstrotator_rot_open(ROT *rot)
     if (bind(sockfd, (const struct sockaddr *)&clientAddr, sizeof(clientAddr)) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: bind failed: %s\n", __func__, strerror(errno));
-        close(sockfd);
+        close_reply_socket(sockfd);
         return -RIG_EINTERNAL;
     }
 
     priv->sockfd2 = sockfd;
     set_timeout(priv->sockfd2, 1, 0);
 
+    /* Created before the thread so that close always finds it. */
+    pstrotator_handler_priv_data *pstrotator_handler_priv =
+        calloc(1, sizeof(pstrotator_handler_priv_data));
+
+    if (pstrotator_handler_priv == NULL)
+    {
+        close_reply_socket(sockfd);
+        priv->sockfd2 = -1;
+        return -RIG_ENOMEM;
+    }
+
+    pstrotator_handler_priv->args.rot = rot;
+    pstrotator_handler_priv->pstrotator_handler_thread_run = 1;
+    rs->pstrotator_handler_priv_data = (rig_ptr_t *) pstrotator_handler_priv;
+
     pthread_attr_init(&attr);
     retval = pthread_create(&priv->threadid, &attr, pstrotator_handler_start, rot);
+    pthread_attr_destroy(&attr);
 
     if (retval != 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s; pthread_create error: %s\n", __func__,
-                  strerror(errno));
+                  strerror(retval));
+        free(pstrotator_handler_priv);
+        rs->pstrotator_handler_priv_data = NULL;
+        close_reply_socket(sockfd);
+        priv->sockfd2 = -1;
         return -RIG_EINTERNAL;
     }
 
@@ -369,17 +419,25 @@ static int pstrotator_rot_close(ROT *rot)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    pstrotator_handler_priv->pstrotator_handler_thread_run = 0;
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: waiting for thread to stop\n", __func__);
-    pthread_join(priv->threadid, NULL);
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: thread stopped\n", __func__);
-    priv->threadid = 0;
+    /* Absent when open failed before the thread started; the rotator is
+     * still closed after such an open, so this still runs. */
+    if (pstrotator_handler_priv != NULL)
+    {
+        pstrotator_handler_priv->pstrotator_handler_thread_run = 0;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: waiting for thread to stop\n", __func__);
+        pthread_join(priv->threadid, NULL);
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: thread stopped\n", __func__);
+        priv->threadid = 0;
+        free(pstrotator_handler_priv);
+        ROTSTATE(rot)->pstrotator_handler_priv_data = NULL;
+    }
 
     if (priv->sockfd2 != -1)
     {
-        close(priv->sockfd2);
+        close_reply_socket(priv->sockfd2);
         priv->sockfd2 = -1;
     }
+
     return RIG_OK;
 }
 
@@ -450,9 +508,9 @@ static int pstrotator_rot_set_position(ROT *rot, azimuth_t az, elevation_t el)
               az, el);
 
     char cmd[64];
-    sprintf(cmd, "<PST><AZIMUTH>%f.2</AZIMUTH></PST>", az);
+    SNPRINTF(cmd, sizeof(cmd), "<PST><AZIMUTH>%.2f</AZIMUTH></PST>", az);
     write_transaction(rot, cmd);
-    sprintf(cmd, "<PST><ELEVATION>%f.2</ELEVATION></PST>", el);
+    SNPRINTF(cmd, sizeof(cmd), "<PST><ELEVATION>%.2f</ELEVATION></PST>", el);
     write_transaction(rot, cmd);
     priv->az = az;
     priv->el = el;

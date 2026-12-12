@@ -5447,29 +5447,29 @@ declare_proto_rig(dump_state)
 
         if (strlen(buf) > 0) { fprintf(fout, "agc_levels=%s\n", buf); }
 
-        if (rig->caps->ctcss_list)
+        if (rs->ctcss_list)
         {
             fprintf(fout, "ctcss_list=");
 
-            for (i = 0; i < CTCSS_LIST_SIZE && rig->caps->ctcss_list[i] != 0; i++)
+            for (i = 0; i < CTCSS_LIST_SIZE && rs->ctcss_list[i] != 0; i++)
             {
                 fprintf(fout,
                         " %u.%1u",
-                        rig->caps->ctcss_list[i] / 10, rig->caps->ctcss_list[i] % 10);
+                        rs->ctcss_list[i] / 10, rs->ctcss_list[i] % 10);
             }
 
             fprintf(fout, "\n");
         }
 
-        if (rig->caps->dcs_list)
+        if (rs->dcs_list)
         {
             fprintf(fout, "dcs_list=");
 
-            for (i = 0; i < DCS_LIST_SIZE && rig->caps->dcs_list[i] != 0; i++)
+            for (i = 0; i < DCS_LIST_SIZE && rs->dcs_list[i] != 0; i++)
             {
                 fprintf(fout,
                         " %u",
-                        rig->caps->dcs_list[i]);
+                        rs->dcs_list[i]);
             }
 
             fprintf(fout, "\n");

@@ -50,6 +50,7 @@ TEST_LIST =
 #else
 
 #include <hamlib/rig.h>
+#include <hamlib/rig_state.h>
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream.h"
@@ -4746,6 +4747,384 @@ void test_stream_source_id_cli_and_derived(void)
 }
 
 
+/* --- A rigctld front that advertises its own tone lists ---
+ *
+ * Relays one client at a time to a rigctld, rewriting the ctcss_list and
+ * dcs_list lines of its dump_state reply, so that two handles can be opened
+ * against servers that advertise different tones.  Everything else passes
+ * through unchanged. */
+
+struct tone_front
+{
+    pthread_t thread;
+    int listen_sock;
+    int port;
+    int upstream_port;
+    const char *ctcss;      /* as dump_state prints them: "100.0 123.0" */
+    const char *dcs;        /* "23 25 26" */
+    int stop;
+};
+
+
+static int tone_front_stopped(struct tone_front *front)
+{
+    return __atomic_load_n(&front->stop, __ATOMIC_ACQUIRE);
+}
+
+
+static int tone_front_send_line(struct tone_front *front, int sock,
+                                const char *line, size_t len)
+{
+    char rewritten[512];
+    int n = -1;
+
+    if (len > 11 && memcmp(line, "ctcss_list=", 11) == 0)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "ctcss_list=%s\n", front->ctcss);
+    }
+    else if (len > 9 && memcmp(line, "dcs_list=", 9) == 0)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "dcs_list=%s\n", front->dcs);
+    }
+
+    if (n < 0)
+    {
+        return proxy_send_all(sock, line, len);
+    }
+
+    return proxy_send_all(sock, rewritten, (size_t) n);
+}
+
+
+/* Sends the upstream bytes on to the client a line at a time; a partial
+ * line waits in *line until the rest arrives. */
+static int tone_front_relay_upstream(struct tone_front *front, int client_sock,
+                                     const char *chunk, size_t chunk_len,
+                                     char *line, size_t *line_len,
+                                     size_t line_cap)
+{
+    for (size_t i = 0; i < chunk_len; i++)
+    {
+        if (*line_len == line_cap)
+        {
+            return -1;
+        }
+
+        line[(*line_len)++] = chunk[i];
+
+        if (chunk[i] != '\n')
+        {
+            continue;
+        }
+
+        if (tone_front_send_line(front, client_sock, line, *line_len) < 0)
+        {
+            return -1;
+        }
+
+        *line_len = 0;
+    }
+
+    return 0;
+}
+
+
+static void tone_front_serve(struct tone_front *front, int client_sock)
+{
+    struct sockaddr_in upstream_addr;
+    char line[2048];
+    char chunk[4096];
+    size_t line_len = 0;
+    int upstream_sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (upstream_sock < 0)
+    {
+        return;
+    }
+
+    socket_disable_sigpipe(upstream_sock);
+    memset(&upstream_addr, 0, sizeof(upstream_addr));
+    upstream_addr.sin_family = AF_INET;
+    upstream_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    upstream_addr.sin_port = htons(front->upstream_port);
+
+    if (connect(upstream_sock, (struct sockaddr *)&upstream_addr,
+                sizeof(upstream_addr)) < 0)
+    {
+        close(upstream_sock);
+        return;
+    }
+
+    while (!tone_front_stopped(front))
+    {
+        fd_set readfds;
+        struct timeval tv = { 0, 50000 };
+        int maxfd = client_sock > upstream_sock ? client_sock : upstream_sock;
+        ssize_t n;
+
+        FD_ZERO(&readfds);
+        FD_SET(client_sock, &readfds);
+        FD_SET(upstream_sock, &readfds);
+
+        if (select(maxfd + 1, &readfds, NULL, NULL, &tv) <= 0)
+        {
+            continue;
+        }
+
+        if (FD_ISSET(client_sock, &readfds))
+        {
+            n = recv(client_sock, chunk, sizeof(chunk), 0);
+
+            if (n <= 0 || proxy_send_all(upstream_sock, chunk, (size_t) n) < 0)
+            {
+                break;
+            }
+        }
+
+        if (FD_ISSET(upstream_sock, &readfds))
+        {
+            n = recv(upstream_sock, chunk, sizeof(chunk), 0);
+
+            if (n <= 0 || tone_front_relay_upstream(front, client_sock, chunk,
+                    (size_t) n, line, &line_len,
+                    sizeof(line)) < 0)
+            {
+                break;
+            }
+        }
+    }
+
+    close(upstream_sock);
+}
+
+
+static void *tone_front_thread(void *arg)
+{
+    struct tone_front *front = arg;
+
+    while (!tone_front_stopped(front))
+    {
+        fd_set readfds;
+        struct timeval tv = { 0, 50000 };
+        int client_sock;
+
+        FD_ZERO(&readfds);
+        FD_SET(front->listen_sock, &readfds);
+
+        if (select(front->listen_sock + 1, &readfds, NULL, NULL, &tv) <= 0)
+        {
+            continue;
+        }
+
+        client_sock = accept(front->listen_sock, NULL, NULL);
+
+        if (client_sock < 0)
+        {
+            continue;
+        }
+
+        socket_disable_sigpipe(client_sock);
+        tone_front_serve(front, client_sock);
+        close(client_sock);
+    }
+
+    return NULL;
+}
+
+
+static int tone_front_start(struct tone_front *front, int upstream_port,
+                            const char *ctcss, const char *dcs)
+{
+    struct sockaddr_in addr;
+    socklen_t addrlen = sizeof(addr);
+
+    memset(front, 0, sizeof(*front));
+    front->upstream_port = upstream_port;
+    front->ctcss = ctcss;
+    front->dcs = dcs;
+    front->listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (front->listen_sock < 0)
+    {
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(front->listen_sock, (struct sockaddr *)&addr, sizeof(addr)) < 0
+            || getsockname(front->listen_sock, (struct sockaddr *)&addr,
+                           &addrlen) < 0
+            || listen(front->listen_sock, 4) < 0
+            || pthread_create(&front->thread, NULL, tone_front_thread, front) != 0)
+    {
+        close(front->listen_sock);
+        front->listen_sock = -1;
+        return -1;
+    }
+
+    front->port = ntohs(addr.sin_port);
+    return 0;
+}
+
+
+static void tone_front_stop(struct tone_front *front)
+{
+    if (front->listen_sock < 0)
+    {
+        return;
+    }
+
+    __atomic_store_n(&front->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(front->thread, NULL);
+    close(front->listen_sock);
+    front->listen_sock = -1;
+}
+
+
+static RIG *open_model(rig_model_t model, int port)
+{
+    char pathname[64];
+    RIG *rig = rig_init(model);
+
+    if (!rig)
+    {
+        return NULL;
+    }
+
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", port);
+    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), pathname);
+
+    if (rig_open(rig) != RIG_OK)
+    {
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    return rig;
+}
+
+
+/* dump_state carries the server rig's CTCSS and DCS lists.  A netrigctl or
+ * quisk handle advertises them through its own view of the caps, so
+ * rig->caps and rig_state agree, two handles can see different servers,
+ * and the model's caps, shared between handles, are left alone. */
+static int tone_list_matches(const tone_t *got, const tone_t *want,
+                             int max_len)
+{
+    int i;
+
+    if (got == NULL)
+    {
+        TEST_MSG("tone list is NULL");
+        return 0;
+    }
+
+    for (i = 0; i < max_len && want[i] != 0; i++)
+    {
+        if (got[i] != want[i])
+        {
+            TEST_MSG("tone %d: got %u, want %u", i, got[i], want[i]);
+            return 0;
+        }
+    }
+
+    return got[i] == 0;
+}
+
+static int handle_advertises(RIG *rig, const tone_t *ctcss, const tone_t *dcs)
+{
+    const struct rig_state *rs = STATE(rig);
+
+    return tone_list_matches(rig->caps->ctcss_list, ctcss, CTCSS_LIST_SIZE)
+           && tone_list_matches(rig->caps->dcs_list, dcs, DCS_LIST_SIZE)
+           && rs->ctcss_list == rig->caps->ctcss_list
+           && rs->dcs_list == rig->caps->dcs_list;
+}
+
+static int model_caps_untouched(rig_model_t model)
+{
+    const struct rig_caps *caps = rig_get_caps(model);
+
+    return caps != NULL && caps->ctcss_list == NULL && caps->dcs_list == NULL;
+}
+
+void test_each_handle_advertises_its_servers_tones(void)
+{
+    static const tone_t front_ctcss[] = { 1000, 1230, 0 };
+    static const tone_t front_dcs[] = { 23, 25, 26, 0 };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    const struct rig_caps *server_caps;
+    const struct rig_caps *first_caps;
+    RIG *first;
+    RIG *second;
+    RIG *quisk;
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    first = open_netrigctl(proc.port);
+    TEST_ASSERT(first != NULL);
+    /* netrigctl lives in the dummy backend, so it is loaded by now. */
+    server_caps = rig_get_caps(RIG_MODEL_DUMMY);
+    TEST_ASSERT(server_caps != NULL);
+    TEST_CHECK(handle_advertises(first, server_caps->ctcss_list,
+                                 server_caps->dcs_list));
+    TEST_CHECK_(first->caps != rig_get_caps(RIG_MODEL_NETRIGCTL),
+                "the handle advertises through the model's caps");
+    first_caps = first->caps;
+
+    second = open_netrigctl(front.port);
+    TEST_ASSERT(second != NULL);
+    TEST_CHECK(handle_advertises(second, front_ctcss, front_dcs));
+    TEST_CHECK_(second->caps != first->caps, "the handles share a caps view");
+    TEST_CHECK_(handle_advertises(first, server_caps->ctcss_list,
+                                  server_caps->dcs_list),
+                "the first handle's tones changed when the second opened");
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_NETRIGCTL));
+
+    TEST_CHECK(rig_close(second) == RIG_OK);
+    rig_cleanup(second);
+    TEST_CHECK_(first->caps == first_caps
+                && handle_advertises(first, server_caps->ctcss_list,
+                                     server_caps->dcs_list),
+                "the first handle's tones changed when the second was freed");
+
+    TEST_CHECK(rig_close(first) == RIG_OK);
+    TEST_ASSERT(rig_open(first) == RIG_OK);
+    TEST_CHECK_(first->caps == first_caps
+                && handle_advertises(first, server_caps->ctcss_list,
+                                     server_caps->dcs_list),
+                "the tones did not survive a reopen");
+    rig_close(first);
+    rig_cleanup(first);
+
+    quisk = open_model(RIG_MODEL_QUISK, front.port);
+    TEST_ASSERT(quisk != NULL);
+    TEST_CHECK(handle_advertises(quisk, front_ctcss, front_dcs));
+    TEST_CHECK_(quisk->caps != rig_get_caps(RIG_MODEL_QUISK),
+                "the quisk handle advertises through the model's caps");
+    rig_close(quisk);
+    rig_cleanup(quisk);
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_QUISK));
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_NETRIGCTL));
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     {
@@ -4753,6 +5132,7 @@ TEST_LIST =
         test_immediate_disconnect_preserves_daemon
     },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
+    { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
     { "rx_metadata_no_false_link_loss", test_rx_metadata_no_false_link_loss },
     { "source_ip_equal_decision",       test_source_ip_equal_decision },
     { "rx_wrong_token_rejected",        test_rx_wrong_token_rejected },

@@ -6931,7 +6931,10 @@ int newcat_set_parm(RIG *rig, setting_t parm, value_t val)
         // we should have a string for the desired band
         rigband = rig_get_band_rig(rig, 0.0, val.s);
 
-        //rigband = band2rig(rigband);
+        if (rigband < 0)
+        {
+            RETURNFUNC(rigband);
+        }
 
         switch (rigband)
         {

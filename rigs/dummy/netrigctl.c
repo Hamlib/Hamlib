@@ -53,6 +53,14 @@ struct netrigctl_priv_data
     vfo_t rx_vfo;
     vfo_t tx_vfo;
     char parm_value[BUF_MAX];
+    /* This handle's view of the caps: the model's caps with the tone lists
+     * the server advertised.  rig->caps points here while the handle lives;
+     * the model's caps are shared between handles and never written. */
+    struct rig_caps caps;
+    struct rig_caps *model_caps;
+    /* The server rig's tones, with room for the 0 terminator. */
+    tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
+    tone_t dcs_list[DCS_LIST_SIZE + 1];
 };
 
 static int parse_rprt_status(const char *response)
@@ -251,12 +259,22 @@ static int netrigctl_init(RIG *rig)
     priv->vfo_curr = RIG_VFO_A;
     priv->rigctld_vfo_mode = 0;
 
+    priv->model_caps = rig->caps;
+    priv->caps = *rig->caps;
+    rig->caps = &priv->caps;
+
     return RIG_OK;
 }
 
 static int netrigctl_cleanup(RIG *rig)
 {
-    if (STATE(rig)->priv) { free(STATE(rig)->priv); }
+    struct netrigctl_priv_data *priv = STATE(rig)->priv;
+
+    if (priv)
+    {
+        rig->caps = priv->model_caps;
+        free(priv);
+    }
 
     STATE(rig)->priv = NULL;
     return RIG_OK;
@@ -269,15 +287,14 @@ int parse_array_int(const char *s, const char *delim, int *array, int array_len)
     char *rest = dup;
     int n = 0;
 
-    while ((p = strtok_r(rest, delim, &rest)))
+    if (dup == NULL)
     {
-        if (n == array_len)   // too many items
-        {
-            return n;
-        }
+        return -1;
+    }
 
+    while (n < array_len && (p = strtok_r(rest, delim, &rest)))
+    {
         array[n] = atoi(p);
-        //printf("%d\n", array[n]);
         ++n;
     }
 
@@ -309,6 +326,11 @@ static int netrigctl_open(RIG *rig)
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
+    /* until dump_state says otherwise */
+    priv->caps.ctcss_list = priv->model_caps->ctcss_list;
+    priv->caps.dcs_list = priv->model_caps->dcs_list;
+    rs->ctcss_list = priv->caps.ctcss_list;
+    rs->dcs_list = priv->caps.dcs_list;
 
     SNPRINTF(cmd, sizeof(cmd), "\\chk_vfo\n");
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
@@ -818,33 +840,37 @@ static int netrigctl_open(RIG *rig)
             {
                 int n;
                 double ctcss[CTCSS_LIST_SIZE];
-                rig->caps->ctcss_list = calloc(CTCSS_LIST_SIZE, sizeof(tone_t));
-                n = parse_array_double(value, " \n\r", ctcss, CTCSS_LIST_SIZE);
 
-                if (rig->caps->ctcss_list == NULL)
-                {
-                    RETURNFUNC(-RIG_ENOMEM);
-                }
+                n = parse_array_double(value, " \n\r", ctcss, CTCSS_LIST_SIZE);
 
                 if (n < 0)
                 {
                     RETURNFUNC(-RIG_EPROTO);
                 }
 
-                for (i = 0; i < n && ctcss[i] != 0; ++i) { rig->caps->ctcss_list[i] = ctcss[i] * 10; }
+                for (i = 0; i < n && ctcss[i] != 0; ++i) { priv->ctcss_list[i] = ctcss[i] * 10; }
 
-                if (n < CTCSS_LIST_SIZE) { rig->caps->ctcss_list[n] = 0; }
+                priv->ctcss_list[i] = 0;
+                priv->caps.ctcss_list = priv->ctcss_list;
+                rs->ctcss_list = priv->ctcss_list;
             }
             else if (strcmp(setting, "dcs_list") == 0)
             {
                 int n;
-                int dcs[DCS_LIST_SIZE + 1];
-                rig->caps->dcs_list = calloc(DCS_LIST_SIZE, sizeof(tone_t));
+                int dcs[DCS_LIST_SIZE];
+
                 n = parse_array_int(value, " \n\r", dcs, DCS_LIST_SIZE);
 
-                for (i = 0; i < DCS_LIST_SIZE && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+                if (n < 0)
+                {
+                    RETURNFUNC(-RIG_EPROTO);
+                }
 
-                if (n < DCS_LIST_SIZE) { rig->caps->dcs_list[n] = 0; }
+                for (i = 0; i < n && dcs[i] != 0; i++) { priv->dcs_list[i] = dcs[i]; }
+
+                priv->dcs_list[i] = 0;
+                priv->caps.dcs_list = priv->dcs_list;
+                rs->dcs_list = priv->dcs_list;
             }
             else if (strcmp(setting, "agc_levels") == 0)
             {
@@ -1000,9 +1026,10 @@ static int netrigctl_open(RIG *rig)
         char cmd[CMD_MAX];
         int caps_count = 0;
         /* This connection's advertisement, published as SESSION caps: the
-         * caps depend on the server this rig is connected to, and rig_caps
-         * is shared by every netrigctl rig in the process — never written
-         * (backend guide, "Capabilities that depend on the connection").
+         * caps depend on the server this rig is connected to, and the
+         * model's rig_caps is shared by every netrigctl rig in the process
+         * — never written (backend guide, "Capabilities that depend on the
+         * connection").
          * Entries are copied by stream_set_session_caps, so the parse
          * buffer lives on the stack. */
         struct rig_stream_caps netrigctl_stream_caps[HAMLIB_MAX_STREAM_CAPS];
