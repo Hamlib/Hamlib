@@ -6263,8 +6263,19 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
             if (!strncmp(m2, "KY2", 3)) { break; }
 
-            if (!strncmp(m2, "KY1", 3)) { hl_usleep(50 * 1000); }
-            else { RETURNFUNC(-RIG_EINVAL); }
+            if (strncmp(m2, "KY1", 3) != 0) { RETURNFUNC(-RIG_EINVAL); }
+
+            // A radio that never makes room (not keying) would hold the rig
+            // lock here for good; a stop or close asks us to give up.
+            if (rig_morse_abort_requested(rig))
+            {
+                rig_debug(RIG_DEBUG_VERBOSE,
+                          "%s: send abandoned, %d characters not sent\n",
+                          __func__, msg_len);
+                RETURNFUNC(RIG_OK);
+            }
+
+            hl_usleep(50 * 1000);
         }
 
         buff_len = msg_len > 24 ? 24 : msg_len;

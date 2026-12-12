@@ -7,6 +7,9 @@
  * does not fit in the queue is refused whole, and the queue keeps working.
  * Text emptied from the queue before the thread takes it is never sent, and
  * rig_stop_morse() empties the queue only while the thread is not using it.
+ * Closing the rig gives queued text a bounded time to reach the radio and
+ * lets a send in progress finish instead of cancelling the thread; a rig
+ * opened with skip_init sends without a queue.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -18,21 +21,38 @@
 #include "acutest.h"
 #include "test_debug.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#  include <netinet/in.h>
+#  include <sys/select.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "hamlib/port.h"
 #include "misc.h"
 #include "rig_internal.h"
 #include "fifo.h"
+#include "cache.h"
+#include "stream.h"
 
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_MORSE_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 998)
 
 static pthread_mutex_t sent_lock = PTHREAD_MUTEX_INITIALIZER;
 static char sent[256];
+
+/* The VFOs the backend was switched to, in order. */
+static vfo_t vfo_calls[8];
+static int vfo_call_count;
 
 static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
@@ -43,13 +63,132 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     return RIG_OK;
 }
 
+/* The stub can hold the next stub_holds sends at a checkpoint inside
+ * send_morse(), like a backend that is talking to a slow radio.  With
+ * stub_holds_until_released it stays there until the test sets
+ * stub_release, whatever the core asks.  With stub_waits_for_abort it then
+ * goes on only once the core abandons the send, as a backend does while
+ * the radio reports its keyer buffer full (Kenwood KY1) or a memory still
+ * playing (FTX-1). */
+static int stub_holds;
+static int stub_waits_for_abort;
+static int stub_holds_until_released;
+static int stub_release;
+static int stub_waiting;
+
+/* Like the FTX-1, which checks for a stop before it plays anything: a
+ * send that arrives with a stop outstanding returns without sending. */
+static int stub_drops_when_aborted;
+
+/* How the text arrived: number of send_morse() calls and the longest one. */
+static int send_calls;
+static int longest_send;
+
+static int released(void)
+{
+    return __atomic_load_n(&stub_release, __ATOMIC_ACQUIRE);
+}
+
+/* Returns whether the send was abandoned. */
+static int hold_at_checkpoint(RIG *rig)
+{
+    int abandoned = 0;
+    int i;
+
+    __atomic_store_n(&stub_waiting, 1, __ATOMIC_RELEASE);
+
+    /* 10 s is far beyond what a stop or close should take. */
+    for (i = 0; i < 1000; i++)
+    {
+        if (stub_holds_until_released && !released())
+        {
+            hl_usleep(10 * 1000);
+            continue;
+        }
+
+        /* A release lets one hold go. */
+        __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+
+        if (!stub_waits_for_abort)
+        {
+            break;
+        }
+
+        if (rig_morse_abort_requested(rig))
+        {
+            abandoned = 1;
+            break;
+        }
+
+        hl_usleep(10 * 1000);
+    }
+
+    __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
+    return abandoned;
+}
+
+static int stub_is_waiting(void)
+{
+    int i;
+
+    for (i = 0; i < 300 && !__atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE);
+}
+
+/* Lets the held call go and waits until it has left the checkpoint. */
+static void release_stub(void)
+{
+    int i;
+
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 300 && __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+}
+
+/* Holds the next stub_holds calls at the checkpoint, whichever backend
+ * entry they come through. */
+static int hold_if_asked(RIG *rig)
+{
+    if (__atomic_load_n(&stub_holds, __ATOMIC_ACQUIRE) <= 0)
+    {
+        return 0;
+    }
+
+    __atomic_sub_fetch(&stub_holds, 1, __ATOMIC_ACQ_REL);
+    return hold_at_checkpoint(rig);
+}
+
 /* Runs on the Morse thread: records what the backend was asked to send. */
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
-    (void) rig;
     (void) vfo;
+
+    if (stub_drops_when_aborted && rig_morse_abort_requested(rig))
+    {
+        return RIG_OK;
+    }
+
+    if (hold_if_asked(rig))
+    {
+        return RIG_OK;  /* abandoned, as the backends do */
+    }
+
     pthread_mutex_lock(&sent_lock);
     strncat(sent, msg, sizeof(sent) - strlen(sent) - 1);
+    send_calls++;
+
+    if ((int) strlen(msg) > longest_send)
+    {
+        longest_send = (int) strlen(msg);
+    }
+
     pthread_mutex_unlock(&sent_lock);
     return RIG_OK;
 }
@@ -58,6 +197,21 @@ static int stub_stop_morse(RIG *rig, vfo_t vfo)
 {
     (void) rig;
     (void) vfo;
+    return RIG_OK;
+}
+
+static int stub_set_vfo(RIG *rig, vfo_t vfo)
+{
+    hold_if_asked(rig);
+    pthread_mutex_lock(&sent_lock);
+
+    if (vfo_call_count < (int)(sizeof(vfo_calls) / sizeof(vfo_calls[0])))
+    {
+        vfo_calls[vfo_call_count] = vfo;
+    }
+
+    vfo_call_count++;
+    pthread_mutex_unlock(&sent_lock);
     return RIG_OK;
 }
 
@@ -74,10 +228,21 @@ static struct rig_caps morse_caps =
     .timeout = 200,
     .retry = 0,
     .get_mode = stub_get_mode,
+    .set_vfo = stub_set_vfo,
     .send_morse = stub_send_morse,
     .stop_morse = stub_stop_morse,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
 };
+
+static void forget_sent(void)
+{
+    pthread_mutex_lock(&sent_lock);
+    sent[0] = '\0';
+    send_calls = 0;
+    longest_send = 0;
+    vfo_call_count = 0;
+    pthread_mutex_unlock(&sent_lock);
+}
 
 static RIG *open_test_rig(void)
 {
@@ -94,10 +259,7 @@ static RIG *open_test_rig(void)
         registered = 1;
     }
 
-    pthread_mutex_lock(&sent_lock);
-    sent[0] = '\0';
-    pthread_mutex_unlock(&sent_lock);
-
+    forget_sent();
     rig = rig_init(TEST_MORSE_MODEL);
 
     if (rig == NULL)
@@ -308,6 +470,673 @@ static void test_stop_waits_until_the_queue_is_free(void)
     rig_cleanup(rig);
 }
 
+struct direct_send
+{
+    RIG *rig;
+    vfo_t vfo;      /* RIG_VFO_NONE sends to the current VFO */
+    const char *text;
+    int send_rc;
+    int done;
+};
+
+static void *send_direct(void *arg)
+{
+    struct direct_send *run = arg;
+    vfo_t vfo = run->vfo == RIG_VFO_NONE ? RIG_VFO_CURR : run->vfo;
+
+    run->send_rc = rig_send_morse(run->rig, vfo, run->text);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+struct stop_run
+{
+    RIG *rig;
+    int stop_rc;
+    int done;
+};
+
+static void *stop_direct(void *arg)
+{
+    struct stop_run *run = arg;
+
+    run->stop_rc = rig_stop_morse(run->rig, RIG_VFO_CURR);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Waits up to 5 s for a run's done flag; a stuck call fails the test. */
+static int finished(const int *done)
+{
+    int i;
+
+    for (i = 0; i < 500 && !__atomic_load_n(done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(done, __ATOMIC_ACQUIRE);
+}
+
+struct close_run
+{
+    RIG *rig;
+    int close_rc;
+    int done;
+};
+
+static void *close_rig(void *arg)
+{
+    struct close_run *run = arg;
+
+    run->close_rc = rig_close(run->rig);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Waits up to 3 s for rig_close() to ask the send in progress to stop,
+ * which it does only once it has given up on draining the queue and is
+ * about to join the Morse thread: the point where the old code cancelled
+ * the thread instead. */
+static int close_has_asked_the_send_to_stop(RIG *rig)
+{
+    int i;
+
+    for (i = 0; i < 300 && !rig_morse_abort_requested(rig); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return rig_morse_abort_requested(rig);
+}
+
+static void test_close_while_sending_releases_the_rig_lock(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_morse_close_drain(200);
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the Morse thread is inside send_morse()");
+
+    /* The thread holds the rig lock while it sends.  The stub is held
+     * until the close has reached its shutdown of the Morse thread, so a
+     * cancel there would cut the send short and leave the lock held. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+    TEST_ASSERT_(close_has_asked_the_send_to_stop(rig),
+                 "rig_close() has reached the Morse thread shutdown");
+    TEST_CHECK_(!__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
+                "rig_close() waits for the send in progress");
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    stub_holds_until_released = 0;
+    TEST_ASSERT_(finished(&run.done),
+                 "rig_close() finishes within 5 s of the send");
+    rig_set_morse_close_drain(-1);
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK_(sent_equals("E"), "the send in progress finished");
+    TEST_MSG("sent: \"%s\"", sent);
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
+}
+
+/* An application may queue text and close the rig at once, before the
+ * Morse thread has taken the text.  The close must let the text reach the
+ * radio first, through a backend that drops a send once a stop is
+ * outstanding, rather than stop the thread on the spot. */
+static void test_close_sends_text_queued_just_before_it(void)
+{
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    stub_drops_when_aborted = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    stub_drops_when_aborted = 0;
+    TEST_CHECK_(sent_equals("E"), "the queued text was sent before the close");
+    TEST_MSG("sent: \"%s\"", sent);
+    rig_cleanup(rig);
+}
+
+static void test_close_returns_when_the_radio_takes_no_more_text(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+    int lock_rc;
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_morse_close_drain(200);
+    stub_holds = 1;
+    stub_waits_for_abort = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+
+    /* The thread holds the rig lock while the backend waits; a close must
+     * make that wait give up rather than block behind it. */
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+
+    TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
+    stub_waits_for_abort = 0;
+    rig_set_morse_close_drain(-1);
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+
+    lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+    TEST_CHECK_(lock_rc == 0, "the rig lock is free after rig_close()");
+
+    if (lock_rc == 0)
+    {
+        pthread_mutex_unlock(&STATE(rig)->api_mutex);
+    }
+
+    rig_cleanup(rig);
+}
+
+/* A backend takes at most morse_qsize characters per call and reports
+ * success for them (the IC-7300 takes 30), so the rest would be lost. */
+static void test_direct_send_honors_the_backend_chunk_size(void)
+{
+    RIG *rig;
+
+    morse_caps.morse_qsize = 3;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "ABCDEFG") == RIG_OK);
+    TEST_CHECK(sent_equals("ABCDEFG"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
+    TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
+                longest_send);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    morse_caps.morse_qsize = 0;
+    rig_cleanup(rig);
+}
+
+/* A send to another VFO goes to the backend directly, with or without a
+ * queue.  It must be chunked like a send to the current VFO, and the rig
+ * lock must be held from the switch to that VFO until the switch back. */
+static void test_direct_send_to_another_vfo_is_chunked_under_the_lock(void)
+{
+    struct direct_send run = { 0 };
+    pthread_t thread;
+    RIG *rig;
+    int step;
+
+    morse_caps.morse_qsize = 3;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    /* Five backend calls: switch, three chunks, switch back.  Each is held
+     * so the test can see whether the lock is held at that point. */
+    stub_holds = 5;
+    stub_holds_until_released = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    run.rig = rig;
+    run.vfo = RIG_VFO_B;
+    run.text = "ABCDEFG";
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
+
+    for (step = 0; step < 5; step++)
+    {
+        int lock_rc;
+
+        TEST_ASSERT_(stub_is_waiting(), "the backend is in call %d", step + 1);
+        lock_rc = pthread_mutex_trylock(&STATE(rig)->api_mutex);
+        TEST_CHECK_(lock_rc == EBUSY, "the rig lock is held during call %d",
+                    step + 1);
+
+        if (lock_rc == 0)
+        {
+            pthread_mutex_unlock(&STATE(rig)->api_mutex);
+        }
+
+        release_stub();
+    }
+
+    stub_holds_until_released = 0;
+    TEST_ASSERT_(finished(&run.done), "the send returns within 5 s");
+    pthread_join(thread, NULL);
+    TEST_CHECK(run.send_rc == RIG_OK);
+    TEST_CHECK(sent_equals("ABCDEFG"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
+    TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
+                longest_send);
+    TEST_CHECK_(vfo_call_count == 2 && vfo_calls[0] == RIG_VFO_B
+                && vfo_calls[1] == RIG_VFO_A,
+                "switched to VFO B and back to A (%d switches)", vfo_call_count);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    morse_caps.morse_qsize = 0;
+    rig_cleanup(rig);
+}
+
+static void test_stop_reaches_a_direct_send_without_a_queue(void)
+{
+    struct direct_send send = { 0 };
+    struct stop_run stop = { 0 };
+    pthread_t send_thread, stop_thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+
+    /* A direct send holds the rig lock while the backend waits on the
+     * radio; rig_stop_morse() needs that lock, so the wait must see the
+     * stop without a queue to carry it.  Both run on their own threads:
+     * a stop that queues behind the send for good would otherwise hang
+     * the test instead of failing it. */
+    stub_holds = 1;
+    stub_waits_for_abort = 1;
+    send.rig = rig;
+    send.text = "E";
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s of the stop");
+    stub_waits_for_abort = 0;
+    pthread_join(send_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(send.send_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+    /* The next send supersedes the stop. */
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "T") == RIG_OK);
+    TEST_CHECK(sent_equals("T"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+/* The first send holds the rig lock while the radio takes no more text.
+ * A stop and then a second send both queue behind it.  The second send
+ * must not hide the stop from the first: the stop would then wait behind
+ * the first send until the radio makes room, which it may never do. */
+static void test_a_later_send_does_not_hide_a_stop(void)
+{
+    struct direct_send first = { 0 }, second = { 0 };
+    struct stop_run stop = { 0 };
+    pthread_t first_thread, second_thread, stop_thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    /* The second send then gets CW mode from the cache, so it runs
+     * rig_send_morse()'s own steps without waiting for the rig lock. */
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60 * 1000);
+
+    /* The stub looks for the stop only once the second send is in. */
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+    stub_waits_for_abort = 1;
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    first.rig = rig;
+    first.text = "E";
+    TEST_ASSERT(pthread_create(&first_thread, NULL, send_direct, &first) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "the first send is waiting on the radio");
+
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+    hl_usleep(200 * 1000);
+    second.rig = rig;
+    second.text = "T";
+    TEST_ASSERT(pthread_create(&second_thread, NULL, send_direct, &second) == 0);
+    hl_usleep(200 * 1000);
+    TEST_CHECK_(!__atomic_load_n(&stop.done, __ATOMIC_ACQUIRE),
+                "the stop waits for the rig lock");
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_(finished(&first.done),
+                 "the first send returns within 5 s of the stop");
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    TEST_ASSERT_(finished(&second.done), "the second send returns within 5 s");
+    stub_holds_until_released = 0;
+    stub_waits_for_abort = 0;
+    pthread_join(first_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    pthread_join(second_thread, NULL);
+    TEST_CHECK(first.send_rc == RIG_OK);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(second.send_rc == RIG_OK);
+    TEST_CHECK_(sent_equals("T"), "only the send after the stop went out");
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_skip_init_sends_without_a_queue(void)
+{
+    RIG *rig;
+
+    /* skip_init: rig_open() starts no Morse thread and makes no queue. */
+    skip_init = 1;
+    rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse == NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_stop_morse(rig, RIG_VFO_CURR) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    skip_init = 0;
+    rig_cleanup(rig);
+}
+
+static void test_second_open_is_refused_and_the_rig_keeps_working(void)
+{
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
+    TEST_CHECK_(STATE(rig)->comm_state != 0,
+                "the refused open leaves the rig open");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+    /* rig_close() must still stop the handler threads the first open
+     * started, before rig_cleanup() frees the state they use. */
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static int failing_thread_start(pthread_t *thread, void *(*routine)(void *),
+                                void *arg)
+{
+    (void) thread;
+    (void) routine;
+    (void) arg;
+    return EAGAIN;
+}
+
+#ifdef _WIN32
+
+/* Async data is off for this model, so the Morse thread is the only handler
+ * rig_open() starts, well after the port is open. */
+static void test_open_that_fails_late_closes_what_it_opened(void)
+{
+    RIG *rig = open_test_rig();
+
+    /* Registers the model. */
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+
+    rig = rig_init(TEST_MORSE_MODEL);
+    TEST_ASSERT(rig != NULL);
+    STATE(rig)->poll_interval = 0;
+    rig_set_thread_start(failing_thread_start);
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    rig_set_thread_start(NULL);
+    TEST_CHECK_(STATE(rig)->comm_state == 0,
+                "a failed open leaves the rig closed");
+    /* The same handle must be usable again without a rig_close(). */
+    TEST_CHECK_(rig_open(rig) == RIG_OK, "the open can be retried");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+#else
+
+/* A model with everything a late failure has to undo: a rig port (TCP to
+ * a listener here), a DCD port of its own (a pseudo-terminal), a backend
+ * open that publishes stream session caps, and a CAT retry count. */
+#define TEST_PORT_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 997)
+
+static int port_rig_open(RIG *rig)
+{
+    struct rig_stream_caps session =
+    {
+        .type = RIG_STREAM_TYPE_AUDIO_RX,
+        .formats = RIG_STREAM_FORMAT_PCM_S16,
+        .sample_rates = { 48000, 0 },
+        .channels = { 1, 0 },
+        .max_streams = 1,
+    };
+
+    return stream_set_session_caps(rig, &session, 1);
+}
+
+static struct rig_caps port_caps =
+{
+    .rig_model = TEST_PORT_MODEL,
+    .model_name = "Morse port test",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_TRANSCEIVER,
+    .port_type = RIG_PORT_NETWORK,
+    .timeout = 200,
+    .retry = 2,
+    .rig_open = port_rig_open,
+    .get_mode = stub_get_mode,
+    .send_morse = stub_send_morse,
+    .stop_morse = stub_stop_morse,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
+static int listen_on_loopback(int *port)
+{
+    struct sockaddr_in addr = { 0 };
+    socklen_t len = sizeof(addr);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (fd < 0 || bind(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0
+            || listen(fd, 2) != 0
+            || getsockname(fd, (struct sockaddr *) &addr, &len) != 0)
+    {
+        return -1;
+    }
+
+    *port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static int readable_within(int fd, int ms)
+{
+    struct timeval timeout = { ms / 1000, (ms % 1000) * 1000 };
+    fd_set fds;
+
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    return select(fd + 1, &fds, NULL, NULL, &timeout) == 1;
+}
+
+static int accept_within(int listener, int ms)
+{
+    return readable_within(listener, ms) ? accept(listener, NULL, NULL) : -1;
+}
+
+/* Whether the other end closed the connection. */
+static int peer_closed(int fd, int ms)
+{
+    char c;
+
+    return readable_within(fd, ms) && read(fd, &c, 1) == 0;
+}
+
+/* The two lowest free descriptors; a leaked one moves them up. */
+static void lowest_free_fds(int out[2])
+{
+    out[0] = dup(0);
+    out[1] = dup(0);
+    close(out[0]);
+    close(out[1]);
+}
+
+/* Async data is off for this model, so the Morse thread is the only handler
+ * rig_open() starts, well after the ports are open and the backend has
+ * initialized.  Everything acquired by then must be released, and the same
+ * handle must open again without a rig_close(). */
+static void test_open_that_fails_late_closes_what_it_opened(void)
+{
+    static int registered;
+    int listener, port, master, conn;
+    int before[2], after[2];
+    const char *slave;
+    RIG *rig;
+
+    if (!registered)
+    {
+        TEST_ASSERT(rig_register(&port_caps) == RIG_OK);
+        registered = 1;
+    }
+
+    listener = listen_on_loopback(&port);
+    TEST_ASSERT(listener >= 0);
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    TEST_ASSERT(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    slave = ptsname(master);
+    TEST_ASSERT(slave != NULL);
+
+    forget_sent();
+    rig = rig_init(TEST_PORT_MODEL);
+    TEST_ASSERT(rig != NULL);
+    STATE(rig)->poll_interval = 0;
+    snprintf(RIGPORT(rig)->pathname, sizeof(RIGPORT(rig)->pathname),
+             "127.0.0.1:%d", port);
+    DCDPORT(rig)->type.dcd = RIG_DCD_SERIAL_DSR;
+    snprintf(DCDPORT(rig)->pathname, sizeof(DCDPORT(rig)->pathname), "%s", slave);
+    DCDPORT(rig)->parm.serial.rate = 9600;
+    DCDPORT(rig)->parm.serial.data_bits = 8;
+    DCDPORT(rig)->parm.serial.stop_bits = 1;
+    DCDPORT(rig)->parm.serial.parity = RIG_PARITY_NONE;
+    DCDPORT(rig)->parm.serial.handshake = RIG_HANDSHAKE_NONE;
+
+    lowest_free_fds(before);
+    rig_set_thread_start(failing_thread_start);
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    rig_set_thread_start(NULL);
+    conn = accept_within(listener, 1000);
+    TEST_ASSERT_(conn >= 0, "the open connected to the rig port");
+
+    TEST_CHECK_(STATE(rig)->comm_state == 0, "a failed open leaves the rig closed");
+    TEST_CHECK_(peer_closed(conn, 1000), "the rig port connection was closed");
+    TEST_CHECK_(RIGPORT(rig)->fd == -1, "the rig port is closed (fd %d)",
+                RIGPORT(rig)->fd);
+    TEST_CHECK_(DCDPORT(rig)->fd == -1, "the DCD port is closed (fd %d)",
+                DCDPORT(rig)->fd);
+    close(conn);
+    lowest_free_fds(after);
+    TEST_CHECK_(after[0] == before[0] && after[1] == before[1],
+                "no descriptor leaked (lowest free were %d,%d, now %d,%d)",
+                before[0], before[1], after[0], after[1]);
+    TEST_CHECK_(STATE(rig)->stream_state == NULL,
+                "the backend's stream state is gone");
+    TEST_CHECK_(RIGPORT(rig)->retry == port_caps.retry,
+                "the CAT retry count is restored (%d)", RIGPORT(rig)->retry);
+
+    TEST_CHECK_(rig_open(rig) == RIG_OK, "the open can be retried");
+    conn = accept_within(listener, 1000);
+    TEST_ASSERT_(conn >= 0, "the retry connected to the rig port");
+    TEST_CHECK_(DCDPORT(rig)->fd >= 0, "the retry opened the DCD port");
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK_(peer_closed(conn, 1000), "rig_close() closed the rig port");
+    close(conn);
+    lowest_free_fds(after);
+    TEST_CHECK_(after[0] == before[0] && after[1] == before[1],
+                "rig_close() released every descriptor (%d,%d vs %d,%d)",
+                before[0], before[1], after[0], after[1]);
+    rig_cleanup(rig);
+    close(master);
+    close(listener);
+}
+
+#endif
+
+/* rig_register() hashes the model number modulo 65535 (RIGLSTHASHSZ in
+ * register.c), so these two land in one bucket. */
+#define TEST_BUCKET_MODEL_A RIG_MAKE_MODEL(RIG_DUMMY, 996)
+#define TEST_BUCKET_MODEL_B (TEST_BUCKET_MODEL_A + 65535)
+
+static struct rig_caps bucket_caps_a =
+{
+    .rig_model = TEST_BUCKET_MODEL_A,
+    .model_name = "Bucket A",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_OTHER,
+    .port_type = RIG_PORT_NONE,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
+static struct rig_caps bucket_caps_b =
+{
+    .rig_model = TEST_BUCKET_MODEL_B,
+    .model_name = "Bucket B",
+    .mfg_name = "Hamlib",
+    .version = "1",
+    .copyright = "LGPL",
+    .status = RIG_STATUS_STABLE,
+    .rig_type = RIG_TYPE_OTHER,
+    .port_type = RIG_PORT_NONE,
+    .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
+};
+
+static void test_registering_a_model_twice_is_refused(void)
+{
+    /* open_test_rig() has registered morse_caps by now. */
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_A) == NULL);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_B) == NULL);
+    /* Two models in one bucket are both registered and both found. */
+    TEST_CHECK(rig_register(&bucket_caps_a) == RIG_OK);
+    TEST_CHECK(rig_register(&bucket_caps_b) == RIG_OK);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_A) == &bucket_caps_a);
+    TEST_CHECK(rig_get_caps(TEST_BUCKET_MODEL_B) == &bucket_caps_b);
+    /* Only an exact repeat is refused. */
+    TEST_CHECK(rig_register(&bucket_caps_b) == -RIG_EINVAL);
+    TEST_CHECK(rig_register(&morse_caps) == -RIG_EINVAL);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 TEST_LIST =
 {
     { "text_queued_before_the_thread_runs_is_sent",
@@ -319,5 +1148,26 @@ TEST_LIST =
       test_text_emptied_before_it_is_taken_is_not_sent },
     { "stop_waits_until_the_queue_is_free",
       test_stop_waits_until_the_queue_is_free },
+    { "close_while_sending_releases_the_rig_lock",
+      test_close_while_sending_releases_the_rig_lock },
+    { "close_sends_text_queued_just_before_it",
+      test_close_sends_text_queued_just_before_it },
+    { "close_returns_when_the_radio_takes_no_more_text",
+      test_close_returns_when_the_radio_takes_no_more_text },
+    { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
+    { "direct_send_honors_the_backend_chunk_size",
+      test_direct_send_honors_the_backend_chunk_size },
+    { "direct_send_to_another_vfo_is_chunked_under_the_lock",
+      test_direct_send_to_another_vfo_is_chunked_under_the_lock },
+    { "stop_reaches_a_direct_send_without_a_queue",
+      test_stop_reaches_a_direct_send_without_a_queue },
+    { "a_later_send_does_not_hide_a_stop",
+      test_a_later_send_does_not_hide_a_stop },
+    { "second_open_is_refused_and_the_rig_keeps_working",
+      test_second_open_is_refused_and_the_rig_keeps_working },
+    { "open_that_fails_late_closes_what_it_opened",
+      test_open_that_fails_late_closes_what_it_opened },
+    { "registering_a_model_twice_is_refused",
+      test_registering_a_model_twice_is_refused },
     { NULL, NULL }
 };

@@ -1271,8 +1271,9 @@ static int is_networked(char *ipv4, int ipv4_length)
     // Get a list of all network interfaces
     if (getifaddrs(&interfaces) == -1)
     {
-        perror("getifaddrs");
-        exit(EXIT_FAILURE);
+        rig_debug(RIG_DEBUG_ERR, "%s: getifaddrs failed: %s\n", __func__,
+                  strerror(errno));
+        return 0;
     }
 
     // Iterate through the list of interfaces

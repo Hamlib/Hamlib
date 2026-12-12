@@ -208,7 +208,36 @@ struct rig_private
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
     rig_raw_prepare_t raw_prepare;
     rig_raw_complete_t raw_complete;
+    /* Morse cancellation.  Every stop counts up morse_stop_seq; a send
+     * records the count it started under in morse_send_seq, under the rig
+     * lock.  A send whose count is behind has been stopped, and a later
+     * send cannot hide that stop: it records its own, newer count only
+     * once the stopped send has released the lock. */
+    int morse_stop_seq;
+    int morse_send_seq;
 };
+
+static void morse_stop_request(RIG *rig)
+{
+    __atomic_add_fetch(&rig->private_addr->morse_stop_seq, 1, __ATOMIC_RELEASE);
+}
+
+/* Called under the rig lock by a send that is about to start. */
+static void morse_send_begin(RIG *rig)
+{
+    struct rig_private *priv = rig->private_addr;
+    int seq = __atomic_load_n(&priv->morse_stop_seq, __ATOMIC_ACQUIRE);
+
+    __atomic_store_n(&priv->morse_send_seq, seq, __ATOMIC_RELAXED);
+}
+
+int rig_morse_abort_requested(RIG *rig)
+{
+    struct rig_private *priv = rig->private_addr;
+
+    return __atomic_load_n(&priv->morse_stop_seq, __ATOMIC_ACQUIRE)
+           != __atomic_load_n(&priv->morse_send_seq, __ATOMIC_RELAXED);
+}
 
 void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
                        rig_raw_complete_t complete)
@@ -309,6 +338,7 @@ typedef struct async_data_handler_priv_data_s
 } async_data_handler_priv_data;
 
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg);
+static hamlib_thread_start_t rig_thread_start = start_pthread;
 static int async_data_handler_stop(RIG *rig);
 static void *async_data_handler(void *arg);
 
@@ -322,7 +352,15 @@ typedef struct morse_data_handler_priv_data_s
     pthread_t thread_id;
     morse_data_handler_args args;
     int keyspd;
+    int give_up;    /* close has stopped waiting for the queue to drain */
+    int exited;     /* the thread has freed the queue and is leaving */
 } morse_data_handler_priv_data;
+
+/* How long rig_close() lets the Morse thread hand queued text to the radio
+ * before it tells a send to give up.  An explicit rig_stop_morse() does not
+ * wait. */
+#define MORSE_CLOSE_DRAIN_MS 10000
+static int morse_close_drain_ms = MORSE_CLOSE_DRAIN_MS;
 
 static int morse_data_handler_stop(RIG *rig);
 int morse_data_handler_set_keyspd(RIG *rig, int keyspd);
@@ -1082,6 +1120,123 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
  *
  * \sa rig_init(), rig_close()
  */
+/*
+ * Closes the PTT, DCD and rig ports, in that order; a PTT or DCD port
+ * that shares the rig port's descriptor is left to the rig port.  The
+ * tail of rig_close(), also used when rig_open() fails after opening them.
+ */
+static void rig_close_ports(RIG *rig)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    hamlib_port_t *pttp = PTTPORT(rig);
+    hamlib_port_t *dcdp = DCDPORT(rig);
+
+    /*
+     * FIXME: what happens if PTT and rig ports are the same?
+     *          (eg. ptt_type = RIG_PTT_SERIAL)
+     *
+     * A PTT or DCD serial port of its own is closed with ser_close(), not
+     * port_close(): only the rig port goes through port_open(), which sets
+     * the async pipe descriptors to -1, so port_close() on the others would
+     * take their zeroed descriptors for open pipes and close stdin.
+     */
+    switch (pttp->type.ptt)
+    {
+    case RIG_PTT_NONE:
+    case RIG_PTT_RIG:
+    case RIG_PTT_RIG_MICDATA:
+        break;
+
+    case RIG_PTT_SERIAL_RTS:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_rts(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_SERIAL_DTR:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_dtr(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_PARALLEL:
+        par_ptt_set(pttp, RIG_PTT_OFF);
+        par_close(pttp);
+        break;
+
+    case RIG_PTT_CM108:
+        cm108_ptt_set(pttp, RIG_PTT_OFF);
+        cm108_close(pttp);
+        break;
+
+    case RIG_PTT_GPIO:
+    case RIG_PTT_GPION:
+        gpio_ptt_set(pttp, RIG_PTT_OFF);
+        gpio_close(pttp);
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported PTT type %d\n",
+                  __func__,
+                  pttp->type.ptt);
+    }
+
+    switch (dcdp->type.dcd)
+    {
+    case RIG_DCD_NONE:
+    case RIG_DCD_RIG:
+        break;
+
+    case RIG_DCD_SERIAL_DSR:
+    case RIG_DCD_SERIAL_CTS:
+    case RIG_DCD_SERIAL_CAR:
+        if (dcdp->fd != rp->fd)
+        {
+            ser_close(dcdp);
+        }
+
+        break;
+
+    case RIG_DCD_PARALLEL:
+        par_close(dcdp);
+        break;
+
+    case RIG_DCD_GPIO:
+    case RIG_DCD_GPION:
+        gpio_close(dcdp);
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported DCD type %d\n",
+                  __func__,
+                  dcdp->type.dcd);
+    }
+
+    dcdp->fd = pttp->fd = -1;
+
+    port_close(rp, rp->type.rig);
+}
+
 /* Report the rig's power state during open and clear auto_power_on when it is
  * already on. Split out of rig_open() because the probe has to run at
  * different points depending on who owns the transport: for an ordinary port
@@ -1124,6 +1279,43 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
     }
 }
 
+/*
+ * Undo an open that failed after the ports came up, so the caller may
+ * retry rig_open() on the same handle.  Everything acquired so far goes
+ * through the normal teardown: once the backend has opened, that is
+ * rig_close() itself, which also stops any handler thread that did start
+ * and drops the backend's stream state.  The CAT retry count rig_open()
+ * lowers for the backend's initialization is restored.
+ */
+static void rig_open_unwind(RIG *rig, int status, int retry_save,
+                            int backend_opened)
+{
+    struct rig_state *rs = STATE(rig);
+
+    rig_debug(RIG_DEBUG_ERR, "%s: open failed after the ports were opened: %s\n",
+              __func__, rigerror2(status));
+
+    RIGPORT(rig)->retry = retry_save;
+
+    if (backend_opened)
+    {
+        rig_close(rig);
+    }
+    else
+    {
+        if (rs->stream_state)
+        {
+            rig_stream_state_cleanup(rs->stream_state);
+            rs->stream_state = NULL;
+        }
+
+        rig_close_ports(rig);
+        rs->comm_state = 0;
+    }
+
+    rs->comm_status = RIG_COMM_STATUS_ERROR;
+}
+
 int HAMLIB_API rig_open(RIG *rig)
 {
     struct rig_caps *caps;
@@ -1149,6 +1341,16 @@ int HAMLIB_API rig_open(RIG *rig)
     rp = RIGPORT(rig);
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
+
+    /* Refuse without touching anything: the rig's port and its handler
+     * threads belong to the earlier open until rig_close() stops them. */
+    if (rs->comm_state)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig is already open; call rig_close() first\n",
+                  __func__);
+        RETURNFUNC2(-RIG_EINVAL);
+    }
+
     rp->rig = rig;
 
     if (strcmp(rp->pathname, "USB") == 0)
@@ -1287,16 +1489,6 @@ int HAMLIB_API rig_open(RIG *rig)
 
 #endif
         }
-    }
-
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
-                  __LINE__, &rs->comm_state,
-                  rs->comm_state);
-        port_close(rp, rp->type.rig);
-        rs->comm_state = 0;
-        RETURNFUNC2(-RIG_EINVAL);
     }
 
     rs->comm_status = RIG_COMM_STATUS_CONNECTING;
@@ -1564,7 +1756,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
+        rig_close_ports(rig);
         rs->comm_status = RIG_COMM_STATUS_ERROR;
         RETURNFUNC2(status);
     }
@@ -1604,10 +1796,7 @@ int HAMLIB_API rig_open(RIG *rig)
 
         if (status != RIG_OK)
         {
-            remove_opened_rig(rig);
-            port_close(rp, rp->type.rig);
-            rs->comm_state = 0;
-            rs->comm_status = RIG_COMM_STATUS_ERROR;
+            rig_open_unwind(rig, status, retry_save, 0);
             RETURNFUNC2(status);
         }
 
@@ -1663,27 +1852,22 @@ int HAMLIB_API rig_open(RIG *rig)
         RETURNFUNC2(RIG_OK);
     }
 
-    status = rig_async_data_handler_start(rig, start_pthread);
+    status = rig_async_data_handler_start(rig, rig_thread_start);
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_open_unwind(rig, status, retry_save, 1);
         RETURNFUNC2(status);
     }
 
     // Some models don't support CW so don't need morse handler
     if (rig->caps->send_morse)
     {
-        status = rig_morse_data_handler_start(rig, start_pthread);
+        status = rig_morse_data_handler_start(rig, rig_thread_start);
 
         if (status < 0)
         {
-            rig_debug(RIG_DEBUG_ERR, "%s: cw_data_handler_start failed: %.23000s\n", __func__,
-                      rigerror(status));
-            async_data_handler_stop(rig);
-            port_close(rp, rp->type.rig);
-            rs->comm_status = RIG_COMM_STATUS_ERROR;
+            rig_open_unwind(rig, status, retry_save, 1);
             RETURNFUNC2(status);
         }
     }
@@ -1824,7 +2008,6 @@ int HAMLIB_API rig_open(RIG *rig)
 int HAMLIB_API rig_close(RIG *rig)
 {
     const struct rig_caps *caps;
-    hamlib_port_t *rp, *pttp, *dcdp;
     struct rig_state *rs;
 
     if (!rig || !rig->caps)
@@ -1837,9 +2020,6 @@ int HAMLIB_API rig_close(RIG *rig)
 
     caps = rig->caps;
     rs = STATE(rig);
-    rp = RIGPORT(rig);
-    pttp = PTTPORT(rig);
-    dcdp = DCDPORT(rig);
 
     if (!rs->comm_state)
     {
@@ -1878,105 +2058,7 @@ int HAMLIB_API rig_close(RIG *rig)
     }
 
 
-    /*
-     * FIXME: what happens if PTT and rig ports are the same?
-     *          (eg. ptt_type = RIG_PTT_SERIAL)
-     */
-    switch (pttp->type.ptt)
-    {
-    case RIG_PTT_NONE:
-    case RIG_PTT_RIG:
-    case RIG_PTT_RIG_MICDATA:
-        break;
-
-    case RIG_PTT_SERIAL_RTS:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_rts(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                port_close(pttp, RIG_PORT_SERIAL);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_SERIAL_DTR:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_dtr(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                port_close(pttp, RIG_PORT_SERIAL);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_PARALLEL:
-        par_ptt_set(pttp, RIG_PTT_OFF);
-        par_close(pttp);
-        break;
-
-    case RIG_PTT_CM108:
-        cm108_ptt_set(pttp, RIG_PTT_OFF);
-        cm108_close(pttp);
-        break;
-
-    case RIG_PTT_GPIO:
-    case RIG_PTT_GPION:
-        gpio_ptt_set(pttp, RIG_PTT_OFF);
-        gpio_close(pttp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported PTT type %d\n",
-                  __func__,
-                  pttp->type.ptt);
-    }
-
-    switch (dcdp->type.dcd)
-    {
-    case RIG_DCD_NONE:
-    case RIG_DCD_RIG:
-        break;
-
-    case RIG_DCD_SERIAL_DSR:
-    case RIG_DCD_SERIAL_CTS:
-    case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
-        {
-            port_close(dcdp, RIG_PORT_SERIAL);
-        }
-
-        break;
-
-    case RIG_DCD_PARALLEL:
-        par_close(dcdp);
-        break;
-
-    case RIG_DCD_GPIO:
-    case RIG_DCD_GPION:
-        gpio_close(dcdp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported DCD type %d\n",
-                  __func__,
-                  dcdp->type.dcd);
-    }
-
-    dcdp->fd = pttp->fd = -1;
-
-    port_close(rp, rp->type.rig);
+    rig_close_ports(rig);
 
     // zero split so it will allow it to be set again on open for rigctld
     rig_set_cache_split(rig, RIG_SPLIT_OFF, RIG_VFO_NONE);
@@ -7746,6 +7828,72 @@ int HAMLIB_API rig_recv_dtmf(RIG *rig, vfo_t vfo, char *digits, int *length)
 }
 
 
+/* The most text a backend takes in one send_morse() call. */
+static int morse_chunk_size(const RIG *rig)
+{
+    // 20 is the shortest length any rig's CW command accepts
+    return rig->caps->morse_qsize > 0 ? rig->caps->morse_qsize : 20;
+}
+
+/*
+ * Hands msg to the backend in pieces it can take, under the rig lock.
+ * A backend sends at most morse_chunk_size() characters per call and
+ * reports success for them, so a longer text would lose its tail.
+ * A send to another VFO switches to it and back under the same lock, so
+ * no other call sees the rig on the wrong VFO in between.
+ */
+static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
+{
+    const struct rig_caps *caps = rig->caps;
+    const int chunk = morse_chunk_size(rig);
+    int len = strlen(msg);
+    int retcode = RIG_OK;
+    int switch_vfo;
+    vfo_t curr_vfo = RIG_VFO_NONE;
+    char *piece = calloc(1, chunk + 1);
+
+    if (piece == NULL)
+    {
+        return -RIG_ENOMEM;
+    }
+
+    LOCK(1);
+    morse_send_begin(rig);
+    curr_vfo = rig_get_current_vfo_state(rig);
+    switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
+
+    if (switch_vfo)
+    {
+        retcode = caps->set_vfo(rig, vfo);
+    }
+
+    while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
+    {
+        int n = len > chunk ? chunk : len;
+
+        memcpy(piece, msg, n);
+        piece[n] = '\0';
+        retcode = caps->send_morse(rig, vfo, piece);
+        msg += n;
+        len -= n;
+    }
+
+    if (switch_vfo)
+    {
+        /* try and revert even if we had an error above */
+        int rc2 = caps->set_vfo(rig, curr_vfo);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = rc2;
+        }
+    }
+
+    LOCK(0);
+    free(piece);
+    return retcode;
+}
+
 /**
  * \brief send morse code
  * \param rig   The rig handle
@@ -7764,8 +7912,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     const struct rig_caps *caps;
     struct rig_state *rs;
-    int retcode = -RIG_EINTERNAL, rc2;
-    vfo_t curr_vfo;
+    int retcode = -RIG_EINTERNAL;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -7808,13 +7955,17 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
-#if 0
-        LOCK(1);
-        retcode = caps->send_morse(rig, vfo, msg);
-        LOCK(0);
-#else
-        retcode = hl_push(rs->fifo_morse, msg);
-#endif
+        // Without a Morse thread (rig opened with skip_init) there is no
+        // queue, so send directly.
+        if (rs->fifo_morse == NULL)
+        {
+            retcode = morse_send_direct(rig, vfo, msg);
+        }
+        else
+        {
+            retcode = hl_push(rs->fifo_morse, msg);
+        }
+
         RETURNFUNC(retcode);
     }
 
@@ -7823,25 +7974,8 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        RETURNFUNC(retcode);
-    }
-
-    HAMLIB_TRACE;
-    retcode = caps->send_morse(rig, vfo, msg);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
-
+    // Another VFO bypasses the queue: the thread sends to the current VFO.
+    retcode = morse_send_direct(rig, vfo, msg);
     RETURNFUNC(retcode);
 }
 
@@ -7880,7 +8014,14 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    resetFIFO(rs->fifo_morse); // clear out the CW queue
+    // A send in progress holds the rig lock, maybe while it waits for the
+    // radio; this tells it to give up so the stop can get through.
+    morse_stop_request(rig);
+
+    if (rs->fifo_morse != NULL)
+    {
+        resetFIFO(rs->fifo_morse); // clear out the CW queue
+    }
 
     LOCK(1);
     if (vfo == RIG_VFO_CURR
@@ -8758,6 +8899,16 @@ static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg)
     return pthread_create(thread, NULL, routine, arg);
 }
 
+void rig_set_thread_start(hamlib_thread_start_t thread_start)
+{
+    rig_thread_start = thread_start ? thread_start : start_pthread;
+}
+
+void rig_set_morse_close_drain(int ms)
+{
+    morse_close_drain_ms = ms >= 0 ? ms : MORSE_CLOSE_DRAIN_MS;
+}
+
 int rig_async_data_handler_start(RIG *rig,
                                  hamlib_thread_start_t thread_start)
 {
@@ -8934,29 +9085,41 @@ static int morse_data_handler_stop(RIG *rig)
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
 
-    // wait until fifo queue is flushed
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
-    while (hl_peek(rs->fifo_morse) >= 0)
-    {
-        HAMLIB_TRACE;
-        rig_debug(RIG_DEBUG_TRACE, "%s: waiting for fifo queue to flush\n", __func__);
-        hl_usleep(100 * 1000);
-    }
-
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
     if (morse_data_handler_priv != NULL)
     {
         if (morse_data_handler_priv->thread_id != 0)
         {
-            // all cleanup is done in this function so we can kill thread
-            // Windows was taking 30 seconds to stop without this
-            pthread_cancel(morse_data_handler_priv->thread_id);
+            int waited;
+
+            // The thread sends what the radio still accepts, frees the queue
+            // and exits.  It must not be cancelled: it may be inside
+            // send_morse() holding the rig lock, which would then never be
+            // released.  Text queued just before the close gets a bounded
+            // time to reach the radio; after that the stop request makes a
+            // backend that is waiting for the radio return instead, so the
+            // join cannot hang on a radio that never takes more text.
+            for (waited = 0; waited < morse_close_drain_ms; waited += 10)
+            {
+                if (__atomic_load_n(&morse_data_handler_priv->exited,
+                                    __ATOMIC_ACQUIRE))
+                {
+                    break;
+                }
+
+                hl_usleep(10 * 1000);
+            }
+
+            if (!__atomic_load_n(&morse_data_handler_priv->exited,
+                                 __ATOMIC_ACQUIRE))
+            {
+                rig_debug(RIG_DEBUG_WARN,
+                          "%s: queued Morse not sent within %d ms, giving up\n",
+                          __func__, morse_close_drain_ms);
+                __atomic_store_n(&morse_data_handler_priv->give_up, 1,
+                                 __ATOMIC_RELEASE);
+                morse_stop_request(rig);
+            }
+
             int err = pthread_join(morse_data_handler_priv->thread_id, NULL);
 
             if (err)
@@ -9076,19 +9239,20 @@ static void *morse_data_handler(void *arg)
         (struct morse_data_handler_args_s *) arg;
     RIG *rig = args->rig;
     struct rig_state *rs = STATE(rig);
+    morse_data_handler_priv_data *priv = rs->morse_data_handler_priv_data;
     int result;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: Starting morse data handler thread\n",
               __func__);
 
     char *c;
-    int qsize = rig->caps->morse_qsize; // if backend overrides qsize
-
-    if (qsize == 0) { qsize = 20; } // shortest length of any rig's CW morse capability
+    int qsize = morse_chunk_size(rig);
 
     c = calloc(1, qsize + 1);
 
-    while (rs->morse_data_handler_thread_run || (hl_peek(rs->fifo_morse) >= 0))
+    while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
+            && (rs->morse_data_handler_thread_run
+                || hl_peek(rs->fifo_morse) >= 0))
     {
         int n = 0;
         memset(c, 0, qsize);
@@ -9167,6 +9331,7 @@ static void *morse_data_handler(void *arg)
 
                 morse_busy_store(rs, true);
                 rig_lock(rig, 1);        // Do the actual lockout
+                morse_send_begin(rig);
 
                 do
                 {
@@ -9189,7 +9354,8 @@ static void *morse_data_handler(void *arg)
                     //wait_morse_ptt(rig, RIG_VFO_CURR);
 
                 }
-                while (result != RIG_OK && rs->fifo_morse->flush == 0 && --nloops > 0);
+                while (result != RIG_OK && !rig_morse_abort_requested(rig)
+                       && --nloops > 0);
 
                 rig_lock(rig, 0);
                 morse_busy_store(rs, false);
@@ -9201,13 +9367,13 @@ static void *morse_data_handler(void *arg)
             }
         }
 
-        rs->fifo_morse->flush = 0; // reset flush flag
         hl_usleep(100 * 1000);
     }
 
     free(rs->fifo_morse);
     rs->fifo_morse = NULL;
     free(c);
+    __atomic_store_n(&priv->exited, 1, __ATOMIC_RELEASE);
 
     pthread_exit(NULL);
     return NULL;             // May get a warning if pthread_exit() has [[noreturn]]
