@@ -2571,6 +2571,16 @@ static int set_ftx1_half_after_three_timeouts(RIG *rig)
     return set_ftx1_power_after_timeouts(rig, 0.5f, 3, RIG_OK);
 }
 
+/* a read after a timed-out setting resyncs too */
+static int read_ftx1_half_after_timeout(RIG *rig)
+{
+    int ret;
+
+    RIGPORT(rig)->timeout = 100;
+    ret = expect_ftx1_set(rig, 0.5f, -RIG_ETIMEOUT);
+    return ret != RIG_OK ? ret : expect_ftx1_level(rig, RIG_OK, 0.5f);
+}
+
 /* a write that fails also leaves the replies out of step */
 static int set_ftx1_half_after_write_error(RIG *rig)
 {
@@ -2672,6 +2682,17 @@ static int test_ftx1_late_replies(void)
         { "PC1005;", NULL },
         { "PC;", "PC1005;" },
         FTX1_ID_REPLY,
+    };
+    /*
+     * the read resyncs before it sends PC; (newcat flushes before every
+     * read, so this shows the marker read, not that late replies are skipped)
+     */
+    static const struct cat_exchange late_read[] =
+    {
+        FTX1_FIELD_OPEN,
+        FTX1_PC_TIMEOUT("PC1005;"),
+        { "EX040102;", "AI0;PC1005;ID0840;EX0401021;" },
+        { "PC;", "PC1005;" },
     };
     /* with auto information off, more PC replies than the exchange has */
     static const struct cat_exchange extra[] =
@@ -2787,6 +2808,9 @@ static int test_ftx1_late_replies(void)
            || run_ftx1_case("FTX-1 PC set, stale marker", stale_marker,
                             sizeof(stale_marker) / sizeof(stale_marker[0]),
                             set_ftx1_half_after_three_timeouts)
+           || run_ftx1_case("FTX-1 PC read after a timeout", late_read,
+                            sizeof(late_read) / sizeof(late_read[0]),
+                            read_ftx1_half_after_timeout)
            || run_ftx1_case("FTX-1 extra PC replies", extra,
                             sizeof(extra) / sizeof(extra[0]),
                             set_ftx1_half_power)

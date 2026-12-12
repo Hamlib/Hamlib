@@ -274,6 +274,14 @@ static int ftx1_read_power(RIG *rig, int *head_type, float *watts)
     int p1;
     int tenths;
 
+    /* a late reply to a PC exchange that stopped early would answer PC; */
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "PC;");
     ret = newcat_get_cmd(rig);
 
