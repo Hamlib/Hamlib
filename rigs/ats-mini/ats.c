@@ -18,8 +18,10 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hamlib/config.h"
@@ -54,12 +56,19 @@ static int p_ats_stop_monitor_mode(RIG *rig) {
     rig_debug(RIG_DEBUG_VERBOSE, "%s, read %d\n", __func__, nb_uart);
     if (nb_uart > 0) {
         rig_debug(RIG_DEBUG_WARN, "%s, already in monitor mode\n", __func__);
+        clock_t t0 = clock();
+        double dly = 0.0;
         while (1) {
+            dly = clock() - t0;
             nb_uart = read_block(RIGPORT(rig), (unsigned char *) &c, 1);
             if (nb_uart <= 0) {
                 continue;
             }
             if (c == '\n') {
+                break;
+            }
+            if ((dly / CLOCKS_PER_SEC) > 2.0) {
+                rig_debug(RIG_DEBUG_WARN, "%s, UART timeout !!!", __func__);
                 break;
             }
         }
@@ -534,7 +543,16 @@ static int ats_mini_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         return -RIG_EINVAL;
     }
 
-    int target_vol = MINI_VOLUME_MIN + (int) (val.f * (MINI_VOLUME_MAX - MINI_VOLUME_MIN) + 0.5f);
+    int target_vol = (MINI_VOLUME_MAX - MINI_VOLUME_MIN) / 2;
+    if (isnan(val.f)) {
+         // default value above
+    } else if (isinf(val.f) && !signbit(val.f)) {
+        target_vol = MINI_VOLUME_MAX;
+    } else if (isinf(val.f) && signbit(val.f)) {
+        target_vol = MINI_VOLUME_MIN;
+    } else {
+        target_vol = MINI_VOLUME_MIN + (int) (val.f * (MINI_VOLUME_MAX - MINI_VOLUME_MIN) + 0.5f);
+    }
 
     return p_ats_set_volume(rig, target_vol);
 }
@@ -638,15 +656,6 @@ struct rig_caps ats_mini_caps = {
         {RIG_MODE_USB | RIG_MODE_LSB, Hz(5000)},
         {RIG_MODE_USB | RIG_MODE_LSB, Hz(9000)},
         {RIG_MODE_USB | RIG_MODE_LSB, Hz(10000)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(10)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(25)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(50)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(100)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(500)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(1000)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(5000)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(9000)},
-        {RIG_MODE_LSB | RIG_MODE_LSB, Hz(10000)},
         {RIG_MODE_AM | RIG_MODE_FM, Hz(10000)},
         {RIG_MODE_AM | RIG_MODE_FM, Hz(50000)},
         {RIG_MODE_AM | RIG_MODE_FM, Hz(100000)},
@@ -656,28 +665,28 @@ struct rig_caps ats_mini_caps = {
     },
     .filters =
     {
+        {RIG_MODE_USB, Hz(3000)},
         {RIG_MODE_USB, Hz(500)},
         {RIG_MODE_USB, Hz(1000)},
         {RIG_MODE_USB, Hz(1200)},
         {RIG_MODE_USB, Hz(2200)},
-        {RIG_MODE_USB, Hz(3000)},
         {RIG_MODE_USB, Hz(4000)},
+        {RIG_MODE_LSB, Hz(3000)},
         {RIG_MODE_LSB, Hz(500)},
         {RIG_MODE_LSB, Hz(1000)},
         {RIG_MODE_LSB, Hz(1200)},
         {RIG_MODE_LSB, Hz(2200)},
-        {RIG_MODE_LSB, Hz(3000)},
         {RIG_MODE_LSB, Hz(4000)},
+        {RIG_MODE_AM, Hz(6000)},
         {RIG_MODE_AM, Hz(1000)},
         {RIG_MODE_AM, Hz(1800)},
         {RIG_MODE_AM, Hz(2500)},
         {RIG_MODE_AM, Hz(3000)},
         {RIG_MODE_AM, Hz(4000)},
-        {RIG_MODE_AM, Hz(6000)},
+        {RIG_MODE_FM, Hz(110000)},
         {RIG_MODE_FM, Hz(40000)},
         {RIG_MODE_FM, Hz(60000)},
         {RIG_MODE_FM, Hz(84000)},
-        {RIG_MODE_FM, Hz(110000)},
         RIG_FLT_END,
     },
 
