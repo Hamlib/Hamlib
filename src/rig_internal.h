@@ -39,6 +39,21 @@ HL_PRIVATE extern HAMLIB_EXPORT(void) rig_set_morse_close_drain(int ms);
  * when it is set, so the stop can get the rig lock the send holds. */
 HL_PRIVATE extern HAMLIB_EXPORT(int) rig_morse_abort_requested(RIG *rig);
 
+/* Points in the Morse send path where a test hook runs, so a test can
+ * hold a thread there or see that it got there. */
+enum rig_morse_test_point
+{
+    RIG_MORSE_AT_DEQUEUE,       /* the Morse thread is about to take text */
+    RIG_MORSE_AT_SEND_LOCK,     /* a send is about to wait for the rig lock */
+    RIG_MORSE_AT_CLOSE_DRAIN,   /* rig_close() starts waiting for the queue */
+};
+
+typedef void (*rig_morse_test_hook_t)(RIG *rig, enum rig_morse_test_point point);
+
+/* Installs the hook called at each rig_morse_test_point; NULL removes it. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_morse_test_hook(rig_morse_test_hook_t hook);
+
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
 

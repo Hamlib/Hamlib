@@ -237,6 +237,65 @@ static struct rig_caps morse_caps =
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
 };
 
+/* The core's Morse test hook.  It can hold the Morse thread once, just
+ * before it takes text from the queue, until the test sets
+ * dequeue_release, and it counts the times a send got to waiting for the
+ * rig lock and rig_close() started draining the queue. */
+static int hold_dequeue;
+static int dequeue_release;
+static int at_dequeue;
+static int at_send_lock;
+static int at_close_drain;
+
+static void morse_hook(RIG *rig, enum rig_morse_test_point point)
+{
+    int i;
+
+    (void) rig;
+
+    switch (point)
+    {
+    case RIG_MORSE_AT_DEQUEUE:
+        if (!__atomic_load_n(&hold_dequeue, __ATOMIC_ACQUIRE))
+        {
+            break;
+        }
+
+        __atomic_store_n(&hold_dequeue, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&at_dequeue, 1, __ATOMIC_RELEASE);
+
+        for (i = 0; i < 1000 && !__atomic_load_n(&dequeue_release,
+                __ATOMIC_ACQUIRE); i++)
+        {
+            hl_usleep(10 * 1000);
+        }
+
+        break;
+
+    case RIG_MORSE_AT_SEND_LOCK:
+        __atomic_add_fetch(&at_send_lock, 1, __ATOMIC_RELEASE);
+        break;
+
+    case RIG_MORSE_AT_CLOSE_DRAIN:
+        __atomic_store_n(&at_close_drain, 1, __ATOMIC_RELEASE);
+        break;
+    }
+}
+
+/* Waits up to 3 s for a counter to reach at least value. */
+static int reaches(const int *counter, int value)
+{
+    int i;
+
+    for (i = 0; i < 300 && __atomic_load_n(counter, __ATOMIC_ACQUIRE) < value;
+            i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(counter, __ATOMIC_ACQUIRE) >= value;
+}
+
 static void forget_sent(void)
 {
     pthread_mutex_lock(&sent_lock);
@@ -263,6 +322,7 @@ static RIG *open_test_rig(void)
     }
 
     forget_sent();
+    rig_set_morse_test_hook(morse_hook);
     rig = rig_init(TEST_MORSE_MODEL);
 
     if (rig == NULL)
@@ -537,11 +597,11 @@ static void *close_rig(void *arg)
     return NULL;
 }
 
-/* Waits up to 3 s for rig_close() to ask the send in progress to stop,
- * which it does only once it has given up on draining the queue and is
- * about to join the Morse thread: the point where the old code cancelled
- * the thread instead. */
-static int close_has_asked_the_send_to_stop(RIG *rig)
+/* Waits up to 3 s for rig_stop_morse() or rig_close() to ask the send in
+ * progress to stop.  rig_close() does so only once it has given up on
+ * draining the queue and is about to join the Morse thread: the point
+ * where the old code cancelled the thread instead. */
+static int stop_requested(RIG *rig)
 {
     int i;
 
@@ -573,7 +633,7 @@ static void test_close_while_sending_releases_the_rig_lock(void)
      * cancel there would cut the send short and leave the lock held. */
     run.rig = rig;
     TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
-    TEST_ASSERT_(close_has_asked_the_send_to_stop(rig),
+    TEST_ASSERT_(stop_requested(rig),
                  "rig_close() has reached the Morse thread shutdown");
     TEST_CHECK_(!__atomic_load_n(&run.done, __ATOMIC_ACQUIRE),
                 "rig_close() waits for the send in progress");
@@ -651,6 +711,84 @@ static void test_close_returns_when_the_radio_takes_no_more_text(void)
         pthread_mutex_unlock(&STATE(rig)->api_mutex);
     }
 
+    rig_cleanup(rig);
+}
+
+/* Holds the Morse thread just before it takes the queued "E", lets it
+ * take the text while the test holds the rig lock, and waits until the
+ * thread is waiting for that lock with the text in hand. */
+static int thread_waits_for_the_lock_with_text(RIG *rig)
+{
+    hold_dequeue = 1;
+
+    if (rig_send_morse(rig, RIG_VFO_CURR, "E") != RIG_OK
+            || !reaches(&at_dequeue, 1))
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&STATE(rig)->api_mutex);
+    __atomic_store_n(&dequeue_release, 1, __ATOMIC_RELEASE);
+    return reaches(&at_send_lock, 1);
+}
+
+/* The Morse thread has taken text from the queue and waits for the rig
+ * lock when rig_close() gives up on the queue and asks the send to stop.
+ * The thread must see that request once it gets the lock: a send that
+ * went out regardless would wait for the radio for good, holding the
+ * close in its join. */
+static void test_text_taken_before_close_gives_up_is_not_sent(void)
+{
+    struct close_run run = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_morse_close_drain(200);
+    stub_holds = 1;
+    stub_waits_for_abort = 1;
+    TEST_ASSERT_(thread_waits_for_the_lock_with_text(rig),
+                 "the Morse thread waits for the rig lock with the text");
+
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+    TEST_CHECK_(stop_requested(rig), "rig_close() gave up on the queue");
+    pthread_mutex_unlock(&STATE(rig)->api_mutex);
+
+    TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
+    pthread_join(thread, NULL);
+    stub_waits_for_abort = 0;
+    rig_set_morse_close_drain(-1);
+    TEST_CHECK(run.close_rc == RIG_OK);
+    TEST_CHECK_(sent_equals(""), "the text taken before the stop was dropped");
+    TEST_MSG("sent: \"%s\"", sent);
+    rig_cleanup(rig);
+}
+
+/* Likewise for rig_stop_morse(): text the Morse thread took before the
+ * stop must not go out once the thread gets the rig lock, whether that is
+ * before or after the stop's own turn with it. */
+static void test_text_taken_before_a_stop_is_not_sent(void)
+{
+    struct stop_run stop = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT_(thread_waits_for_the_lock_with_text(rig),
+                 "the Morse thread waits for the rig lock with the text");
+
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, stop_direct, &stop) == 0);
+    TEST_CHECK_(stop_requested(rig), "rig_stop_morse() asked the send to stop");
+    pthread_mutex_unlock(&STATE(rig)->api_mutex);
+
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    pthread_join(thread, NULL);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK_(sent_equals(""), "the text taken before the stop was dropped");
+    TEST_MSG("sent: \"%s\"", sent);
     rig_cleanup(rig);
 }
 
@@ -1178,6 +1316,10 @@ TEST_LIST =
       test_close_sends_text_queued_just_before_it },
     { "close_returns_when_the_radio_takes_no_more_text",
       test_close_returns_when_the_radio_takes_no_more_text },
+    { "text_taken_before_close_gives_up_is_not_sent",
+      test_text_taken_before_close_gives_up_is_not_sent },
+    { "text_taken_before_a_stop_is_not_sent",
+      test_text_taken_before_a_stop_is_not_sent },
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "direct_send_honors_the_backend_chunk_size",
       test_direct_send_honors_the_backend_chunk_size },

@@ -207,27 +207,100 @@ struct rig_private
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
     rig_raw_prepare_t raw_prepare;
     rig_raw_complete_t raw_complete;
-    /* Morse cancellation.  Every stop counts up morse_stop_seq; a send
-     * records the count it started under in morse_send_seq, under the rig
-     * lock.  A send whose count is behind has been stopped, and a later
-     * send cannot hide that stop: it records its own, newer count only
-     * once the stopped send has released the lock. */
+    /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
+     * takes the count when it is issued, before it waits for the rig lock
+     * (the Morse thread: together with the text it takes from the queue),
+     * and stores it in morse_send_seq once it holds the lock.  A send
+     * whose count is behind has been stopped, whether the stop came while
+     * it waited for the lock or while it talks to the radio, and a later
+     * send cannot hide that stop: it stores its own count only once the
+     * stopped send has released the lock. */
     int morse_stop_seq;
     int morse_send_seq;
 };
+
+static rig_morse_test_hook_t morse_test_hook;
+
+static void morse_test_point(RIG *rig, enum rig_morse_test_point point)
+{
+    rig_morse_test_hook_t hook = __atomic_load_n(&morse_test_hook,
+                                 __ATOMIC_ACQUIRE);
+
+    if (hook != NULL)
+    {
+        hook(rig, point);
+    }
+}
+
+void rig_set_morse_test_hook(rig_morse_test_hook_t hook)
+{
+    __atomic_store_n(&morse_test_hook, hook, __ATOMIC_RELEASE);
+}
 
 static void morse_stop_request(RIG *rig)
 {
     __atomic_add_fetch(&rig->private_addr->morse_stop_seq, 1, __ATOMIC_RELEASE);
 }
 
-/* Called under the rig lock by a send that is about to start. */
-static void morse_send_begin(RIG *rig)
+/* The stop count a send is issued under; see struct rig_private. */
+static int morse_send_issued(const RIG *rig)
 {
-    struct rig_private *priv = rig->private_addr;
-    int seq = __atomic_load_n(&priv->morse_stop_seq, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&rig->private_addr->morse_stop_seq, __ATOMIC_ACQUIRE);
+}
 
-    __atomic_store_n(&priv->morse_send_seq, seq, __ATOMIC_RELAXED);
+/* Takes the rig lock for a send issued under stop count seq. */
+static void morse_send_lock(RIG *rig, int seq)
+{
+    morse_test_point(rig, RIG_MORSE_AT_SEND_LOCK);
+    rig_lock(rig, 1);
+    __atomic_store_n(&rig->private_addr->morse_send_seq, seq, __ATOMIC_RELAXED);
+}
+
+/*
+ * Counts up a stop and empties the Morse queue in one step under the
+ * queue's mutex, the one morse_take_queued() takes text under: text taken
+ * before the stop carries the old count and is dropped, text queued after
+ * it is taken with the new one.
+ */
+static void morse_stop_and_empty_queue(RIG *rig)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+
+    if (fifo == NULL)
+    {
+        morse_stop_request(rig);
+        return;
+    }
+
+    pthread_mutex_lock(&fifo->mutex);
+    morse_stop_request(rig);
+    fifo->head = fifo->tail;
+    pthread_mutex_unlock(&fifo->mutex);
+    rig_debug(RIG_DEBUG_TRACE, "%s: Morse queue emptied\n", __func__);
+}
+
+/*
+ * Takes up to max characters from the Morse queue into buf (NUL
+ * terminated), and the stop count they were taken under, in one step
+ * under the queue's mutex.  Returns the number taken.
+ */
+static int morse_take_queued(RIG *rig, char *buf, int max, int *seq)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    int n;
+
+    pthread_mutex_lock(&fifo->mutex);
+    *seq = morse_send_issued(rig);
+
+    for (n = 0; n < max && fifo->head != fifo->tail; n++)
+    {
+        buf[n] = fifo->data[fifo->head];
+        fifo->head = (fifo->head + 1) % HAMLIB_FIFO_SIZE;
+    }
+
+    pthread_mutex_unlock(&fifo->mutex);
+    buf[n] = '\0';
+    return n;
 }
 
 int rig_morse_abort_requested(RIG *rig)
@@ -7855,8 +7928,7 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
         return -RIG_ENOMEM;
     }
 
-    LOCK(1);
-    morse_send_begin(rig);
+    morse_send_lock(rig, morse_send_issued(rig));
     curr_vfo = rig_get_current_vfo_state(rig);
     switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
 
@@ -8000,7 +8072,6 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
 {
     const struct rig_caps *caps;
-    struct rig_state *rs;
     int retcode, rc2;
     vfo_t curr_vfo;
 
@@ -8013,7 +8084,6 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     ENTERFUNC;
 
     caps = rig->caps;
-    rs = STATE(rig);
 
     if (caps->stop_morse == NULL)
     {
@@ -8021,13 +8091,9 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     }
 
     // A send in progress holds the rig lock, maybe while it waits for the
-    // radio; this tells it to give up so the stop can get through.
-    morse_stop_request(rig);
-
-    if (rs->fifo_morse != NULL)
-    {
-        resetFIFO(rs->fifo_morse); // clear out the CW queue
-    }
+    // radio; this tells it to give up so the stop can get through.  Text
+    // the Morse thread has already taken from the queue is dropped too.
+    morse_stop_and_empty_queue(rig);
 
     LOCK(1);
     if (vfo == RIG_VFO_CURR
@@ -9097,6 +9163,8 @@ static int morse_data_handler_stop(RIG *rig)
             // time to reach the radio; after that the stop request makes a
             // backend that is waiting for the radio return instead, so the
             // join cannot hang on a radio that never takes more text.
+            morse_test_point(rig, RIG_MORSE_AT_CLOSE_DRAIN);
+
             for (waited = 0; waited < morse_close_drain_ms; waited += 10)
             {
                 if (__atomic_load_n(&morse_data_handler_priv->exited,
@@ -9254,26 +9322,13 @@ static void *morse_data_handler(void *arg)
                 || hl_peek(rs->fifo_morse) >= 0))
     {
         int n = 0;
-        memset(c, 0, qsize);
+        int seq = 0;
 
-        for (n = 0; n < qsize; n++)
+        if (hl_peek(rs->fifo_morse) >= 0)
         {
-            int d = hl_peek(rs->fifo_morse);
-
-            if (d < 0)
-            {
-                break;
-            }
-
-            d = hl_pop(rs->fifo_morse);
-
-            // rig_stop_morse() may have emptied the queue since the peek
-            if (d < 0)
-            {
-                break;
-            }
-
-            c[n] = (char) d;
+            morse_test_point(rig, RIG_MORSE_AT_DEQUEUE);
+            // rig_stop_morse() may empty the queue meanwhile
+            n = morse_take_queued(rig, c, qsize, &seq);
         }
 
         if (n > 0)
@@ -9329,32 +9384,43 @@ static void *morse_data_handler(void *arg)
                 int nloops = 10;
 
                 morse_busy_store(rs, true);
-                rig_lock(rig, 1);        // Do the actual lockout
-                morse_send_begin(rig);
+                morse_send_lock(rig, seq);
 
-                do
+                /* A stop, or a close that gave up on the queue, may have
+                 * come while this text waited for the lock. */
+                if (__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
+                        || rig_morse_abort_requested(rig))
                 {
-                    result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
-
-                    if (result != RIG_OK)
+                    rig_debug(RIG_DEBUG_VERBOSE, "%s: dropped %d characters "
+                              "taken before a stop\n", __func__, n);
+                }
+                else
+                {
+                    do
                     {
-                        rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__, rigerror(result));
+                        result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
 
-                        if (result == -RIG_EINVAL)
+                        if (result != RIG_OK)
                         {
-                            // severe error -- so flush it and stop
-                            resetFIFO(rs->fifo_morse);
-                            nloops = 0;
+                            rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__,
+                                      rigerror(result));
+
+                            if (result == -RIG_EINVAL)
+                            {
+                                // severe error -- so flush it and stop
+                                resetFIFO(rs->fifo_morse);
+                                nloops = 0;
+                            }
+
+                            hl_usleep(100 * 1000);
                         }
 
-                        hl_usleep(100 * 1000);
+                        //wait_morse_ptt(rig, RIG_VFO_CURR);
+
                     }
-
-                    //wait_morse_ptt(rig, RIG_VFO_CURR);
-
+                    while (result != RIG_OK && !rig_morse_abort_requested(rig)
+                           && --nloops > 0);
                 }
-                while (result != RIG_OK && !rig_morse_abort_requested(rig)
-                       && --nloops > 0);
 
                 rig_lock(rig, 0);
                 morse_busy_store(rs, false);
