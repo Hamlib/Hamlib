@@ -252,29 +252,44 @@ static int at_dequeue;
 static int at_send_lock;
 static int at_close_drain;
 
-static void morse_hook(RIG *rig, enum rig_morse_test_point point)
+/* Likewise it can hold rig_stop_morse() once, after the stop is asked
+ * for and before the stop waits for the rig lock, until stop_release. */
+static int hold_stop;
+static int stop_release;
+static int at_stop_lock;
+
+/* Holds once at a hook point: clears *hold, sets *at, and waits up to
+ * 10 s for *release. */
+static void hold_once(int *hold, int *at, const int *release)
 {
     int i;
 
+    if (!__atomic_load_n(hold, __ATOMIC_ACQUIRE))
+    {
+        return;
+    }
+
+    __atomic_store_n(hold, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(at, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 1000 && !__atomic_load_n(release, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+}
+
+static void morse_hook(RIG *rig, enum rig_morse_test_point point)
+{
     (void) rig;
 
     switch (point)
     {
     case RIG_MORSE_AT_DEQUEUE:
-        if (!__atomic_load_n(&hold_dequeue, __ATOMIC_ACQUIRE))
-        {
-            break;
-        }
+        hold_once(&hold_dequeue, &at_dequeue, &dequeue_release);
+        break;
 
-        __atomic_store_n(&hold_dequeue, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&at_dequeue, 1, __ATOMIC_RELEASE);
-
-        for (i = 0; i < 1000 && !__atomic_load_n(&dequeue_release,
-                __ATOMIC_ACQUIRE); i++)
-        {
-            hl_usleep(10 * 1000);
-        }
-
+    case RIG_MORSE_AT_STOP_LOCK:
+        hold_once(&hold_stop, &at_stop_lock, &stop_release);
         break;
 
     case RIG_MORSE_AT_SEND_LOCK:
@@ -963,13 +978,15 @@ static void test_stop_reaches_a_direct_send_without_a_queue(void)
 
 /* The first send holds the rig lock while the radio takes no more text.
  * A stop and then a second send both queue behind it.  The second send
- * must not hide the stop from the first: the stop would then wait behind
- * the first send until the radio makes room, which it may never do. */
-static void test_a_later_send_does_not_hide_a_stop(void)
+ * must not hide the stop from the first, and once the first gives up it
+ * must not get into the backend ahead of the stop: there it could wait on
+ * the radio for good in turn, with the stop still waiting for the lock. */
+static void test_a_later_send_does_not_get_ahead_of_a_stop(void)
 {
     struct direct_send first = { 0 }, second = { 0 };
     struct stop_run stop = { 0 };
     pthread_t first_thread, second_thread, stop_thread;
+    int at_lock;
     RIG *rig;
 
     skip_init = 1;
@@ -980,8 +997,9 @@ static void test_a_later_send_does_not_hide_a_stop(void)
      * rig_send_morse()'s own steps without waiting for the rig lock. */
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60 * 1000);
 
-    /* The stub looks for the stop only once the second send is in. */
-    stub_holds = 1;
+    /* Each send is held in the backend until the test releases it, and
+     * the first then waits there for the stop. */
+    stub_holds = 2;
     stub_holds_until_released = 1;
     stub_waits_for_abort = 1;
     __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
@@ -990,26 +1008,39 @@ static void test_a_later_send_does_not_hide_a_stop(void)
     TEST_ASSERT(pthread_create(&first_thread, NULL, send_direct, &first) == 0);
     TEST_ASSERT_(stub_is_waiting(), "the first send is waiting on the radio");
 
+    /* The stop is held after it asks the sends to stop and before it
+     * waits for the rig lock, as if it were preempted there, so the second
+     * send is first in line for the lock when the first one gives up. */
+    hold_stop = 1;
     stop.rig = rig;
     TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
-    hl_usleep(200 * 1000);
+    TEST_ASSERT_(reaches(&at_stop_lock, 1), "the stop has been asked for");
+
+    at_lock = __atomic_load_n(&at_send_lock, __ATOMIC_ACQUIRE);
     second.rig = rig;
     second.text = "T";
     TEST_ASSERT(pthread_create(&second_thread, NULL, send_direct, &second) == 0);
-    hl_usleep(200 * 1000);
-    TEST_CHECK_(!__atomic_load_n(&stop.done, __ATOMIC_ACQUIRE),
-                "the stop waits for the rig lock");
-    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(reaches(&at_send_lock, at_lock + 1),
+                 "the second send is about to wait for the rig lock");
+    /* From the hook to blocking on the mutex is a few instructions. */
+    hl_usleep(100 * 1000);
+    release_stub();
+    TEST_ASSERT_(finished(&first.done), "the first send gave up on the stop");
 
-    TEST_ASSERT_(finished(&first.done),
-                 "the first send returns within 5 s of the stop");
+    /* The second send has the rig lock to itself for a while now; it must
+     * leave the backend alone until the stop has run. */
+    hl_usleep(200 * 1000);
+    TEST_CHECK_(!__atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE),
+                "the second send stays out of the backend");
+    __atomic_store_n(&stop_release, 1, __ATOMIC_RELEASE);
     TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
-    TEST_ASSERT_(finished(&second.done), "the second send returns within 5 s");
-    stub_holds_until_released = 0;
     stub_waits_for_abort = 0;
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&second.done), "the second send returns within 5 s");
     pthread_join(first_thread, NULL);
     pthread_join(stop_thread, NULL);
     pthread_join(second_thread, NULL);
+    stub_holds_until_released = 0;
     TEST_CHECK(first.send_rc == RIG_OK);
     TEST_CHECK(stop.stop_rc == RIG_OK);
     TEST_CHECK(second.send_rc == RIG_OK);
@@ -1374,8 +1405,8 @@ TEST_LIST =
       test_direct_send_to_a_vfo_the_rig_refuses },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
-    { "a_later_send_does_not_hide_a_stop",
-      test_a_later_send_does_not_hide_a_stop },
+    { "a_later_send_does_not_get_ahead_of_a_stop",
+      test_a_later_send_does_not_get_ahead_of_a_stop },
     { "second_open_is_refused_and_the_rig_keeps_working",
       test_second_open_is_refused_and_the_rig_keeps_working },
     { "open_that_fails_late_closes_what_it_opened",

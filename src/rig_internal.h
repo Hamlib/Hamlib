@@ -46,6 +46,8 @@ enum rig_morse_test_point
     RIG_MORSE_AT_DEQUEUE,       /* the Morse thread is about to take text */
     RIG_MORSE_AT_SEND_LOCK,     /* a send is about to wait for the rig lock */
     RIG_MORSE_AT_CLOSE_DRAIN,   /* rig_close() starts waiting for the queue */
+    RIG_MORSE_AT_STOP_LOCK,     /* rig_stop_morse() has asked sends to stop
+                                   and is about to wait for the rig lock */
 };
 
 typedef void (*rig_morse_test_hook_t)(RIG *rig, enum rig_morse_test_point point);

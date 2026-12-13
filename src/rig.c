@@ -217,6 +217,11 @@ struct rig_private
      * stopped send has released the lock. */
     int morse_stop_seq;
     int morse_send_seq;
+    /* rig_stop_morse() calls that have asked sends to stop but not yet run
+     * the backend stop.  While there is one, a send that gets the rig lock
+     * gives it back and waits, so a send issued after the stop cannot get
+     * into the backend ahead of it and hold the lock the stop needs. */
+    int morse_stop_pending;
 };
 
 static rig_morse_test_hook_t morse_test_hook;
@@ -248,12 +253,23 @@ static int morse_send_issued(const RIG *rig)
     return __atomic_load_n(&rig->private_addr->morse_stop_seq, __ATOMIC_ACQUIRE);
 }
 
-/* Takes the rig lock for a send issued under stop count seq. */
+/* Takes the rig lock for a send issued under stop count seq, once no
+ * rig_stop_morse() is pending. */
 static void morse_send_lock(RIG *rig, int seq)
 {
+    struct rig_private *priv = rig->private_addr;
+
     morse_test_point(rig, RIG_MORSE_AT_SEND_LOCK);
     rig_lock(rig, 1);
-    __atomic_store_n(&rig->private_addr->morse_send_seq, seq, __ATOMIC_RELAXED);
+
+    while (__atomic_load_n(&priv->morse_stop_pending, __ATOMIC_ACQUIRE) > 0)
+    {
+        rig_lock(rig, 0);
+        hl_usleep(10 * 1000);
+        rig_lock(rig, 1);
+    }
+
+    __atomic_store_n(&priv->morse_send_seq, seq, __ATOMIC_RELAXED);
 }
 
 /*
@@ -301,6 +317,20 @@ static int morse_take_queued(RIG *rig, char *buf, int max, int *seq)
     pthread_mutex_unlock(&fifo->mutex);
     buf[n] = '\0';
     return n;
+}
+
+/* The start and end of a rig_stop_morse(); see morse_stop_pending. */
+static void morse_stop_begin(RIG *rig)
+{
+    __atomic_add_fetch(&rig->private_addr->morse_stop_pending, 1,
+                       __ATOMIC_ACQ_REL);
+    morse_stop_and_empty_queue(rig);
+}
+
+static void morse_stop_end(RIG *rig)
+{
+    __atomic_sub_fetch(&rig->private_addr->morse_stop_pending, 1,
+                       __ATOMIC_ACQ_REL);
 }
 
 int rig_morse_abort_requested(RIG *rig)
@@ -8057,6 +8087,47 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     RETURNFUNC(retcode);
 }
 
+/* Runs the backend's stop_morse() on vfo, under the rig lock. */
+static int morse_stop_backend(RIG *rig, vfo_t vfo)
+{
+    const struct rig_caps *caps = rig->caps;
+    int retcode, rc2;
+    vfo_t curr_vfo;
+
+    if (vfo == RIG_VFO_CURR
+            || vfo == rig_get_current_vfo_state(rig))
+    {
+        return caps->stop_morse(rig, vfo);
+    }
+
+    if (!caps->set_vfo)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    curr_vfo = rig_get_current_vfo_state(rig);
+    HAMLIB_TRACE;
+    retcode = caps->set_vfo(rig, vfo);
+
+    if (retcode != RIG_OK)
+    {
+        return retcode;
+    }
+
+    retcode = caps->stop_morse(rig, vfo);
+    /* try and revert even if we had an error above */
+    HAMLIB_TRACE;
+    rc2 = caps->set_vfo(rig, curr_vfo);
+
+    if (RIG_OK == retcode)
+    {
+        /* Return the first error code */
+        retcode = rc2;
+    }
+
+    return retcode;
+}
+
 /**
  * \brief stop morse code
  * \param rig   The rig handle
@@ -8072,8 +8143,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -8092,45 +8162,14 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
 
     // A send in progress holds the rig lock, maybe while it waits for the
     // radio; this tells it to give up so the stop can get through.  Text
-    // the Morse thread has already taken from the queue is dropped too.
-    morse_stop_and_empty_queue(rig);
+    // the Morse thread has already taken from the queue is dropped too,
+    // and no send enters the backend until the backend stop has run.
+    morse_stop_begin(rig);
+    morse_test_point(rig, RIG_MORSE_AT_STOP_LOCK);
 
     LOCK(1);
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
-    {
-        retcode = caps->stop_morse(rig, vfo);
-        LOCK(0); 
-        RETURNFUNC(retcode);
-    }
-
-    if (!caps->set_vfo)
-    {
-        LOCK(0);
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        LOCK(0);
-        RETURNFUNC(retcode);
-    }
-
-    retcode = caps->stop_morse(rig, vfo);
-    /* try and revert even if we had an error above */
-    HAMLIB_TRACE;
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
-
+    retcode = morse_stop_backend(rig, vfo);
+    morse_stop_end(rig);
     LOCK(0);
     RETURNFUNC(retcode);
 }
