@@ -99,7 +99,8 @@ int rigctld_reply_send(struct rigctld_reply *reply);
  * and reopening the rig may recover it. */
 int rigctld_rig_failed(int retcode, int request_failed);
 
-/* Initialize client ID subsystem.  Call once at rigctld startup. */
+/* Initialize client ID subsystem at startup; later calls do nothing. Until
+ * it has run, set does nothing and get returns 0. */
 void rigctld_client_id_init(void);
 
 /* Set the calling thread's client ID.  Call once per client thread. */

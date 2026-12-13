@@ -736,6 +736,36 @@ static int parse_command_output(RIG *rig, FILE *input, char *argv[], int argc,
     return ret;
 }
 
+/* Before rigctld_client_id_init() the client ID must not touch any thread
+ * key: on glibc the uncreated key aliases the parser's connection key. */
+static int check_client_id_key(void)
+{
+    int failed = 0;
+
+    rigctld_client_id_set(5);
+
+    if (rigctld_client_id_get() != 0 || pthread_getspecific(thread_data_key))
+    {
+        fprintf(stderr, "client ID used a thread key before init: id %d, "
+                "connection %p\n", rigctld_client_id_get(),
+                pthread_getspecific(thread_data_key));
+        pthread_setspecific(thread_data_key, NULL);
+        failed = 1;
+    }
+
+    rigctld_client_id_init();
+    rigctld_client_id_set(5);
+
+    if (rigctld_client_id_get() != 5)
+    {
+        fprintf(stderr, "client ID after init: %d\n", rigctld_client_id_get());
+        failed = 1;
+    }
+
+    rigctld_client_id_set(0);
+    return failed;
+}
+
 static int parser_lock_calls;
 static int parser_unlock_calls;
 
@@ -2939,6 +2969,13 @@ int main(void)
     state = HAMLIB_STATE(rig);
     memcpy(state->chan_list, caps.chan_list, sizeof(state->chan_list));
     rigctl_parse_init();
+
+    if (check_client_id_key() != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
     atexit(fail_if_halt_exits);
 
     if (check_client_pool() != 0 || check_authentication_deadline() != 0

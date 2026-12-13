@@ -28,6 +28,7 @@
 #include "rigctld_client.h"
 
 static pthread_key_t client_id_key;
+static int client_id_key_created;
 
 static void client_pool_now(const struct rigctld_client_pool *pool,
                             struct timespec *now)
@@ -597,15 +598,25 @@ int rigctld_rig_failed(int retcode, int request_failed)
 
 void rigctld_client_id_init(void)
 {
-    pthread_key_create(&client_id_key, NULL);
+    if (!client_id_key_created)
+    {
+        client_id_key_created = pthread_key_create(&client_id_key, NULL) == 0;
+    }
 }
 
+/* pthread_getspecific()/setspecific() on a key that was never created are
+ * undefined: key 0 belongs to another subsystem on glibc and to the thread
+ * itself on macOS. */
 void rigctld_client_id_set(int client_id)
 {
-    pthread_setspecific(client_id_key, (void *)(intptr_t)client_id);
+    if (client_id_key_created)
+    {
+        pthread_setspecific(client_id_key, (void *)(intptr_t)client_id);
+    }
 }
 
 int rigctld_client_id_get(void)
 {
-    return (int)(intptr_t)pthread_getspecific(client_id_key);
+    return client_id_key_created
+           ? (int)(intptr_t)pthread_getspecific(client_id_key) : 0;
 }
