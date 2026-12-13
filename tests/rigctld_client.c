@@ -501,9 +501,9 @@ int rigctld_socket_set_timeouts(int socket_fd, unsigned int receive_seconds,
     return RIG_OK;
 }
 
-int rigctld_reply_open(struct rigctld_reply *reply, FILE *client)
+/* Start an empty buffer for the next part of the reply. */
+static int reply_start(struct rigctld_reply *reply)
 {
-    reply->client = client;
     reply->text = NULL;
     reply->length = 0;
 #ifdef HAVE_OPEN_MEMSTREAM
@@ -517,9 +517,16 @@ int rigctld_reply_open(struct rigctld_reply *reply, FILE *client)
     }
 
 #else
-    reply->stream = client;
+    reply->stream = reply->client;
 #endif
     return RIG_OK;
+}
+
+int rigctld_reply_open(struct rigctld_reply *reply, FILE *client)
+{
+    reply->client = client;
+    reply->failed = 0;
+    return reply_start(reply);
 }
 
 #ifdef HAVE_OPEN_MEMSTREAM
@@ -550,45 +557,64 @@ static int write_reply(int fd, const char *text, size_t length)
 }
 #endif
 
-int rigctld_reply_send(struct rigctld_reply *reply)
+/* Write what the reply holds so far. A failure is latched in the reply,
+ * so a prompt or header flush that failed earlier still fails the send. */
+static void reply_deliver(struct rigctld_reply *reply)
 {
     FILE *client = reply->client;
-    int failed = 0;
+    int failed;
 
     if (reply->stream == client)
     {
         failed = fflush(client) != 0 || ferror(client);
     }
-
-#ifdef HAVE_OPEN_MEMSTREAM
     else
     {
-        fclose(reply->stream);
-        failed = fflush(client) != 0
-                 || write_reply(fileno(client), reply->text, reply->length) != 0;
-    }
+        /* Check each step: a memstream write or allocation error, and a
+         * prompt that already failed on the client with nothing buffered,
+         * which fflush() alone does not report. */
+        failed = ferror(reply->stream) != 0;
+        failed = fclose(reply->stream) != 0 || failed;
+        failed = fflush(client) != 0 || ferror(client) || failed;
+#ifdef HAVE_OPEN_MEMSTREAM
+
+        if (!failed && !reply->failed)
+        {
+            failed = write_reply(fileno(client), reply->text, reply->length) != 0;
+        }
 
 #endif
+    }
+
     free(reply->text);
     reply->stream = NULL;
     reply->text = NULL;
     reply->length = 0;
-    return failed ? -RIG_EIO : RIG_OK;
+
+    if (failed)
+    {
+        reply->failed = 1;
+    }
+}
+
+int rigctld_reply_send(struct rigctld_reply *reply)
+{
+    reply_deliver(reply);
+    return reply->failed ? -RIG_EIO : RIG_OK;
 }
 
 int rigctld_reply_flush(struct rigctld_reply *reply)
 {
-    FILE *client = reply->client;
-    int sent = rigctld_reply_send(reply);
+    reply_deliver(reply);
 
-    if (rigctld_reply_open(reply, client) != RIG_OK)
+    if (reply_start(reply) != RIG_OK)
     {
         /* The rest of this reply goes out as it is written, like the
          * replies of a build without open_memstream(). */
-        reply->stream = client;
+        reply->stream = reply->client;
     }
 
-    return sent;
+    return reply->failed ? -RIG_EIO : RIG_OK;
 }
 
 int rigctld_rig_failed(int retcode, int request_failed)

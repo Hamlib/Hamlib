@@ -1314,6 +1314,15 @@ static int peer_has_data(int sock)
     return recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1;
 }
 
+static void drain_peer(int sock)
+{
+    char buffer[4096];
+
+    while (recv(sock, buffer, sizeof(buffer), MSG_DONTWAIT) > 0)
+    {
+    }
+}
+
 static int read_reply(int sock, char *buffer, size_t size)
 {
     ssize_t length = recv(sock, buffer, size - 1, 0);
@@ -1459,6 +1468,39 @@ static int check_reply_buffering(void)
             failed = 1;
         }
     }
+
+#ifdef HAVE_OPEN_MEMSTREAM
+
+    /* A flush that times out fails the whole reply: the rest is not sent
+     * even once the client reads again, since it would arrive without the
+     * part that was lost. */
+    if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+    {
+        failed = 1;
+    }
+    else
+    {
+        int i;
+
+        for (i = 0; i < 256; i++)
+        {
+            fwrite(filler, 1, sizeof(filler), reply.stream);
+        }
+
+        status = rigctld_reply_flush(&reply);
+        drain_peer(sockets[1]);
+        fputs("RPRT 0\n", reply.stream);
+
+        if (status != -RIG_EIO || rigctld_reply_send(&reply) != -RIG_EIO
+                || peer_has_data(sockets[1]))
+        {
+            fprintf(stderr, "reply after a failed flush: flush returned %d, "
+                    "client has data %d\n", status, peer_has_data(sockets[1]));
+            failed = 1;
+        }
+    }
+
+#endif
 
     fclose(fsockout);
     close(sockets[1]);

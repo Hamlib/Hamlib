@@ -27,6 +27,7 @@ struct rigctld_reply
     FILE *stream;
     char *text;
     size_t length;
+    int failed;     /* A part of the reply could not be delivered */
 };
 
 struct daemon_client_tracker;
