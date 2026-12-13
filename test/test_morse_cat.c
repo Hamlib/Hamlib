@@ -347,9 +347,30 @@ static void test_ftx1_stop_during_the_tx_query_prevents_playback(void)
     stop_during_a_held_reply(RIG_MODEL_FTX1, "E", &peer, RIG_OK);
 }
 
+static const struct reply kenwood_replies[] =
+{
+    { "KY;", "KY0;" },      /* room in the keyer buffer */
+    { NULL, NULL }
+};
+
+/* A Kenwood asks for room in its keyer buffer before each piece of text.
+ * The TS-480 has no stop_morse, so the stop reports -RIG_ENAVAIL but must
+ * still keep the text from going out. */
+static void test_kenwood_stop_during_the_buffer_query_prevents_text(void)
+{
+    struct peer peer = { 0 };
+
+    peer.replies = kenwood_replies;
+    peer.hold = "KY;";
+    peer.forbidden = "KY ";
+    stop_during_a_held_reply(RIG_MODEL_TS480, "CQ", &peer, -RIG_ENAVAIL);
+}
+
 TEST_LIST =
 {
     { "ftx1_stop_during_the_tx_query_prevents_playback",
       test_ftx1_stop_during_the_tx_query_prevents_playback },
+    { "kenwood_stop_during_the_buffer_query_prevents_text",
+      test_kenwood_stop_during_the_buffer_query_prevents_text },
     { NULL, NULL }
 };
