@@ -265,6 +265,10 @@ static int hold_stop;
 static int stop_release;
 static int at_stop_lock;
 
+/* And it can move the rig to this VFO as a send is about to wait for the
+ * rig lock, as another thread may meanwhile; RIG_VFO_NONE leaves it. */
+static vfo_t vfo_at_send_lock = RIG_VFO_NONE;
+
 /* Holds once at a hook point: clears *hold, sets *at, and waits up to
  * 10 s for *release. */
 static void hold_once(int *hold, int *at, const int *release)
@@ -287,8 +291,6 @@ static void hold_once(int *hold, int *at, const int *release)
 
 static void morse_hook(RIG *rig, enum rig_morse_test_point point)
 {
-    (void) rig;
-
     switch (point)
     {
     case RIG_MORSE_AT_DEQUEUE:
@@ -300,6 +302,11 @@ static void morse_hook(RIG *rig, enum rig_morse_test_point point)
         break;
 
     case RIG_MORSE_AT_SEND_LOCK:
+        if (vfo_at_send_lock != RIG_VFO_NONE)
+        {
+            rig_set_current_vfo_state(rig, vfo_at_send_lock);
+        }
+
         __atomic_add_fetch(&at_send_lock, 1, __ATOMIC_RELEASE);
         break;
 
@@ -998,6 +1005,28 @@ static void test_direct_send_to_a_vfo_the_rig_refuses(void)
     rig_cleanup(rig);
 }
 
+/* rig_send_morse() sends to VFO A directly because A is current, but the
+ * rig is on VFO B by the time the send holds the rig lock.  A rig without
+ * set_vfo cannot switch, and must not have a NULL set_vfo called. */
+static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void)
+{
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    morse_caps.set_vfo = NULL;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    vfo_at_send_lock = RIG_VFO_B;
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_A, "E") == -RIG_ENAVAIL);
+    vfo_at_send_lock = RIG_VFO_NONE;
+    morse_caps.set_vfo = stub_set_vfo;
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_stop_reaches_a_direct_send_without_a_queue(void)
 {
     struct direct_send send = { 0 };
@@ -1509,6 +1538,8 @@ TEST_LIST =
       test_direct_send_to_another_vfo_is_chunked_under_the_lock },
     { "direct_send_to_a_vfo_the_rig_refuses",
       test_direct_send_to_a_vfo_the_rig_refuses },
+    { "direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo",
+      test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",
