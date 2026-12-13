@@ -75,6 +75,7 @@ static int stub_waits_for_abort;
 static int stub_holds_until_released;
 static int stub_release;
 static int stub_waiting;
+static int stub_leaves;     /* times a call has left the checkpoint */
 
 /* Like the FTX-1, which checks for a stop before it plays anything: a
  * send that arrives with a stop outstanding returns without sending. */
@@ -106,9 +107,6 @@ static int hold_at_checkpoint(RIG *rig)
             continue;
         }
 
-        /* A release lets one hold go. */
-        __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
-
         if (!stub_waits_for_abort)
         {
             break;
@@ -123,7 +121,10 @@ static int hold_at_checkpoint(RIG *rig)
         hl_usleep(10 * 1000);
     }
 
+    /* A release lets one hold go. */
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&stub_leaves, 1, __ATOMIC_RELEASE);
     return abandoned;
 }
 
@@ -139,14 +140,18 @@ static int stub_is_waiting(void)
     return __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE);
 }
 
-/* Lets the held call go and waits until it has left the checkpoint. */
+/* Lets the held call go and waits until it has left the checkpoint.  It
+ * counts the calls that left: a call can leave and the next one arrive
+ * between two looks, so stub_waiting may never be seen clear. */
 static void release_stub(void)
 {
+    int left = __atomic_load_n(&stub_leaves, __ATOMIC_ACQUIRE);
     int i;
 
     __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
 
-    for (i = 0; i < 300 && __atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE); i++)
+    for (i = 0; i < 300 && __atomic_load_n(&stub_leaves, __ATOMIC_ACQUIRE) == left;
+            i++)
     {
         hl_usleep(10 * 1000);
     }
@@ -639,11 +644,11 @@ static void test_close_while_sending_releases_the_rig_lock(void)
                 "rig_close() waits for the send in progress");
     __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
 
-    stub_holds_until_released = 0;
     TEST_ASSERT_(finished(&run.done),
                  "rig_close() finishes within 5 s of the send");
     rig_set_morse_close_drain(-1);
     pthread_join(thread, NULL);
+    stub_holds_until_released = 0;
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals("E"), "the send in progress finished");
     TEST_MSG("sent: \"%s\"", sent);
@@ -662,16 +667,33 @@ static void test_close_while_sending_releases_the_rig_lock(void)
 /* An application may queue text and close the rig at once, before the
  * Morse thread has taken the text.  The close must let the text reach the
  * radio first, through a backend that drops a send once a stop is
- * outstanding, rather than stop the thread on the spot. */
+ * outstanding, rather than stop the thread on the spot.  The thread is
+ * held just before it takes the text until the close is draining the
+ * queue, so the text cannot have gone out before the close began. */
 static void test_close_sends_text_queued_just_before_it(void)
 {
+    struct close_run run = { 0 };
+    pthread_t thread;
     RIG *rig = open_test_rig();
 
     TEST_ASSERT(rig != NULL);
     stub_drops_when_aborted = 1;
+    hold_dequeue = 1;
     TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
-    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_ASSERT_(reaches(&at_dequeue, 1), "the Morse thread is about to take the text");
+
+    run.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
+    TEST_ASSERT_(reaches(&at_close_drain, 1), "rig_close() is draining the queue");
+    TEST_CHECK_(!rig_morse_abort_requested(rig),
+                "rig_close() has not asked for a stop while it drains");
+    TEST_CHECK_(sent_equals(""), "nothing went out before the close began");
+    __atomic_store_n(&dequeue_release, 1, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
+    pthread_join(thread, NULL);
     stub_drops_when_aborted = 0;
+    TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals("E"), "the queued text was sent before the close");
     TEST_MSG("sent: \"%s\"", sent);
     rig_cleanup(rig);
@@ -1156,6 +1178,30 @@ static int peer_closed(int fd, int ms)
     return readable_within(fd, ms) && read(fd, &c, 1) == 0;
 }
 
+/* Opens a pty for the DCD port and points the port at its slave.  Each
+ * open needs a pty of its own: ser_open() sets TIOCEXCL on the slave,
+ * which stays set while the master is open, so a non-root process cannot
+ * open the same slave again. */
+static int dcd_on_a_new_pty(RIG *rig)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *slave;
+
+    if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0
+            || (slave = ptsname(master)) == NULL)
+    {
+        if (master >= 0)
+        {
+            close(master);
+        }
+
+        return -1;
+    }
+
+    snprintf(DCDPORT(rig)->pathname, sizeof(DCDPORT(rig)->pathname), "%s", slave);
+    return master;
+}
+
 /* The two lowest free descriptors; a leaked one moves them up. */
 static void lowest_free_fds(int out[2])
 {
@@ -1172,9 +1218,8 @@ static void lowest_free_fds(int out[2])
 static void test_open_that_fails_late_closes_what_it_opened(void)
 {
     static int registered;
-    int listener, port, master, conn;
+    int listener, port = 0, master, conn;
     int before[2], after[2];
-    const char *slave;
     RIG *rig;
 
     if (!registered)
@@ -1185,10 +1230,6 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
 
     listener = listen_on_loopback(&port);
     TEST_ASSERT(listener >= 0);
-    master = posix_openpt(O_RDWR | O_NOCTTY);
-    TEST_ASSERT(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
-    slave = ptsname(master);
-    TEST_ASSERT(slave != NULL);
 
     forget_sent();
     rig = rig_init(TEST_PORT_MODEL);
@@ -1197,7 +1238,8 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     snprintf(RIGPORT(rig)->pathname, sizeof(RIGPORT(rig)->pathname),
              "127.0.0.1:%d", port);
     DCDPORT(rig)->type.dcd = RIG_DCD_SERIAL_DSR;
-    snprintf(DCDPORT(rig)->pathname, sizeof(DCDPORT(rig)->pathname), "%s", slave);
+    master = dcd_on_a_new_pty(rig);
+    TEST_ASSERT(master >= 0);
     DCDPORT(rig)->parm.serial.rate = 9600;
     DCDPORT(rig)->parm.serial.data_bits = 8;
     DCDPORT(rig)->parm.serial.stop_bits = 1;
@@ -1227,6 +1269,9 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     TEST_CHECK_(RIGPORT(rig)->retry == port_caps.retry,
                 "the CAT retry count is restored (%d)", RIGPORT(rig)->retry);
 
+    close(master);
+    master = dcd_on_a_new_pty(rig);
+    TEST_ASSERT(master >= 0);
     TEST_CHECK_(rig_open(rig) == RIG_OK, "the open can be retried");
     conn = accept_within(listener, 1000);
     TEST_ASSERT_(conn >= 0, "the retry connected to the rig port");
