@@ -34,6 +34,7 @@ TEST_LIST =
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -128,7 +129,7 @@ static int can_bind(const char *source)
 
 /* Finds a local IPv4 address other than 127.0.0.1 that reports can be sent
  * from: 127.0.0.2 where the whole loopback block is configured (Linux), else
- * any other interface's address.  Returns 0 if there is none. */
+ * the address of any other interface that is up.  Returns 0 if there is none. */
 static int find_other_source(char *source, size_t source_len)
 {
     struct ifaddrs *addrs;
@@ -148,13 +149,22 @@ static int find_other_source(char *source, size_t source_len)
 
     for (ifa = addrs; ifa != NULL && !found; ifa = ifa->ifa_next)
     {
-        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+        const struct sockaddr_in *sin;
+
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET
+                || !(ifa->ifa_flags & IFF_UP))
         {
             continue;
         }
 
-        inet_ntop(AF_INET, &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr,
-                  source, (socklen_t) source_len);
+        sin = (const struct sockaddr_in *)ifa->ifa_addr;
+
+        if (sin->sin_addr.s_addr == htonl(INADDR_ANY))
+        {
+            continue;
+        }
+
+        inet_ntop(AF_INET, &sin->sin_addr, source, (socklen_t) source_len);
         found = strcmp(source, "127.0.0.1") != 0 && can_bind(source);
     }
 
