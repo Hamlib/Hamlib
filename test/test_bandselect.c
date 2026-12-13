@@ -68,8 +68,11 @@ static void test_band_the_rig_does_not_have_is_refused(void)
     TEST_ASSERT(rig != NULL);
     TEST_CHECK(rig_get_band_rig(rig, 0.0, "BAND2M") == -RIG_EINVAL);
     TEST_CHECK(rig_get_band_rig(rig, 0.0, "BANDNOSUCH") == -RIG_EINVAL);
-    /* 2200 m is in no band range at all */
+    /* 136 kHz is in the 2200 m range, which the dummy rig does not list */
     TEST_CHECK(rig_get_band_rig(rig, 136e3, NULL) == -RIG_EINVAL);
+    /* frequencies outside every range, including BANDGEN's 0..1e12 */
+    TEST_CHECK(rig_get_band_rig(rig, -1.0, NULL) == -RIG_EINVAL);
+    TEST_CHECK(rig_get_band_rig(rig, 2e12, NULL) == -RIG_EINVAL);
     rig_cleanup(rig);
 }
 
