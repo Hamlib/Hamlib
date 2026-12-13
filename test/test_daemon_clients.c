@@ -683,12 +683,17 @@ static int wait_for_daemon_close(int sock)
 
     while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
     {
+        /* Request POLLIN (macOS XNU poll() ignores fds with events == 0 and
+         * never delivers POLLHUP/POLLERR), with timeout 0 plus an explicit
+         * sleep so already-queued replies don't spin the loop. */
         struct pollfd pfd = { .fd = sock, .events = POLLIN };
 
-        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
         {
             break;
         }
+
+        usleep(50 * 1000);
     }
 
     if (now_ms() - started >= STALL_CLOSE_WATCHDOG_MS)
