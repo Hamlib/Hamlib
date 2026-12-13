@@ -1121,7 +1121,8 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
  */
 /*
  * Closes the PTT, DCD and rig ports, in that order; a PTT or DCD port
- * that shares the rig port's descriptor is left to the rig port.  The
+ * that shares the rig port's descriptor is left to the rig port, and one
+ * whose open failed (fd still -1 or an error code) is not touched.  The
  * tail of rig_close(), also used when rig_open() fails after opening them.
  */
 static void rig_close_ports(RIG *rig)
@@ -1177,19 +1178,31 @@ static void rig_close_ports(RIG *rig)
         break;
 
     case RIG_PTT_PARALLEL:
-        par_ptt_set(pttp, RIG_PTT_OFF);
-        par_close(pttp);
+        if (pttp->fd > -1)
+        {
+            par_ptt_set(pttp, RIG_PTT_OFF);
+            par_close(pttp);
+        }
+
         break;
 
     case RIG_PTT_CM108:
-        cm108_ptt_set(pttp, RIG_PTT_OFF);
-        cm108_close(pttp);
+        if (pttp->fd > -1)
+        {
+            cm108_ptt_set(pttp, RIG_PTT_OFF);
+            cm108_close(pttp);
+        }
+
         break;
 
     case RIG_PTT_GPIO:
     case RIG_PTT_GPION:
-        gpio_ptt_set(pttp, RIG_PTT_OFF);
-        gpio_close(pttp);
+        if (pttp->fd > -1)
+        {
+            gpio_ptt_set(pttp, RIG_PTT_OFF);
+            gpio_close(pttp);
+        }
+
         break;
 
     default:
@@ -1208,7 +1221,7 @@ static void rig_close_ports(RIG *rig)
     case RIG_DCD_SERIAL_DSR:
     case RIG_DCD_SERIAL_CTS:
     case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
+        if (dcdp->fd > -1 && dcdp->fd != rp->fd)
         {
             ser_close(dcdp);
         }
@@ -1216,12 +1229,20 @@ static void rig_close_ports(RIG *rig)
         break;
 
     case RIG_DCD_PARALLEL:
-        par_close(dcdp);
+        if (dcdp->fd > -1)
+        {
+            par_close(dcdp);
+        }
+
         break;
 
     case RIG_DCD_GPIO:
     case RIG_DCD_GPION:
-        gpio_close(dcdp);
+        if (dcdp->fd > -1)
+        {
+            gpio_close(dcdp);
+        }
+
         break;
 
     default:
