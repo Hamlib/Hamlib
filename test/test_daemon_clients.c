@@ -74,9 +74,11 @@ TEST_LIST =
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <poll.h>
 #include <pthread.h>
@@ -549,12 +551,14 @@ void test_ampctld_sessions_survive_churn(void)
 #define STALL_SETTLED_MS      300
 #define STALL_SETTLE_LIMIT_MS 10000
 
-static long now_ms(void)
+/* Monotonic milliseconds. 64-bit: configure builds with 64-bit time_t, so
+ * seconds times 1000 can overflow a 32-bit long. */
+static int64_t now_ms(void)
 {
-    struct timeval tv;
+    struct timespec ts;
 
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec * 1000L + tv.tv_usec / 1000;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 /* Unread reply bytes queued at this end of the socket. */
@@ -587,8 +591,8 @@ static int connect_stalled_client(int port)
     int unread = 0;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr;
-    long settled_since;
-    long started;
+    int64_t settled_since;
+    int64_t started;
 
     if (sock < 0)
     {
@@ -678,7 +682,7 @@ static int connect_stalled_client(int port)
  * 0 once the connection has ended. */
 static int wait_for_daemon_close(int sock)
 {
-    long started = now_ms();
+    int64_t started = now_ms();
     char discard[4096];
 
     while (now_ms() - started < STALL_CLOSE_WATCHDOG_MS)
@@ -731,8 +735,8 @@ void test_rigctld_stalled_client_does_not_block_others(void)
 {
     struct daemon_proc proc;
     int stalled;
-    long started;
-    long elapsed;
+    int64_t started;
+    int64_t elapsed;
     enum session_result result;
 
     signal(SIGPIPE, SIG_IGN);
@@ -760,8 +764,8 @@ void test_rigctld_stalled_client_does_not_block_others(void)
     TEST_CHECK_(result == SESSION_ANSWERED,
                 "the other client's query was not answered (%d)", result);
     TEST_CHECK_(elapsed <= STALLED_NEIGHBOUR_BUDGET_MS,
-                "the other client waited %ld ms behind the stalled client",
-                elapsed);
+                "the other client waited %lld ms behind the stalled client",
+                (long long)elapsed);
     TEST_CHECK_(daemon_alive(&proc), "rigctld exited");
 
     if (result != SESSION_ANSWERED || elapsed > STALLED_NEIGHBOUR_BUDGET_MS)
