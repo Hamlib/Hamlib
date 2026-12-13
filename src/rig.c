@@ -301,6 +301,7 @@ static void morse_stop_and_empty_queue(RIG *rig)
  * rigs (newcat and the FTX-1 play keyer memory "1".."5", and refuse other
  * single characters), so a longer text never leaves one character for a
  * call of its own: with 50 a call, 51 characters go as 49 and 2.
+ * Never returns 0 for a non-empty text, so callers always make progress.
  */
 static int morse_next_chunk(int len, int chunk)
 {
@@ -309,7 +310,8 @@ static int morse_next_chunk(int len, int chunk)
         return len;
     }
 
-    return len - chunk == 1 ? chunk - 1 : chunk;
+    // A rig that takes one character a call has no choice.
+    return len - chunk == 1 && chunk > 1 ? chunk - 1 : chunk;
 }
 
 /*

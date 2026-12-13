@@ -895,6 +895,18 @@ static void test_text_never_ends_in_a_lone_character(void)
     TEST_CHECK_(send_calls == 2 && shortest_send == 2,
                 "queued: %d calls, shortest %d", send_calls, shortest_send);
     TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+
+    /* A rig that takes one character a call still gets every one. */
+    morse_caps.morse_qsize = 1;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "AB") == RIG_OK);
+    TEST_CHECK(sent_equals("AB"));
+    TEST_CHECK_(send_calls == 2, "one a call: %d calls", send_calls);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
     morse_caps.morse_qsize = 0;
     rig_cleanup(rig);
 }
