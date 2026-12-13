@@ -768,12 +768,21 @@ static int check_client_id_key(void)
 
 static int parser_lock_calls;
 static int parser_unlock_calls;
+/* When set, the rig is marked closed as the parser takes the lock back
+ * after reading a command's trailing input, as if another client had
+ * closed it meanwhile. */
+static RIG *close_rig_on_relock;
 
 static void count_parser_lock(int lock)
 {
     if (lock)
     {
         parser_lock_calls++;
+
+        if (close_rig_on_relock != NULL && parser_lock_calls == 2)
+        {
+            HAMLIB_STATE(close_rig_on_relock)->comm_state = 0;
+        }
     }
     else
     {
@@ -1612,9 +1621,19 @@ static int check_reopen_policy(void)
  * whether a hard error came from the request or from the rig, so the daemon
  * can report the same status either way and reopen the rig only for the
  * latter. */
+static int failing_rig_open_calls;
+
+static int failing_rig_open(RIG *rig)
+{
+    (void)rig;
+    failing_rig_open_calls++;
+    return -RIG_EIO;
+}
+
 static int check_request_failure_flag(RIG *rig, struct rig_caps *caps)
 {
     extern int is_rigctld;
+    int (*saved_rig_open)(RIG *) = caps->rig_open;
     int (*saved_get_ant)(RIG *, vfo_t, ant_t, value_t *, ant_t *, ant_t *,
                          ant_t *) = caps->get_ant;
     struct handle_data connection = { .rig = rig, .is_passwordOK = 1 };
@@ -1672,6 +1691,26 @@ static int check_request_failure_flag(RIG *rig, struct rig_caps *caps)
         failed = 1;
     }
 
+    /* If another client closes the rig while the parser reads set_channel's
+     * input, the rejected request does not reopen it: a failed open would
+     * otherwise be reported as the request's own failure. */
+    caps->rig_open = failing_rig_open;
+    failing_rig_open_calls = 0;
+    close_rig_on_relock = rig;
+    ret = parse_secure_network_command(rig, "H 5\n", &connection);
+    close_rig_on_relock = NULL;
+    HAMLIB_STATE(rig)->comm_state = 1;
+
+    if (ret != -RIG_ECONF || !connection.request_failed
+            || failing_rig_open_calls != 0)
+    {
+        fprintf(stderr, "set_channel rejected while the rig was closed: ret %d, "
+                "request_failed %d, rig_open calls %d\n", ret,
+                connection.request_failed, failing_rig_open_calls);
+        failed = 1;
+    }
+
+    caps->rig_open = saved_rig_open;
     caps->get_ant = saved_get_ant;
     is_rigctld = 0;
     return failed;

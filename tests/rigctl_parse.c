@@ -2759,13 +2759,18 @@ readline_repeat:
                 lock_held = 1;
             }
 
-            retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
-                                            preauth_command, *ext_resp_ptr,
-                                            &open_retcode);
-
-            if (retcode == RIG_OK)
+            /* A request rejected while the lock was released must not
+             * reopen a rig another client closed meanwhile: a failed open
+             * would be reported as the request's own failure. */
+            if (prepared_status != RIG_OK)
             {
                 retcode = prepared_status;
+            }
+            else
+            {
+                retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
+                                                preauth_command, *ext_resp_ptr,
+                                                &open_retcode);
             }
         }
 
