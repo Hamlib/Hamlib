@@ -1463,9 +1463,14 @@ static int check_reply_buffering(void)
     {
         int i;
 
+        /* Without open_memstream() the stream is the socket itself, and
+         * every write after the first timeout would wait out another. */
         for (i = 0; i < 256; i++)
         {
-            fwrite(filler, 1, sizeof(filler), reply.stream);
+            if (fwrite(filler, 1, sizeof(filler), reply.stream) != sizeof(filler))
+            {
+                break;
+            }
         }
 
         status = rigctld_reply_send(&reply);
