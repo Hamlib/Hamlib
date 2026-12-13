@@ -200,6 +200,9 @@ static int stub_stop_morse(RIG *rig, vfo_t vfo)
     return RIG_OK;
 }
 
+/* What stub_set_vfo() returns; a radio may refuse a VFO switch. */
+static int stub_set_vfo_rc;
+
 static int stub_set_vfo(RIG *rig, vfo_t vfo)
 {
     hold_if_asked(rig);
@@ -212,7 +215,7 @@ static int stub_set_vfo(RIG *rig, vfo_t vfo)
 
     vfo_call_count++;
     pthread_mutex_unlock(&sent_lock);
-    return RIG_OK;
+    return stub_set_vfo_rc;
 }
 
 static struct rig_caps morse_caps =
@@ -735,6 +738,27 @@ static void test_direct_send_to_another_vfo_is_chunked_under_the_lock(void)
     rig_cleanup(rig);
 }
 
+/* A switch the radio refused leaves the rig where it was: nothing is
+ * sent, and there is nothing to switch back from. */
+static void test_direct_send_to_a_vfo_the_rig_refuses(void)
+{
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    stub_set_vfo_rc = -RIG_EIO;
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_B, "E") == -RIG_EIO);
+    stub_set_vfo_rc = RIG_OK;
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK_(vfo_call_count == 1 && vfo_calls[0] == RIG_VFO_B,
+                "one switch, to VFO B (%d switches)", vfo_call_count);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_stop_reaches_a_direct_send_without_a_queue(void)
 {
     struct direct_send send = { 0 };
@@ -1159,6 +1183,8 @@ TEST_LIST =
       test_direct_send_honors_the_backend_chunk_size },
     { "direct_send_to_another_vfo_is_chunked_under_the_lock",
       test_direct_send_to_another_vfo_is_chunked_under_the_lock },
+    { "direct_send_to_a_vfo_the_rig_refuses",
+      test_direct_send_to_a_vfo_the_rig_refuses },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "a_later_send_does_not_hide_a_stop",

@@ -7860,10 +7860,18 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
     curr_vfo = rig_get_current_vfo_state(rig);
     switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
 
-    if (switch_vfo)
+    // The current VFO may have changed since rig_send_morse() looked.
+    if (switch_vfo && caps->set_vfo == NULL)
+    {
+        retcode = -RIG_ENAVAIL;
+    }
+    else if (switch_vfo)
     {
         retcode = caps->set_vfo(rig, vfo);
     }
+
+    // Switch back only from a VFO the rig is known to be on.
+    switch_vfo = switch_vfo && retcode == RIG_OK;
 
     while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
     {
@@ -7878,7 +7886,7 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 
     if (switch_vfo)
     {
-        /* try and revert even if we had an error above */
+        /* try and revert even if sending failed */
         int rc2 = caps->set_vfo(rig, curr_vfo);
 
         if (retcode == RIG_OK)
