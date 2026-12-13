@@ -2589,6 +2589,8 @@ static int check_get_clock_failure_response(RIG *rig, struct rig_caps *caps)
     return 0;
 }
 
+static int check_reverse_mode_bandwidths(RIG *rig);
+
 static int check_locale_decimal_output(RIG *rig)
 {
     static const char *comma_locales[] =
@@ -2648,6 +2650,8 @@ static int check_locale_decimal_output(RIG *rig)
         fprintf(stderr, "comma locale clock output was not canonical\n");
         result = 1;
     }
+
+    if (result == 0) { result = check_reverse_mode_bandwidths(rig); }
 
 done:
     fclose(input);
@@ -2764,6 +2768,137 @@ static int check_state_granularity_output(RIG *rig)
     return 0;
 }
 
+static int check_oversize_send_raw(RIG *rig)
+{
+    char hex[2048] = "";
+    char *argv[] = { "testctlparser", "send_raw", ";", hex };
+    int i;
+    int ret;
+
+    for (i = 0; i < 300; i++)
+    {
+        strcat(hex, "0x01;");
+    }
+
+    ret = parse_command(rig, stdin, argv, 4, -1);
+
+    if (ret != -RIG_EINVAL)
+    {
+        fprintf(stderr, "oversize send_raw: expected %d, got %d\n",
+                -RIG_EINVAL, ret);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_command_reply(RIG *rig, const char *command,
+                               const char *expected)
+{
+    FILE *input = tmpfile();
+    char *argv[] = { "testctlparser" };
+    unsigned char output[1024];
+    size_t length = 0;
+    int ret;
+
+    if (input == NULL) { return 1; }
+
+    fputs(command, input);
+    rewind(input);
+    ret = parse_command_output(rig, input, argv, 1, 1, -1, output,
+                               sizeof(output), &length);
+    fclose(input);
+
+    if (ret != RIG_OK || length != strlen(expected)
+            || memcmp(output, expected, length) != 0)
+    {
+        fprintf(stderr, "%s expected '%s', got status %d and %zu bytes: '%.*s'\n",
+                command, expected, ret, length, (int)length, output);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_mode_and_vfo_list_output(RIG *rig)
+{
+    struct rig_state *state = HAMLIB_STATE(rig);
+    static const struct filter_list filters[] = { { RIG_MODE_USB, 500 }, RIG_FLT_END };
+
+    state->vfo_list = RIG_VFO_A | RIG_VFO_B;
+    state->mode_list = RIG_MODE_USB;
+    memcpy(state->filters, filters, sizeof(filters));
+
+    return check_command_reply(rig, "\\get_vfo_list\n", "VFOA VFOB \n")
+           || check_command_reply(rig, "+\\get_vfo_list\n",
+                                  "get_vfo_list:\nVFOs: VFOA VFOB \nRPRT 0\n")
+           || check_command_reply(rig, ",\\get_vfo_list\n",
+                                  "get_vfo_list:,VFOs: VFOA VFOB ,RPRT 0\n")
+           || check_command_reply(rig, "\\get_modes\n",
+                                  "USB\nBandwidths:\n"
+                                  "\tUSB\tNormal: 500.0 Hz,\tNarrow: 0.0 Hz,\tWide: 0.0 Hz\n")
+           || check_command_reply(rig, "+\\get_modes\n",
+                                  "get_modes:\nModes: USB\nBandwidths:\n"
+                                  "\tUSB\tNormal: 500.0 Hz,\tNarrow: 0.0 Hz,\tWide: 0.0 Hz\nRPRT 0\n")
+           || check_command_reply(rig, ",\\get_modes\n",
+                                  "get_modes:,Modes: USB,Bandwidths:,"
+                                  "\tUSB\tNormal: 500.0 Hz\tNarrow: 0.0 Hz\tWide: 0.0 Hz,RPRT 0\n")
+           || check_command_reply(rig, ",\\get_mode_bandwidths USB\n",
+                                  "get_mode_bandwidths: USB,Mode=USB,Normal=500Hz,"
+                                  "Narrow=0Hz,Wide=0Hz,RPRT 0\n");
+}
+
+static int check_reverse_mode_bandwidths(RIG *rig)
+{
+    static const struct filter_list forward[] =
+    {
+        { RIG_MODE_CW, 2100 }, { RIG_MODE_CW, 500 }, { RIG_MODE_CW, 3000 },
+        { RIG_MODE_RTTY, 600 }, { RIG_MODE_RTTY, 300 }, { RIG_MODE_RTTY, 900 }
+    };
+    static const struct filter_list wildcard[] =
+    {
+        { RIG_MODE_CWR, RIG_FLT_ANY }, RIG_FLT_END
+    };
+    static const struct filter_list dedicated[] =
+    {
+        { RIG_MODE_CWR | RIG_MODE_RTTYR, RIG_FLT_ANY },
+        { RIG_MODE_CW | RIG_MODE_CWR, 1800 }, { RIG_MODE_CWR, 1600 },
+        { RIG_MODE_RTTYR, 700 }, { RIG_MODE_RTTYR, 650 },
+        RIG_FLT_END
+    };
+    struct rig_state *state = HAMLIB_STATE(rig);
+    struct filter_list *reverse = state->filters + sizeof(forward) / sizeof(forward[0]);
+
+    state->mode_list = RIG_MODE_CWR | RIG_MODE_RTTYR;
+    memcpy(state->filters, forward, sizeof(forward));
+    memcpy(reverse, wildcard, sizeof(wildcard));
+
+    if (check_command_reply(rig, "\\get_mode_bandwidths CWR\n",
+                            "Mode=CWR\nNormal=2100Hz\nNarrow=500Hz\nWide=3000Hz\nRPRT 0\n")
+            || check_command_reply(rig, "\\get_mode_bandwidths RTTYR\n",
+                                   "Mode=RTTYR\nNormal=600Hz\nNarrow=300Hz\nWide=900Hz\nRPRT 0\n"))
+    {
+        return 1;
+    }
+
+    memcpy(reverse, dedicated, sizeof(dedicated));
+
+    if (check_command_reply(rig, "\\get_mode_bandwidths CWR\n",
+                            "Mode=CWR\nNormal=2100Hz\nNarrow=1800Hz\nWide=0Hz\nRPRT 0\n")
+            || check_command_reply(rig, "\\get_mode_bandwidths RTTYR\n",
+                                   "Mode=RTTYR\nNormal=600Hz\nNarrow=0Hz\nWide=700Hz\nRPRT 0\n")
+            || check_command_reply(rig, ",\\get_modes\n",
+                                   "get_modes:,Modes: CWR CW-R RTTYR RTTY-R,Bandwidths:,"
+                                   "\tCWR\tNormal: 2.1000 kHz\tNarrow: 1.8000 kHz\tWide: 0.0 Hz,"
+                                   "\tRTTYR\tNormal: 600.0 Hz\tNarrow: 0.0 Hz\tWide: 700.0 Hz,RPRT 0\n"))
+    {
+        return 1;
+    }
+
+    state->mode_list = RIG_MODE_CW;
+    return check_command_reply(rig, "\\get_mode_bandwidths CWR\n", "RPRT 0\n");
+}
+
 int main(void)
 {
     static const char maximum[] = "12345678901234567890123456789";
@@ -2878,7 +3013,8 @@ int main(void)
             || check_receive_length(rig, "999999999999999999999999",
                                     -RIG_EINVAL) != 0
             || check_bad_input_stream(rig) != 0
-            || check_state_granularity_output(rig) != 0)
+            || check_state_granularity_output(rig) != 0
+            || check_oversize_send_raw(rig) != 0)
     {
         rig_cleanup(rig);
         return 1;
@@ -2962,6 +3098,8 @@ int main(void)
                 || check_antenna_range(rig, &caps) != 0
                 || check_reopen_policy() != 0
                 || check_request_failure_flag(rig, &caps) != 0
+                || check_mode_and_vfo_list_output(rig) != 0
+                || check_reverse_mode_bandwidths(rig) != 0
                 || check_locale_decimal_output(rig) != 0)
         {
             rig_cleanup(rig);

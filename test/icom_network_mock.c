@@ -328,17 +328,18 @@ static void mock_reply_ping(int fd, uint8_t *buf, int n,
 static void mock_reply_login(struct mock_server *m, struct sockaddr_in *from,
                              socklen_t from_length, uint32_t cli)
 {
+    uint32_t error = m->login_error;
     uint8_t lr[0x60];
     memset(lr, 0, sizeof(lr));
     icom_network_packet_build_header(lr, sizeof(lr), 0x60, 0, 0,
                                      MOCK_SERVER_ID, cli);
     icom_network_put_be16(lr + 0x1a, 0x1234);
     icom_network_put_be32(lr + 0x1c, 0x9999); /* token */
-    icom_network_put_le32(lr + 0x30, 0);      /* error=ok */
+    icom_network_put_le32(lr + 0x30, error);
     memcpy(lr + 0x40, "FTTH", 4);
     mock_ctrl_send(m, from, from_length, lr, sizeof(lr),
                    m->drop_login_replies > 0);
-    m->ctrl_logged_in = 1;
+    m->ctrl_logged_in = (error == 0);
 
     if (m->drop_login_replies > 0) { m->drop_login_replies--; }
 }
@@ -429,19 +430,38 @@ static void mock_civ_stream_open(struct mock_server *m, struct sockaddr_in *from
     }
 }
 
-/* Answer a CI-V command, optionally preceded by an unsolicited spectrum frame
- * and/or a sequence jump, both of which a test can ask for. Only a frequency
+static void mock_send_spectrum(struct mock_server *m, const uint8_t *spectrum,
+                               size_t spectrum_length, struct sockaddr_in *from,
+                               socklen_t from_length, uint32_t cli)
+{
+    uint8_t packet[ICOM_NETWORK_CIV_LEN + 1024];
+    int pl = icom_network_packet_build_civ(packet, sizeof(packet), spectrum,
+                                           spectrum_length, 0xc0, 0,
+                                           m->civ_sequence++, MOCK_SERVER_ID, cli);
+
+    if (pl > 0)
+    {
+        mock_sendto(m->civ_fd, packet, pl, 0, (struct sockaddr *)from,
+                    from_length);
+    }
+}
+
+/* Answer a CI-V command, optionally with an unsolicited spectrum frame before
+ * or after it and/or a sequence jump, which a test can ask for. Only a frequency
  * read gets data; anything else gets a NAK, as from a radio that refuses it,
  * so the backend does not wait out its timeout on each command it sends. */
 static void mock_reply_civ(struct mock_server *m, const uint8_t *buf, int n,
                            struct sockaddr_in *from, socklen_t from_length,
                            uint32_t cli)
 {
-    uint8_t packet[600];
     uint8_t frame[512];
+    uint8_t line[1024];
+    uint8_t packet[ICOM_NETWORK_CIV_LEN + sizeof(line)];
     struct icom_network_packet_civ civ;
     const uint8_t *reply = mock_nak;
     size_t reply_length = sizeof(mock_nak);
+    const uint8_t *spectrum = mock_spectrum;
+    size_t spectrum_length = sizeof(mock_spectrum);
     int pl;
 
     /* FE FE <to> <from> <cmd> ... FD */
@@ -462,17 +482,20 @@ static void mock_reply_civ(struct mock_server *m, const uint8_t *buf, int n,
         reply_length = (size_t)m->civ_reply_length;
     }
 
-    if (m->send_spectrum)
+    if (m->spectrum_length > (int)sizeof(mock_spectrum)
+            && m->spectrum_length <= (int)sizeof(line))
     {
-        pl = icom_network_packet_build_civ(packet, sizeof(packet), mock_spectrum,
-                                           sizeof(mock_spectrum), 0xc0, 0,
-                                           m->civ_sequence++, MOCK_SERVER_ID, cli);
+        /* FE FE E0 98 27 00 <filler> FD */
+        memset(line, 0x41, sizeof(line));
+        memcpy(line, mock_spectrum, 6);
+        line[m->spectrum_length - 1] = 0xfd;
+        spectrum = line;
+        spectrum_length = (size_t)m->spectrum_length;
+    }
 
-        if (pl > 0)
-        {
-            mock_sendto(m->civ_fd, packet, pl, 0, (struct sockaddr *)from,
-                        from_length);
-        }
+    if (m->send_spectrum && !m->spectrum_after_reply)
+    {
+        mock_send_spectrum(m, spectrum, spectrum_length, from, from_length, cli);
     }
 
     if (m->civ_sequence_jump)
@@ -495,6 +518,11 @@ static void mock_reply_civ(struct mock_server *m, const uint8_t *buf, int n,
             mock_sendto(m->civ_fd, packet, pl, 0, (struct sockaddr *)from,
                         from_length);
         }
+    }
+
+    if (m->send_spectrum && m->spectrum_after_reply)
+    {
+        mock_send_spectrum(m, spectrum, spectrum_length, from, from_length, cli);
     }
 
     m->saw_civ_cmd = 1;
@@ -747,6 +775,22 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
     if (k == ICOM_NETWORK_PACKET_KIND_RETRANSMIT)
     {
         mock_audio_retransmit(m, buf, n);
+        return;
+    }
+
+    if (k == ICOM_NETWORK_PACKET_KIND_AUDIO)
+    {
+        struct icom_network_packet_audio packet;
+
+        if (icom_network_packet_parse_audio(buf, n, &packet) == RIG_OK
+                && packet.send_sequence < 2
+                && packet.payload_length <= sizeof(m->tx_audio[0])
+                && !m->tx_audio_length[packet.send_sequence])
+        {
+            memcpy(m->tx_audio[packet.send_sequence], packet.data, packet.payload_length);
+            m->tx_audio_length[packet.send_sequence] = packet.payload_length;
+        }
+
         return;
     }
 

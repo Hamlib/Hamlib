@@ -230,6 +230,12 @@ void rig_stream_state_cleanup(struct rig_stream_state *state);
 int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
                             int count);
 
+/* Wait for the ring and optional worker status under ringbuf.lock.
+ * The worker sets -RIG_ETIMEOUT while it owns a dequeued frame, then RIG_OK
+ * on completion or a delivery error. NULL waits for the ring alone. */
+int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
+                      const int *dispatch_status);
+
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring
  * buffer. Backends call this instead of stream_ringbuf_write() so a

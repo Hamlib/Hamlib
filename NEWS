@@ -9,6 +9,13 @@ Please send Hamlib bug reports to hamlib-developer@lists.sourceforge.net
 
 
 Version 5.x -- future
+        * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
+          and the Field head now uses 10 W on battery as well (it was 6 W
+          on battery), so a stored RFPOWER level asks for more power on
+          battery than before (0.5 was 3 W and is now 5 W) and reads up to
+          0.6 there.  A setting the radio limits to its MAX POWER menus is
+          reported as done, and a rejected one as -RIG_ERJCTED.  GitHub
+          PR #2386.
         * Fix: Keep PTT overrides local to each rig instance without changing
           model capabilities. GitHub PR #2255.
         * rigctl/rigctld: Honor explicit PTT NONE selections and default to
@@ -18,6 +25,17 @@ Version 5.x -- future
           SW and PC CAT commands.  The power meter full scale (6W stock,
           12W with the PA0RDT PA modification) is read from the radio at
           open time.
+        * FTX-1: The EX menu ext parms (p/P) now match the radio: Field
+          head MAX POWER menus in tenths of a watt (HF and 50 MHz up to
+          100), repeater shifts in the radio's units, FM_DCS_CODE and
+          DISP_AUTO_PWR_OFF sent with the widths the radio takes, values
+          off an item's step refused, factory defaults in rigctl -u, and
+          DT_MY_POSITION and RING_MY_PACKET at the radio's addresses.
+          DIAL_SSB_CW_STEP and DISP_LED_DIMMER are now exposed.  A menu
+          setting the radio refuses now returns -RIG_ERJCTED instead of
+          success, and so does a numeric one it doesn't hold afterwards;
+          CAT port settings are still sent unchecked.  set_ts is checked
+          the same way, and set_rptr_offs rounds to the menu's step.
         * New data streaming subsystem (experimental): audio and I/Q streams
           between a backend and an application through the rig_stream_* API,
           or over the network from rigctld via a UDP wire protocol.  Includes
@@ -62,6 +80,8 @@ Version 5.x -- future
           PR #2200.  (TNX Ben Woodard)
         * Tests: Clear rigctld PID after startup timeout.  GitHub PR #2154.
           (TNX David Christle)
+        * Make the CM108 driver accept the AOIC (All-In-One-Cable by Simon
+          Küppers)  (suggested by Craig Lamparter KM6LYW) Issue #2174
 
 Version 4.7.2
         * 2026-06-21

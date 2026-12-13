@@ -46,8 +46,8 @@
 #ifdef HAVE_SYS_TIME_H
 #include <sys/time.h>
 #endif
-#ifdef HAVE_SYS_SELECT_H
-#include <sys/select.h>
+#ifndef __MINGW32__
+#include <poll.h>
 #endif
 
 /* Windows has no BSD socket headers; pull in winsock the same way src/network.c
@@ -81,7 +81,10 @@ static void icom_network_session_close_fd(int fd)
 #include "network_utils.h"
 
 #define ICOM_NETWORK_SESSION_PACKET_MAX         2048
-#define ICOM_NETWORK_SESSION_CIV_FRAME_MAX   256
+/* All a CI-V packet can carry: over the network a radio sends a whole scope
+ * line as one frame (711 bytes on the IC-7760). */
+#define ICOM_NETWORK_SESSION_CIV_FRAME_MAX \
+    (ICOM_NETWORK_SESSION_PACKET_MAX - ICOM_NETWORK_CIV_LEN)
 #define ICOM_NETWORK_SESSION_CIV_QUEUE_LENGTH   32
 #define ICOM_NETWORK_SESSION_AUDIO_FRAME_MAX 1600
 #define ICOM_NETWORK_SESSION_AUDIO_QUEUE_LENGTH 64
@@ -310,6 +313,21 @@ static int icom_network_session_socket_open(struct icom_network_session_socket
         return -RIG_EIO;
     }
 
+#ifdef SO_NOSIGPIPE
+    /* Older macOS kernels honor the socket option even when the build SDK
+     * also defines MSG_NOSIGNAL. */
+    int enabled = 1;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: SO_NOSIGPIPE failed (error %d)\n",
+                  __func__, errno);
+        icom_network_session_close_fd(fd);
+        return -RIG_EIO;
+    }
+
+#endif
+
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
@@ -326,7 +344,7 @@ static int icom_network_session_socket_open(struct icom_network_session_socket
         return -RIG_EIO;
     }
 
-    /* recv() is only called after select() saw the socket readable, but
+    /* recv() is only called after the socket reports readable, but
      * "readable" can be a pending error -- the radio refusing a packet --
      * that a send() on another thread consumes first. recv() would then wait
      * for a packet that may never come, and a teardown would wait on that
@@ -433,8 +451,13 @@ static int icom_network_session_send_raw(
     struct icom_network_session_socket *sock, const uint8_t *packet,
     size_t length)
 {
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
     /* Winsock takes a char buffer where POSIX takes void */
-    ssize_t w = send(sock->fd, (const char *)packet, length, 0);
+    ssize_t w = send(sock->fd, (const char *)packet, length, flags);
 
     if (w == (ssize_t)length) { return RIG_OK; }
 
@@ -493,16 +516,22 @@ static int icom_network_session_recv_timeout(
     struct icom_network_session_socket *sock, uint8_t *buf,
     size_t buffer_length, int timeout_ms)
 {
-    fd_set rfds;
-    struct timeval tv;
     int r, err;
     ssize_t got;
+
+#ifdef __MINGW32__
+    fd_set rfds;
+    struct timeval tv;
 
     FD_ZERO(&rfds);
     FD_SET(sock->fd, &rfds);
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (long)(timeout_ms % 1000) * 1000;
-    r = select(sock->fd + 1, &rfds, NULL, NULL, &tv);
+    r = select(0, &rfds, NULL, NULL, &tv);
+#else
+    struct pollfd pfd = { sock->fd, POLLIN, 0 };
+    r = poll(&pfd, 1, timeout_ms);
+#endif
 
     if (r == 0) { return 0; }
 
@@ -2006,15 +2035,22 @@ static int icom_network_session_stage_login(struct icom_network_session *s)
     int parsed = icom_network_packet_parse_login_response(rbuf, response_length,
                  &lr);
 
-    if (parsed != RIG_OK || lr.error != 0)
+    if (parsed != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: login rejected, error=0x%08x token=0x%08x\n",
-                  __func__, (unsigned)lr.error, (unsigned)lr.token);
-        return -RIG_ESECURITY;
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed login response\n", __func__);
+        return -RIG_EPROTO;
     }
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: login OK, token=0x%08x conn='%s'\n",
-              __func__, (unsigned)lr.token, lr.connection);
+    if (lr.error != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: login rejected, error=0x%08x\n",
+                  __func__, (unsigned)lr.error);
+        return lr.error == ICOM_NETWORK_LOGIN_ERROR_CREDENTIALS
+               ? -RIG_ESECURITY : -RIG_ERJCTED;
+    }
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: login OK, conn='%s'\n",
+              __func__, lr.connection);
 
     s->token = lr.token;
 

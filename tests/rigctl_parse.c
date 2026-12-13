@@ -95,7 +95,7 @@ extern int read_history();
 
 #define MAXNAMSIZ 32
 #define MAXNBOPT 100    /* max number of different options */
-#define MAXARGSZ 511
+#define MAXARGSZ 2047
 
 #define ARG_IN1  0x01
 #define ARG_OUT1 0x02
@@ -2081,10 +2081,9 @@ int rigctl_parse(RIG *my_rig, FILE *fin, FILE *fout, char *argv[], int argc,
         int j, x;
 
 #ifdef HAVE_READLINE_HISTORY
-        /* Minimum space for 32+1+32+1+128+1+128+1+128+1 = 453 chars, so
-         * allocate 512 chars cleared to zero for safety.
-         */
-        rp_hist_buf = (char *)calloc(512, sizeof(char));
+        /* Command name, " VFO" and up to three " arg" fields, plus the NUL. */
+        rp_hist_buf = (char *)calloc(MAXNAMSIZ + 1 + MAXNAMSIZ
+                                     + 3 * (1 + MAXARGSZ) + 1, sizeof(char));
 #endif
 
         rp_getline("\nRig command: ");
@@ -3472,7 +3471,7 @@ declare_proto_rig(get_vfo_info)
 /* '\get_vfo_list' */
 declare_proto_rig(get_vfo_list)
 {
-    static char prntbuf[256];
+    char prntbuf[256] = "";
 
     ENTERFUNC2;
 
@@ -3483,7 +3482,7 @@ declare_proto_rig(get_vfo_list)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c\n", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
     RETURNFUNC2(RIG_OK);
 }
@@ -3504,11 +3503,62 @@ declare_proto_rig(test)
     RETURNFUNC2(RIG_OK);
 }
 
+struct mode_bandwidths
+{
+    pbwidth_t normal, narrow, wide;
+};
+
+static struct mode_bandwidths rigctl_mode_bandwidths(RIG *rig, rmode_t mode)
+{
+    const struct rig_state *state = STATE(rig);
+    struct mode_bandwidths widths = { 0 };
+
+    if (!(state->mode_list & mode)) { return widths; }
+
+    widths.normal = rig_passband_normal(rig, mode);
+
+    if (!widths.normal) { return widths; }
+
+    if (mode == RIG_MODE_CWR || mode == RIG_MODE_RTTYR)
+    {
+        int has_reverse_filter = 0;
+
+        for (int i = 0; i < HAMLIB_FLTLSTSIZ && state->filters[i].modes; i++)
+        {
+            const struct filter_list *filter = &state->filters[i];
+
+            if (!(filter->modes & mode) || filter->width == RIG_FLT_ANY)
+            {
+                continue;
+            }
+
+            has_reverse_filter = 1;
+
+            if (!widths.narrow && filter->width < widths.normal)
+            {
+                widths.narrow = filter->width;
+            }
+            else if (!widths.wide && filter->width > widths.normal)
+            {
+                widths.wide = filter->width;
+            }
+        }
+
+        if (has_reverse_filter) { return widths; }
+
+        mode = mode == RIG_MODE_CWR ? RIG_MODE_CW : RIG_MODE_RTTY;
+    }
+
+    widths.narrow = rig_passband_narrow(rig, mode);
+    widths.wide = rig_passband_wide(rig, mode);
+    return widths;
+}
+
 /* '\get_modes' */
 declare_proto_rig(get_modes)
 {
-    static char prntbuf[1024];
-    char freqbuf[32];
+    char prntbuf[1024] = "";
+    const char *column_sep = resp_sep == ',' ? "\t" : ",\t";
 
     ENTERFUNC2;
 
@@ -3519,70 +3569,57 @@ declare_proto_rig(get_modes)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
-    fprintf(fout, "\nBandwidths:");
+    fprintf(fout, "Bandwidths:%c", resp_sep);
 
     for (rmode_t mode = 1; mode < RIG_MODE_TESTS_MAX; mode <<= 1)
     {
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode);
+        struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
+        char normal[32], narrow[32], wide[32];
 
-        if (pbnorm == 0)
+        if (widths.normal == 0)
         {
             continue;
         }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        fprintf(fout, "\n\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
+        if (resp_sep == ',')
+        {
+            if (format_protocol_freq(normal, sizeof(normal), widths.normal) != RIG_OK
+                    || format_protocol_freq(narrow, sizeof(narrow), widths.narrow) != RIG_OK
+                    || format_protocol_freq(wide, sizeof(wide), widths.wide) != RIG_OK)
+            {
+                RETURNFUNC2(-RIG_EINVAL);
+            }
+        }
+        else
+        {
+            sprintf_freq(normal, sizeof(normal), widths.normal);
+            sprintf_freq(narrow, sizeof(narrow), widths.narrow);
+            sprintf_freq(wide, sizeof(wide), widths.wide);
+        }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, mode));
-        fprintf(fout, "Narrow: %s,\t", freqbuf);
-
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, mode));
-        fprintf(fout, "Wide: %s", freqbuf);
+        fprintf(fout, "\t%s\tNormal: %s%sNarrow: %s%sWide: %s%c", rig_strrmode(mode),
+                normal, column_sep, narrow, column_sep, wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
 
 declare_proto_rig(get_mode_bandwidths)
 {
-    char freqbuf[32];
+    rmode_t mode = rig_parse_mode(arg1);
+    struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
 
     ENTERFUNC2;
 
-    rmode_t mode = rig_parse_mode(arg1);
-
-    for (rmode_t mode_bit = 1; mode_bit < RIG_MODE_TESTS_MAX; mode_bit <<= 1)
+    if (widths.normal != 0)
     {
-        if (mode_bit != mode) { continue; }
-
-        if (mode == RIG_MODE_CWR) { mode = RIG_MODE_CW; }
-
-        if (mode == RIG_MODE_RTTYR) { mode = RIG_MODE_RTTY; }
-
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode_bit);
-
-        if (pbnorm == 0)
-        {
-            continue;
-        }
-
-//        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz", pbnorm);
-        fprintf(fout, "Mode=%s\n", rig_strrmode(mode_bit));
-        fprintf(fout, "Normal=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_narrow(rig, mode_bit));
-        fprintf(fout, "Narrow=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_wide(rig, mode_bit));
-        fprintf(fout, "Wide=%s", freqbuf);
+        fprintf(fout, "Mode=%s%c", rig_strrmode(mode), resp_sep);
+        fprintf(fout, "Normal=%ldHz%c", widths.normal, resp_sep);
+        fprintf(fout, "Narrow=%ldHz%c", widths.narrow, resp_sep);
+        fprintf(fout, "Wide=%ldHz%c", widths.wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
@@ -5961,15 +5998,87 @@ extern int flrig_cat_string2(RIG *rig, const char *arg, char *value,
                              int value_size);
 extern int flrig_cat_string(RIG *rig, const char *arg);
 
-static void toLowerCase(char *s)
-{
-    if (s == NULL) { return; } // Check if the pointer is NULL
+// bound on discarding non-matching CI-V frames, per expected reply, so a
+// noisy/shared bus can't loop forever
+#define ICOM_CIV_MAX_DISCARD_FRAMES 8
+#define ICOM_CIV_FRAME_MAX 512
 
-    while (*s)   // Iterate until we hit the null terminator of the string
+// number of case-insensitive "xfd" occurrences in s, which may be NULL
+static int count_xfd(const char *s)
+{
+    int count = 0;
+
+    for (; s != NULL && *s != '\0'; s++)
     {
-        *s = tolower((unsigned char) * s); // Convert each character to lowercase
-        s++; // Move to the next character
+        if (strncasecmp(s, "xfd", 3) == 0)
+        {
+            count++;
+        }
     }
+
+    return count;
+}
+
+/*
+ * Collects the CI-V frames addressed to ctrl_id into out, at most limit bytes
+ * and at most expected_frames frames. Each frame is read whole, up to its
+ * 0xFD, so the limit applies to the frames kept and never to the ones
+ * discarded: frames addressed to anyone else, such as the echo of our own
+ * request or traffic for another controller, are dropped. A timeout ends the
+ * collection with whatever has arrived. The kept length goes to out_len.
+ */
+static int icom_collect_replies(hamlib_port_t *rp, unsigned char ctrl_id,
+                                int expected_frames, int limit,
+                                unsigned char *out, int *out_len)
+{
+    static const char frame_end[] = { (char)0xfd, 0 };
+    unsigned char frame[ICOM_CIV_FRAME_MAX];
+    int discarded = 0;
+    int kept = 0;
+
+    *out_len = 0;
+
+    while (kept < expected_frames && *out_len < limit)
+    {
+        int n = read_string(rp, frame, sizeof(frame), frame_end, 1, 0, 1);
+        int room;
+
+        if (n == -RIG_ETIMEOUT || n == 0)
+        {
+            return RIG_OK;
+        }
+
+        if (n < 0)
+        {
+            return n;
+        }
+
+        if (n >= 4 && frame[0] == 0xfe && frame[1] == 0xfe
+                && frame[2] != ctrl_id)
+        {
+            // with echo, every command in the request adds one frame here
+            if (++discarded > ICOM_CIV_MAX_DISCARD_FRAMES * expected_frames)
+            {
+                rig_debug(RIG_DEBUG_ERR,
+                          "%s: gave up after discarding %d non-matching "
+                          "CI-V frames\n", __func__, discarded - 1);
+                return -RIG_EPROTO;
+            }
+
+            rig_debug(RIG_DEBUG_TRACE,
+                      "%s: discarding CI-V echo/foreign frame #%d "
+                      "(to=0x%02X from=0x%02X, %d bytes)\n",
+                      __func__, discarded, frame[2], frame[3], n);
+            continue;
+        }
+
+        room = limit - *out_len;
+        memcpy(out + *out_len, frame, n < room ? n : room);
+        *out_len += n < room ? n : room;
+        kept++;
+    }
+
+    return RIG_OK;
 }
 
 declare_proto_rig(send_cmd)
@@ -6068,6 +6177,13 @@ declare_proto_rig(send_cmd)
         /* must save length to allow 0x00 to be sent as part of a command */
         /* no End Of Message chars */
         eom_buf[0] = '\0';
+
+        /* a CI-V frame always ends with 0xFD; the radio waits for it */
+        if (backend_num == RIG_ICOM && cmd_len > 0
+                && (unsigned char)bufcmd[cmd_len - 1] != 0xfd)
+        {
+            bufcmd[cmd_len++] = (char)0xfd;
+        }
     }
     else if (rig->caps->rig_model == RIG_MODEL_NETRIGCTL)
     {
@@ -6166,22 +6282,77 @@ declare_proto_rig(send_cmd)
         eom_buf[0] = ';';
         eom_buf[1] = 0;
     }
-    else if (strstr(arg1, "xfd") || strstr(arg2, "xfd"))
+    // rigctld answers a NET rigctl client with a text line, not a CI-V frame
+    else if (rig->caps->rig_model != RIG_MODEL_NETRIGCTL
+             && (count_xfd(arg1) > 0 || count_xfd(arg2) > 0))
     {
-        char *s = strdup(arg1);
-        toLowerCase(s);
         // ICOM answer terminator
         eom_buf[0] = 0xfd;
         eom_buf[1] = 0;
-        char *p = strstr(s, "xfd");
+        cmdcount += count_xfd(arg1);
+    }
 
-        while (p)
+    if (backend_num == RIG_ICOM && !simulate)
+    {
+        // our controller ID is the "from" byte after the preamble; the
+        // preamble can be longer than two 0xFE bytes (power-on frames)
+        unsigned char ctrl_id = 0xe0;
+        int replies = 0;
+        int limit = requested_rxbytes >= 0 ? requested_rxbytes : BUFSZ;
+        int len = 0;
+        int i = 0;
+
+        while (i < cmd_len && (unsigned char)bufcmd[i] == 0xfe)
         {
-            cmdcount++;
-            p = strstr(p + 1, "xfd");
+            i++;
         }
 
-        free(s);
+        if (i >= 2 && i + 1 < cmd_len)
+        {
+            ctrl_id = (unsigned char)bufcmd[i + 1];
+        }
+
+        // one reply is expected per command in the request
+        for (i = 0; i < cmd_len; i++)
+        {
+            if ((unsigned char)bufcmd[i] == 0xfd)
+            {
+                replies++;
+            }
+        }
+
+        retval = icom_collect_replies(rp, ctrl_id, replies, limit, buf, &len);
+        rig_flush_force(rp, 1);
+        set_transaction_inactive(rig);
+
+        if (retval != RIG_OK)
+        {
+            RETURNFUNC2(retval);
+        }
+
+        if (len > 0)
+        {
+            char *hexbuf = calloc(len * 5 + 1, 1);
+
+            if (hexbuf == NULL)
+            {
+                RETURNFUNC2(-RIG_ENOMEM);
+            }
+
+            for (int i = 0; i < len; ++i)
+            {
+                char hex[8];
+                SNPRINTF(hex, sizeof(hex), "\\0x%02X", buf[i]);
+                strcat(hexbuf, hex);
+            }
+
+            rig_debug(RIG_DEBUG_TRACE, "%s: binary=%s, len=%d\n", __func__,
+                      hexbuf, len);
+            fprintf(fout, "%s %d\n", hexbuf, len);
+            free(hexbuf);
+        }
+
+        RETURNFUNC2(RIG_OK);
     }
 
     do
@@ -6270,11 +6441,11 @@ declare_proto_rig(send_cmd)
                 strncat(hexbuf, hex, hexbufbytes - 1);
             }
 
-            rig_flush_force(rp, 1);
-            set_transaction_inactive(rig);
-
             rig_debug(RIG_DEBUG_TRACE, "%s: binary=%s, retval=%d\n", __func__, hexbuf,
                       retval);
+
+            rig_flush_force(rp, 1);
+            set_transaction_inactive(rig);
             fprintf(fout, "%s %d\n", hexbuf, retval);
             free(hexbuf);
             RETURNFUNC2(RIG_OK);

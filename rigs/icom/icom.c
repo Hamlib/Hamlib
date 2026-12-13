@@ -9732,7 +9732,7 @@ int icom_decode_event(RIG *rig)
         RETURNFUNC(RIG_OK);
     }
 
-    retval = icom_frame_fix_preamble(frm_len, buf);
+    retval = icom_frame_fix_preamble(frm_len, buf, sizeof(buf));
 
     if (retval < 0)
     {
@@ -9772,12 +9772,6 @@ int icom_decode_event(RIG *rig)
     }
 
     RETURNFUNC(icom_process_async_frame(rig, frm_len, buf));
-}
-
-int icom_read_frame_direct(RIG *rig, size_t buffer_length,
-                           const unsigned char *buffer)
-{
-    return read_icom_frame_direct(RIGPORT(rig), buffer, buffer_length);
 }
 
 int icom_set_raw(RIG *rig, int cmd, int subcmd, int subcmdbuflen,

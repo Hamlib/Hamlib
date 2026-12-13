@@ -2894,36 +2894,30 @@ void test_fill_gap_scaled_under_rate_conversion(void)
 }
 
 
-struct failed_writer_ctx
+struct codec_writer_ctx
 {
     RIG *rig;
     rig_stream_t *stream;
     int ret;
+    size_t written;
 };
 
 static void *blocked_codec_writer(void *arg)
 {
-    struct failed_writer_ctx *c = arg;
+    struct codec_writer_ctx *c = arg;
     struct rig_stream_write_info winfo;
     uint8_t frame[400];
-    size_t written = 0;
 
     memset(&winfo, 0, sizeof(winfo));
     winfo.codec_frame_samples = 480;
     memset(frame, 0x11, sizeof(frame));
     c->ret = rig_stream_write(c->rig, c->stream, frame, sizeof(frame),
-                              &written, 5000, &winfo);
+                              &c->written, 5000, &winfo);
     return NULL;
 }
 
-/* The TX side of the same contract: a writer waiting for ring space wakes with
- * -RIG_EIO, later writes are refused outright, and the write-status waiter
- * delivers the events recorded before the failure and then -RIG_EIO. */
-void test_failed_tx_write_and_status(void)
+static rig_stream_t *open_full_codec_tx(RIG *rig)
 {
-    RIG *rig = setup_rig(&stub_caps_codec_stream);
-    TEST_ASSERT(rig != NULL);
-
     struct rig_stream_config *cfg = rig_stream_config_alloc();
     TEST_ASSERT(cfg != NULL);
     cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
@@ -2943,32 +2937,91 @@ void test_failed_tx_write_and_status(void)
     memset(&winfo, 0, sizeof(winfo));
     winfo.codec_frame_samples = 480;
     memset(frame, 0x22, sizeof(frame));
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 100,
-                                &winfo) == RIG_OK);
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 100,
-                                &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == -RIG_ETIMEOUT);
+    return st;
+}
+
+/* The stub has no consumer, so a writer that holds a reference can only
+ * return when the stream stops or the write times out. */
+static void wait_for_codec_writer(struct codec_writer_ctx *ctx)
+{
+    struct rig_stream_state *ss = STATE(ctx->rig)->stream_state;
+    int64_t deadline = api_now_ms() + 3000;
+    int in_use;
+
+    do
+    {
+        pthread_mutex_lock(&ss->stream_mutex);
+        in_use = ctx->stream->in_use;
+        pthread_mutex_unlock(&ss->stream_mutex);
+
+        if (in_use)
+        {
+            return;
+        }
+
+        usleep(1000);
+    }
+    while (api_now_ms() < deadline);
+
+    TEST_ASSERT_(in_use, "writer never acquired the stream");
+}
+
+void test_close_wakes_blocked_codec_writer(void)
+{
+    RIG *rig = setup_rig(&stub_caps_codec_stream);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *st = open_full_codec_tx(rig);
+    struct codec_writer_ctx ctx = { rig, st, 999, SIZE_MAX };
+    pthread_t th;
+
+    TEST_ASSERT(pthread_create(&th, NULL, blocked_codec_writer, &ctx) == 0);
+    wait_for_codec_writer(&ctx);
+    TEST_CHECK(rig_stream_close(rig, st) == RIG_OK);
+    pthread_join(th, NULL);
+    TEST_CHECK(ctx.ret == -RIG_ENAVAIL);
+    TEST_CHECK(ctx.written == 0);
+    teardown_rig(rig);
+}
+
+/* The TX side of the same contract: a writer waiting for ring space wakes with
+ * -RIG_EIO, later writes are refused outright, and the write-status waiter
+ * delivers the events recorded before the failure and then -RIG_EIO. */
+void test_failed_tx_write_and_status(void)
+{
+    RIG *rig = setup_rig(&stub_caps_codec_stream);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *st = open_full_codec_tx(rig);
 
     struct rig_stream_write_status ev;
     memset(&ev, 0, sizeof(ev));
     ev.event = RIG_STREAM_WRITE_EVENT_UNDERRUN;
     stream_record_write_status(st, &ev, 0);
 
-    struct failed_writer_ctx ctx = { rig, st, 999 };
+    struct codec_writer_ctx ctx = { rig, st, 999, SIZE_MAX };
     struct timespec t0;
     pthread_t th;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     TEST_ASSERT(pthread_create(&th, NULL, blocked_codec_writer, &ctx) == 0);
-    usleep(150 * 1000);
+    wait_for_codec_writer(&ctx);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     stream_mark_failed(st, RIG_COMM_REASON_LINK_TIMEOUT);
     pthread_join(th, NULL);
 
     TEST_CHECK_(ctx.ret == -RIG_EIO, "blocked write returned %d", ctx.ret);
+    TEST_CHECK(ctx.written == 0);
     TEST_CHECK_(ms_since(&t0) < 2000, "writer woke after %ld ms",
                 ms_since(&t0));
 
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
-                                &winfo) == -RIG_EIO);
+    uint8_t frame = 0;
+    size_t written = SIZE_MAX;
+    TEST_CHECK(rig_stream_write(rig, st, &frame, sizeof(frame), &written, 0,
+                                NULL) == -RIG_EIO);
     TEST_CHECK(written == 0);
 
     struct rig_stream_write_status got;
@@ -3273,6 +3326,7 @@ TEST_LIST =
     { "close_unknown_stream",     test_close_unknown_stream },
     { "close_error_releases_stream", test_close_error_releases_stream },
     { "close_wakes_blocked_reader", test_close_wakes_blocked_reader },
+    { "close_wakes_blocked_codec_writer", test_close_wakes_blocked_codec_writer },
     { "failed_wakes_timed_reader", test_failed_wakes_timed_reader },
     { "failed_read_drains_then_eio", test_failed_read_drains_then_eio },
     { "closing_wins_over_failed", test_closing_wins_over_failed },

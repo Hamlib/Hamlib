@@ -1,7 +1,18 @@
 check_PROGRAMS += testelecraft
 TESTS += testelecraft
+testelecraft_SOURCES = testelecraft.c ../rigs/kenwood/k3.c ../rigs/kenwood/kenwood.c
+testelecraft_CPPFLAGS = $(AM_CPPFLAGS) \
+    -Drig_monotonic_ms=testelecraft_monotonic_ms \
+    -Dread_string_direct=testelecraft_read_string_direct
 testelecraft_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testelecraft_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
+	$(top_builddir)/rigs/kenwood/libhamlib-kenwood.la $(LDADD)
+
+check_PROGRAMS += testqmx
+TESTS += testqmx
+testqmx_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testqmx_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/kenwood
+testqmx_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
 	$(top_builddir)/rigs/kenwood/libhamlib-kenwood.la $(LDADD)
 
 check_PROGRAMS += testthd75emu
