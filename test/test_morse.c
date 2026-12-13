@@ -976,6 +976,44 @@ static void test_stop_reaches_a_direct_send_without_a_queue(void)
     rig_cleanup(rig);
 }
 
+/* The TS-480 and TS-2000 send Morse but have no stop_morse.  A send that
+ * waits on the radio there must still see rig_stop_morse(), which then
+ * reports that the rig has no stop of its own. */
+static void test_stop_reaches_a_send_on_a_rig_without_a_backend_stop(void)
+{
+    struct direct_send send = { 0 };
+    struct stop_run stop = { 0 };
+    pthread_t send_thread, stop_thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    morse_caps.stop_morse = NULL;
+
+    stub_holds = 1;
+    stub_waits_for_abort = 1;
+    send.rig = rig;
+    send.text = "E";
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "the backend is waiting on the radio");
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s of the stop");
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    stub_waits_for_abort = 0;
+    pthread_join(send_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    morse_caps.stop_morse = stub_stop_morse;
+    TEST_CHECK(send.send_rc == RIG_OK);
+    TEST_CHECK_(stop.stop_rc == -RIG_ENAVAIL, "the stop returned %d", stop.stop_rc);
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 /* The first send holds the rig lock while the radio takes no more text.
  * A stop and then a second send both queue behind it.  The second send
  * must not hide the stop from the first, and once the first gives up it
@@ -1405,6 +1443,8 @@ TEST_LIST =
       test_direct_send_to_a_vfo_the_rig_refuses },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
+    { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",
+      test_stop_reaches_a_send_on_a_rig_without_a_backend_stop },
     { "a_later_send_does_not_get_ahead_of_a_stop",
       test_a_later_send_does_not_get_ahead_of_a_stop },
     { "second_open_is_refused_and_the_rig_keeps_working",

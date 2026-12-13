@@ -8133,7 +8133,9 @@ static int morse_stop_backend(RIG *rig, vfo_t vfo)
  * \param rig   The rig handle
  * \param vfo   The target VFO
  *
- *  Stops the send morse message.
+ *  Stops the send morse message.  Text still queued is discarded and a
+ *  send in progress gives up, even on a rig that has no stop command of
+ *  its own; -RIG_ENAVAIL then reports that the radio was not told to stop.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -8155,20 +8157,17 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
 
     caps = rig->caps;
 
-    if (caps->stop_morse == NULL)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
     // A send in progress holds the rig lock, maybe while it waits for the
     // radio; this tells it to give up so the stop can get through.  Text
     // the Morse thread has already taken from the queue is dropped too,
     // and no send enters the backend until the backend stop has run.
+    // A rig without a backend stop (TS-480, TS-2000) still gets this, and
+    // waits for the lock only so the send it stopped has let go of it.
     morse_stop_begin(rig);
     morse_test_point(rig, RIG_MORSE_AT_STOP_LOCK);
 
     LOCK(1);
-    retcode = morse_stop_backend(rig, vfo);
+    retcode = caps->stop_morse ? morse_stop_backend(rig, vfo) : -RIG_ENAVAIL;
     morse_stop_end(rig);
     LOCK(0);
     RETURNFUNC(retcode);
