@@ -81,9 +81,11 @@ static int stub_leaves;     /* times a call has left the checkpoint */
  * send that arrives with a stop outstanding returns without sending. */
 static int stub_drops_when_aborted;
 
-/* How the text arrived: number of send_morse() calls and the longest one. */
+/* How the text arrived: number of send_morse() calls and the longest and
+ * shortest one. */
 static int send_calls;
 static int longest_send;
+static int shortest_send;
 
 static int released(void)
 {
@@ -192,6 +194,11 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     if ((int) strlen(msg) > longest_send)
     {
         longest_send = (int) strlen(msg);
+    }
+
+    if (send_calls == 1 || (int) strlen(msg) < shortest_send)
+    {
+        shortest_send = (int) strlen(msg);
     }
 
     pthread_mutex_unlock(&sent_lock);
@@ -322,6 +329,7 @@ static void forget_sent(void)
     sent[0] = '\0';
     send_calls = 0;
     longest_send = 0;
+    shortest_send = 0;
     vfo_call_count = 0;
     pthread_mutex_unlock(&sent_lock);
 }
@@ -847,6 +855,38 @@ static void test_direct_send_honors_the_backend_chunk_size(void)
     TEST_CHECK_(send_calls == 3, "sent in %d calls", send_calls);
     TEST_CHECK_(longest_send == 3, "longest call sent %d characters",
                 longest_send);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    morse_caps.morse_qsize = 0;
+    rig_cleanup(rig);
+}
+
+/* A lone character plays a keyer memory on Yaesu rigs, so the tail of a
+ * longer text must never go out as a call of its own: with 3 characters
+ * a call, "ABCD" goes as "AB" and "CD", directly and through the queue. */
+static void test_text_never_ends_in_a_lone_character(void)
+{
+    RIG *rig;
+
+    morse_caps.morse_qsize = 3;
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "ABCD") == RIG_OK);
+    TEST_CHECK(sent_equals("ABCD"));
+    TEST_CHECK_(send_calls == 2 && shortest_send == 2,
+                "direct: %d calls, shortest %d", send_calls, shortest_send);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+
+    rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse != NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "ABCD") == RIG_OK);
+    wait_until_sent("ABCD");
+    TEST_CHECK(sent_equals("ABCD"));
+    TEST_CHECK_(send_calls == 2 && shortest_send == 2,
+                "queued: %d calls, shortest %d", send_calls, shortest_send);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     morse_caps.morse_qsize = 0;
     rig_cleanup(rig);
@@ -1461,6 +1501,8 @@ TEST_LIST =
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "direct_send_honors_the_backend_chunk_size",
       test_direct_send_honors_the_backend_chunk_size },
+    { "text_never_ends_in_a_lone_character",
+      test_text_never_ends_in_a_lone_character },
     { "direct_send_drops_what_the_queue_drops",
       test_direct_send_drops_what_the_queue_drops },
     { "direct_send_to_another_vfo_is_chunked_under_the_lock",

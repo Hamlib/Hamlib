@@ -296,17 +296,38 @@ static void morse_stop_and_empty_queue(RIG *rig)
 }
 
 /*
- * Takes up to max characters from the Morse queue into buf (NUL
- * terminated), and the stop count they were taken under, in one step
- * under the queue's mutex.  Returns the number taken.
+ * How many of the len characters still to send go in the next call, at
+ * most chunk.  A text of one character means a stored message on several
+ * rigs (newcat and the FTX-1 play keyer memory "1".."5", and refuse other
+ * single characters), so a longer text never leaves one character for a
+ * call of its own: with 50 a call, 51 characters go as 49 and 2.
+ */
+static int morse_next_chunk(int len, int chunk)
+{
+    if (len <= chunk)
+    {
+        return len;
+    }
+
+    return len - chunk == 1 ? chunk - 1 : chunk;
+}
+
+/*
+ * Takes the next piece of the Morse queue, up to max characters, into buf
+ * (NUL terminated), and the stop count it was taken under, in one step
+ * under the queue's mutex.  The piece is cut as morse_next_chunk() cuts
+ * direct text.  Returns the number of characters taken.
  */
 static int morse_take_queued(RIG *rig, char *buf, int max, int *seq)
 {
     FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    int queued;
     int n;
 
     pthread_mutex_lock(&fifo->mutex);
     *seq = morse_send_issued(rig);
+    queued = (fifo->tail - fifo->head + HAMLIB_FIFO_SIZE) % HAMLIB_FIFO_SIZE;
+    max = morse_next_chunk(queued, max);
 
     for (n = 0; n < max && fifo->head != fifo->tail; n++)
     {
@@ -7991,7 +8012,7 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 
     while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
     {
-        int n = len > chunk ? chunk : len;
+        int n = morse_next_chunk(len, chunk);
         char next = piece[n];
 
         piece[n] = '\0';
