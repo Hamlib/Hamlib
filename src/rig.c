@@ -7940,6 +7940,8 @@ static int morse_chunk_size(const RIG *rig)
  * Hands msg to the backend in pieces it can take, under the rig lock.
  * A backend sends at most morse_chunk_size() characters per call and
  * reports success for them, so a longer text would lose its tail.
+ * The text is filtered as the queue filters it (hl_morse_char()) first:
+ * on the FTX-1, "2\n" must play memory 2 here too, not be stored as text.
  * A send to another VFO switches to it and back under the same lock, so
  * no other call sees the rig on the wrong VFO in between.
  */
@@ -7947,16 +7949,28 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
 {
     const struct rig_caps *caps = rig->caps;
     const int chunk = morse_chunk_size(rig);
-    int len = strlen(msg);
+    int len = 0;
     int retcode = RIG_OK;
     int switch_vfo;
     vfo_t curr_vfo = RIG_VFO_NONE;
-    char *piece = calloc(1, chunk + 1);
+    char *text = malloc(strlen(msg) + 1);
+    char *piece;
 
-    if (piece == NULL)
+    if (text == NULL)
     {
         return -RIG_ENOMEM;
     }
+
+    for (; *msg != '\0'; msg++)
+    {
+        if (hl_morse_char(*msg))
+        {
+            text[len++] = *msg;
+        }
+    }
+
+    text[len] = '\0';
+    piece = text;
 
     morse_send_lock(rig, morse_send_issued(rig));
     curr_vfo = rig_get_current_vfo_state(rig);
@@ -7978,11 +7992,12 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
     while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
     {
         int n = len > chunk ? chunk : len;
+        char next = piece[n];
 
-        memcpy(piece, msg, n);
         piece[n] = '\0';
         retcode = caps->send_morse(rig, vfo, piece);
-        msg += n;
+        piece[n] = next;
+        piece += n;
         len -= n;
     }
 
@@ -7998,7 +8013,7 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
     }
 
     LOCK(0);
-    free(piece);
+    free(text);
     return retcode;
 }
 

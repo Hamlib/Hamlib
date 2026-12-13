@@ -852,6 +852,30 @@ static void test_direct_send_honors_the_backend_chunk_size(void)
     rig_cleanup(rig);
 }
 
+/* The direct path drops what the queue drops: CR, LF and characters with
+ * the high bit set.  On the FTX-1 a lone digit plays a keyer memory, so
+ * "2\n" must reach the backend as "2", as it does through the queue. */
+static void test_direct_send_drops_what_the_queue_drops(void)
+{
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "2\n") == RIG_OK);
+    TEST_CHECK(sent_equals("2"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 1 && longest_send == 1,
+                "one call of %d characters (%d calls)", longest_send, send_calls);
+    forget_sent();
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "\xc3\xa9" "E\r\nT") == RIG_OK);
+    TEST_CHECK(sent_equals("ET"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 /* A send to another VFO goes to the backend directly, with or without a
  * queue.  It must be chunked like a send to the current VFO, and the rig
  * lock must be held from the switch to that VFO until the switch back. */
@@ -1437,6 +1461,8 @@ TEST_LIST =
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
     { "direct_send_honors_the_backend_chunk_size",
       test_direct_send_honors_the_backend_chunk_size },
+    { "direct_send_drops_what_the_queue_drops",
+      test_direct_send_drops_what_the_queue_drops },
     { "direct_send_to_another_vfo_is_chunked_under_the_lock",
       test_direct_send_to_another_vfo_is_chunked_under_the_lock },
     { "direct_send_to_a_vfo_the_rig_refuses",
