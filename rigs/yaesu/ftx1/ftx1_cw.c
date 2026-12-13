@@ -269,6 +269,13 @@ int ftx1_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         {
             return err;
         }
+
+        /* A stop that arrived during the KM write is waiting for the rig
+         * lock; playing the memory now would start ahead of it. */
+        if (rig_morse_abort_requested(rig))
+        {
+            return RIG_OK;
+        }
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: playing TEXT memory %d\n", __func__, slot);
