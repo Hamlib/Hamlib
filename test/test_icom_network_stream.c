@@ -45,6 +45,7 @@
 #include "network_proto.h"
 #include "icom.h"
 #include "icom_defs.h"
+#include "icom_network.h"
 #include "network_session.h"
 
 /* Open the IC-7610 network model against the mock radio on loopback. Returns
@@ -2646,6 +2647,195 @@ done:
     pthread_mutex_destroy(&gate.release);
 }
 
+struct tx_wait_status_context
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int result;
+};
+
+static void *wait_tx_write_status(void *arg)
+{
+    struct tx_wait_status_context *ctx = arg;
+    struct rig_stream_write_status status;
+
+    memset(&status, 0, sizeof(status));
+    ctx->result = rig_stream_wait_write_status(ctx->rig, ctx->stream, &status,
+        5000);
+    return NULL;
+}
+
+/* An unrecoverable TX encode failure must mark the TX stream failed, stop the
+ * TX worker, wake blocked write-status waiters, reject further writes, and
+ * fence prior replay history while leaving the session and duplex RX healthy. */
+static void test_tx_encode_failure_fails_stream_and_fences_replay(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *session;
+    rig_stream_t *rx = NULL;
+    rig_stream_t *tx = NULL;
+    RIG *rig = NULL;
+    int16_t frame[960];
+    int16_t rx_buf[32];
+    size_t written = 0;
+    size_t rx_read = 0;
+    struct tx_wait_status_context wait_ctx = { NULL, NULL, -999 };
+    pthread_t wait_thread;
+    int wait_started = 0;
+
+    for (size_t i = 0; i < 960; i++)
+    {
+        frame[i] = 1000;
+    }
+
+    mock_start(&mock);
+    /* net_tx_codec=2 is PCMU (mu-law), exercising the real codec encode path. */
+    rig = open_against_mock(&mock, "net_tx_codec=2");
+
+    if (!TEST_CHECK(rig != NULL)) { goto done; }
+
+    session = ((struct icom_priv_data *)STATE(rig)->priv)->netsession;
+
+    if (!TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                &rx) == RIG_OK))
+    {
+        goto done;
+    }
+
+    /* Drain the startup mock_audio packet (sequence 0) so the post-failure RX
+     * check proves fresh post-failure packets still arrive. */
+    if (!TEST_CHECK(rig_stream_read(rig, rx, rx_buf, sizeof(rx_buf), &rx_read,
+                                    1000, NULL) == RIG_OK && rx_read > 0))
+    {
+        goto done;
+    }
+
+    if (!TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                &tx) == RIG_OK))
+    {
+        goto done;
+    }
+
+    /* Frame 1 encodes to 960 bytes of mu-law and travels in one packet. */
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+
+    if (!TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, 960))
+            || !TEST_CHECK(mock.audio_tx_packets == 1
+                           && mock.audio_tx_bytes == 960))
+    {
+        goto done;
+    }
+
+    uint16_t seq0 = (uint16_t)mock.audio_tx_sequences[0];
+    assert_replay_replays_audio(&mock, seq0, 960);
+    int pkts_after_replay = mock.audio_tx_packets;
+    int bytes_after_replay = mock.audio_tx_bytes;
+
+    wait_ctx.rig = rig;
+    wait_ctx.stream = tx;
+
+    if (!TEST_CHECK(pthread_create(&wait_thread, NULL, wait_tx_write_status,
+                                   &wait_ctx) == 0))
+    {
+        goto done;
+    }
+
+    wait_started = 1;
+
+    int waiting = 0;
+
+    for (int i = 0; i < 500 && !waiting; i++)
+    {
+        pthread_mutex_lock(&tx->ringbuf.lock);
+        waiting = tx->blocked_waiters > 0;
+        pthread_mutex_unlock(&tx->ringbuf.lock);
+
+        if (!waiting) { hl_usleep(1000); }
+    }
+
+    if (!TEST_CHECK(waiting)) { goto done; }
+
+    /* Fail encoding of frame 2: the TX stream must transition to failed. */
+    icom_network_stream_test_fail_next_tx_encode(tx);
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == -RIG_EIO);
+
+    pthread_join(wait_thread, NULL);
+    wait_started = 0;
+    TEST_CHECK(wait_ctx.result == -RIG_EIO);
+    TEST_CHECK(stream_is_failed(tx));
+
+    /* Subsequent writes must be rejected and no further packets sent. */
+    written = 99;
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == -RIG_EIO);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(mock.audio_tx_packets == pkts_after_replay);
+
+    /* Worker exit fences replay history before rig_stream_close(): frame 1
+     * must answer IDLE instead of replaying audio from the failed TX stream. */
+    assert_replay_answers_idle(&mock, seq0);
+
+    /* Session and duplex RX remain healthy: a fresh sequence-1 packet arrives
+     * with its distinct sample payload. */
+    TEST_CHECK(icom_network_session_is_valid(session));
+    memset(rx_buf, 0, sizeof(rx_buf));
+    mock.audio_script[0] = 1;
+    mock.audio_script_bytes[0] = 16;
+    mock.audio_script_count = 1;
+    mock.audio_script_go = 1;
+    TEST_CHECK(rig_stream_read(rig, rx, rx_buf, sizeof(rx_buf), &rx_read,
+                               1000, NULL) == RIG_OK);
+    TEST_CHECK(rx_read == 16);
+    TEST_CHECK(rx_buf[0] == 1);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    tx = NULL;
+
+    /* Reopening a fresh TX stream succeeds and transmits cleanly. */
+    if (!TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                &tx) == RIG_OK))
+    {
+        goto done;
+    }
+
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, pkts_after_replay + 1,
+            bytes_after_replay + 960));
+    TEST_CHECK(mock.audio_tx_packets == pkts_after_replay + 1);
+
+done:
+
+    if (tx != NULL)
+    {
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+        tx = NULL;
+    }
+
+    if (wait_started) { pthread_join(wait_thread, NULL); }
+
+    if (rx != NULL) { TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK); }
+
+    if (rig != NULL)
+    {
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
     { "rig_open_close",            test_stream_rig_open_close },
@@ -2690,5 +2880,6 @@ TEST_LIST =
     { "drain_close_takes_precedence_over_session_loss", test_drain_close_takes_precedence_over_session_loss },
     { "drain_wakes_on_mid_wait_session_loss", test_drain_wakes_on_mid_wait_session_loss },
     { "drain_reports_stale_generation_after_reconnect", test_drain_reports_stale_generation_after_reconnect },
+    { "tx_encode_failure_fails_stream_and_fences_replay", test_tx_encode_failure_fails_stream_and_fences_replay },
     { NULL, NULL }
 };
