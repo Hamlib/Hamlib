@@ -276,6 +276,7 @@ struct icom_network_stream_state
     HAMLIB_ATOMIC int running;  /* thread stop flag; read by the stream thread */
     int tx_dispatch_status;   /* ring lock: OK idle, ETIMEOUT pending, EIO failed */
     unsigned tx_send_errors;  /* failed wire sends; first one is logged */
+    HAMLIB_ATOMIC int fail_next_tx_encode; /* test fault for encode failure */
     int thread_started;
     enum icom_network_audio_user audio_user;
     unsigned generation;     /* the session connection this stream runs on */
@@ -670,6 +671,7 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
                                      size_t frame_bytes, const uint8_t **out)
 {
     size_t enc_bytes = 0;
+    size_t dst_cap;
 
     /* A linear-PCM stream already holds the wire layout, so there is no
      * encoding step at all: the frame goes out as it came off the ring. */
@@ -679,11 +681,19 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
         return frame_bytes;
     }
 
+    dst_cap = st->encode_buffer_length;
+
+    if (st->fail_next_tx_encode
+            && atomic_exchange(&st->fail_next_tx_encode, 0))
+    {
+        dst_cap = 0;
+    }
+
     *out = st->encode_buffer;
 
     if (rig_audio_convert_from_pcm(st->codec, RIG_STREAM_FORMAT_PCM_S16,
                                    st->pcm_buffer, frame_bytes,
-                                   st->encode_buffer, st->encode_buffer_length,
+                                   st->encode_buffer, dst_cap,
                                    &enc_bytes) != RIG_OK)
     {
         return 0;
@@ -772,17 +782,29 @@ static void *icom_network_tx_thread(void *arg)
 
         enc_bytes = icom_network_tx_encode(st, frame_bytes, &wire);
 
-        if (enc_bytes > 0)
+        if (enc_bytes == 0)
         {
-            send_ret = icom_network_tx_send_fragments(st, wire, enc_bytes);
+            rig_debug(RIG_DEBUG_ERR, "%s: TX audio encode failed\n", __func__);
+            icom_network_audio_tx_fence(st->sess, st->generation, st->tx_epoch);
+            stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            pthread_mutex_lock(&st->stream->ringbuf.lock);
+            st->tx_dispatch_status = -RIG_EIO;
+            pthread_mutex_unlock(&st->stream->ringbuf.lock);
+            break;
+        }
+
+        send_ret = icom_network_tx_send_fragments(st, wire, enc_bytes);
+
+        if (send_ret == -RIG_ENAVAIL)
+        {
+            break;
         }
 
         pthread_mutex_lock(&st->stream->ringbuf.lock);
 
         if (st->tx_dispatch_status == -RIG_ETIMEOUT)
         {
-            st->tx_dispatch_status = enc_bytes && send_ret == RIG_OK
-                                     && !st->tx_send_errors
+            st->tx_dispatch_status = send_ret == RIG_OK && !st->tx_send_errors
                                      ? RIG_OK : -RIG_EIO;
         }
 
@@ -1091,6 +1113,20 @@ static int icom_network_stream_drain(RIG *rig, struct rig_stream *stream,
     }
 
     return stream_drain_ring(stream, timeout_ms, NULL);
+}
+
+void icom_network_stream_test_fail_next_tx_encode(struct rig_stream *stream)
+{
+    struct icom_network_stream_state *st;
+
+    if (stream == NULL) { return; }
+
+    st = stream->backend_priv;
+
+    if (st != NULL)
+    {
+        st->fail_next_tx_encode = 1;
+    }
 }
 
 static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
