@@ -12,7 +12,7 @@
 #undef read_string_direct
 #include <math.h>
 #include <pthread.h>
-#include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -1365,14 +1365,78 @@ enum
 };
 
 static int confirmation_clock_ms;
-static int scripted_confirmation_ms;
+static int scripted_clock_ms;
+
+struct reply_gate
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    int waiting;
+    int released;
+};
+
+#define REPLY_GATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0 }
+
+static int wait_for_stage(struct reply_gate *gate, int *value, int stage)
+{
+    struct timespec end = {time(NULL) + 6, 0};
+    while (*value < stage)
+    {
+        if (pthread_cond_timedwait(&gate->condition, &gate->mutex, &end))
+        { return -1; }
+    }
+    return 0;
+}
+
+static int hold_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->waiting = stage;
+    pthread_cond_signal(&gate->condition);
+    int result = wait_for_stage(gate, &gate->released, stage);
+    pthread_mutex_unlock(&gate->mutex);
+    return result;
+}
+
+static void release_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->released = stage;
+    pthread_cond_signal(&gate->condition);
+    pthread_mutex_unlock(&gate->mutex);
+}
+
+static void destroy_gate(struct reply_gate *gate)
+{
+    pthread_cond_destroy(&gate->condition);
+    pthread_mutex_destroy(&gate->mutex);
+}
+
+/* Only the CAT reader accesses this script. The peer shares the gate. */
+static struct reply_gate *timeout_gate;
+static const char *timeout_prefix;
+
+static void expect_read_timeout(struct reply_gate *gate, const char *prefix)
+{
+    timeout_gate = gate;
+    timeout_prefix = prefix;
+}
+
+static int finish_read_timeout(struct reply_gate *gate)
+{
+    int missed = timeout_gate != NULL;
+    timeout_gate = NULL;
+    release_reply(gate, 1);
+    return missed;
+}
+
 static int second_confirmation_readback;
 static int confirmation_read_timeout_ms;
 static int confirmation_read_past_deadline;
 
 int64_t testelecraft_monotonic_ms(void)
 {
-    if (scripted_confirmation_ms) { return scripted_confirmation_ms; }
+    if (scripted_clock_ms) { return scripted_clock_ms; }
 
     int now = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
     return now ? now : rig_monotonic_ms();
@@ -1385,7 +1449,7 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
     int timeout = port->timeout;
     int controlled_clock = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
 
-    if (controlled_clock || scripted_confirmation_ms)
+    if (controlled_clock || scripted_clock_ms)
     {
         if (controlled_clock >= CONFIRMATION_CLOCK_START_MS + SETTER_TIMEOUT_MS)
         {
@@ -1396,15 +1460,34 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
         port->timeout = PEER_WATCHDOG_MS;
     }
 
+    /* Start the real timeout only after the expected bytes were consumed
+     * and the peer has received the command and withheld its reply. */
+    int expiring = timeout_gate && !*timeout_prefix;
+    if (expiring)
+    {
+        pthread_mutex_lock(&timeout_gate->mutex);
+        int ready = wait_for_stage(timeout_gate, &timeout_gate->waiting, 1);
+        pthread_mutex_unlock(&timeout_gate->mutex);
+        port->timeout = timeout;
+        if (ready != 0) { return -RIG_EIO; }
+    }
+
     int retval = read_string_direct(port, buffer, size, stopset, stopset_len,
                                     flush, expected_len);
     port->timeout = timeout;
 
+    if (expiring && retval == -RIG_ETIMEOUT) { timeout_gate = NULL; }
+    else if (timeout_gate && retval == 1)
+    {
+        if (expiring || buffer[0] != (unsigned char)*timeout_prefix) { return -RIG_EPROTO; }
+        timeout_prefix++;
+    }
+
     /* Bound repeated confirmation attempts without charging for the length
      * of a CAT reply or scheduling delays between single-byte reads. */
-    if (scripted_confirmation_ms && retval == 1 && buffer[0] == ';')
+    if (scripted_clock_ms && retval == 1 && buffer[0] == ';')
     {
-        scripted_confirmation_ms += 25;
+        scripted_clock_ms += 25;
     }
 
     /* Let the second FA reply start in time and expire before it finishes. */
@@ -1736,7 +1819,7 @@ static int run_setter_case(const struct setter_case *test)
     }
     else if (!test->verify_timeout && !test->timeout_readback && !test->retry_id)
     {
-        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     }
 
     if (test->vfo == RIG_VFO_NONE)
@@ -1847,7 +1930,7 @@ static int run_setter_case(const struct setter_case *test)
     rig_cleanup(rig);
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
-    scripted_confirmation_ms = 0;
+    scripted_clock_ms = 0;
     __atomic_store_n(&confirmation_clock_ms, 0, __ATOMIC_RELAXED);
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
@@ -1905,12 +1988,8 @@ struct recovery_peer
     int generic_setter;
     const char *setter_rejection;
     int partial;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int expect_peer_command(int fd, const char *expected)
@@ -1947,7 +2026,6 @@ static void *run_recovery_peer(void *arg)
     struct recovery_peer *peer = arg;
 
     peer->status = 1;
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
     if (peer->generic_setter)
     {
@@ -1969,12 +2047,7 @@ static void *run_recovery_peer(void *arg)
 
     if (peer->partial && write_all(peer->fd, "FA000", 5) != 0) { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-    peer->waiting = 1;
-
-    while (!peer->released) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (!peer->setter_rejection && hold_reply(&peer->gate, 1)) { return NULL; }
 
     /* The abandoned response must not satisfy the next operation. */
     const char *abandoned = peer->partial ? "28075000;ID017;"
@@ -2016,8 +2089,7 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     {
         .reader = reader, .partial = partial,
         .generic_setter = generic_setter, .setter_rejection = setter_rejection,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
 
     if (open_test_connection(sockets) != 0) { return 1; }
@@ -2048,15 +2120,16 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (!setter_rejection)
+    {
+        expect_read_timeout(&peer.gate, generic_setter ? "FA000"
+                            : partial ? "ID017;FA000" : "ID017;");
+    }
     first = generic_setter ? kenwood_transaction(rig, "MD1", NULL, 0)
             : kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply));
-    pthread_mutex_lock(&peer.mutex);
-    int waited = peer.waiting;
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-    RIGPORT(rig)->timeout = 1000;
+    int waited = !finish_read_timeout(&peer.gate);
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
     if (reader == RECOVERY_RAW)
     {
         second = rig_send_raw(rig, (const unsigned char *)"FA;", 3,
@@ -2075,8 +2148,8 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     close_test_socket(sockets[1]);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     int expected_second = reader == RECOVERY_RAW ? 14 : RIG_OK;
     const char *expected_reply = reader == RECOVERY_RAW ? "FA00028076000;"
@@ -2146,7 +2219,7 @@ static int run_failed_write_reset_case(int raw_write)
     peer.fd = sockets[1];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
 
     if (rig_send_raw(rig, (const unsigned char *)"FA;", 3, NULL, 0, NULL)
             != -RIG_EIO) { failed = 1; }
@@ -2162,6 +2235,7 @@ static int run_failed_write_reset_case(int raw_write)
         return 1;
     }
 
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     if (kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
@@ -2175,6 +2249,7 @@ static int run_failed_write_reset_case(int raw_write)
     if (kenwood_transaction(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
+    scripted_clock_ms = 0;
     STATE(rig)->comm_state = 0;
 
     finish_test_writes(sockets[0]);
@@ -2491,12 +2566,8 @@ struct query_failure_peer
     int tx;
     int setters;
     int failed;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     freq_t frequency;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int query_failure_command(struct query_failure_peer *peer, const char *command)
@@ -2523,11 +2594,7 @@ static int query_failure_command(struct query_failure_peer *peer, const char *co
 
             if (!test->reply && !test->backlog)
             {
-                pthread_mutex_lock(&peer->mutex);
-                peer->waiting = 1;
-                while (!peer->released)
-                { pthread_cond_wait(&peer->condition, &peer->mutex); }
-                pthread_mutex_unlock(&peer->mutex);
+                if (hold_reply(&peer->gate, 1)) { return -1; }
 
                 if (test->missing_marker) { return 0; }
                 const char *stale = test->partial ? "1;" : "TQ1;";
@@ -2558,7 +2625,6 @@ static void *run_query_failure_peer(void *arg)
     struct query_failure_peer *peer = arg;
     char command[64];
 
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
     while (read_command(peer->fd, command, sizeof(command)) == 0)
     {
@@ -2582,8 +2648,7 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     struct query_failure_peer peer =
     {
         .test = test, .frequency = 7074000,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
@@ -2593,8 +2658,8 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = serial ? RIG_PORT_SERIAL : RIG_PORT_NETWORK;
-    /* The backlog case must reach the frame limit before its time limit. */
-    RIGPORT(rig)->timeout = test->backlog ? 3000
+    /* Budget for the frame limit and for draining the remaining reports on retry. */
+    RIGPORT(rig)->timeout = test->backlog ? 5000
                             : (test->expected == -RIG_ETIMEOUT ? 300 : 1000);
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
@@ -2612,19 +2677,19 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (test->expected == -RIG_ETIMEOUT)
+    {
+        expect_read_timeout(&peer.gate, test->transmit ? "ID017;" : test->partial ? "TQ" : "");
+    }
     int first = test->transmit ? rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_ON)
                 : rig_get_ptt(rig, RIG_VFO_A, &ptt);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     if (first != test->expected || priv->k4_stream_unusable) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    if (!test->reply && !test->backlog && !peer.waiting) { failed = 1; }
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-
-    if (!test->missing_marker) { RIGPORT(rig)->timeout = 1000; }
+    if (finish_read_timeout(&peer.gate)) { failed = 1; }
+    if (test->missing_marker) { scripted_clock_ms = 0; }
+    else if (!test->backlog) { RIGPORT(rig)->timeout = 1000; }
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
     int set_frequency = RIG_OK;
     int stop_transmit = RIG_OK;
@@ -2637,9 +2702,7 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         if (second != RIG_OK || ptt != RIG_PTT_OFF || priv->k4_marker_pending)
         { failed = 1; }
         RIGPORT(rig)->timeout = 1000;
-        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
         set_frequency = rig_set_freq(rig, RIG_VFO_A, 7075000);
-        scripted_confirmation_ms = 0;
         if (test->transmit) { stop_transmit = rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF); }
         if (set_frequency != RIG_OK || stop_transmit != RIG_OK) { failed = 1; }
     }
@@ -2651,9 +2714,10 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
+    if (!test->missing_marker && peer.queries != 2 + test->transmit) { failed = 1; }
     if (test->missing_marker && (peer.queries != 1 || peer.markers != 1)) { failed = 1; }
     if (!test->missing_marker && peer.setters != 1) { failed = 1; }
     if (peer.tx != test->transmit || peer.rx != test->transmit) { failed = 1; }
@@ -2740,6 +2804,7 @@ static int run_query_contract_case(int power_retry)
     }
     else
     {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
         const char *invalid[] = { NULL, "", "FA;FB", "FA;\r" };
         for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
         {
@@ -2764,6 +2829,7 @@ static int run_query_contract_case(int power_retry)
         }
     }
 
+    scripted_clock_ms = 0;
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
     close_test_socket(sockets[0]);
@@ -3196,10 +3262,10 @@ static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
 
     if (!failed)
     {
-        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
         int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, mode,
                                          RIG_PASSBAND_NOCHANGE);
-        scripted_confirmation_ms = 0;
+        scripted_clock_ms = 0;
         finish_test_writes(sockets[0]);
         pthread_join(thread, NULL);
 
