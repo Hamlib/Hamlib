@@ -353,7 +353,9 @@ drain checks progress without forcing the worker to pad.
 
 If the worker cannot encode a frame or send a fragment, subsequent drains
 return `-RIG_EIO` immediately, even if newer audio is pending. The worker
-continues attempting later frames. Reopening the stream clears the error.
+continues attempting later frames. If the underlying session ends, the TX
+stream is marked failed so further writes and drains return `-RIG_EIO`.
+Reopening the stream clears the error.
 
 ### Packet loss on audio and I/Q
 
