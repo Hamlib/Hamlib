@@ -3590,6 +3590,213 @@ void test_close_waits_for_inflight_call(void)
 }
 
 
+struct cancel_hook_ctx
+{
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int drain_entered;
+    int drain_returned;
+    int cancel_calls;
+    int cancel_saw_closing;
+    int cancel_saw_failed;
+    uint32_t cancel_saw_reason;
+    int cancel_before_close_hook;
+    int close_hook_calls;
+    int close_hook_saw_drain_returned;
+};
+
+static void test_cancel_cb(struct rig_stream *stream)
+{
+    struct cancel_hook_ctx *ctx = stream->backend_priv;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->cancel_calls++;
+    ctx->cancel_saw_closing = stream->ringbuf.closing;
+    ctx->cancel_saw_failed = stream->ringbuf.failed;
+    ctx->cancel_saw_reason = stream->fail_reason;
+
+    if (ctx->close_hook_calls == 0)
+    {
+        ctx->cancel_before_close_hook = 1;
+    }
+
+    pthread_cond_broadcast(&ctx->cond);
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static int cancel_test_drain_hook(RIG *rig, struct rig_stream *stream,
+                                  int timeout_ms)
+{
+    (void)rig;
+    struct cancel_hook_ctx *ctx = stream->backend_priv;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms > 0 ? (timeout_ms + 999) / 1000 : 5;
+
+    pthread_mutex_lock(&ctx->lock);
+    ctx->drain_entered = 1;
+    pthread_cond_broadcast(&ctx->cond);
+
+    while (ctx->cancel_calls == 0)
+    {
+        if (pthread_cond_timedwait(&ctx->cond, &ctx->lock, &deadline)
+                == ETIMEDOUT)
+        {
+            ctx->drain_returned = 1;
+            pthread_mutex_unlock(&ctx->lock);
+            return -RIG_ETIMEOUT;
+        }
+    }
+
+    ctx->drain_returned = 1;
+    pthread_mutex_unlock(&ctx->lock);
+    return -RIG_ENAVAIL;
+}
+
+static int cancel_test_close_hook(RIG *rig, struct rig_stream *stream)
+{
+    (void)rig;
+    struct cancel_hook_ctx *ctx = stream->backend_priv;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->close_hook_calls++;
+    ctx->close_hook_saw_drain_returned = ctx->drain_returned;
+    pthread_mutex_unlock(&ctx->lock);
+    return RIG_OK;
+}
+
+struct cancel_drain_thread_ctx
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int ret;
+};
+
+static void *cancel_drain_thread(void *arg)
+{
+    struct cancel_drain_thread_ctx *d = arg;
+    d->ret = rig_stream_drain(d->rig, d->stream, 5000);
+    return NULL;
+}
+
+/* stream_teardown() must invoke stream->cancel under ringbuf.lock before
+ * waiting for in-flight API calls (such as a blocking stream_drain hook) and
+ * before calling backend stream_close(). */
+void test_cancel_runs_on_close_before_inflight_drain(void)
+{
+    struct rig_caps caps = stub_caps_ratio_stream;
+    caps.stream_drain = cancel_test_drain_hook;
+    caps.stream_close = cancel_test_close_hook;
+
+    RIG *rig = setup_rig(&caps);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 2056000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct cancel_hook_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    pthread_mutex_init(&ctx.lock, NULL);
+    pthread_cond_init(&ctx.cond, NULL);
+
+    stream->backend_priv = &ctx;
+    stream->cancel = test_cancel_cb;
+
+    struct cancel_drain_thread_ctx dctx = { rig, stream, RIG_OK };
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, cancel_drain_thread, &dctx) == 0);
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&ctx.lock);
+
+    while (!ctx.drain_entered)
+    {
+        if (pthread_cond_timedwait(&ctx.cond, &ctx.lock, &deadline)
+                == ETIMEDOUT)
+        {
+            break;
+        }
+    }
+
+    int entered = ctx.drain_entered;
+    pthread_mutex_unlock(&ctx.lock);
+    TEST_ASSERT(entered == 1);
+
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    pthread_join(th, NULL);
+
+    TEST_CHECK(dctx.ret == -RIG_ENAVAIL);
+    TEST_CHECK(ctx.cancel_calls == 1);
+    TEST_CHECK(ctx.cancel_saw_closing == 1);
+    TEST_CHECK(ctx.cancel_saw_failed == 0);
+    TEST_CHECK(ctx.cancel_before_close_hook == 1);
+    TEST_CHECK(ctx.close_hook_calls == 1);
+    TEST_CHECK(ctx.close_hook_saw_drain_returned == 1);
+
+    pthread_cond_destroy(&ctx.cond);
+    pthread_mutex_destroy(&ctx.lock);
+    teardown_rig(rig);
+}
+
+/* stream_mark_failed() must invoke stream->cancel once on the first failure
+ * with failed and fail_reason visible, and neither a repeat failure nor a
+ * later rig_stream_close() may invoke it again. */
+void test_cancel_runs_once_on_failure_before_close(void)
+{
+    struct rig_caps caps = stub_caps_ratio_stream;
+    caps.stream_close = cancel_test_close_hook;
+
+    RIG *rig = setup_rig(&caps);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 2056000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct cancel_hook_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    pthread_mutex_init(&ctx.lock, NULL);
+    pthread_cond_init(&ctx.cond, NULL);
+
+    stream->backend_priv = &ctx;
+    stream->cancel = test_cancel_cb;
+
+    stream_mark_failed(stream, RIG_COMM_REASON_PEER_DISCONNECT);
+
+    TEST_CHECK(ctx.cancel_calls == 1);
+    TEST_CHECK(ctx.cancel_saw_failed == 1);
+    TEST_CHECK(ctx.cancel_saw_closing == 0);
+    TEST_CHECK(ctx.cancel_saw_reason == RIG_COMM_REASON_PEER_DISCONNECT);
+    TEST_CHECK(ctx.cancel_before_close_hook == 1);
+
+    stream_mark_failed(stream, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_CHECK(ctx.cancel_calls == 1);
+
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_CHECK(ctx.cancel_calls == 1);
+    TEST_CHECK(ctx.close_hook_calls == 1);
+
+    pthread_cond_destroy(&ctx.cond);
+    pthread_mutex_destroy(&ctx.lock);
+    teardown_rig(rig);
+}
+
+
 /* The struct_size field is the ABI forward-compatibility gate: rig_stream_open
  * rejects a zero struct_size and copies min(struct_size, sizeof) over a zeroed
  * target, so an older/smaller or newer/larger caller struct stays safe. */
@@ -3839,6 +4046,8 @@ TEST_LIST =
     { "fill_gap_scaled_under_rate_conversion", test_fill_gap_scaled_under_rate_conversion },
     { "failed_codec_read_drains_then_eio", test_failed_codec_read_drains_then_eio },
     { "close_waits_for_inflight_call", test_close_waits_for_inflight_call },
+    { "cancel_runs_on_close_before_inflight_drain", test_cancel_runs_on_close_before_inflight_drain },
+    { "cancel_runs_once_on_failure_before_close", test_cancel_runs_once_on_failure_before_close },
     { "read_block_forever_until_close", test_read_block_forever_until_close },
     { "caps_struct_layout",       test_caps_struct_layout },
     { "struct_size_gate",         test_struct_size_gate },
