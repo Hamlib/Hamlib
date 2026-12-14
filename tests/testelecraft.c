@@ -1365,12 +1365,15 @@ enum
 };
 
 static int confirmation_clock_ms;
+static int scripted_confirmation_ms;
 static int second_confirmation_readback;
 static int confirmation_read_timeout_ms;
 static int confirmation_read_past_deadline;
 
 int64_t testelecraft_monotonic_ms(void)
 {
+    if (scripted_confirmation_ms) { return scripted_confirmation_ms; }
+
     int now = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
     return now ? now : rig_monotonic_ms();
 }
@@ -1382,7 +1385,7 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
     int timeout = port->timeout;
     int controlled_clock = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
 
-    if (controlled_clock)
+    if (controlled_clock || scripted_confirmation_ms)
     {
         if (controlled_clock >= CONFIRMATION_CLOCK_START_MS + SETTER_TIMEOUT_MS)
         {
@@ -1396,6 +1399,10 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
     int retval = read_string_direct(port, buffer, size, stopset, stopset_len,
                                     flush, expected_len);
     port->timeout = timeout;
+
+    /* Charge scripted confirmations for protocol progress, independent of
+     * scheduling between single-byte reads. */
+    if (scripted_confirmation_ms && retval == 1) { scripted_confirmation_ms++; }
 
     /* Let the second FA reply start in time and expire before it finishes. */
     if (controlled_clock && retval == 1 && buffer[0] == 'F'
@@ -1725,6 +1732,11 @@ static int run_setter_case(const struct setter_case *test)
                          __ATOMIC_RELAXED);
     }
 
+    if (test->behavior == SETTER_DELAY)
+    {
+        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
+    }
+
     if (test->vfo == RIG_VFO_NONE)
     {
         retval = rig_set_split_vfo(rig, RIG_VFO_A, (split_t)test->requested,
@@ -1735,6 +1747,7 @@ static int run_setter_case(const struct setter_case *test)
     {
         retval = rig_set_freq(rig, test->vfo, test->requested);
     }
+    scripted_confirmation_ms = 0;
 
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2622,7 +2635,9 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         if (second != RIG_OK || ptt != RIG_PTT_OFF || priv->k4_marker_pending)
         { failed = 1; }
         RIGPORT(rig)->timeout = 1000;
+        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
         set_frequency = rig_set_freq(rig, RIG_VFO_A, 7075000);
+        scripted_confirmation_ms = 0;
         if (test->transmit) { stop_transmit = rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF); }
         if (set_frequency != RIG_OK || stop_transmit != RIG_OK) { failed = 1; }
     }
