@@ -30,7 +30,6 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include <errno.h>
 #include <time.h>
 
 #include <hamlib/rig.h>
@@ -580,84 +579,6 @@ static struct rig_stream *find_loopback_peer_locked(struct dummy_priv_data
 /* TX scheduler thread                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Wait up to timeout_ms for at least min_bytes of TX audio or (when
- * check_targets is set) a bound burst target, without consuming data.
- * Returns bytes available in the ring; sets *timed_out on timeout. */
-static size_t dummy_tx_wait(struct rig_stream *stream, size_t min_bytes,
-                            int check_targets, int timeout_ms, int *timed_out)
-{
-    struct rig_stream_ringbuf *rb = &stream->ringbuf;
-    *timed_out = 0;
-
-    pthread_mutex_lock(&rb->lock);
-
-    if (rb->closing || rb->failed || stream->paused)
-    {
-        pthread_mutex_unlock(&rb->lock);
-        return 0;
-    }
-
-    if (rb->count >= min_bytes
-            || (check_targets && stream_has_tx_target_locked(stream)))
-    {
-        size_t avail = rb->count;
-        pthread_mutex_unlock(&rb->lock);
-        return avail;
-    }
-
-    struct timespec ts;
-    clockid_t clk = rb->use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
-    clock_gettime(clk, &ts);
-    ts.tv_sec  += timeout_ms / 1000;
-    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
-
-    if (ts.tv_nsec >= 1000000000L)
-    {
-        ts.tv_sec++;
-        ts.tv_nsec -= 1000000000L;
-    }
-
-    while (rb->count < min_bytes
-            && !(check_targets && stream_has_tx_target_locked(stream)))
-    {
-        if (rb->closing || rb->failed || stream->paused)
-        {
-            pthread_mutex_unlock(&rb->lock);
-            return 0;
-        }
-
-        int ret = pthread_cond_timedwait(&rb->data_available, &rb->lock, &ts);
-
-        if (ret == ETIMEDOUT)
-        {
-            if (rb->count >= min_bytes
-                    || (check_targets && stream_has_tx_target_locked(stream)))
-            {
-                break;
-            }
-
-            if (!rb->closing && !rb->failed && !stream->paused)
-            {
-                if (rb->count == 0 && rb->write_total > 0)
-                {
-                    rb->underrun_count++;
-                }
-
-                *timed_out = 1;
-            }
-
-            size_t avail = stream->paused ? 0 : rb->count;
-            pthread_mutex_unlock(&rb->lock);
-            return avail;
-        }
-    }
-
-    size_t avail = stream->paused ? 0 : rb->count;
-    pthread_mutex_unlock(&rb->lock);
-    return avail;
-}
-
-
 static uint64_t dummy_tx_first_frame_locked(struct rig_stream *stream,
         unsigned char *buf, size_t frame_size)
 {
@@ -900,9 +821,17 @@ static void *dummy_stream_tx_scheduler(void *arg)
                 continue;
             }
 
-            int timed_out = 0;
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            enum stream_tx_wait_result result =
+                stream_tx_wait_locked(stream, 1, 0, 100);
+            pthread_mutex_unlock(&stream->ringbuf.lock);
 
-            if (dummy_tx_wait(stream, 1, 0, 100, &timed_out) == 0)
+            if (result == STREAM_TX_STOPPED)
+            {
+                break;
+            }
+
+            if (result != STREAM_TX_DATA)
             {
                 continue;
             }
@@ -977,14 +906,22 @@ static void *dummy_stream_tx_scheduler(void *arg)
 
         /* Wait for at least one whole frame or a new target without consuming
          * data so SOB keys before the burst's first sample is read. */
-        int timed_out = 0;
-        (void)dummy_tx_wait(stream, frame_size, !have_next, 100, &timed_out);
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        enum stream_tx_wait_result result =
+            stream_tx_wait_locked(stream, frame_size, !have_next, 100);
+        pthread_mutex_unlock(&stream->ringbuf.lock);
 
-        if (dummy_tx_paused(stream))
+        if (result == STREAM_TX_STOPPED)
+        {
+            break;
+        }
+
+        if (result == STREAM_TX_PAUSED || dummy_tx_paused(stream))
         {
             continue;
         }
 
+        int timed_out = result == STREAM_TX_TIMEOUT;
         size_t send_samples = dummy_tx_service_targets(ds, stream, buf,
             frame_size, frame_samples,
             &next, &have_next);
