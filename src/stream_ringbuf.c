@@ -64,7 +64,7 @@ int stream_ringbuf_init(struct rig_stream_ringbuf *rb, size_t capacity)
 
     /* Reject sizes whose power-of-two rounding would wrap to 0, which would
      * otherwise yield a live zero-capacity ring that silently drops data. */
-    if (capacity > (SIZE_MAX >> 1) + 1)
+    if (capacity > STREAM_RINGBUF_MAX_CAPACITY)
     {
         return -1;
     }
@@ -171,9 +171,19 @@ size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
                                    const void *hdr, size_t hdr_len,
                                    const void *payload, size_t len)
 {
-    size_t total = hdr_len + len;
-
     pthread_mutex_lock(&rb->lock);
+    size_t stored = stream_ringbuf_write_record_locked(rb, hdr, hdr_len,
+        payload, len);
+    pthread_mutex_unlock(&rb->lock);
+    return stored;
+}
+
+
+size_t stream_ringbuf_write_record_locked(struct rig_stream_ringbuf *rb,
+        const void *hdr, size_t hdr_len,
+        const void *payload, size_t len)
+{
+    size_t total = hdr_len + len;
 
     /* All or nothing: a partial record would strand the reader mid-frame,
      * and overwriting the oldest bytes would destroy record alignment.
@@ -181,7 +191,6 @@ size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
      * so the caller decides whether a failure is a real drop. */
     if (total > rb->capacity - rb->count)
     {
-        pthread_mutex_unlock(&rb->lock);
         return 0;
     }
 
@@ -211,7 +220,6 @@ size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
     }
 
     pthread_cond_signal(&rb->data_available);
-    pthread_mutex_unlock(&rb->lock);
 
     return total;
 }
@@ -242,11 +250,11 @@ size_t stream_ringbuf_peek_locked(struct rig_stream_ringbuf *rb,
 
 
 /* Wait for readable data. Caller holds rb->lock.
- * timeout_ms < 0 blocks until data or shutdown; 0 polls; > 0 bounds the wait.
- * Returns 0 when data is available, -1 on timeout (bumps underrun_count),
- * when the ring is closing, or when it has failed and holds nothing more.
- * A failed ring still hands out what it already holds: that data was produced
- * before the source died and is as valid as any other. */
+ * timeout_ms < 0 blocks until data or shutdown/pause; 0 polls; > 0 bounds
+ * the wait. Returns 0 when data is available, -1 on timeout (bumps
+ * underrun_count), when the ring is closing, or when it is paused or failed
+ * and holds nothing more. A paused or failed ring still hands out what it
+ * already holds. */
 int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
                                     int timeout_ms)
 {
@@ -260,15 +268,15 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
         return 0;
     }
 
-    if (rb->failed)
+    if (rb->failed || rb->paused)
     {
         return -1;
     }
 
-    /* Block indefinitely: wait until data arrives or the ring is closed. */
+    /* Block indefinitely: wait until data arrives or the ring stops/pauses. */
     if (timeout_ms < 0)
     {
-        while (rb->count == 0 && !rb->closing && !rb->failed)
+        while (rb->count == 0 && !rb->closing && !rb->failed && !rb->paused)
         {
             pthread_cond_wait(&rb->data_available, &rb->lock);
         }
@@ -291,10 +299,9 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
 
     while (rb->count == 0)
     {
-        /* A closing or failed ring is not a starved one: return at once, and
-         * do not book an underrun against a stream that is shutting down or
-         * whose source is gone. A paused stream is empty because the producer
-         * was told to stop, so the emptiness is not an underrun either. */
+        /* A closing, failed, or paused ring is not a starved one: return at
+         * once, and do not book an underrun against a stream that is shutting
+         * down, whose source is gone, or whose producer was paused. */
         if (rb->closing || rb->failed || rb->paused)
         {
             return -1;

@@ -68,6 +68,7 @@
 #ifdef __APPLE__
 
 #include <time.h>
+#include <mach/mach_time.h>
 
 #if !defined(CLOCK_REALTIME) && !defined(CLOCK_MONOTONIC)
 //
@@ -81,7 +82,6 @@
 typedef int clockid_t;
 
 #include <sys/time.h>
-#include <mach/mach_time.h>
 
 static int clock_gettime(clockid_t clock_id, struct timespec *tp)
 {
@@ -2038,6 +2038,25 @@ void HAMLIB_API rig_no_restore_ai()
 //! @endcond
 
 
+int64_t rig_monotonic_ms(void)
+{
+#if defined(__APPLE__)
+    mach_timebase_info_data_t timebase;
+    uint64_t ticks = mach_absolute_time();
+
+    mach_timebase_info(&timebase);
+    return (int64_t)((long double) ticks * timebase.numer / timebase.denom
+                     / 1000000.0L);
+#elif defined(_WIN32)
+    return (int64_t) GetTickCount64();
+#else
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+
 //! @cond Doxygen_Suppress
 double HAMLIB_API elapsed_ms(struct timespec *start, int option)
 {
@@ -2059,7 +2078,7 @@ double HAMLIB_API elapsed_ms(struct timespec *start, int option)
     switch (option)
     {
     case HAMLIB_ELAPSED_GET:
-        if (start->tv_nsec == 0)   // if we haven't done SET yet
+        if (start->tv_sec == 0 && start->tv_nsec == 0)
         {
             clock_gettime(CLOCK_REALTIME, start);
             return 1000 * 1000;

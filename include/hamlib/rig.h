@@ -272,6 +272,7 @@ enum rig_debug_level_e {
 struct rig;
 struct rig_state;
 struct rig_cache;
+struct rig_private;
 struct hamlib_port;
 typedef struct hamlib_port hamlib_port_t;
 
@@ -3042,6 +3043,8 @@ struct s_rig {
     hamlib_port_t *dcdport_addr;    /*!< address of DCD control port struct */
     HL_PRIVATE
     struct rig_state *state_addr;   /*!< address of rig_state struct */
+    HL_PRIVATE
+    struct rig_private *private_addr; /*!< address of the core's private per-rig data */
 };
 
 
@@ -3729,9 +3732,11 @@ rig_stream_open(RIG *rig,
  * Wakes any thread blocked in rig_stream_read() or
  * rig_stream_wait_write_status() and waits for it to return before the handle
  * is destroyed, so a close may race an in-flight blocking call safely. The
- * handle must not be used again after this returns.
+ * handle is freed even when the backend close fails and must not be used
+ * again after this returns; do not retry close on that handle.
  *
- * \return RIG_OK, or -RIG_EINVAL for a NULL/unknown stream.
+ * \return RIG_OK, a backend close error, or -RIG_EINVAL for NULL or a
+ * live stream not registered with this rig. Freed handles are invalid.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_close(RIG *rig,
@@ -3783,12 +3788,14 @@ rig_stream_write(RIG *rig,
                  const struct rig_stream_write_info *info);
 
 /*!
- * \brief Block until the TX ring drains or \a timeout_ms elapses.
+ * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 returns immediately. Default
- * implementation polls the ring; a backend may flush a hardware FIFO instead.
+ * \a timeout_ms > 0 bounds the wait; 0 checks immediately. A backend
+ * may provide its own drain operation. Completion need not include radio playout.
  *
- * \return RIG_OK when drained, -RIG_ETIMEOUT otherwise, -RIG_EINVAL on bad args.
+ * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
+ *         when TX is closing, -RIG_EIO on a reported TX delivery failure,
+ *         or -RIG_EINVAL on bad arguments.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,

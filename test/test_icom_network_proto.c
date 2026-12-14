@@ -442,6 +442,21 @@ void test_login_response_parse(void)
     TEST_CHECK(r.token_request == 0x1234 && r.token == 0xAABBCCDD);
     TEST_CHECK(r.auth_start_id == 0x5678 && r.error == 0);
     TEST_CHECK(strcmp(r.connection, "FTTH") == 0);
+
+    memcpy(buf + 0x30, "\xff\xff\xff\xfe", 4);
+    TEST_CHECK(icom_network_packet_parse_login_response(buf, sizeof(buf), &r)
+               == RIG_OK);
+    TEST_CHECK(r.error == ICOM_NETWORK_LOGIN_ERROR_CREDENTIALS);
+
+    memcpy(buf + 0x30, "\x12\x34\x56\x78", 4);
+    TEST_CHECK(icom_network_packet_parse_login_response(buf, sizeof(buf), &r)
+               == RIG_OK);
+    TEST_CHECK(r.error == 0x78563412u);
+
+    memset(&r, 0, sizeof(r));
+    TEST_CHECK(icom_network_packet_parse_login_response(buf, sizeof(buf) - 1, &r)
+               == -RIG_EINVAL);
+    TEST_CHECK(r.error == 0);
 }
 
 void test_token_build(void)

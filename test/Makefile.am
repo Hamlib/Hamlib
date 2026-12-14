@@ -27,10 +27,20 @@ AM_CPPFLAGS = -DIN_HAMLIB -D__USE_MINGW_ANSI_STDIO=1 -DWIN32_LEAN_AND_MEAN -I$(t
 
 LDADD = $(top_builddir)/src/libhamlib.la $(top_builddir)/lib/libmisc.la $(DL_LIBS) -lm
 
-check_PROGRAMS = test_stream_ringbuf test_stream_convert test_stream_codec test_stream_time test_stream_account test_stream_reorder test_stream_api test_dummy_stream test_rigctld_stream test_rigstreamtest test_rigctld_commands test_netrigctl_stream test_icom_frame test_icom_network_proto test_icom_network_seqbuf test_icom_network_session test_icom_network_conf test_icom_network_stream test_icom_network_reconnect test_smartsdr_stream test_vita49 test_smartsdr_vita test_smartsdr_conf test_smartsdr_props test_smartsdr_session test_smartsdr_level test_smartsdr_udp test_smartsdr_slice
+check_PROGRAMS = test_stream_ringbuf test_stream_convert test_stream_codec test_stream_time test_stream_account test_stream_reorder test_stream_api test_dummy_stream test_rigctld_stream test_rigstreamtest test_rigctld_commands test_netrigctl_stream test_icom_frame test_icom_network_proto test_icom_network_seqbuf test_icom_network_session test_icom_network_conf test_icom_network_stream test_icom_network_reconnect test_daemon_clients test_smartsdr_stream test_vita49 test_smartsdr_vita test_smartsdr_conf test_smartsdr_props test_smartsdr_session test_smartsdr_level test_smartsdr_udp test_smartsdr_slice
 
 check_PROGRAMS += test_conf
 test_conf_SOURCES = test_conf.c
+
+check_PROGRAMS += test_asyncio
+test_asyncio_SOURCES = test_asyncio.c
+test_asyncio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_asyncio_LDADD = $(LDADD) $(PTHREAD_LIBS)
+
+check_PROGRAMS += test_morse
+test_morse_SOURCES = test_morse.c
+test_morse_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_morse_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
 test_stream_codec_SOURCES = test_stream_codec.c
 test_stream_codec_LDADD = $(LDADD)
@@ -61,7 +71,7 @@ test_dummy_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_dummy_stream_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
 test_rigctld_stream_SOURCES = test_rigctld_stream.c $(top_srcdir)/tests/rigctld_stream.c
-test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
+test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -DRIGCTLD_STREAM_TEST_SENDTO
 test_rigctld_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_rigctld_stream_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
@@ -79,6 +89,12 @@ test_smartsdr_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_smartsdr_stream_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 test_smartsdr_stream_DEPENDENCIES = $(top_builddir)/simulators/simflex$(EXEEXT)
 
+# Starts rigctld, rotctld and ampctld from ../tests, so it relies on tests/
+# being built first, which SUBDIRS in the top-level Makefile.am guarantees.
+test_daemon_clients_SOURCES = test_daemon_clients.c
+test_daemon_clients_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_daemon_clients_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
 test_rigctld_commands_SOURCES = test_rigctld_commands.c \
     $(top_srcdir)/tests/rigctl_parse.c \
     $(top_srcdir)/tests/rigctld_client.c \
@@ -87,7 +103,7 @@ test_rigctld_commands_SOURCES = test_rigctld_commands.c \
     $(top_srcdir)/tests/dumpcaps.c \
     $(top_srcdir)/tests/dumpstate.c \
     $(top_srcdir)/tests/rig_tests.c
-test_rigctld_commands_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -I$(top_builddir)/src -I$(top_builddir)/security
+test_rigctld_commands_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -I$(top_builddir)/src -I$(top_builddir)/security -DRIGCTLD_COMMANDS_TEST_SENDTO
 test_rigctld_commands_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_rigctld_commands_LDADD = $(LDADD) $(PTHREAD_LIBS) $(READLINE_LIBS) $(NET_LIBS)
 
@@ -168,13 +184,9 @@ EXTRA_DIST = acutest.h test_debug.h smartsdr_mock.h README.md
 checkprogs: $(check_PROGRAMS)
 .PHONY: checkprogs
 
-$(top_builddir)/src/libhamlib.la:
-	$(MAKE) -C $(top_builddir)/src/ libhamlib.la
+include $(top_srcdir)/src/hamlib-library.am
 
-$(top_builddir)/lib/libmisc.la:
-	$(MAKE) -C $(top_builddir)/lib/ libmisc.la
-
-$(top_builddir)/simulators/simflex$(EXEEXT):
+$(top_builddir)/simulators/simflex$(EXEEXT): update-hamlib-library
 	$(MAKE) -C $(top_builddir)/simulators simflex$(EXEEXT)
 
 # simflex writes one capture file per test port; a test that aborts before its

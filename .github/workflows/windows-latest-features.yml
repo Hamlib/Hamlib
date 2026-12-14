@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -38,17 +42,16 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
-    - name: Set up MSYS2 (MINGW64)
+    - name: Set up MSYS2 (UCRT64)
       uses: msys2/setup-msys2@v2
       with:
-        msystem: MINGW64
+        msystem: UCRT64
         update: false
         install: >-
           autoconf
           automake
           libtool
           make
-          pkgconf
           git
         pacboy: >-
           gcc:p
@@ -56,6 +59,7 @@ jobs:
           libsamplerate:p
           libusb:p
           libxml2:p
+          pkgconf:p
           readline:p
     - name: bootstrap
       run: |
@@ -64,7 +68,7 @@ jobs:
     - name: configure
       run: ./configure ${{ matrix.configure_args }}
     - name: make distcheck
-      run: make distcheck V=0 --no-print-directory AM_DISTCHECK_CONFIGURE_FLAGS="${{ matrix.configure_args }}"
+      run: make -j4 distcheck V=0 --no-print-directory AM_DISTCHECK_CONFIGURE_FLAGS="${{ matrix.configure_args }}"
     - name: Dump test logs on failure
       if: failure()
       run: find . -name test-suite.log -print -exec cat {} \;

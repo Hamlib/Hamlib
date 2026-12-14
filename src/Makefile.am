@@ -17,7 +17,7 @@ RIGSRC = hamlibdatetime.h rig.c serial.c serial.h misc.c misc.h register.c regis
    	amp_conf.h amp_settings.c amp_ext.c \
    	sleep.c sleep.h sprintflst.c \
    	sprintflst.h cache.c cache.h snapshot_data.c snapshot_data.h fifo.c fifo.h \
-	serial_cfg_params.h mutex.h \
+	serial_cfg_params.h mutex.h rig_internal.h \
 	stream.c stream.h stream_ringbuf.c stream_ringbuf.h \
 	stream_anchor.c stream_anchor.h stream_account.c stream_account.h \
 	stream_convert.c stream_convert.h \
@@ -43,8 +43,17 @@ libhamlib_la_DEPENDENCIES = $(top_builddir)/lib/libmisc.la $(top_builddir)/secur
 
 EXTRA_DIST = hamlibdatetime.h.in band_changed.c
 
-# Rule to build the dependencies of libhamlib.la that are in other directories
-$(libhamlib_la_DEPENDENCIES):
+BACKEND_ARCHIVES = $(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS)
+
+.PHONY: update-backend-libraries
+update-backend-libraries:
+	$(MAKE) -C $(top_builddir) backend-libraries
+
+# Normal prerequisites refresh archive timestamps before the link decision.
+$(BACKEND_ARCHIVES): update-backend-libraries
+	@test -f "$@"
+
+$(top_builddir)/lib/libmisc.la $(top_builddir)/security/libsecurity.la:
 	$(MAKE) -C $(@D) $(@F)
 
 # If we have  a .git directory then we will  generate the hamlibdate.h

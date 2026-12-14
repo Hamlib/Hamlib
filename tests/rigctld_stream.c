@@ -38,6 +38,39 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#endif
+
+#ifdef RIGCTLD_STREAM_TEST_SENDTO
+extern ssize_t rigctld_stream_test_sendto(int fd, const char *buf, size_t len,
+        int flags, const struct sockaddr *addr,
+        socklen_t addrlen);
+#define sendto rigctld_stream_test_sendto
+#ifdef _WIN32
+extern int rigctld_stream_test_select_write(int nfds, fd_set *fds,
+        struct timeval *timeout);
+#define stream_select_write(fds, timeout) \
+    rigctld_stream_test_select_write(0, fds, timeout)
+#else
+extern int rigctld_stream_test_poll_write(struct pollfd *fds, nfds_t count,
+        int timeout_ms);
+#define stream_poll_write rigctld_stream_test_poll_write
+#endif
+#elif defined(_WIN32)
+#define stream_select_write(fds, timeout) select(0, NULL, fds, NULL, timeout)
+#else
+#define stream_poll_write poll
+#endif
+
+#ifdef RIGCTLD_COMMANDS_TEST_SENDTO
+/* Command tests redirect this file's sends to the capture stub in
+ * test_rigctld_commands.c; rigctld never defines this macro. */
+extern ssize_t rigctld_commands_test_sendto(int fd, const char *buf, size_t len,
+        int flags, const struct sockaddr *addr, socklen_t addrlen);
+#define sendto rigctld_commands_test_sendto
+#endif
 
 /* Portable socket headers and socket_close() come from stream_proto.h
  * (pulled in via rigctld_stream.h). */
@@ -413,11 +446,13 @@ struct rigctld_stream *rigctld_stream_registry_remove(
 
 /* Close backend stream, UDP socket, and free memory.
  * Does NOT stop the feeder thread — caller must handle that. */
-void rigctld_stream_cleanup_resources(struct rigctld_stream *stream)
+int rigctld_stream_cleanup_resources(struct rigctld_stream *stream)
 {
+    int ret = RIG_OK;
+
     if (stream->backend_stream && stream->rig)
     {
-        rig_stream_close(stream->rig, stream->backend_stream);
+        ret = rig_stream_close(stream->rig, stream->backend_stream);
     }
 
     if (stream->udp_sock >= 0)
@@ -427,6 +462,7 @@ void rigctld_stream_cleanup_resources(struct rigctld_stream *stream)
     }
 
     rigctld_stream_free(stream);
+    return ret;
 }
 
 
@@ -468,7 +504,13 @@ static int rigctld_stream_registry_close_matching(
     for (i = 0; i < close_count; i++)
     {
         rigctld_stream_feeder_stop(to_close[i]);
-        rigctld_stream_cleanup_resources(to_close[i]);
+        int ret = rigctld_stream_cleanup_resources(to_close[i]);
+
+        if (ret != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: stream close failed: %s\n",
+                      __func__, rigerror(ret));
+        }
     }
 
     return close_count;
@@ -511,52 +553,166 @@ int rigctld_stream_registry_count(struct rigctld_stream_registry *reg)
 }
 
 
-int rigctld_stream_udp_socket_create(int *sock_fd, int *port)
+static int stream_socket_set_nonblocking(int fd)
 {
-    int fd;
-    struct sockaddr_in6 addr;
-    socklen_t addrlen;
+#ifdef _WIN32
+    u_long mode = 1;
+    return ioctlsocket(fd, FIONBIO, &mode) == 0 ? 0 : -1;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
 
-    if (!sock_fd || !port)
+
+static int bind_addr_in_use(void)
+{
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEADDRINUSE;
+#else
+    return errno == EADDRINUSE;
+#endif
+}
+
+
+/* Reserve an unused IPv4 ephemeral UDP port and return it in network byte
+ * order, or 0 when IPv4 is unavailable.
+ *
+ * On macOS (XNU in6_pcbsetport()), binding an AF_INET6 dual-stack socket
+ * (IPV6_V6ONLY=0) to sin6_port=0 checks only IPv6 PCBs when selecting an
+ * ephemeral port and can assign a port already bound by an AF_INET UDP socket.
+ * IPv4 datagrams sent to that port then match the AF_INET socket instead of
+ * the dual-stack stream socket. Probing INADDR_ANY:0 through the IPv4
+ * allocator selects a port unused by both AF_INET and dual-stack sockets
+ * before the dual-stack socket binds that explicit port. */
+static uint16_t reserve_ipv4_ephemeral_port(void)
+{
+    struct sockaddr_in addr4;
+    socklen_t addrlen = sizeof(addr4);
+    uint16_t port_net = 0;
+    int v4_fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (v4_fd < 0)
     {
-        return -1;
+        return 0;
     }
 
-    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    memset(&addr4, 0, sizeof(addr4));
+    addr4.sin_family = AF_INET;
+    addr4.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr4.sin_port = 0;
+
+    if (bind(v4_fd, (struct sockaddr *)&addr4, sizeof(addr4)) == 0
+            && getsockname(v4_fd, (struct sockaddr *)&addr4, &addrlen) == 0)
+    {
+        port_net = addr4.sin_port;
+    }
+
+    socket_close(v4_fd);
+    return port_net;
+}
+
+
+static int create_ipv4_udp_socket(int *sock_fd, int *port)
+{
+    struct sockaddr_in addr4;
+    socklen_t addrlen = sizeof(addr4);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
 
     if (fd < 0)
     {
         return -1;
     }
 
-    /* Allow IPv4 connections on IPv6 socket */
-    int off = 0;
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
-               (const char *)&off, sizeof(off));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_addr = in6addr_any;
-    addr.sin6_port = 0;  /* Ephemeral port */
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    if (stream_socket_set_nonblocking(fd) < 0)
     {
         socket_close(fd);
         return -1;
     }
 
-    /* Retrieve the assigned port */
-    addrlen = sizeof(addr);
+    memset(&addr4, 0, sizeof(addr4));
+    addr4.sin_family = AF_INET;
+    addr4.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr4.sin_port = 0;
 
-    if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
+    if (bind(fd, (struct sockaddr *)&addr4, sizeof(addr4)) < 0
+            || getsockname(fd, (struct sockaddr *)&addr4, &addrlen) < 0)
     {
         socket_close(fd);
         return -1;
     }
 
     *sock_fd = fd;
-    *port = ntohs(addr.sin6_port);
+    *port = ntohs(addr4.sin_port);
     return 0;
+}
+
+
+int rigctld_stream_udp_socket_create(int *sock_fd, int *port)
+{
+    int attempt;
+
+    if (!sock_fd || !port)
+    {
+        return -1;
+    }
+
+    for (attempt = 0; attempt < 16; attempt++)
+    {
+        struct sockaddr_in6 addr;
+        socklen_t addrlen;
+        uint16_t candidate_port;
+        int in_use;
+        int off = 0;
+        int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+
+        if (fd < 0)
+        {
+            return create_ipv4_udp_socket(sock_fd, port);
+        }
+
+        if (stream_socket_set_nonblocking(fd) < 0)
+        {
+            socket_close(fd);
+            return -1;
+        }
+
+        /* Allow IPv4 connections on IPv6 socket */
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                   (const char *)&off, sizeof(off));
+
+        candidate_port = reserve_ipv4_ephemeral_port();
+
+        memset(&addr, 0, sizeof(addr));
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_any;
+        addr.sin6_port = candidate_port;
+
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        {
+            addrlen = sizeof(addr);
+
+            if (getsockname(fd, (struct sockaddr *)&addr, &addrlen) < 0)
+            {
+                socket_close(fd);
+                return -1;
+            }
+
+            *sock_fd = fd;
+            *port = ntohs(addr.sin6_port);
+            return 0;
+        }
+
+        in_use = bind_addr_in_use();
+        socket_close(fd);
+
+        if (candidate_port == 0 || !in_use)
+        {
+            return -1;
+        }
+    }
+
+    return -1;
 }
 
 
@@ -820,6 +976,12 @@ int rigctld_stream_multicast_socket_create(
         return -1;
     }
 
+    if (stream_socket_set_nonblocking(fd) < 0)
+    {
+        socket_close(fd);
+        return -1;
+    }
+
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
                (const char *)&reuse, sizeof(reuse));
 
@@ -948,14 +1110,19 @@ static int wait_for_subscribe(struct rigctld_stream *stream)
     socklen_t addr_len;
     unsigned char buf[RIG_STREAM_MAX_DATAGRAM];
     struct rig_stream_packet_header hdr;
-    time_t start_time = time(NULL);
+    struct timespec start_time, now;
+
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
 
     while (stream->running)
     {
         fd_set fds;
         struct timeval tv;
 
-        if (time(NULL) - start_time >= stream->subscribe_timeout_s)
+        clock_gettime(CLOCK_MONOTONIC, &now);
+
+        if (rigctld_stream_timed_out(&start_time, &now,
+                                     stream->subscribe_timeout_s))
         {
             rig_debug(RIG_DEBUG_WARN,
                       "%s: subscribe timeout for stream %d\n",
@@ -979,8 +1146,9 @@ static int wait_for_subscribe(struct rigctld_stream *stream)
 
         FD_ZERO(&fds);
         FD_SET(stream->udp_sock, &fds);
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
+        /* Closing the stream waits until this loop sees running == 0. */
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
 
         int ready = select(stream->udp_sock + 1, &fds, NULL, NULL, &tv);
 
@@ -1028,13 +1196,139 @@ static int wait_for_subscribe(struct rigctld_stream *stream)
 
         /* SUBSCRIBE received — finalize client address and send ACK */
         stream->client_addr_known = 1;
-        stream->last_subscribe = time(NULL);
+        clock_gettime(CLOCK_MONOTONIC, &stream->last_subscribe);
         rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_SUBSCRIBE_ACK);
 
         return 0;
     }
 
     return -1;
+}
+
+
+enum stream_send_result
+{
+    STREAM_SEND_FAILED = -1,
+    STREAM_SEND_OK = 0,
+    STREAM_SEND_STOPPED,
+    STREAM_SEND_BACKPRESSURE
+};
+
+
+enum stream_send_retry
+{
+    STREAM_SEND_RETRY_UNTIL_STOP,
+    STREAM_SEND_RETRY_ONCE
+};
+
+enum { STREAM_SEND_WAIT_MS = 100 };
+
+
+static int stream_wait_writable(int fd)
+{
+#ifdef _WIN32
+    fd_set fds;
+    struct timeval timeout = { 0, STREAM_SEND_WAIT_MS * 1000 };
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    int ready = stream_select_write(&fds, &timeout);
+    return ready < 0 && WSAGetLastError() == WSAEINTR ? 0 : ready;
+#else
+    struct pollfd descriptor = { .fd = fd, .events = POLLOUT };
+    int ready = stream_poll_write(&descriptor, 1, STREAM_SEND_WAIT_MS);
+
+    if (ready < 0)
+    {
+        return errno == EINTR ? 0 : -1;
+    }
+
+    if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))
+    {
+        return -1;
+    }
+
+    return (descriptor.revents & POLLOUT) != 0;
+#endif
+}
+
+
+/* Retain a datagram under backpressure, but let shutdown abandon the wait. */
+static enum stream_send_result stream_send_packet(struct rigctld_stream *stream,
+        const unsigned char *pkt, size_t len, enum stream_send_retry retry)
+{
+    int retry_after_writable = 0;
+    int retried = 0;
+
+    while (stream->running)
+    {
+        ssize_t sent = sendto(stream->udp_sock, (const char *)pkt, len, 0,
+                              (struct sockaddr *)&stream->client_addr,
+                              stream->client_addr_len);
+
+        if (sent >= 0)
+        {
+            return (size_t)sent == len ? STREAM_SEND_OK : STREAM_SEND_FAILED;
+        }
+
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        int interrupted = err == WSAEINTR;
+        int would_block = err == WSAEWOULDBLOCK;
+#else
+        int err = errno;
+        int interrupted = err == EINTR;
+        int would_block = err == EAGAIN || err == EWOULDBLOCK;
+#endif
+
+        if (!interrupted && !would_block)
+        {
+            return STREAM_SEND_FAILED;
+        }
+
+        if (!stream->running)
+        {
+            break;
+        }
+
+        if (retry == STREAM_SEND_RETRY_ONCE && retried)
+        {
+            return STREAM_SEND_BACKPRESSURE;
+        }
+
+        retried = 1;
+
+        if (interrupted)
+        {
+            continue;
+        }
+
+        /* Readiness need not imply enough room for this whole datagram. */
+        if (retry_after_writable)
+        {
+            usleep(10000);
+
+            if (!stream->running)
+            {
+                break;
+            }
+        }
+
+        int ready = stream_wait_writable(stream->udp_sock);
+
+        if (!stream->running)
+        {
+            break;
+        }
+
+        if (ready < 0)
+        {
+            return STREAM_SEND_FAILED;
+        }
+
+        retry_after_writable = ready > 0;
+    }
+
+    return STREAM_SEND_STOPPED;
 }
 
 
@@ -1053,12 +1347,18 @@ int rigctld_stream_send_control_reply(struct rigctld_stream *stream,
 
     stream_packet_header_pack(&hdr, pkt);
 
-    ssize_t sent = sendto(stream->udp_sock, (const char *)pkt,
-                          RIG_STREAM_HEADER_SIZE, 0,
-                          (struct sockaddr *)&stream->client_addr,
-                          stream->client_addr_len);
+    return stream_send_packet(stream, pkt, sizeof(pkt),
+                              STREAM_SEND_RETRY_UNTIL_STOP) == STREAM_SEND_OK
+           ? 0 : -1;
+}
 
-    return (sent == RIG_STREAM_HEADER_SIZE) ? 0 : -1;
+
+static int stream_error_reminder_due(const struct rigctld_stream *stream,
+                                     const struct timespec *now)
+{
+    const struct timespec *next = &stream->next_error_reminder;
+    return now->tv_sec > next->tv_sec
+           || (now->tv_sec == next->tv_sec && now->tv_nsec >= next->tv_nsec);
 }
 
 
@@ -1076,13 +1376,33 @@ int rigctld_stream_send_error(struct rigctld_stream *stream)
     stream_packet_header_pack(&hdr, pkt);
     stream_error_block_pack(stream->fail_error, stream->fail_reason,
                             pkt + RIG_STREAM_HEADER_SIZE);
-    clock_gettime(CLOCK_MONOTONIC, &stream->last_error_sent);
+    enum stream_send_result result = stream_send_packet(stream, pkt, sizeof(pkt),
+        STREAM_SEND_RETRY_ONCE);
 
-    ssize_t sent = sendto(stream->udp_sock, (const char *)pkt, sizeof(pkt), 0,
-                          (struct sockaddr *)&stream->client_addr,
-                          stream->client_addr_len);
+    if (result == STREAM_SEND_STOPPED)
+    {
+        return -1;
+    }
 
-    return (sent == (ssize_t)sizeof(pkt)) ? 0 : -1;
+    long delay_ms = stream->multicast ? 1000 : 250;
+
+    if (result == STREAM_SEND_BACKPRESSURE)
+    {
+        delay_ms = STREAM_SEND_WAIT_MS;
+    }
+
+    struct timespec *next = &stream->next_error_reminder;
+
+    clock_gettime(CLOCK_MONOTONIC, next);
+    next->tv_nsec += delay_ms * 1000000L;
+
+    if (next->tv_nsec >= 1000000000L)
+    {
+        next->tv_sec++;
+        next->tv_nsec -= 1000000000L;
+    }
+
+    return result == STREAM_SEND_OK ? 0 : -1;
 }
 
 
@@ -1133,8 +1453,14 @@ int rigctld_stream_auto_close(struct rigctld_stream_registry *reg,
 
     if (stream->backend_stream && stream->rig)
     {
-        rig_stream_close(stream->rig, stream->backend_stream);
+        int ret = rig_stream_close(stream->rig, stream->backend_stream);
         stream->backend_stream = NULL;
+
+        if (ret != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: stream close failed: %s\n",
+                      __func__, rigerror(ret));
+        }
     }
 
     if (stream->udp_sock >= 0)
@@ -1181,17 +1507,20 @@ static void stream_fill_header(struct rigctld_stream *stream,
 static int send_to_client(struct rigctld_stream *stream,
                           const unsigned char *pkt, size_t len)
 {
-    ssize_t sent = sendto(stream->udp_sock, (const char *)pkt, len, 0,
-                          (struct sockaddr *)&stream->client_addr,
-                          stream->client_addr_len);
+    enum stream_send_result result = stream_send_packet(stream, pkt, len,
+        STREAM_SEND_RETRY_UNTIL_STOP);
 
-    if (sent >= 0)
+    if (result == STREAM_SEND_OK)
     {
         stream->packet_count++;
         return 0;
     }
 
-    stream->send_drops++;
+    if (result == STREAM_SEND_FAILED)
+    {
+        stream->send_drops++;
+    }
+
     return -1;
 }
 
@@ -1299,7 +1628,9 @@ static void poll_and_emit_write_status(struct rigctld_stream *stream)
     while (rig_stream_wait_write_status(stream->rig, stream->backend_stream,
                                         &ev, 0) == RIG_OK)
     {
-        send_write_status_packet(stream, &ev);
+        int ret = send_write_status_packet(stream, &ev);
+        rig_debug(RIG_DEBUG_TRACE, "%s: stream %d status event=%u send=%d\n",
+                  __func__, stream->stream_id, ev.event, ret);
     }
 }
 
@@ -1310,6 +1641,13 @@ static long elapsed_ms(const struct timespec *start, const struct timespec *end)
     long result = (end->tv_sec - start->tv_sec) * 1000
                   + (end->tv_nsec - start->tv_nsec) / 1000000;
     return result < 0 ? 0 : result;
+}
+
+
+int rigctld_stream_timed_out(const struct timespec *since,
+                             const struct timespec *now, int timeout_s)
+{
+    return elapsed_ms(since, now) >= (long) timeout_s * 1000;
 }
 
 
@@ -1350,7 +1688,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
     int first_data = 1;  /* Skip gap detection on first data packet */
     struct timespec ts_now;
     clock_gettime(CLOCK_MONOTONIC, &ts_now);
-    time_t last_activity = ts_now.tv_sec;
+    struct timespec last_activity = ts_now;
 
     /* Cache per-stream invariants */
     stream->format_id = stream_format_to_id(stream->config.format);
@@ -1401,7 +1739,8 @@ static void *rigctld_stream_feeder_tx(void *arg)
             /* Check inactivity timeout */
             clock_gettime(CLOCK_MONOTONIC, &ts_now);
 
-            if (ts_now.tv_sec - last_activity >= stream->subscribe_timeout_s)
+            if (rigctld_stream_timed_out(&last_activity, &ts_now,
+                                         stream->subscribe_timeout_s))
             {
                 rig_debug(RIG_DEBUG_WARN,
                           "%s: inactivity timeout for TX stream %d\n",
@@ -1415,7 +1754,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
         }
 
         clock_gettime(CLOCK_MONOTONIC, &ts_now);
-        last_activity = ts_now.tv_sec;
+        last_activity = ts_now;
 
         struct sockaddr_storage from_addr;
         socklen_t from_len = sizeof(from_addr);
@@ -1565,10 +1904,14 @@ static void *rigctld_stream_feeder_tx(void *arg)
 
             if (data_len > 0 || winfo_ptr)
             {
-                size_t bytes_written;
+                size_t bytes_written = 0;
                 int wret = rig_stream_write(stream->rig, stream->backend_stream,
                                             data, data_len, &bytes_written, 0,
                                             winfo_ptr);
+                rig_debug(RIG_DEBUG_TRACE,
+                          "%s: stream %d TX payload=%zu written=%zu rc=%d\n",
+                          __func__, stream->stream_id, data_len, bytes_written,
+                          wret);
 
                 if (wret == -RIG_EIO)
                 {
@@ -1577,9 +1920,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
                     rigctld_stream_backend_failed(stream, wret);
                     clock_gettime(CLOCK_MONOTONIC, &now);
 
-                    /* A sender keeps sending: remind it, but at most a few
-                     * times a second rather than once per packet. */
-                    if (elapsed_ms(&stream->last_error_sent, &now) >= 250)
+                    if (stream_error_reminder_due(stream, &now))
                     {
                         rigctld_stream_send_error(stream);
                     }
@@ -1658,7 +1999,7 @@ static void poll_incoming_control(struct rigctld_stream *stream,
             && ctrl_hdr.stream_id == stream->stream_id)
     {
         rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_PONG);
-        stream->last_subscribe = now->tv_sec;
+        stream->last_subscribe = *now;
     }
     else if (ctrl_hdr.control & RIG_STREAM_CTRL_SUBSCRIBE)
     {
@@ -1666,7 +2007,7 @@ static void poll_incoming_control(struct rigctld_stream *stream,
         memcpy(&stream->client_addr, &from_addr, from_len);
         stream->client_addr_len = from_len;
         stream->client_addr_known = 1;
-        stream->last_subscribe = now->tv_sec;
+        stream->last_subscribe = *now;
         rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_SUBSCRIBE_ACK);
     }
     else
@@ -1699,8 +2040,8 @@ static int rigctld_stream_hold_failed(struct rigctld_stream *stream)
 
         if (stream->multicast)
         {
-            /* No return channel: announce it to the group once a second. */
-            if (elapsed_ms(&stream->last_error_sent, &now) >= 1000)
+            /* No return channel: announce the failure to the group. */
+            if (stream_error_reminder_due(stream, &now))
             {
                 rigctld_stream_send_error(stream);
             }
@@ -1710,7 +2051,8 @@ static int rigctld_stream_hold_failed(struct rigctld_stream *stream)
 
         poll_incoming_control(stream, &now);
 
-        if (now.tv_sec - stream->last_subscribe >= stream->subscribe_timeout_s)
+        if (rigctld_stream_timed_out(&stream->last_subscribe, &now,
+                                     stream->subscribe_timeout_s))
         {
             rig_debug(RIG_DEBUG_WARN,
                       "%s: keepalive timeout for failed stream %d\n",
@@ -1809,7 +2151,7 @@ static void *rigctld_stream_feeder_rx(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &last_meta_time);
     last_ctrl_check = last_meta_time;
     last_data_time = last_meta_time;
-    stream->last_subscribe = last_meta_time.tv_sec;
+    stream->last_subscribe = last_meta_time;
 
     /* Producer sample index at the last metadata frame — drives the
      * unconditional refresh cadence. */
@@ -1955,8 +2297,8 @@ static void *rigctld_stream_feeder_rx(void *arg)
 
         /* Keepalive timeout check — unicast only */
         if (!stream->multicast
-                && now.tv_sec - stream->last_subscribe
-                >= stream->subscribe_timeout_s)
+                && rigctld_stream_timed_out(&stream->last_subscribe, &now,
+                                            stream->subscribe_timeout_s))
         {
             rig_debug(RIG_DEBUG_WARN,
                       "%s: keepalive timeout for stream %d\n",

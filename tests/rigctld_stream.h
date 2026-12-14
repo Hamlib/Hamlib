@@ -125,7 +125,7 @@ struct rigctld_stream
     int multicast_ttl;
 
     /* Subscribe tracking (unicast RX only) */
-    time_t last_subscribe;
+    struct timespec last_subscribe;     /* CLOCK_MONOTONIC */
     int subscribe_timeout_s;
 
     /* Pump thread */
@@ -153,7 +153,7 @@ struct rigctld_stream
     HAMLIB_ATOMIC int backend_failed;
     uint32_t fail_reason;                   /* RIG_COMM_REASON_* */
     int32_t fail_error;                     /* the Hamlib error code */
-    struct timespec last_error_sent;
+    struct timespec next_error_reminder;
 
     /* Metadata */
     int metadata_interval_ms;
@@ -252,9 +252,9 @@ struct rigctld_stream *rigctld_stream_alloc(void);
  * For full cleanup, stop the feeder and close resources before calling. */
 void rigctld_stream_free(struct rigctld_stream *stream);
 
-/* Close backend stream, UDP socket, and free memory.
- * Does NOT stop the feeder thread — caller must handle that. */
-void rigctld_stream_cleanup_resources(struct rigctld_stream *stream);
+/* Close backend stream, UDP socket, and free memory, returning any backend
+ * close error. Caller must stop the feeder thread first. */
+int rigctld_stream_cleanup_resources(struct rigctld_stream *stream);
 
 /* Create a UDP socket bound to an ephemeral port on INADDR_ANY.
  * On success, sets *sock_fd and *port and returns 0.
@@ -271,6 +271,12 @@ int rigctld_stream_registry_next_id(struct rigctld_stream_registry *reg);
  * samples_since is in frames (per-channel sample instants). */
 int rigctld_stream_metadata_refresh_due(int refresh_ms, int sample_rate,
                                         uint64_t samples_since);
+
+/* Whether timeout_s seconds have passed from since to now, both read from
+ * CLOCK_MONOTONIC.  Counted in milliseconds: in whole seconds the timeout
+ * would lapse up to a second early. */
+int rigctld_stream_timed_out(const struct timespec *since,
+                             const struct timespec *now, int timeout_s);
 
 /* Generate an unpredictable, non-zero subscribe token from the platform
  * cryptographic RNG. Token 0 is reserved as the "unset" sentinel. */

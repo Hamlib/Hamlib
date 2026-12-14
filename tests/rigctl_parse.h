@@ -33,6 +33,7 @@
 #define RIGCTL_PARSE_ERROR 2
 
 struct rigctld_client_pool;
+struct rigctld_reply;
 
 /* Data that ties each thread to a connection
  * Serves as the initial thread data, then as the state info for individual
@@ -51,6 +52,22 @@ struct handle_data
     struct rigctld_client_pool *client_pool;
     int client_slot;
     int client_id;      /* Identifies the connection owning a stream */
+    /* Set by rigctl_parse() when the last command's error came from the
+     * request or from the daemon's own setup, not from the rig. The daemon
+     * reports such an error without reopening the rig. */
+    int request_failed;
+    /* The reply rigctl_parse() is writing, while it runs; lets a command
+     * that prompts the client for more input deliver the reply so far. */
+    struct rigctld_reply *reply;
+#ifdef __MINGW32__
+    int sock_osfhandle; /* CRT fd from _open_osfhandle(sock, ...), opened once by
+                          * get_fsockin() in rigctld.c and reused by get_fsockout() --
+                          * opening a second one there used to let handle_exit's two
+                          * fclose() calls each independently close the same
+                          * underlying Windows handle, fatal on the second call
+                          * (CloseHandle() on an already-closed handle, unlike
+                          * POSIX's harmless EBADF on a redundant close()). */
+#endif
 };
 
 extern pthread_key_t thread_data_key;

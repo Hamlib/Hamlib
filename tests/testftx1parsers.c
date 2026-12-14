@@ -10,9 +10,169 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ftx1.h"
+#include "ftx1_menu.h"
+
+extern struct rig_caps ftx1_caps;
+
+static const struct confparams *find_caps_parm(const char *name)
+{
+    for (const struct confparams *cfp = ftx1_caps.extparms; cfp && cfp->name;
+            cfp++)
+    {
+        if (strcmp(cfp->name, name) == 0)
+        {
+            return cfp;
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * The ext parms shown to users (caps.extparms) must match the menu table that
+ * ftx1_menu_set_token() validates and formats with: same range and step, a
+ * range and default on the step, a tooltip that states the range, and a
+ * maximum that fits the item's digit count. Every plain numeric menu item is
+ * exposed.
+ */
+static int check_ext_parm_tables(void)
+{
+    static const struct
+    {
+        const char *name;
+        int min, max;
+        const char *dflt;
+    } expected[] =
+    {
+        /* Field head MAX POWER menus, tenths of a watt */
+        { "TXGEN_MAX_PWR_BAT", 5, 60, "60" },
+        { "TXGEN_HF_MAX_PWR", 5, 100, "100" },
+        { "TXGEN_50M_MAX_PWR", 5, 100, "100" },
+        { "TXGEN_70M_MAX_PWR", 5, 60, "60" },
+        { "TXGEN_144M_MAX_PWR", 5, 100, "100" },
+        { "TXGEN_430M_MAX_PWR", 5, 100, "100" },
+        { "TXGEN_AM_HF_MAX", 5, 25, "25" },
+        { "TXGEN_AM_VU_MAX", 5, 25, "25" },
+        /* repeater shifts: kHz on 28/50 MHz, 50 kHz steps on 144/430 MHz */
+        { "FM_RPT_SHIFT_28", 0, 1000, "100" },
+        { "FM_RPT_SHIFT_50", 0, 4000, "500" },
+        { "FM_RPT_SHIFT_144", 0, 2000, "12" },
+        { "FM_RPT_SHIFT_430", 0, 2000, "100" },
+        /* a sample of the manuals' defaults, as raw menu values */
+        { "SSB_AGC_FAST", 20, 4000, "300" },
+        { "FM_RPT_SHIFT", 0, 3, "3" },
+        { "FM_TONE_FREQ", 0, 49, "12" },
+        { "KEYER_TYPE", 0, 5, "3" },
+        { "GEN_CAT1_RATE", 0, 4, "3" },
+        { "GEN_BEEP_LEVEL", 0, 100, "30" },
+        { "DISP_SCREEN_SAVER", 0, 6, "6" },
+        { "APRS_TX_DELAY", 0, 6, "2" },
+        { "RING_MY_PACKET", 0, 1, "1" },
+        { "DIAL_SSB_CW_STEP", 0, 2, "2" },
+        { "DISP_LED_DIMMER", 0, 20, "20" },
+    };
+    const struct confparams *menu = ftx1_get_ext_parms();
+    int failed = 0;
+
+    for (const struct confparams *cfp = ftx1_caps.extparms; cfp && cfp->name;
+            cfp++)
+    {
+        const struct ftx1_menu_item *item = ftx1_menu_find_token(cfp->token);
+        char range[32], last[16];
+        char *end;
+        long dflt;
+
+        if (cfp->type != RIG_CONF_NUMERIC)
+        {
+            continue;
+        }
+
+        dflt = strtol(cfp->dflt, &end, 10);
+        snprintf(range, sizeof(range), "%g-%g", cfp->u.n.min, cfp->u.n.max);
+        snprintf(last, sizeof(last), "%g=", cfp->u.n.max);
+
+        if (cfp->u.n.step < 1 || end == cfp->dflt || *end != '\0'
+                || dflt < cfp->u.n.min || dflt > cfp->u.n.max
+                || (long)(cfp->u.n.max - cfp->u.n.min) % (long)cfp->u.n.step != 0
+                || (dflt - (long)cfp->u.n.min) % (long)cfp->u.n.step != 0
+                || (!strstr(cfp->tooltip, range) && !strstr(cfp->tooltip, last)))
+        {
+            fprintf(stderr, "FTX-1 %s: step %g, default '%s', tooltip '%s' "
+                    "for range %s\n", cfp->name, cfp->u.n.step, cfp->dflt,
+                    cfp->tooltip, range);
+            failed = 1;
+        }
+
+        /* tokens outside the EX menu table (e.g. ATAS control) */
+        if (item == NULL)
+        {
+            continue;
+        }
+
+        if (cfp->u.n.min != item->min_val || cfp->u.n.max != item->max_val
+                || cfp->u.n.step != ftx1_menu_step(cfp->token))
+        {
+            fprintf(stderr, "FTX-1 %s: shown as %g-%g step %g, accepted %d-%d "
+                    "step %d\n", cfp->name, cfp->u.n.min, cfp->u.n.max,
+                    cfp->u.n.step, item->min_val, item->max_val,
+                    ftx1_menu_step(cfp->token));
+            failed = 1;
+        }
+
+        if (!(item->flags & (FTX1_MENU_FLAG_STRING | FTX1_MENU_FLAG_SIGNED)))
+        {
+            long limit = 1;
+
+            for (int d = 0; d < item->digits; d++)
+            {
+                limit *= 10;
+            }
+
+            if (item->max_val >= limit)
+            {
+                fprintf(stderr, "FTX-1 %s: maximum %d needs more than %d "
+                        "digits\n", cfp->name, item->max_val, item->digits);
+                failed = 1;
+            }
+        }
+    }
+
+    /* every plain numeric menu item is exposed */
+    for (const struct confparams *m = menu; m && m->name; m++)
+    {
+        const struct ftx1_menu_item *item = ftx1_menu_find_token(m->token);
+
+        if (item && !(item->flags & (FTX1_MENU_FLAG_STRING
+                                     | FTX1_MENU_FLAG_SIGNED))
+                && find_caps_parm(m->name) == NULL)
+        {
+            fprintf(stderr, "FTX-1 %s: not exposed as an ext parm\n", m->name);
+            failed = 1;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++)
+    {
+        const struct confparams *cfp = find_caps_parm(expected[i].name);
+
+        if (cfp == NULL || cfp->u.n.min != expected[i].min
+                || cfp->u.n.max != expected[i].max
+                || strcmp(cfp->dflt, expected[i].dflt) != 0)
+        {
+            fprintf(stderr, "FTX-1 %s: expected %d-%d, default %s; got %g-%g, "
+                    "default %s\n", expected[i].name, expected[i].min,
+                    expected[i].max, expected[i].dflt, cfp ? cfp->u.n.min : -1,
+                    cfp ? cfp->u.n.max : -1, cfp ? cfp->dflt : "(missing)");
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
 
 static int expect_clar_state(const char *response, char vfo, int expected,
                              char expected_rx, char expected_tx)
@@ -160,6 +320,42 @@ static int expect_monitor(const char *response, int selector, int expected,
     return 0;
 }
 
+/*
+ * The menu items sent without checking the radio's replies, because they set
+ * a CAT port: these and no others.
+ */
+static int check_link_items(void)
+{
+    static const char *const ports[] =
+    {
+        "GEN_TUN_LIN_PORT", "GEN_CAT1_RATE", "GEN_CAT1_STOP_BIT", "GEN_CAT2_RATE",
+        "GEN_CAT3_RATE", "PRE1_CAT1_RATE", "PRE1_STOP_BIT", "PRE2_CAT1_RATE",
+        "PRE2_STOP_BIT", "PRE3_CAT1_RATE", "PRE3_STOP_BIT", "PRE4_CAT1_RATE",
+        "PRE4_STOP_BIT", "PRE5_CAT1_RATE", "PRE5_STOP_BIT"
+    };
+    int failed = 0;
+
+    for (const struct confparams *m = ftx1_get_ext_parms(); m && m->name; m++)
+    {
+        const struct ftx1_menu_item *item = ftx1_menu_find_token(m->token);
+        int port = 0;
+
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++)
+        {
+            port |= strcmp(m->name, ports[i]) == 0;
+        }
+
+        if (item && !(item->flags & FTX1_MENU_FLAG_LINK) != !port)
+        {
+            fprintf(stderr, "FTX-1 %s: %s marked as a CAT port setting\n",
+                    m->name, port ? "not" : "wrongly");
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
 int main(void)
 {
     static const char *invalid_states[] =
@@ -254,5 +450,5 @@ int main(void)
         return 1;
     }
 
-    return 0;
+    return check_ext_parm_tables() || check_link_items();
 }

@@ -53,7 +53,8 @@ noinst_PROGRAMS = rigstreamtest
 
 DAEMONCLIENTSRC = daemon_client.c daemon_client.h
 RIGCOMMONSRC = rigctl_parse.c rigctl_parse.h rigctld_stream.c rigctld_stream.h rigctld_client.c rigctld_client.h $(DAEMONCLIENTSRC) dumpcaps.c dumpstate.c uthash.h rig_tests.c rig_tests.h dumpcaps.h
-ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_rot.h
+DMSSRC = dms_display.c dms_display.h
+ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_rot.h $(DMSSRC)
 AMPCOMMONSRC = ampctl_parse.c ampctl_parse.h dumpcaps_amp.c uthash.h 
 
 rigctl_SOURCES = rigctl.c $(RIGCOMMONSRC)
@@ -63,6 +64,7 @@ rigctltcp_SOURCES = rigctltcp.c $(RIGCOMMONSRC)
 rigctlsync_SOURCES = rigctlsync.c $(RIGCOMMONSRC)
 rotctl_SOURCES = rotctl.c $(ROTCOMMONSRC)
 rotctld_SOURCES = rotctld.c $(ROTCOMMONSRC) $(DAEMONCLIENTSRC)
+testloc_SOURCES = testloc.c $(DMSSRC)
 ampctl_SOURCES = ampctl.c $(AMPCOMMONSRC)
 ampctld_SOURCES = ampctld.c $(AMPCOMMONSRC) $(DAEMONCLIENTSRC)
 rigmem_SOURCES = rigmem.c memsave.c memload.c memcsv.c
@@ -180,11 +182,12 @@ check_SCRIPTS = \
 
 TESTS = $(check_SCRIPTS)
 
-$(top_builddir)/src/libhamlib.la:
-	$(MAKE) -C $(top_builddir)/src/ libhamlib.la
+BACKEND_ARCHIVES = $(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS)
 
-$(top_builddir)/lib/libmisc.la:
-	$(MAKE) -C $(top_builddir)/lib/ libmisc.la
+include $(top_srcdir)/src/hamlib-library.am
+
+$(BACKEND_ARCHIVES): update-hamlib-library
+	@test -f "$@"
 
 testrig.sh:
 	echo 'LD_LIBRARY_PATH=$(top_builddir)/src/.libs:$(top_builddir)/dummy/.libs ./testrig 1' > testrig.sh
@@ -232,7 +235,7 @@ CLEANFILES = \
 	$(GENERATED_TEST_WRAPPERS)
 
 # Keep each subsystem's test registration, flags, sources, libraries, and
-# backend prerequisites together. See make/README.md for the layout rules.
+# dependencies together. See make/README.md for the layout rules.
 include $(srcdir)/make/tests-core.am
 include $(srcdir)/make/tests-network.am
 include $(srcdir)/make/tests-dummy.am

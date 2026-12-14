@@ -61,8 +61,8 @@ dnl AS_IF([test "x$enable_static" = "xyes" && test "x$enable_shared" = "xyes"], 
 dnl     AC_MSG_ERROR([Both --enable-static and --enable-shared cannot be enabled at the same time.])
 dnl ])
 
-dnl New backends must be listed here!  Also the new Makefile path must be
-dnl added to AC_CONFIG_FILES near the end of this file.  See README.developer
+dnl New backends must be listed here and their local.mk fragments included
+dnl in the top-level Makefile.am. See README.developer.
 dnl Beware of duplication should a backend directory include both rig and
 dnl rotor definitions, e.g. "dummy".  Optional backends will not be listed
 dnl here but will be added later, e.g. "winradio".
@@ -219,6 +219,24 @@ dnl variables available in Makefiles.
 # macros/ax_pthread.m4
 AX_PTHREAD([], [AC_MSG_ERROR([POSIX threads not found])])
 
+AC_MSG_CHECKING([for pthread_condattr_setclock with CLOCK_MONOTONIC])
+hamlib_saved_CFLAGS="$CFLAGS"
+hamlib_saved_LIBS="$LIBS"
+CFLAGS="$CFLAGS $PTHREAD_CFLAGS"
+LIBS="$PTHREAD_LIBS $LIBS"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <pthread.h>
+#include <time.h>]],
+    [[pthread_condattr_t attr;
+      int (*setclock)(pthread_condattr_t *, clockid_t) =
+          pthread_condattr_setclock;
+      return setclock(&attr, CLOCK_MONOTONIC);]])],
+    [AC_MSG_RESULT([yes])
+     AC_DEFINE([HAVE_PTHREAD_CONDATTR_SETCLOCK], [1],
+         [Define if pthread_condattr_setclock can select CLOCK_MONOTONIC])],
+    [AC_MSG_RESULT([no])])
+CFLAGS="$hamlib_saved_CFLAGS"
+LIBS="$hamlib_saved_LIBS"
+
 AC_SYS_POSIX_TERMIOS()
 
 
@@ -327,7 +345,7 @@ dnl Checks for library functions.
 AC_CHECK_FUNCS([cfmakeraw floor getpagesize getpagesize gettimeofday inet_ntoa \
 ioctl memchr memmove memset pow rint select setitimer setlocale sigaction signal \
 snprintf socket sqrt strchr strdup strerror strncasecmp strrchr strstr strtol \
-glob socketpair ])
+glob socketpair open_memstream ])
 AC_FUNC_ALLOCA
 
 dnl AC_LIBOBJ replacement functions directory
@@ -469,6 +487,8 @@ AS_IF([test x"$cf_with_indi_support" != "xno"],
 	[ROT_BACKEND_LIST="$ROT_BACKEND_LIST rotators/indi"],
 	[ROT_BACKEND_OPTIONAL_LIST="$ROT_BACKEND_OPTIONAL_LIST rotators/indi"]
 )
+
+AM_CONDITIONAL([BUILD_INDI], [test "x$cf_with_indi_support" != "xno"])
 
 dnl Check if libgd-dev is installed, so we can enable rigmatrix
 AC_MSG_CHECKING([whether to build HTML rig feature matrix])
@@ -875,6 +895,8 @@ dnl Check for libdl and set DL_LIBS if found--used for linradio WR-G313 backend.
       ],
       [RIG_BACKEND_OPTIONAL_LIST="$RIG_BACKEND_OPTIONAL_LIST rigs/winradio"])
 
+AM_CONDITIONAL([BUILD_WINRADIO], [test "x$cf_with_winradio" = "xyes"])
+
 dnl Set conditional compilation for G-313.
 AS_CASE(["$host_os"],
 	[mingw* | pw32* | cygwin ], [
@@ -972,9 +994,6 @@ AC_SUBST([AM_CXXFLAGS])
 
 
 AC_CONFIG_FILES([Makefile
-amplifiers/elecraft/Makefile
-amplifiers/expert/Makefile
-amplifiers/gemini/Makefile
 bindings/Makefile
 c++/Makefile
 doc/hamlib.cfg
@@ -982,72 +1001,6 @@ doc/Makefile
 include/Makefile
 lib/Makefile
 macros/Makefile
-rigs/adat/Makefile
-rigs/alinco/Makefile
-rigs/anytone/Makefile
-rigs/aor/Makefile
-rigs/ats-mini/Makefile
-rigs/barrett/Makefile
-rigs/codan/Makefile
-rigs/commradio/Makefile
-rigs/dorji/Makefile
-rigs/drake/Makefile
-rigs/dummy/Makefile
-rigs/elad/Makefile
-rigs/flexradio/Makefile
-rigs/gomspace/Makefile
-rigs/guohetec/Makefile
-rigs/harris/Makefile
-rigs/icmarine/Makefile
-rigs/icom/Makefile
-rigs/jrc/Makefile
-rigs/kachina/Makefile
-rigs/kenwood/Makefile
-rigs/kit/Makefile
-rigs/lowe/Makefile
-rigs/mds/Makefile
-rigs/motorola/Makefile
-rigs/pcr/Makefile
-rigs/prm80/Makefile
-rigs/racal/Makefile
-rigs/rft/Makefile
-rigs/rs/Makefile
-rigs/simplecat/Makefile
-rigs/skanti/Makefile
-rigs/tapr/Makefile
-rigs/tci/Makefile
-rigs/tentec/Makefile
-rigs/tuner/Makefile
-rigs/uniden/Makefile
-rigs/winradio/Makefile
-rigs/wj/Makefile
-rigs/yaesu/Makefile
-rotators/amsat/Makefile
-rotators/androidsensor/Makefile
-rotators/apex/Makefile
-rotators/ars/Makefile
-rotators/celestron/Makefile
-rotators/cnctrk/Makefile
-rotators/easycomm/Makefile
-rotators/ether6/Makefile
-rotators/flir/Makefile
-rotators/fodtrack/Makefile
-rotators/grbltrk/Makefile
-rotators/gs232a/Makefile
-rotators/heathkit/Makefile
-rotators/indi/Makefile
-rotators/ioptron/Makefile
-rotators/m2/Makefile
-rotators/meade/Makefile
-rotators/prosistel/Makefile
-rotators/radant/Makefile
-rotators/rotorez/Makefile
-rotators/saebrtrack/Makefile
-rotators/sartek/Makefile
-rotators/satel/Makefile
-rotators/skywatcher/Makefile
-rotators/spid/Makefile
-rotators/ts7400/Makefile
 scripts/Makefile
 security/Makefile
 simulators/Makefile

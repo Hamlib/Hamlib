@@ -570,16 +570,17 @@ Semantics:
   (§3.3), resolves the native source the backend will run at, and installs
   any conversion pipeline. It additionally rejects a non-positive
   `sample_rate` or `channels`, an unknown stream type, a `struct_size` of 0,
-  a rate conversion outside libsamplerate's supported ratio, and exhaustion
-  of either the caps `max_streams` limit or the `HAMLIB_MAX_STREAMS` slots for
-  that type — all with `-RIG_EINVAL`. A request whose conversion stages
-  intersect `require_native` fails with `-RIG_ENAVAIL`.
+  a rate conversion outside libsamplerate's supported ratio, unrepresentable
+  frame or buffer geometry (including power-of-two ring capacity), and
+  exhaustion of either the caps `max_streams` limit or the
+  `HAMLIB_MAX_STREAMS` slots for that type — all with `-RIG_EINVAL`. A request
+  whose conversion stages intersect `require_native` fails with `-RIG_ENAVAIL`.
 - **close** unregisters the stream, wakes any blocked reader or
   write-status waiter, then waits for every `rig_stream_*` call already in
   flight on that stream to return before the handle is torn down. A
   concurrent call therefore either completes normally or fails cleanly —
-  it can never touch a freed stream. The handle is invalid once close
-  returns.
+  it can never touch a freed stream. Backend close errors are returned
+  after cleanup. The handle is invalid even on failure; do not retry close.
 - **Thread safety:** a single consumer per stream. Concurrent reads on the
   same stream split data unpredictably — the ring-buffer lock prevents
   corruption, not logical interleaving.
@@ -996,8 +997,9 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — block until the TX ring has been
-  played out, bounded at 1 second.
+- `\stream_drain <stream_id>` — the daemon calls the backend stream's drain
+  with a 1-second timeout. The backend determines what completion establishes
+  about radio playout.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):
@@ -1994,7 +1996,7 @@ is selected by the rig-level conf token `stream_resample_quality` —
 `BEST`, `MEDIUM` (default) or `FAST`, mapping to libsamplerate's
 corresponding sinc converters — read when a pipeline is created, so set
 it before opening the stream (server-side for network clients, e.g.
-`rigctld --set-conf=stream_resample_quality=BEST`). Backends produce and consume their native format only
+`rigctld --set-conf=stream_resample_quality=best`). Backends produce and consume their native format only
 (§5). The helpers below are a standalone library — the codec layer (§9.1)
 chains them, and a backend with a genuinely special path may still call
 them directly:
@@ -2267,7 +2269,7 @@ sudo ./tests/rigstreamtest-hw-loss.sh -m 3095 -r IP_ADDRESS \
 ### 12.2 Icom network models
 
 The Icom LAN backend exposes one model per radio. All of them offer
-`AUDIO_RX`, `AUDIO_TX` and `IQ_RX`:
+`AUDIO_RX` and `AUDIO_TX`, and all but the IC-7760 also `IQ_RX`:
 
 | Model | Radio |
 |---|---|

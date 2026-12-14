@@ -150,25 +150,50 @@ int icom_frame_matches_cmd(unsigned char cmd, int subcmd,
     return 1;
 }
 
-int icom_frame_fix_preamble(int frame_len, unsigned char *frame)
+int icom_frame_fix_preamble(int frame_len, unsigned char *frame,
+                            size_t frame_size)
 {
-    if (frame[0] == PR)
+    if (frame_len < 2 || (size_t)frame_len > frame_size || frame[0] != PR)
     {
-        // Sometimes the second preamble byte is missing -> TODO: Find out why!
-        if (frame[1] != PR)
-        {
-            memmove(frame + 1, frame, frame_len);
-            frame_len++;
-        }
+        rig_debug(RIG_DEBUG_WARN, "%s: invalid CI-V preamble or length %d\n",
+                  __func__, frame_len);
+        return -RIG_EPROTO;
     }
-    else
+
+    if (frame[1] != PR)
     {
-        rig_debug(RIG_DEBUG_WARN, "%s: invalid Icom CI-V frame, no preamble found\n",
-                  __func__);
-        return (-RIG_EPROTO);
+        if ((size_t)frame_len == frame_size)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: no room for CI-V preamble\n", __func__);
+            return -RIG_EPROTO;
+        }
+
+        memmove(frame + 1, frame, frame_len);
+        frame_len++;
     }
 
     return frame_len;
+}
+
+static unsigned char icom_controller_id(const RIG *rig)
+{
+    const struct icom_priv_caps *caps = rig->caps->priv;
+    return caps->serial_full_duplex ? 0x80 : CTRLID;
+}
+
+/* Preserve command echoes for USB echo detection and standalone collision
+ * bytes for bus arbitration. Incoming frames need canonical address offsets
+ * before either the transaction or the async reader classifies them. */
+static int icom_normalize_incoming(RIG *rig, unsigned char *buf,
+                                   size_t capacity, int length)
+{
+    if (length >= 2 && buf[0] == PR
+            && (buf[1] == icom_controller_id(rig) || buf[1] == BCASTID))
+    {
+        return icom_frame_fix_preamble(length, buf, capacity);
+    }
+
+    return length;
 }
 
 /*
@@ -195,14 +220,19 @@ static int icom_send_frame(RIG *rig, const unsigned char *frame, int len)
 static int icom_recv_frame(RIG *rig, unsigned char *buf, size_t buflen)
 {
     struct icom_priv_data *priv = (struct icom_priv_data *)STATE(rig)->priv;
+    int length;
 
     if (priv->netsession)
     {
-        return icom_network_civ_recv(priv->netsession, buf, buflen,
-                                     RIGPORT(rig)->timeout);
+        length = icom_network_civ_recv(priv->netsession, buf, buflen,
+                                       RIGPORT(rig)->timeout);
+    }
+    else
+    {
+        length = read_icom_frame(RIGPORT(rig), buf, buflen);
     }
 
-    return read_icom_frame(RIGPORT(rig), buf, buflen);
+    return icom_normalize_incoming(rig, buf, buflen, length);
 }
 
 /*
@@ -240,7 +270,7 @@ static int icom_one_transaction(RIG *rig, unsigned char cmd, int subcmd,
     priv = (struct icom_priv_data *)rs->priv;
     priv_caps = (struct icom_priv_caps *)rig->caps->priv;
 
-    ctrl_id = priv_caps->serial_full_duplex == 0 ? CTRLID : 0x80;
+    ctrl_id = icom_controller_id(rig);
 
     // Should check return code and that write wrote cmd_len chars!
 
@@ -305,9 +335,15 @@ again1:
             RETURNFUNC(-RIG_EPROTO);
         }
 
-        if (icom_is_async_frame(rig, frm_len, buf))
+        /* A missing first preamble byte shifts every field in the echo. */
+        if (retval == frm_len - 1 && memcmp(buf, sendbuf + 1, retval) == 0)
         {
-            icom_process_async_frame(rig, frm_len, buf);
+            goto echo_received;
+        }
+
+        if (icom_is_async_frame(rig, retval, buf))
+        {
+            icom_process_async_frame(rig, retval, buf);
             goto again1;
         }
 
@@ -388,6 +424,7 @@ again1:
         }
     }
 
+echo_received:
     /*
      * expect an answer?
      */
@@ -502,7 +539,7 @@ again2:
         RETURNFUNC(-RIG_EPROTO);
     }
 
-    retval = icom_frame_fix_preamble(frm_len, buf);
+    retval = icom_frame_fix_preamble(frm_len, buf, sizeof(buf));
 
     if (retval < 0)
     {
@@ -683,19 +720,22 @@ static int read_icom_frame_generic(hamlib_port_t *p,
      * OK, now sometimes we may time out, e.g. the IC7000 can time out
      * during a PTT operation. So, we will ensure that the last thing we
      * read was a proper end marker - if not, we will try again.
+     *
+     * read_string() keeps the last byte of what it is given for a NUL, so
+     * reading stops when only that byte is left.
      */
-    do
+    while (rxbuffer_len - (size_t) read > 1)
     {
         int i;
 
         if (direct)
         {
-            i = read_string_direct(p, rx_ptr, MAXFRAMELEN - read,
+            i = read_string_direct(p, rx_ptr, rxbuffer_len - read,
                                    icom_block_end, icom_block_end_length, 0, 1);
         }
         else
         {
-            i = read_string(p, rx_ptr, MAXFRAMELEN - read,
+            i = read_string(p, rx_ptr, rxbuffer_len - read,
                             icom_block_end, icom_block_end_length, 0, 1);
         }
 
@@ -717,10 +757,18 @@ static int read_icom_frame_generic(hamlib_port_t *p,
         {
             read   += i;
             rx_ptr += i;
+
+            if (rxbuffer[read - 1] == FI || rxbuffer[read - 1] == COL)
+            {
+                break;
+            }
         }
     }
-    while ((read < rxbuffer_len) && (rxbuffer[read - 1] != FI)
-            && (rxbuffer[read - 1] != COL));
+
+    if (read == 0) /* a buffer of 0 or 1 byte holds no frame */
+    {
+        return (read);
+    }
 
     // Check that we have a valid frame preamble (which might be just a single preamble character)
     // Or an error code
@@ -742,6 +790,14 @@ int read_icom_frame_direct(hamlib_port_t *p, const unsigned char rxbuffer[],
                            size_t rxbuffer_len)
 {
     return read_icom_frame_generic(p, rxbuffer, rxbuffer_len, 1);
+}
+
+int icom_read_frame_direct(RIG *rig, size_t buffer_length,
+                           const unsigned char *buffer)
+{
+    int length = read_icom_frame_direct(RIGPORT(rig), buffer, buffer_length);
+    return icom_normalize_incoming(rig, (unsigned char *)buffer, buffer_length,
+                                   length);
 }
 
 /*

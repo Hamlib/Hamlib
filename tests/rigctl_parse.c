@@ -95,7 +95,7 @@ extern int read_history();
 
 #define MAXNAMSIZ 32
 #define MAXNBOPT 100    /* max number of different options */
-#define MAXARGSZ 511
+#define MAXARGSZ 2047
 
 #define ARG_IN1  0x01
 #define ARG_OUT1 0x02
@@ -122,6 +122,15 @@ int is_rigctld;
 extern int lock_mode; // used by rigctld
 extern powerstat_t rig_powerstat;
 pthread_key_t thread_data_key;
+static int thread_data_key_created;
+
+/* The connection this thread serves, or NULL outside a daemon. rigctl and
+ * the unit tests never create the key, and pthread_getspecific() on a key
+ * that does not exist is undefined: on macOS key 0 is the thread itself. */
+static struct handle_data *rigctl_connection(void)
+{
+    return thread_data_key_created ? pthread_getspecific(thread_data_key) : NULL;
+}
 
 
 /* variables for readline support */
@@ -179,6 +188,47 @@ struct test_table
     const char *arg6;
 };
 
+
+/* Antenna numbers on the command line are 1-based bits of ant_t. */
+#define RIGCTL_ANT_MAX ((int)(sizeof(ant_t) * 8))
+
+/* Parse a whole decimal number and check it against [min, max] before it is
+ * narrowed to a smaller type; returns -1 for anything else. */
+static int parse_long_in_range(const char *text, long min, long max,
+                               long *out)
+{
+    char *endptr;
+    long value;
+
+    errno = 0;
+    value = strtol(text, &endptr, 10);
+
+    if (endptr == text || *endptr != '\0' || errno != 0
+            || value < min || value > max)
+    {
+        return -1;
+    }
+
+    *out = value;
+    return 0;
+}
+
+/* Antenna argument: a 1-based number, or 0 for the current antenna when
+ * `lowest` is 0. */
+static int parse_antenna_number(const char *arg, int lowest, int *ant)
+{
+    long value;
+
+    if (parse_long_in_range(arg, lowest, RIGCTL_ANT_MAX, &value) < 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: antenna '%s' is not a number in %d..%d\n",
+                  __func__, arg, lowest, RIGCTL_ANT_MAX);
+        return -RIG_EINVAL;
+    }
+
+    *ant = (int)value;
+    return RIG_OK;
+}
 
 #define CHKSCN1ARG(a) if ((a) != 1) { rig_debug(RIG_DEBUG_ERR,"%s: chkarg err\n", __func__);RETURNFUNC2(-RIG_EINVAL);} else do {} while(0)
 
@@ -1019,11 +1069,27 @@ static int next_word(char *buffer, int argc, char *argv[], int newline,
     })
 
 
+/* Return `retcode` after marking it as a failure of the request or of the
+ * daemon's own setup, so rigctld reports it without reopening the rig. */
+static int request_failure(int retcode)
+{
+    struct handle_data *connection = rigctl_connection();
+
+    if (connection)
+    {
+        connection->request_failed = 1;
+    }
+
+    return retcode;
+}
+
+
 void rigctl_parse_init(/* int threaded */)
 {
     int retval;
 
     retval = pthread_key_create(&thread_data_key, NULL);
+    thread_data_key_created = retval == 0;
 
     if (retval != 0)
     {
@@ -1145,7 +1211,7 @@ static int rigctl_dispatch_ready(RIG *rig, const struct test_table *cmd_entry,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: streaming command 0x%02x requires ext_resp (+)\n",
                   __func__, cmd);
-        return -RIG_EPROTO;
+        return request_failure(-RIG_EPROTO);
     }
 
     if (cmd > 0xb0 && cmd <= 0xba && !g_stream_registry.initialized)
@@ -1197,7 +1263,9 @@ static int rigctl_prepare_channel(RIG *rig, FILE *fin, FILE *fout,
 
     if (!mem_caps)
     {
-        return -RIG_ECONF;
+        rig_debug(RIG_DEBUG_ERR, "%s: no memory channel capabilities for '%s'\n",
+                  __func__, arg1);
+        return request_failure(-RIG_ECONF);
     }
 
     if (mem_caps->bank_num)
@@ -1439,6 +1507,26 @@ static int rigctl_prepare_channel(RIG *rig, FILE *fin, FILE *fout,
     }
 
     return RIG_OK;
+}
+
+/* Where the prompts for a command's trailing input go, and where the rest
+ * of the reply goes (`*fout` is updated). rigctld buffers the reply until
+ * the rig lock is released, but a client sends the input only once it has
+ * seen the prompt: deliver what has been buffered so far, the extended
+ * response header, and let the prompts go to the client as they are
+ * written. Elsewhere the prompts go to the reply stream itself. */
+static FILE *rigctl_prompt_stream(FILE **fout)
+{
+    struct handle_data *connection = rigctl_connection();
+
+    if (connection == NULL || connection->reply == NULL)
+    {
+        return *fout;
+    }
+
+    rigctld_reply_flush(connection->reply);
+    *fout = connection->reply->stream;
+    return connection->reply->client;
 }
 
 static int rigctl_command_has_trailing_input(unsigned char cmd,
@@ -1993,10 +2081,9 @@ int rigctl_parse(RIG *my_rig, FILE *fin, FILE *fout, char *argv[], int argc,
         int j, x;
 
 #ifdef HAVE_READLINE_HISTORY
-        /* Minimum space for 32+1+32+1+128+1+128+1+128+1 = 453 chars, so
-         * allocate 512 chars cleared to zero for safety.
-         */
-        rp_hist_buf = (char *)calloc(512, sizeof(char));
+        /* Command name, " VFO" and up to three " arg" fields, plus the NUL. */
+        rp_hist_buf = (char *)calloc(MAXNAMSIZ + 1 + MAXNAMSIZ
+                                     + 3 * (1 + MAXARGSZ) + 1, sizeof(char));
 #endif
 
         rp_getline("\nRig command: ");
@@ -2547,7 +2634,13 @@ readline_repeat:
 
 #endif // HAVE_LIBREADLINE
 
-    connection = pthread_getspecific(thread_data_key);
+    connection = rigctl_connection();
+
+    if (connection)
+    {
+        connection->request_failed = 0;
+    }
+
     password_authenticated = !use_password
                              || (connection && connection->is_passwordOK);
     preauth_command = use_password && (cmd_entry->flags & CMD_PREAUTH);
@@ -2647,6 +2740,7 @@ readline_repeat:
                 && rigctl_command_has_trailing_input(cmd, p1))
         {
             int prepared_status;
+            FILE *prompt_out;
 
             if (lock_held)
             {
@@ -2654,8 +2748,9 @@ readline_repeat:
                 lock_held = 0;
             }
 
+            prompt_out = rigctl_prompt_stream(&fout);
             prepared_status = rigctl_prepare_command_input(
-                                  my_rig, fin, fout, interactive, prompt,
+                                  my_rig, fin, prompt_out, interactive, prompt,
                                   *ext_resp_ptr, cmd, p1, &prepared);
 
             if (sync_cb)
@@ -2664,13 +2759,18 @@ readline_repeat:
                 lock_held = 1;
             }
 
-            retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
-                                            preauth_command, *ext_resp_ptr,
-                                            &open_retcode);
-
-            if (retcode == RIG_OK)
+            /* A request rejected while the lock was released must not
+             * reopen a rig another client closed meanwhile: a failed open
+             * would be reported as the request's own failure. */
+            if (prepared_status != RIG_OK)
             {
                 retcode = prepared_status;
+            }
+            else
+            {
+                retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
+                                                preauth_command, *ext_resp_ptr,
+                                                &open_retcode);
             }
         }
 
@@ -2718,7 +2818,10 @@ readline_repeat:
     }
 
 
-    if (retcode == -RIG_EIO && open_retcode == RIG_OK)
+    /* A completed stream close must report its backend error to the client,
+     * and so must a failure in the daemon's own stream setup. */
+    if (retcode == -RIG_EIO && open_retcode == RIG_OK && cmd != 0xb2
+            && !(connection && connection->request_failed))
     {
         rig_debug(RIG_DEBUG_ERR, "%s: RIG_EIO?\n", __func__);
 
@@ -2737,6 +2840,12 @@ readline_repeat:
             fprintf(fout, NETRIGCTL_RET "%d\n", retcode);
             *ext_resp_ptr = 0;
             *resp_sep_ptr = '\n';
+
+            /* The close error is reported; do not reset the shared rig. */
+            if (cmd == 0xb2 && open_retcode == RIG_OK && retcode == -RIG_EIO)
+            {
+                retcode = RIG_OK;
+            }
         }
         else
         {
@@ -3367,7 +3476,7 @@ declare_proto_rig(get_vfo_info)
 /* '\get_vfo_list' */
 declare_proto_rig(get_vfo_list)
 {
-    static char prntbuf[256];
+    char prntbuf[256] = "";
 
     ENTERFUNC2;
 
@@ -3378,7 +3487,7 @@ declare_proto_rig(get_vfo_list)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c\n", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
     RETURNFUNC2(RIG_OK);
 }
@@ -3399,11 +3508,62 @@ declare_proto_rig(test)
     RETURNFUNC2(RIG_OK);
 }
 
+struct mode_bandwidths
+{
+    pbwidth_t normal, narrow, wide;
+};
+
+static struct mode_bandwidths rigctl_mode_bandwidths(RIG *rig, rmode_t mode)
+{
+    const struct rig_state *state = STATE(rig);
+    struct mode_bandwidths widths = { 0 };
+
+    if (!(state->mode_list & mode)) { return widths; }
+
+    widths.normal = rig_passband_normal(rig, mode);
+
+    if (!widths.normal) { return widths; }
+
+    if (mode == RIG_MODE_CWR || mode == RIG_MODE_RTTYR)
+    {
+        int has_reverse_filter = 0;
+
+        for (int i = 0; i < HAMLIB_FLTLSTSIZ && state->filters[i].modes; i++)
+        {
+            const struct filter_list *filter = &state->filters[i];
+
+            if (!(filter->modes & mode) || filter->width == RIG_FLT_ANY)
+            {
+                continue;
+            }
+
+            has_reverse_filter = 1;
+
+            if (!widths.narrow && filter->width < widths.normal)
+            {
+                widths.narrow = filter->width;
+            }
+            else if (!widths.wide && filter->width > widths.normal)
+            {
+                widths.wide = filter->width;
+            }
+        }
+
+        if (has_reverse_filter) { return widths; }
+
+        mode = mode == RIG_MODE_CWR ? RIG_MODE_CW : RIG_MODE_RTTY;
+    }
+
+    widths.narrow = rig_passband_narrow(rig, mode);
+    widths.wide = rig_passband_wide(rig, mode);
+    return widths;
+}
+
 /* '\get_modes' */
 declare_proto_rig(get_modes)
 {
-    static char prntbuf[1024];
-    char freqbuf[32];
+    char prntbuf[1024] = "";
+    const char *column_sep = resp_sep == ',' ? "\t" : ",\t";
 
     ENTERFUNC2;
 
@@ -3414,70 +3574,57 @@ declare_proto_rig(get_modes)
         fprintf(fout, "%s: ", cmd->arg1);
     }
 
-    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", ext_resp);
+    fprintf(fout, "%s%c", prntbuf[0] ? prntbuf : "None", resp_sep);
 
-    fprintf(fout, "\nBandwidths:");
+    fprintf(fout, "Bandwidths:%c", resp_sep);
 
     for (rmode_t mode = 1; mode < RIG_MODE_TESTS_MAX; mode <<= 1)
     {
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode);
+        struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
+        char normal[32], narrow[32], wide[32];
 
-        if (pbnorm == 0)
+        if (widths.normal == 0)
         {
             continue;
         }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        fprintf(fout, "\n\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
+        if (resp_sep == ',')
+        {
+            if (format_protocol_freq(normal, sizeof(normal), widths.normal) != RIG_OK
+                    || format_protocol_freq(narrow, sizeof(narrow), widths.narrow) != RIG_OK
+                    || format_protocol_freq(wide, sizeof(wide), widths.wide) != RIG_OK)
+            {
+                RETURNFUNC2(-RIG_EINVAL);
+            }
+        }
+        else
+        {
+            sprintf_freq(normal, sizeof(normal), widths.normal);
+            sprintf_freq(narrow, sizeof(narrow), widths.narrow);
+            sprintf_freq(wide, sizeof(wide), widths.wide);
+        }
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, mode));
-        fprintf(fout, "Narrow: %s,\t", freqbuf);
-
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, mode));
-        fprintf(fout, "Wide: %s", freqbuf);
+        fprintf(fout, "\t%s\tNormal: %s%sNarrow: %s%sWide: %s%c", rig_strrmode(mode),
+                normal, column_sep, narrow, column_sep, wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
 
 declare_proto_rig(get_mode_bandwidths)
 {
-    char freqbuf[32];
+    rmode_t mode = rig_parse_mode(arg1);
+    struct mode_bandwidths widths = rigctl_mode_bandwidths(rig, mode);
 
     ENTERFUNC2;
 
-    rmode_t mode = rig_parse_mode(arg1);
-
-    for (rmode_t mode_bit = 1; mode_bit < RIG_MODE_TESTS_MAX; mode_bit <<= 1)
+    if (widths.normal != 0)
     {
-        if (mode_bit != mode) { continue; }
-
-        if (mode == RIG_MODE_CWR) { mode = RIG_MODE_CW; }
-
-        if (mode == RIG_MODE_RTTYR) { mode = RIG_MODE_RTTY; }
-
-        pbwidth_t pbnorm = rig_passband_normal(rig, mode_bit);
-
-        if (pbnorm == 0)
-        {
-            continue;
-        }
-
-//        sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz", pbnorm);
-        fprintf(fout, "Mode=%s\n", rig_strrmode(mode_bit));
-        fprintf(fout, "Normal=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_narrow(rig, mode_bit));
-        fprintf(fout, "Narrow=%s\n", freqbuf);
-
-        SNPRINTF(freqbuf, sizeof(freqbuf), "%ldHz",
-                 rig_passband_wide(rig, mode_bit));
-        fprintf(fout, "Wide=%s", freqbuf);
+        fprintf(fout, "Mode=%s%c", rig_strrmode(mode), resp_sep);
+        fprintf(fout, "Normal=%ldHz%c", widths.normal, resp_sep);
+        fprintf(fout, "Narrow=%ldHz%c", widths.narrow, resp_sep);
+        fprintf(fout, "Wide=%ldHz%c", widths.wide, resp_sep);
     }
-
 
     RETURNFUNC2(RIG_OK);
 }
@@ -4287,7 +4434,7 @@ declare_proto_rig(set_level)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(rig_set_ext_level(rig, vfo, cfp->token, val));
@@ -4405,7 +4552,7 @@ declare_proto_rig(get_level)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(status);
@@ -4611,7 +4758,7 @@ declare_proto_rig(set_parm)
             fprintf(fout, "%s\n", p + 1);
             RETURNFUNC2(RIG_OK);
         }
-        else { RETURNFUNC2(-RIG_EINTERNAL); }
+        else { RETURNFUNC2(request_failure(-RIG_EINTERNAL)); }
     }
 
     if (parm == RIG_PARM_KEYERTYPE && strcmp(arg2, "?") != 0)
@@ -4674,7 +4821,7 @@ declare_proto_rig(set_parm)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(rig_set_ext_parm(rig, cfp->token, val));
@@ -4800,7 +4947,7 @@ declare_proto_rig(get_parm)
             break;
 
         default:
-            RETURNFUNC2(-RIG_ECONF);
+            RETURNFUNC2(request_failure(-RIG_ECONF));
         }
 
         RETURNFUNC2(status);
@@ -5226,7 +5373,7 @@ int dump_chan(FILE *fout, RIG *rig, channel_t *chan)
             continue;
 
         default:
-            RETURNFUNC2(-RIG_EINTERNAL);
+            RETURNFUNC2(request_failure(-RIG_EINTERNAL));
         }
 
         fprintf(fout, ",\t %s: %s", cfp->name, lstr);
@@ -5378,7 +5525,7 @@ declare_proto_rig(dump_state)
                 PTTPORT(rig)->type.ptt);
         fprintf(fout, "targetable_vfo=0x%x\n", rig->caps->targetable_vfo);
         fprintf(fout, "has_set_vfo=%d\n", rig->caps->set_vfo != NULL);
-        fprintf(fout, "has_get_vfo=%d\n", rig->caps->get_vfo != NULL);
+        fprintf(fout, "has_get_vfo=%d\n", rig_has_get_vfo(rig));
         fprintf(fout, "has_set_freq=%d\n", rig->caps->set_freq != NULL);
         fprintf(fout, "has_get_freq=%d\n", rig->caps->get_freq != NULL);
         fprintf(fout, "has_set_conf=%d\n", rig->caps->set_conf != NULL);
@@ -5510,12 +5657,16 @@ declare_proto_rig(dump_conf)
 /* 'Y' */
 declare_proto_rig(set_ant)
 {
-    ant_t ant;
+    int ant;
     value_t option; // some rigs have a another option for the antenna
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+    if (parse_antenna_number(arg1, 1, &ant) != RIG_OK)
+    {
+        RETURNFUNC2(-RIG_EINVAL);
+    }
+
     CHKSCN1ARG(sscanf(arg2, "%d", &option.i)); // assuming they are integer values
 
     RETURNFUNC2(rig_set_ant(rig, vfo, rig_idx2setting(ant - 1), option));
@@ -5526,13 +5677,17 @@ declare_proto_rig(set_ant)
 declare_proto_rig(get_ant)
 {
     int status;
-    ant_t ant, ant_curr, ant_tx, ant_rx;
+    int ant;
+    ant_t ant_curr, ant_tx, ant_rx;
     value_t option;
     char antbuf[64];
 
     ENTERFUNC2;
 
-    CHKSCN1ARG(sscanf(arg1, "%d", &ant));
+    if (parse_antenna_number(arg1, 0, &ant) != RIG_OK)
+    {
+        RETURNFUNC2(-RIG_EINVAL);
+    }
 
     if (ant == 0) // then we want the current antenna info
     {
@@ -5848,15 +6003,87 @@ extern int flrig_cat_string2(RIG *rig, const char *arg, char *value,
                              int value_size);
 extern int flrig_cat_string(RIG *rig, const char *arg);
 
-static void toLowerCase(char *s)
-{
-    if (s == NULL) { return; } // Check if the pointer is NULL
+// bound on discarding non-matching CI-V frames, per expected reply, so a
+// noisy/shared bus can't loop forever
+#define ICOM_CIV_MAX_DISCARD_FRAMES 8
+#define ICOM_CIV_FRAME_MAX 512
 
-    while (*s)   // Iterate until we hit the null terminator of the string
+// number of case-insensitive "xfd" occurrences in s, which may be NULL
+static int count_xfd(const char *s)
+{
+    int count = 0;
+
+    for (; s != NULL && *s != '\0'; s++)
     {
-        *s = tolower((unsigned char) * s); // Convert each character to lowercase
-        s++; // Move to the next character
+        if (strncasecmp(s, "xfd", 3) == 0)
+        {
+            count++;
+        }
     }
+
+    return count;
+}
+
+/*
+ * Collects the CI-V frames addressed to ctrl_id into out, at most limit bytes
+ * and at most expected_frames frames. Each frame is read whole, up to its
+ * 0xFD, so the limit applies to the frames kept and never to the ones
+ * discarded: frames addressed to anyone else, such as the echo of our own
+ * request or traffic for another controller, are dropped. A timeout ends the
+ * collection with whatever has arrived. The kept length goes to out_len.
+ */
+static int icom_collect_replies(hamlib_port_t *rp, unsigned char ctrl_id,
+                                int expected_frames, int limit,
+                                unsigned char *out, int *out_len)
+{
+    static const char frame_end[] = { (char)0xfd, 0 };
+    unsigned char frame[ICOM_CIV_FRAME_MAX];
+    int discarded = 0;
+    int kept = 0;
+
+    *out_len = 0;
+
+    while (kept < expected_frames && *out_len < limit)
+    {
+        int n = read_string(rp, frame, sizeof(frame), frame_end, 1, 0, 1);
+        int room;
+
+        if (n == -RIG_ETIMEOUT || n == 0)
+        {
+            return RIG_OK;
+        }
+
+        if (n < 0)
+        {
+            return n;
+        }
+
+        if (n >= 4 && frame[0] == 0xfe && frame[1] == 0xfe
+                && frame[2] != ctrl_id)
+        {
+            // with echo, every command in the request adds one frame here
+            if (++discarded > ICOM_CIV_MAX_DISCARD_FRAMES * expected_frames)
+            {
+                rig_debug(RIG_DEBUG_ERR,
+                          "%s: gave up after discarding %d non-matching "
+                          "CI-V frames\n", __func__, discarded - 1);
+                return -RIG_EPROTO;
+            }
+
+            rig_debug(RIG_DEBUG_TRACE,
+                      "%s: discarding CI-V echo/foreign frame #%d "
+                      "(to=0x%02X from=0x%02X, %d bytes)\n",
+                      __func__, discarded, frame[2], frame[3], n);
+            continue;
+        }
+
+        room = limit - *out_len;
+        memcpy(out + *out_len, frame, n < room ? n : room);
+        *out_len += n < room ? n : room;
+        kept++;
+    }
+
+    return RIG_OK;
 }
 
 declare_proto_rig(send_cmd)
@@ -5955,6 +6182,13 @@ declare_proto_rig(send_cmd)
         /* must save length to allow 0x00 to be sent as part of a command */
         /* no End Of Message chars */
         eom_buf[0] = '\0';
+
+        /* a CI-V frame always ends with 0xFD; the radio waits for it */
+        if (backend_num == RIG_ICOM && cmd_len > 0
+                && (unsigned char)bufcmd[cmd_len - 1] != 0xfd)
+        {
+            bufcmd[cmd_len++] = (char)0xfd;
+        }
     }
     else if (rig->caps->rig_model == RIG_MODEL_NETRIGCTL)
     {
@@ -6053,22 +6287,77 @@ declare_proto_rig(send_cmd)
         eom_buf[0] = ';';
         eom_buf[1] = 0;
     }
-    else if (strstr(arg1, "xfd") || strstr(arg2, "xfd"))
+    // rigctld answers a NET rigctl client with a text line, not a CI-V frame
+    else if (rig->caps->rig_model != RIG_MODEL_NETRIGCTL
+             && (count_xfd(arg1) > 0 || count_xfd(arg2) > 0))
     {
-        char *s = strdup(arg1);
-        toLowerCase(s);
         // ICOM answer terminator
         eom_buf[0] = 0xfd;
         eom_buf[1] = 0;
-        char *p = strstr(s, "xfd");
+        cmdcount += count_xfd(arg1);
+    }
 
-        while (p)
+    if (backend_num == RIG_ICOM && !simulate)
+    {
+        // our controller ID is the "from" byte after the preamble; the
+        // preamble can be longer than two 0xFE bytes (power-on frames)
+        unsigned char ctrl_id = 0xe0;
+        int replies = 0;
+        int limit = requested_rxbytes >= 0 ? requested_rxbytes : BUFSZ;
+        int len = 0;
+        int i = 0;
+
+        while (i < cmd_len && (unsigned char)bufcmd[i] == 0xfe)
         {
-            cmdcount++;
-            p = strstr(p + 1, "xfd");
+            i++;
         }
 
-        free(s);
+        if (i >= 2 && i + 1 < cmd_len)
+        {
+            ctrl_id = (unsigned char)bufcmd[i + 1];
+        }
+
+        // one reply is expected per command in the request
+        for (i = 0; i < cmd_len; i++)
+        {
+            if ((unsigned char)bufcmd[i] == 0xfd)
+            {
+                replies++;
+            }
+        }
+
+        retval = icom_collect_replies(rp, ctrl_id, replies, limit, buf, &len);
+        rig_flush_force(rp, 1);
+        set_transaction_inactive(rig);
+
+        if (retval != RIG_OK)
+        {
+            RETURNFUNC2(retval);
+        }
+
+        if (len > 0)
+        {
+            char *hexbuf = calloc(len * 5 + 1, 1);
+
+            if (hexbuf == NULL)
+            {
+                RETURNFUNC2(-RIG_ENOMEM);
+            }
+
+            for (int i = 0; i < len; ++i)
+            {
+                char hex[8];
+                SNPRINTF(hex, sizeof(hex), "\\0x%02X", buf[i]);
+                strcat(hexbuf, hex);
+            }
+
+            rig_debug(RIG_DEBUG_TRACE, "%s: binary=%s, len=%d\n", __func__,
+                      hexbuf, len);
+            fprintf(fout, "%s %d\n", hexbuf, len);
+            free(hexbuf);
+        }
+
+        RETURNFUNC2(RIG_OK);
     }
 
     do
@@ -6157,11 +6446,11 @@ declare_proto_rig(send_cmd)
                 strncat(hexbuf, hex, hexbufbytes - 1);
             }
 
-            rig_flush_force(rp, 1);
-            set_transaction_inactive(rig);
-
             rig_debug(RIG_DEBUG_TRACE, "%s: binary=%s, retval=%d\n", __func__, hexbuf,
                       retval);
+
+            rig_flush_force(rp, 1);
+            set_transaction_inactive(rig);
             fprintf(fout, "%s %d\n", hexbuf, retval);
             free(hexbuf);
             RETURNFUNC2(RIG_OK);
@@ -6277,7 +6566,7 @@ declare_proto_rig(password)
     if (is_rigctld)
     {
         retval = rigctld_password_check(key);
-        connection = pthread_getspecific(thread_data_key);
+        connection = rigctl_connection();
         was_authenticated = connection && connection->is_passwordOK;
 
         if (connection && retval == 1)
@@ -6479,9 +6768,16 @@ declare_proto_rig(set_clock)
 declare_proto_rig(get_clock)
 {
     //char option[64];
-    int year, month, day, hour, min, sec, utc_offset, aoffset;
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int min = 0;
+    int sec = 0;
+    int utc_offset = 0;
+    int aoffset;
     int retval;
-    double msec;
+    double msec = 0.0;
 
     ENTERFUNC2;
 
@@ -6489,6 +6785,12 @@ declare_proto_rig(get_clock)
 
     retval = rig_get_clock(rig, &year, &month, &day, &hour, &min, &sec, &msec,
                            &utc_offset);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
     aoffset = abs(utc_offset);
     fprintf(fout, "%04d-%02d-%02dT%02d:%02d:", year, month, day, hour, min);
 
@@ -6936,21 +7238,13 @@ declare_proto_rig(stream_caps)
 static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
                                long min, long max, long *out)
 {
-    char *endptr;
-    long val;
-
-    errno = 0;
-    val = strtol(kv->value, &endptr, 10);
-
-    if (endptr == kv->value || *endptr != '\0' || errno != 0
-            || val < min || val > max)
+    if (parse_long_in_range(kv->value, min, max, out) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: invalid %s '%s'\n",
                   __func__, kv->key, kv->value);
         return -1;
     }
 
-    *out = val;
     return 0;
 }
 
@@ -6961,7 +7255,7 @@ static int stream_open_kv_long(const struct hamlib_kv_pair *kv,
  * itself are written straight into cfg. */
 struct stream_open_opts
 {
-    char *multicast_spec;
+    const char *multicast_spec;
     int ttl;
     int meta_interval;
     int meta_refresh;
@@ -6984,7 +7278,9 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
     {
         if (strcmp(kv[i].key, "multicast") == 0)
         {
-            opts->multicast_spec = strdup(kv[i].value);
+            /* A repeated key replaces the earlier value. The pairs outlive
+             * address parsing, and the stream keeps only the parsed address. */
+            opts->multicast_spec = kv[i].value;
         }
         else if (strcmp(kv[i].key, "require_native") == 0)
         {
@@ -7144,7 +7440,6 @@ declare_proto_rig(stream_open)
                                    prepared->stream_open.count,
                                    &cfg, &opts) < 0)
         {
-            free(opts.multicast_spec);
             RETURNFUNC2(-RIG_EINVAL);
         }
     }
@@ -7156,7 +7451,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: multicast not supported for TX streams\n",
                   __func__);
-        free(opts.multicast_spec);
         RETURNFUNC2(-RIG_EINVAL);
     }
 
@@ -7166,8 +7460,7 @@ declare_proto_rig(stream_open)
     if (stream_id < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: stream ID allocation failed\n", __func__);
-        free(opts.multicast_spec);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Open backend stream */
@@ -7177,7 +7470,6 @@ declare_proto_rig(stream_open)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: rig_stream_open failed: %s\n",
                   __func__, rigerror(retval));
-        free(opts.multicast_spec);
         RETURNFUNC2(retval);
     }
 
@@ -7193,7 +7485,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: invalid multicast address '%s'\n",
                       __func__, opts.multicast_spec);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7203,7 +7494,6 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast group:port already in use\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
             RETURNFUNC2(-RIG_EINVAL);
         }
@@ -7215,9 +7505,8 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: multicast socket creation failed\n",
                       __func__);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Allocate and populate registry entry */
@@ -7227,17 +7516,14 @@ declare_proto_rig(stream_open)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
-            free(opts.multicast_spec);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
 
         stream->multicast = 1;
         stream->multicast_addr = mcast_addr;
         stream->multicast_addr_len = mcast_addrlen;
         stream->multicast_ttl = mcast_ttl;
-        free(opts.multicast_spec);
-        opts.multicast_spec = NULL;
     }
     else
     {
@@ -7247,7 +7533,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: UDP socket creation failed\n",
                       __func__);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EIO);
+            RETURNFUNC2(request_failure(-RIG_EIO));
         }
 
         /* Size the send buffer (RX: server sends) or receive buffer (TX:
@@ -7279,7 +7565,7 @@ declare_proto_rig(stream_open)
             rig_debug(RIG_DEBUG_ERR, "%s: stream alloc failed\n", __func__);
             socket_close(udp_sock);
             rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_ENOMEM);
+            RETURNFUNC2(request_failure(-RIG_ENOMEM));
         }
     }
 
@@ -7313,15 +7599,18 @@ declare_proto_rig(stream_open)
      * factor where the client address is known. */
     stream->subscribe_token = rigctld_stream_generate_token();
 
-    /* Capture TCP client IP for subscribe validation */
+    /* The TCP client's address, for subscribe validation. fout may be a
+     * buffer rather than the socket, so take it from the connection. */
     {
-        socklen_t addr_len = sizeof(stream->tcp_client_addr);
+        struct handle_data *connection = rigctl_connection();
 
-        if (getpeername(fileno(fout),
-                        (struct sockaddr *)&stream->tcp_client_addr,
-                        &addr_len) < 0)
+        if (connection && connection->clilen > 0)
         {
-            /* Not a socket (e.g. test harness) — leave zeroed, skip IP check */
+            stream->tcp_client_addr = connection->cli_addr;
+        }
+        else
+        {
+            /* No connection (e.g. test harness): leave zeroed, skip IP check */
             memset(&stream->tcp_client_addr, 0, sizeof(stream->tcp_client_addr));
         }
     }
@@ -7332,7 +7621,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_ENOMEM);
+        RETURNFUNC2(request_failure(-RIG_ENOMEM));
     }
 
     /* Start feeder thread for RX streams */
@@ -7344,7 +7633,7 @@ declare_proto_rig(stream_open)
         socket_close(udp_sock);
         rig_stream_close(rig, backend_stream);
         rigctld_stream_free(stream);
-        RETURNFUNC2(-RIG_EIO);
+        RETURNFUNC2(request_failure(-RIG_EIO));
     }
 
     /* Effective, frame-aligned payload the server will packetize with (after
@@ -7425,16 +7714,16 @@ declare_proto_rig(stream_close)
         rig_debug(RIG_DEBUG_ERR, "%s: stream_id %d: %s\n",
                   __func__, stream_id,
                   err == -RIG_EACCESS ? "access denied" : "not found");
-        RETURNFUNC2(err);
+        RETURNFUNC2(request_failure(err));
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: closing stream id=%d type=%s\n",
               __func__, stream_id, stream_type_name(stream->type));
 
     rigctld_stream_feeder_stop(stream);
-    rigctld_stream_cleanup_resources(stream);
+    err = rigctld_stream_cleanup_resources(stream);
 
-    RETURNFUNC2(RIG_OK);
+    RETURNFUNC2(err);
 }
 
 
@@ -7487,7 +7776,7 @@ static struct rigctld_stream *lookup_stream_by_arg(const char *arg,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: stream %d owned by client %d, caller is %d\n",
                   func_name, stream_id, stream->client_id, caller_id);
-        *err = -RIG_EACCESS;
+        *err = request_failure(-RIG_EACCESS);
         return NULL;
     }
 
@@ -7516,7 +7805,7 @@ declare_proto_rig(stream_status)
         rig_debug(RIG_DEBUG_ERR, "%s: stream %d has no backend\n",
                   __func__, stream->stream_id);
         rigctld_stream_registry_unlock(&g_stream_registry);
-        RETURNFUNC2(-RIG_EINTERNAL);
+        RETURNFUNC2(request_failure(-RIG_EINTERNAL));
     }
 
     struct rig_stream_stats stats;
