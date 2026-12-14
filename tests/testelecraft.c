@@ -43,7 +43,7 @@ struct peer_case
     const char *const *responses;
     size_t count;
     int status;
-    const int *delay_ms;
+    struct reply_gate *power_retry;
     bool check_eof;
 };
 
@@ -166,6 +166,8 @@ static int write_all(int fd, const char *buffer, size_t length)
     return 0;
 }
 
+static int hold_reply(struct reply_gate *gate, int stage);
+
 static void *run_peer(void *arg)
 {
     struct peer_case *test = arg;
@@ -182,7 +184,7 @@ static void *run_peer(void *arg)
             return NULL;
         }
 
-        if (test->delay_ms) { hl_usleep(test->delay_ms[i] * 1000); }
+        if (test->power_retry && i == 1 && hold_reply(test->power_retry, 1)) { return NULL; }
 
         if (test->responses[i] != NULL
                 && write_all(test->fd, test->responses[i],
@@ -1373,9 +1375,10 @@ struct reply_gate
     pthread_cond_t condition;
     int waiting;
     int released;
+    int retry;
 };
 
-#define REPLY_GATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0 }
+#define REPLY_GATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 }
 
 static int wait_for_stage(struct reply_gate *gate, int *value, int stage)
 {
@@ -1415,18 +1418,21 @@ static void destroy_gate(struct reply_gate *gate)
 /* Only the CAT reader accesses this script. The peer shares the gate. */
 static struct reply_gate *timeout_gate;
 static const char *timeout_prefix;
+static int timeout_stage;
 
 static void expect_read_timeout(struct reply_gate *gate, const char *prefix)
 {
     timeout_gate = gate;
     timeout_prefix = prefix;
+    timeout_stage = gate->released + 1;
 }
 
 static int finish_read_timeout(struct reply_gate *gate)
 {
     int missed = timeout_gate != NULL;
     timeout_gate = NULL;
-    release_reply(gate, 1);
+    if (timeout_stage) { release_reply(gate, timeout_stage); }
+    timeout_stage = 0;
     return missed;
 }
 
@@ -1466,7 +1472,7 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
     if (expiring)
     {
         pthread_mutex_lock(&timeout_gate->mutex);
-        int ready = wait_for_stage(timeout_gate, &timeout_gate->waiting, 1);
+        int ready = wait_for_stage(timeout_gate, &timeout_gate->waiting, timeout_stage);
         pthread_mutex_unlock(&timeout_gate->mutex);
         port->timeout = timeout;
         if (ready != 0) { return -RIG_EIO; }
@@ -1476,7 +1482,12 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
                                     flush, expected_len);
     port->timeout = timeout;
 
-    if (expiring && retval == -RIG_ETIMEOUT) { timeout_gate = NULL; }
+    if (expiring && retval == -RIG_ETIMEOUT)
+    {
+        /* The power query retries inside the same API call. */
+        if (timeout_gate->retry) { release_reply(timeout_gate, timeout_stage); }
+        timeout_gate = NULL;
+    }
     else if (timeout_gate && retval == 1)
     {
         if (expiring || buffer[0] != (unsigned char)*timeout_prefix) { return -RIG_EPROTO; }
@@ -1999,28 +2010,6 @@ static int expect_peer_command(int fd, const char *expected)
            && strcmp(command, expected) == 0 ? 0 : -1;
 }
 
-static void signal_peer_started(pthread_mutex_t *mutex,
-                                pthread_cond_t *condition, int *started)
-{
-    pthread_mutex_lock(mutex);
-    *started = 1;
-    pthread_cond_signal(condition);
-    pthread_mutex_unlock(mutex);
-}
-
-static void wait_peer_started(pthread_mutex_t *mutex,
-                              pthread_cond_t *condition, const int *started)
-{
-    pthread_mutex_lock(mutex);
-
-    while (!*started)
-    {
-        pthread_cond_wait(condition, mutex);
-    }
-
-    pthread_mutex_unlock(mutex);
-}
-
 static void *run_recovery_peer(void *arg)
 {
     struct recovery_peer *peer = arg;
@@ -2287,12 +2276,8 @@ struct raw_exchange_peer
 {
     int fd;
     const struct raw_exchange_case *test;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static void *run_raw_exchange_peer(void *arg)
@@ -2301,7 +2286,7 @@ static void *run_raw_exchange_peer(void *arg)
     const struct raw_exchange_case *test = peer->test;
     char byte;
 
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
+    if (hold_reply(&peer->gate, 1)) { return NULL; }
 
     for (size_t i = 0; i < strlen(test->command); i++)
     {
@@ -2313,15 +2298,7 @@ static void *run_raw_exchange_peer(void *arg)
             && write_all(peer->fd, test->response, strlen(test->response)) != 0)
     { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-    peer->waiting = 1;
-
-    while (!peer->released)
-    {
-        pthread_cond_wait(&peer->condition, &peer->mutex);
-    }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (hold_reply(&peer->gate, 2)) { return NULL; }
 
     if (test->late_response
             && write_all(peer->fd, test->late_response,
@@ -2353,10 +2330,7 @@ static void *run_raw_exchange_peer(void *arg)
         {
             size_t prefix = strlen(boundary) - 2;
             if (write_all(peer->fd, boundary, prefix) != 0) { return NULL; }
-            pthread_mutex_lock(&peer->mutex);
-            peer->waiting = 2;
-            while (peer->released < 2) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-            pthread_mutex_unlock(&peer->mutex);
+            if (hold_reply(&peer->gate, 3)) { return NULL; }
             boundary += prefix;
         }
         if (write_all(peer->fd, boundary, strlen(boundary)) != 0) { return NULL; }
@@ -2382,8 +2356,7 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     struct raw_exchange_peer peer =
     {
         .test = test, .status = -1,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
@@ -2396,7 +2369,8 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 300 : 1000;
+    /* The initial raw read uses the generic socket path outside the CAT clock. */
+    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 1500 : PEER_WATCHDOG_MS;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2414,7 +2388,11 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (wait_for_stage(&peer.gate, &peer.gate.waiting, 1)) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 1);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
 
     /* Rejected arguments must not create a raw exchange or poison the stream. */
     if (rig_send_raw(rig, (const unsigned char *)"ID;", 3, reply, 0,
@@ -2436,22 +2414,18 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
 
     if (first > 0 && memcmp(reply, test->response, first) != 0) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    if (test->expected == -RIG_ETIMEOUT && !peer.waiting) { failed = 1; }
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (test->expected == -RIG_ETIMEOUT && peer.gate.waiting != 2) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 2);
     if (test->partial_marker)
     {
         RIGPORT(rig)->timeout = 300;
+        expect_read_timeout(&peer.gate, "ID017;RVM03.3");
         if (rig_send_raw(rig, (const unsigned char *)"MD;", 3, reply, sizeof(reply),
                          (unsigned char *)";") != -RIG_ETIMEOUT
                 || priv->k4_frame_length != strlen("RVM03.3")) { failed = 1; }
-        pthread_mutex_lock(&peer.mutex);
-        if (peer.waiting < 2) { failed = 1; }
-        peer.released = 2;
-        pthread_cond_signal(&peer.condition);
-        pthread_mutex_unlock(&peer.mutex);
+        if (finish_read_timeout(&peer.gate)) { failed = 1; }
     }
     RIGPORT(rig)->timeout = 1000;
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
@@ -2483,8 +2457,8 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     if (failed || peer.status != 0)
     {
@@ -2748,7 +2722,7 @@ static int run_query_contract_case(int power_retry)
     };
     static const char *power_commands[] = { "PS;", "ID;", "PS;", "ID;" };
     static const char *power_responses[] = { NULL, "PS0;ID017;", "PS1;", "ID017;" };
-    static const int power_delays[] = { 0, 650, 0, 0 };
+    struct reply_gate power_gate = REPLY_GATE_INIT;
     static const struct
     {
         const char *command;
@@ -2767,7 +2741,7 @@ static int run_query_contract_case(int power_retry)
         .commands = power_retry ? power_commands : commands,
         .responses = power_retry ? power_responses : responses,
         .count = power_retry ? 4 : sizeof(commands) / sizeof(commands[0]),
-        .delay_ms = power_retry ? power_delays : NULL,
+        .power_retry = power_retry ? &power_gate : NULL,
         .status = -1
     };
     int sockets[2];
@@ -2799,8 +2773,12 @@ static int run_query_contract_case(int power_retry)
     {
         powerstat_t power = RIG_POWER_OFF;
         priv->has_ps = 1;
+        power_gate.retry = 1;
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+        expect_read_timeout(&power_gate, "");
         if (kenwood_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON)
         { failed = 1; }
+        if (finish_read_timeout(&power_gate)) { failed = 1; }
     }
     else
     {
@@ -2836,6 +2814,7 @@ static int run_query_contract_case(int power_retry)
     close_test_socket(sockets[1]);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
+    destroy_gate(&power_gate);
     if (failed || peer.status != 0)
     {
         fprintf(stderr, "query contracts power=%d: failed=%d peer=%d\n",
