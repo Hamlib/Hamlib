@@ -525,10 +525,12 @@ a local peer, so there the same refusal simply looks like silence. They do
 not end the session by themselves: a path that fails for a moment is ridden out
 for as long as `net_liveness_timeout` allows, and `0` still means never. They
 name the cause instead: a socket that went silent after reporting an error is
-lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While a socket reports
-errors, a CI-V command or TX audio packet sent on it fails at once with
-`-RIG_EIO`; the next packet received clears that, which on a working CI-V
-socket is a few tens of milliseconds away.
+lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While the CI-V socket
+reports errors, a CI-V command sent on it fails at once with `-RIG_EIO`; the
+next packet received clears that, which on a working CI-V socket is a few tens
+of milliseconds away. TX audio sends report the outcome of their own local
+socket submission, while receive-side audio socket errors still classify
+sustained audio silence as `SOCKET_ERROR`.
 
 An unsolicited disconnect from the radio ends the session immediately. Either
 way:
