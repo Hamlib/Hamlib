@@ -1053,8 +1053,44 @@ static int icom_network_stream_drain(RIG *rig, struct rig_stream *stream,
     struct icom_network_stream_state *st = stream->backend_priv;
     (void)rig;
 
-    return stream_drain_ring(stream, timeout_ms,
-                             st ? &st->tx_dispatch_status : NULL);
+    if (st && stream_type_is_tx(stream->type))
+    {
+        int64_t deadline = timeout_ms > 0
+                           ? icom_network_now_ms() + (int64_t)timeout_ms : 0;
+
+        for (;;)
+        {
+            int slice = 0;
+            int ret;
+
+            /* Publish any session loss or generation replacement before
+             * waiting, while letting stream_drain_ring() preserve
+             * closing-over-failed precedence under the ring lock. */
+            (void)icom_network_stream_ended(st);
+
+            if (timeout_ms > 0)
+            {
+                int64_t remaining = deadline - icom_network_now_ms();
+
+                if (remaining <= 0)
+                {
+                    return stream_drain_ring(stream, 0,
+                                             &st->tx_dispatch_status);
+                }
+
+                slice = remaining > 20 ? 20 : (int)remaining;
+            }
+
+            ret = stream_drain_ring(stream, slice, &st->tx_dispatch_status);
+
+            if (ret != -RIG_ETIMEOUT || timeout_ms <= 0)
+            {
+                return ret;
+            }
+        }
+    }
+
+    return stream_drain_ring(stream, timeout_ms, NULL);
 }
 
 static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
