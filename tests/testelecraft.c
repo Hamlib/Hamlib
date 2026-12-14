@@ -1400,9 +1400,12 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
                                     flush, expected_len);
     port->timeout = timeout;
 
-    /* Charge scripted confirmations for protocol progress, independent of
-     * scheduling between single-byte reads. */
-    if (scripted_confirmation_ms && retval == 1) { scripted_confirmation_ms++; }
+    /* Bound repeated confirmation attempts without charging for the length
+     * of a CAT reply or scheduling delays between single-byte reads. */
+    if (scripted_confirmation_ms && retval == 1 && buffer[0] == ';')
+    {
+        scripted_confirmation_ms += 25;
+    }
 
     /* Let the second FA reply start in time and expire before it finishes. */
     if (controlled_clock && retval == 1 && buffer[0] == 'F'
@@ -1731,8 +1734,7 @@ static int run_setter_case(const struct setter_case *test)
         __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS,
                          __ATOMIC_RELAXED);
     }
-
-    if (test->behavior == SETTER_DELAY)
+    else if (!test->verify_timeout && !test->timeout_readback && !test->retry_id)
     {
         scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
     }
@@ -1747,7 +1749,6 @@ static int run_setter_case(const struct setter_case *test)
     {
         retval = rig_set_freq(rig, test->vfo, test->requested);
     }
-    scripted_confirmation_ms = 0;
 
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -1846,6 +1847,7 @@ static int run_setter_case(const struct setter_case *test)
     rig_cleanup(rig);
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
+    scripted_confirmation_ms = 0;
     __atomic_store_n(&confirmation_clock_ms, 0, __ATOMIC_RELAXED);
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
@@ -3194,8 +3196,10 @@ static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
 
     if (!failed)
     {
+        scripted_confirmation_ms = CONFIRMATION_CLOCK_START_MS;
         int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, mode,
                                          RIG_PASSBAND_NOCHANGE);
+        scripted_confirmation_ms = 0;
         finish_test_writes(sockets[0]);
         pthread_join(thread, NULL);
 
