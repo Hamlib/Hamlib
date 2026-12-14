@@ -1709,7 +1709,10 @@ int HAMLIB_API rig_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s='%s'\n", __func__, cfp->name, val);
+        const char *logged = strcmp(cfp->name, "net_username") == 0
+                             || strcmp(cfp->name, "net_password") == 0
+                             ? "<redacted>" : val;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s='%s'\n", __func__, cfp->name, logged);
     }
 
     if (IS_TOKEN_FRONTEND(token))
