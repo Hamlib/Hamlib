@@ -2590,6 +2590,76 @@ out:
 }
 
 
+static struct timespec stream_wait_deadline(struct rig_stream *stream,
+        int timeout_ms)
+{
+    struct timespec ts;
+    clockid_t clk = stream->ringbuf.use_monotonic
+                    ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    clock_gettime(clk, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    return ts;
+}
+
+
+enum stream_tx_wait_result stream_tx_wait_locked(struct rig_stream *stream,
+        size_t min_bytes, int check_targets, int timeout_ms)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    struct timespec deadline;
+    int have_deadline = 0;
+    int expired = 0;
+
+    for (;;)
+    {
+        if (rb->closing || rb->failed) { return STREAM_TX_STOPPED; }
+
+        if (stream->paused) { return STREAM_TX_PAUSED; }
+
+        if (check_targets && stream_has_tx_target_locked(stream))
+        {
+            return STREAM_TX_TARGET;
+        }
+
+        if (rb->count >= min_bytes) { return STREAM_TX_DATA; }
+
+        if (expired || timeout_ms == 0)
+        {
+            if (expired && !rb->count && rb->write_total)
+            {
+                rb->underrun_count++;
+            }
+
+            return STREAM_TX_TIMEOUT;
+        }
+
+        if (timeout_ms < 0)
+        {
+            pthread_cond_wait(&rb->data_available, &rb->lock);
+        }
+        else
+        {
+            if (!have_deadline)
+            {
+                deadline = stream_wait_deadline(stream, timeout_ms);
+                have_deadline = 1;
+            }
+
+            expired = pthread_cond_timedwait(&rb->data_available, &rb->lock,
+                                             &deadline) == ETIMEDOUT;
+        }
+    }
+}
+
+
 /* ------------------------------------------------------------------ */
 /* rig_stream_drain                                                    */
 /* ------------------------------------------------------------------ */
@@ -3224,18 +3294,7 @@ int HAMLIB_API rig_stream_wait_write_status(RIG *rig, rig_stream_t *stream,
 
     if (timeout_ms > 0)
     {
-        clockid_t clk = stream->ringbuf.use_monotonic
-                        ? CLOCK_MONOTONIC : CLOCK_REALTIME;
-        clock_gettime(clk, &ts);
-        ts.tv_sec  += timeout_ms / 1000;
-        ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
-
-        if (ts.tv_nsec >= 1000000000L)
-        {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-
+        ts = stream_wait_deadline(stream, timeout_ms);
         have_deadline = 1;
     }
 
@@ -3402,16 +3461,17 @@ int HAMLIB_API rig_stream_pause(RIG *rig, rig_stream_t *stream)
          * instead of sleeping until close or charging a timeout underrun.
          * TX rings are drained by backend workers (e.g. Icom LAN TX) that
          * rely on stream_ringbuf_wait_data_locked() to wait for frames rather
-         * than spinning or padding mid-frame on pause. */
+         * than spinning or padding mid-frame on pause. Broadcast for both
+         * directions so stream_tx_wait_locked() sees stream->paused. */
         pthread_mutex_lock(&stream->ringbuf.lock);
         stream->paused = 1;
 
         if (!stream_type_is_tx(stream->type))
         {
             stream->ringbuf.paused = 1;
-            pthread_cond_broadcast(&stream->ringbuf.data_available);
         }
 
+        pthread_cond_broadcast(&stream->ringbuf.data_available);
         pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 

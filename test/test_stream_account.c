@@ -838,6 +838,48 @@ static void test_samples_written(void)
 }
 
 
+static void test_tx_wait_bound_targets(void)
+{
+    struct rig_stream s;
+    struct rig_stream_tx_target end = { 0 };
+    end.flags = RIG_STREAM_TIME_FLAG_EOB;
+    stream_setup(&s, 1024);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+
+    write_frames(&s, 1);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 4, 1, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.count == 2);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+
+    stream_push_tx_target_locked(&s, &end);
+    /* The converter has not yet assigned the final sample index. */
+    s.unbound_tx_targets = 1;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_DATA);
+    unsigned char frame[2];
+    stream_ringbuf_consume_locked(&s.ringbuf, frame, sizeof(frame));
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+    s.unbound_tx_targets = 0;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 0, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 1);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+    write_frames(&s, 1);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 0, 0) == STREAM_TX_DATA);
+    TEST_CHECK(s.ringbuf.count == 2);
+    s.ringbuf.closing = 1;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_STOPPED);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+    stream_teardown(&s);
+}
+
 static void test_tx_target_push_pop(void)
 {
     struct rig_stream s;
@@ -943,6 +985,7 @@ TEST_LIST =
 {
     { "write_total_counts_all_bytes",   test_write_total_counts_all_bytes },
     { "samples_written",                test_samples_written },
+    { "tx_wait_bound_targets",          test_tx_wait_bound_targets },
     { "tx_target_push_pop",             test_tx_target_push_pop },
     { "tx_target_drop_oldest",          test_tx_target_drop_oldest },
     { "first_readable_index_basic",     test_first_readable_index_basic },

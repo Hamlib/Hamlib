@@ -4169,6 +4169,88 @@ static rig_stream_t *open_test_tx(RIG *rig, rig_stream_format_t format,
     return tx;
 }
 
+struct tx_wait_call
+{
+    rig_stream_t *stream;
+    HAMLIB_ATOMIC int entered;
+    HAMLIB_ATOMIC int done;
+    enum stream_tx_wait_result result;
+};
+
+static void *wait_for_tx_work(void *arg)
+{
+    struct tx_wait_call *call = arg;
+    pthread_mutex_lock(&call->stream->ringbuf.lock);
+    call->entered = 1;
+    call->result = stream_tx_wait_locked(call->stream, 2, 1, -1);
+    pthread_mutex_unlock(&call->stream->ringbuf.lock);
+    call->done = 1;
+    return NULL;
+}
+
+static void test_tx_wait_wakes_on_pause_target_or_failure(void)
+{
+    struct rig_caps caps;
+    RIG *rig = setup_tx_conv_rig(0, &caps);
+    TEST_ASSERT(rig != NULL);
+    const enum stream_tx_wait_result events[] =
+    {
+        STREAM_TX_PAUSED, STREAM_TX_TARGET, STREAM_TX_STOPPED
+    };
+
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++)
+    {
+        rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 48000, 32);
+        struct tx_wait_call call = { .stream = tx };
+        pthread_t worker;
+        TEST_ASSERT(pthread_create(&worker, NULL, wait_for_tx_work, &call) == 0);
+
+        /* All producers need the lock held until the waiter parks. */
+        int64_t deadline = api_now_ms() + 5000;
+
+        while (!call.entered && api_now_ms() < deadline) { usleep(1000); }
+
+        TEST_CHECK(call.entered);
+
+        if (events[i] == STREAM_TX_PAUSED)
+        {
+            TEST_CHECK(rig_stream_pause(rig, tx) == RIG_OK);
+        }
+        else if (events[i] == STREAM_TX_STOPPED)
+        {
+            stream_mark_failed(tx, RIG_COMM_REASON_LINK_TIMEOUT);
+        }
+        else
+        {
+            struct rig_stream_write_info info = { 0 };
+            info.flags = RIG_STREAM_TIME_FLAG_EOB;
+            size_t written = 0;
+            int16_t sample = 0;
+            TEST_CHECK(rig_stream_write(rig, tx, &sample, 0, &written, 0,
+                                        &info) == RIG_OK);
+        }
+
+        deadline = api_now_ms() + 5000;
+
+        while (!call.done && api_now_ms() < deadline) { usleep(1000); }
+
+        if (!TEST_CHECK_(call.done, "TX wait did not wake for event %d",
+                         (int)events[i]))
+        {
+            pthread_mutex_lock(&tx->ringbuf.lock);
+            tx->ringbuf.failed = 1;
+            pthread_cond_broadcast(&tx->ringbuf.data_available);
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+        }
+
+        pthread_join(worker, NULL);
+        TEST_CHECK(call.result == events[i]);
+        rig_stream_close(rig, tx);
+    }
+
+    teardown_rig(rig);
+}
+
 static void test_tx_format_drain_keeps_writes_open(void)
 {
     struct rig_caps caps;
@@ -5003,6 +5085,7 @@ TEST_LIST =
     { "metadata_field_mask",      test_metadata_field_mask },
     /* Session caps */
     { "session_caps_narrow_only_the_served_view", test_session_caps_narrow_only_the_served_view },
+    { "tx_wait_wakes_on_pause_target_or_failure", test_tx_wait_wakes_on_pause_target_or_failure },
     { "tx_format_drain_keeps_writes_open", test_tx_format_drain_keeps_writes_open },
 #ifdef HAVE_SAMPLERATE
     /* TX conversion drain */
