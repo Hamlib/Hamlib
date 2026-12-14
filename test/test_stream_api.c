@@ -2445,27 +2445,70 @@ void test_stream_conf_tokens(void)
                              sizeof(val)) == RIG_OK);
     TEST_CHECK(strcmp(val, "50") == 0);
 
-    /* Resampler quality: combo defaults to medium, accepts the three
-     * levels, rejects anything else (value kept on failed set). */
+    /* Resampler quality: combo advertises lowercase values and defaults to
+     * medium, accepts any ASCII case, reads back canonical lowercase, and
+     * rejects invalid values while keeping the previous setting. */
+    const struct confparams *qcfp = rig_confparam_lookup(rig,
+                                    "stream_resample_quality");
+    TEST_ASSERT(qcfp != NULL);
+    TEST_CHECK(qcfp->type == RIG_CONF_COMBO);
+    TEST_CHECK(strcmp(qcfp->dflt, "medium") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[0] != NULL
+               && strcmp(qcfp->u.c.combostr[0], "medium") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[1] != NULL
+               && strcmp(qcfp->u.c.combostr[1], "best") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[2] != NULL
+               && strcmp(qcfp->u.c.combostr[2], "fast") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[3] == NULL);
+
     TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
                              sizeof(val)) == RIG_OK);
     TEST_CHECK(strcmp(val, "medium") == 0);
     TEST_MSG("default quality: got '%s', expected 'medium'", val);
 
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "best") == RIG_OK);
-    TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
-                             sizeof(val)) == RIG_OK);
-    TEST_CHECK(strcmp(val, "best") == 0);
+    const struct
+    {
+        const char *input;
+        const char *expected;
+    } quality_cases[] =
+    {
+        { "best", "best" },
+        { "BEST", "best" },
+        { "Best", "best" },
+        { "medium", "medium" },
+        { "MEDIUM", "medium" },
+        { "MeDiUm", "medium" },
+        { "fast", "fast" },
+        { "FAST", "fast" },
+        { "Fast", "fast" },
+    };
 
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "fast") == RIG_OK);
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "bogus") == -RIG_EINVAL);
-    TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
-                             sizeof(val)) == RIG_OK);
-    TEST_CHECK(strcmp(val, "fast") == 0);
-    TEST_MSG("after rejected set: got '%s', expected 'fast'", val);
+    for (size_t i = 0; i < sizeof(quality_cases) / sizeof(quality_cases[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
+                                quality_cases[i].input) == RIG_OK);
+        TEST_MSG("set quality '%s' failed", quality_cases[i].input);
+        TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
+                                 sizeof(val)) == RIG_OK);
+        TEST_CHECK(strcmp(val, quality_cases[i].expected) == 0);
+        TEST_MSG("quality '%s': got '%s', expected '%s'",
+                 quality_cases[i].input, val, quality_cases[i].expected);
+    }
+
+    const char *invalid_qualities[] = { "bogus", "", "best ", " fast" };
+
+    for (size_t i = 0;
+            i < sizeof(invalid_qualities) / sizeof(invalid_qualities[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
+                                invalid_qualities[i]) == -RIG_EINVAL);
+        TEST_MSG("expected -RIG_EINVAL for '%s'", invalid_qualities[i]);
+        TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
+                                 sizeof(val)) == RIG_OK);
+        TEST_CHECK(strcmp(val, "fast") == 0);
+        TEST_MSG("after rejected set '%s': got '%s', expected 'fast'",
+                 invalid_qualities[i], val);
+    }
 
     /* out-of-range rejected */
     TEST_CHECK(rig_set_conf(rig, TOK_STREAM_TRANSPORT_BUFFER_MS,
