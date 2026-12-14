@@ -45,6 +45,8 @@ struct rig_stream_ringbuf
     pthread_mutex_t lock;
     pthread_cond_t data_available;  /* Signal when data written */
     int closing;                    /* 1 = shutting down; wakes blocked reader */
+    int paused;                     /* 1 = producer stopped on purpose; an
+                                       empty buffer is not a fault */
     int failed;                     /* 1 = source died; read reports -RIG_EIO
                                        rather than the -RIG_ENAVAIL of a
                                        deliberate close */
@@ -107,9 +109,10 @@ void stream_ringbuf_reset(struct rig_stream_ringbuf *rb);
  * both calls. */
 
 /* Wait for readable data.  Returns 0 when data is available, -1 on timeout
- * (bumps underrun_count), on close, or on a failed ring with nothing left to
- * read (neither bumps underrun_count).  A failed ring still returns 0 while
- * it holds data. */
+ * (bumps underrun_count), on close, on pause while empty, or on a failed
+ * ring with nothing left to read (none of the last three bump
+ * underrun_count).  A paused or failed ring still returns 0 while it holds
+ * data. */
 int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
                                     int timeout_ms);
 

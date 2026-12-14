@@ -1895,17 +1895,17 @@ int HAMLIB_API rig_stream_read(RIG *rig,
     uint64_t first_index;
     int ret;
 
-    /* Paused: don't deliver data, leave ring buffer intact */
-    if (stream->paused)
-    {
-        *bytes_read = 0;
-        ret = -RIG_ETIMEOUT;
-        goto out;
-    }
-
     /* Use backend hook if available */
     if (rig->caps->stream_read)
     {
+        /* Paused: don't deliver data, leave stream intact */
+        if (stream->paused)
+        {
+            *bytes_read = 0;
+            ret = -RIG_ETIMEOUT;
+            goto out;
+        }
+
         ret = rig->caps->stream_read(rig, stream, buffer, buffer_size,
                                      bytes_read, timeout_ms, info);
 
@@ -1929,9 +1929,18 @@ int HAMLIB_API rig_stream_read(RIG *rig,
         goto out;
     }
 
+    /* Paused: don't deliver data, leave ring buffer intact */
+    if (stream->paused)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        *bytes_read = 0;
+        ret = -RIG_ETIMEOUT;
+        goto out;
+    }
+
     stream->blocked_waiters++;
 
-    if (stream_ringbuf_wait_data_locked(rb, timeout_ms) < 0)
+    if (stream_ringbuf_wait_data_locked(rb, timeout_ms) < 0 || stream->paused)
     {
         ret = stream_read_terminal_locked(rb);
 
@@ -2990,7 +2999,22 @@ int HAMLIB_API rig_stream_pause(RIG *rig, rig_stream_t *stream)
 
     if (ret == RIG_OK)
     {
+        /* Mirror pause into the ring buffer for RX streams only: a reader
+         * blocked inside stream_ringbuf_wait_data_locked() wakes immediately
+         * instead of sleeping until close or charging a timeout underrun.
+         * TX rings are drained by backend workers (e.g. Icom LAN TX) that
+         * rely on stream_ringbuf_wait_data_locked() to wait for frames rather
+         * than spinning or padding mid-frame on pause. */
+        pthread_mutex_lock(&stream->ringbuf.lock);
         stream->paused = 1;
+
+        if (!stream_type_is_tx(stream->type))
+        {
+            stream->ringbuf.paused = 1;
+            pthread_cond_broadcast(&stream->ringbuf.data_available);
+        }
+
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
@@ -3020,7 +3044,10 @@ int HAMLIB_API rig_stream_resume(RIG *rig, rig_stream_t *stream)
 
     if (ret == RIG_OK)
     {
+        pthread_mutex_lock(&stream->ringbuf.lock);
         stream->paused = 0;
+        stream->ringbuf.paused = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
