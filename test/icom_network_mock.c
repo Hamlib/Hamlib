@@ -835,7 +835,11 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
     /* The radio answers the audio stream's pings like any other. */
     if (k == ICOM_NETWORK_PACKET_KIND_PING && buf[0x10] == 0x00)
     {
-        mock_reply_ping(m->audio_fd, buf, n, from, from_length, cli);
+        if (!m->audio_silent_rx)
+        {
+            mock_reply_ping(m->audio_fd, buf, n, from, from_length, cli);
+        }
+
         return;
     }
 
@@ -845,7 +849,7 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
     }
 
     /* i-am-ready is also what makes the stream live */
-    if (type == ICOM_NETWORK_CTL_READY)
+    if (type == ICOM_NETWORK_CTL_READY && !m->audio_silent_rx)
     {
         mock_send_audio(m, from, from_length, cli);
     }

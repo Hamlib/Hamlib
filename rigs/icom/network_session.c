@@ -3069,8 +3069,7 @@ int icom_network_audio_tx_send(struct icom_network_session *s,
             s->fail_next_audio_send = 0;
         }
         else if (icom_network_session_send_raw(&s->audio, packet,
-                                               (size_t)packet_length) == RIG_OK
-                 && !icom_network_session_socket_failing(&s->audio))
+                                               (size_t)packet_length) == RIG_OK)
         {
             ret = (int)length;
         }

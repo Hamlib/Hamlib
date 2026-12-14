@@ -34,6 +34,7 @@
 #include "acutest.h"
 #include "icom_network_mock.h"
 
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,12 @@
 #include "icom_defs.h"
 #include "icom_network.h"
 #include "network_session.h"
+
+#ifdef __MINGW32__
+#define TEST_HARD_SOCKET_ERROR WSAECONNRESET
+#else
+#define TEST_HARD_SOCKET_ERROR ECONNREFUSED
+#endif
 
 /* Open the IC-7610 network model against the mock radio on loopback. Returns
  * NULL if the open failed, having cleaned up. */
@@ -2836,6 +2843,105 @@ done:
     mock_stop(&mock);
 }
 
+/* A receive-side error recorded on the shared audio socket must not poison
+ * local TX submission or rig_stream_drain() when send() succeeds. */
+static void test_tx_drain_succeeds_despite_audio_socket_receive_error(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *session;
+    rig_stream_t *rx = NULL;
+    rig_stream_t *tx = NULL;
+    uint8_t frame1[1920];
+    uint8_t frame2[1920];
+    int16_t rx_buf[32];
+    size_t written = 0;
+    size_t rx_read = 0;
+    size_t first = sizeof(mock.tx_audio[0]);
+    size_t second = sizeof(frame1) - first;
+
+    for (size_t i = 0; i < sizeof(frame1); i++)
+    {
+        frame1[i] = (uint8_t)((i * 7u + 0x31u) & 0xffu);
+        frame2[i] = (uint8_t)((i * 11u + 0x72u) & 0xffu);
+    }
+
+    mock_start(&mock);
+    mock.audio_silent_rx = 1;
+    RIG *rig = open_against_mock(&mock, "net_liveness_timeout=5000");
+    TEST_ASSERT(rig != NULL);
+    session = ((struct icom_priv_data *)STATE(rig)->priv)->netsession;
+
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &rx) == RIG_OK);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                            &tx) == RIG_OK);
+
+    icom_network_session_test_fail_socket(session, ICOM_NETWORK_ROLE_AUDIO,
+                                          TEST_HARD_SOCKET_ERROR);
+
+    TEST_CHECK(rig_stream_write(rig, tx, frame1, sizeof(frame1), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame1));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 2, (int)sizeof(frame1)));
+    TEST_CHECK(mock.audio_tx_packets == 2);
+    TEST_CHECK(mock.audio_tx_bytes == (int)sizeof(frame1));
+
+    if (TEST_CHECK(mock.tx_audio_length[0] == first))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[0], frame1, first) == 0);
+    }
+
+    if (TEST_CHECK(mock.tx_audio_length[1] == second))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[1], frame1 + first, second) == 0);
+    }
+
+    /* Confirm inbound audio resumes on the shared socket before sending a
+     * second frame and draining cleanly. */
+    mock.audio_silent_rx = 0;
+    memset(rx_buf, 0, sizeof(rx_buf));
+    mock.audio_script[0] = 1;
+    mock.audio_script_bytes[0] = 16;
+    mock.audio_script_count = 1;
+    mock.audio_script_go = 1;
+    TEST_CHECK(rig_stream_read(rig, rx, rx_buf, sizeof(rx_buf), &rx_read,
+                               1000, NULL) == RIG_OK);
+    TEST_CHECK(rx_read == 16);
+    TEST_CHECK(rx_buf[0] == 1);
+
+    written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, frame2, sizeof(frame2), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame2));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 4,
+            (int)(sizeof(frame1) + sizeof(frame2))));
+    TEST_CHECK(mock.audio_tx_packets == 4);
+    TEST_CHECK(mock.audio_tx_bytes == (int)(sizeof(frame1) + sizeof(frame2)));
+
+    if (TEST_CHECK(mock.tx_audio_length[2] == first))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[2], frame2, first) == 0);
+    }
+
+    if (TEST_CHECK(mock.tx_audio_length[3] == second))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[3], frame2 + first, second) == 0);
+    }
+
+    TEST_CHECK(icom_network_session_is_valid(session));
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
     { "rig_open_close",            test_stream_rig_open_close },
@@ -2881,5 +2987,6 @@ TEST_LIST =
     { "drain_wakes_on_mid_wait_session_loss", test_drain_wakes_on_mid_wait_session_loss },
     { "drain_reports_stale_generation_after_reconnect", test_drain_reports_stale_generation_after_reconnect },
     { "tx_encode_failure_fails_stream_and_fences_replay", test_tx_encode_failure_fails_stream_and_fences_replay },
+    { "tx_drain_succeeds_despite_audio_socket_receive_error", test_tx_drain_succeeds_despite_audio_socket_receive_error },
     { NULL, NULL }
 };

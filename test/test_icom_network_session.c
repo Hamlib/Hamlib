@@ -2465,6 +2465,86 @@ void test_session_audio_users(void)
     mock_stop(&mock);
 }
 
+/* A receive-side error recorded on the shared audio socket must not make a
+ * locally successful TX audio send report -RIG_EIO, nor clear the socket error
+ * flag that classifies sustained audio silence as SOCKET_ERROR. */
+void test_session_audio_send_succeeds_despite_receive_error(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    unsigned gen = 0;
+    uint8_t first[16], second[16];
+    int waited;
+    int i;
+
+    for (i = 0; i < (int)sizeof(first); i++)
+    {
+        first[i] = (uint8_t)(0x20 + i);
+        second[i] = (uint8_t)(0x60 + i);
+    }
+
+    mock_start(&mock);
+    /* Suppress unsolicited startup audio and audio ping replies so the injected
+     * audio socket error stays active across both TX sends and the subsequent
+     * liveness check. */
+    mock.audio_silent_rx = 1;
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    config.liveness_timeout_ms = 60000;
+
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX,
+                                         &gen) == RIG_OK);
+
+    icom_network_session_test_fail_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                          TEST_HARD_SOCKET_ERROR);
+
+    TEST_CHECK(icom_network_audio_send(s, gen, first, sizeof(first))
+               == (int)sizeof(first));
+    TEST_CHECK(icom_network_audio_send(s, gen, second, sizeof(second))
+               == (int)sizeof(second));
+
+    for (i = 0; i < 2000 && (mock.audio_tx_packets < 2
+                             || mock.audio_tx_bytes < (int)(sizeof(first)
+                                     + sizeof(second))); i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(mock.audio_tx_packets == 2);
+    TEST_CHECK(mock.audio_tx_bytes == (int)(sizeof(first) + sizeof(second)));
+
+    if (TEST_CHECK(mock.tx_audio_length[0] == sizeof(first)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[0], first, sizeof(first)) == 0);
+    }
+
+    if (TEST_CHECK(mock.tx_audio_length[1] == sizeof(second)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[1], second, sizeof(second)) == 0);
+    }
+
+    TEST_CHECK(icom_network_session_is_valid(s));
+
+    /* Successful TX sends must not clear the audio socket error: once the
+     * audio socket stays silent past liveness_timeout_ms, the session still
+     * ends with SOCKET_ERROR rather than LINK_TIMEOUT. */
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                         config.liveness_timeout_ms + 5000);
+    waited = wait_lost(s, 3000);
+    TEST_CHECK_(waited >= 0,
+                "session stayed valid after silent failing audio socket");
+    TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_SOCKET_ERROR,
+                "reason %u, expected SOCKET_ERROR",
+                icom_network_session_loss_reason(s));
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
@@ -2528,5 +2608,6 @@ TEST_LIST =
     { "auto_reconnect",              test_session_auto_reconnect },
     { "reconnect_refuses_old_audio_users", test_session_reconnect_refuses_old_audio_users },
     { "audio_users",                 test_session_audio_users },
+    { "audio_send_succeeds_despite_receive_error", test_session_audio_send_succeeds_despite_receive_error },
     { NULL, NULL }
 };

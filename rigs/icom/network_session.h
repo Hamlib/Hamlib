@@ -142,11 +142,11 @@ void icom_network_session_audio_stats(const struct icom_network_session *s,
 
 /* Test seam: report err (an errno, or a WSA error on Windows) against one of
  * the session's sockets, exactly as a failing send or receive would, filter
- * included. A momentary error changes nothing; a hard one makes sends on that
- * socket fail at once, and silence after it is reported as SOCKET_ERROR rather
- * than LINK_TIMEOUT. Needed because not every system produces a real one --
- * Windows does not report a refused local port -- so this is the only way to
- * exercise those paths everywhere. Nothing in the library calls it. */
+ * included. A momentary error changes nothing; a hard one makes CI-V sends on
+ * that socket fail at once, and silence after it is reported as SOCKET_ERROR
+ * rather than LINK_TIMEOUT. Needed because not every system produces a real
+ * one -- Windows does not report a refused local port -- so this is the only
+ * way to exercise those paths everywhere. Nothing in the library calls it. */
 /* How long the audio receive loop may block given the state of its reorder
  * window: the earlier of the next release deadline and the next retransmit
  * request, capped at the idle poll interval. Exposed for the tests, which

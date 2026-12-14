@@ -167,6 +167,10 @@ struct mock_server
      * recall it, and the packet would count as the socket being alive. Set
      * this before connecting when the CI-V stream must be provably quiet. */
     HAMLIB_ATOMIC int civ_no_ping_reply;
+    /* Suppress unsolicited startup audio and audio ping replies, so a test can
+     * keep an injected audio socket error active without an inbound packet
+     * clearing it while still recording client TX audio packets. */
+    HAMLIB_ATOMIC int audio_silent_rx;
     /* Close the CI-V socket, so the client's packets to it are refused. */
     HAMLIB_ATOMIC int close_civ;
     /* Datagrams received on any socket, silent or not. */
