@@ -352,6 +352,30 @@ int smartsdr_prop_build_set_cmd(int idx, int slicenum, const char *value,
 }
 
 
+/* Record a value the radio accepted as if it had reported it. */
+void smartsdr_prop_record(struct smartsdr_priv_data *priv, int idx,
+                          const char *value)
+{
+    smartsdr_state_lock(priv);
+
+    if (smartsdr_props[idx].is_string)
+    {
+        strncpy(priv->props[idx].sval, value,
+                sizeof(priv->props[idx].sval) - 1);
+        priv->props[idx].sval[sizeof(priv->props[idx].sval) - 1] = '\0';
+    }
+    else
+    {
+        priv->props[idx].dval = strtod(value, NULL);
+        priv->props[idx].ival = (int)priv->props[idx].dval;
+    }
+
+    priv->props[idx].seen = 1;
+    priv->props[idx].stamp_ms = smartsdr_now_ms();
+    smartsdr_state_unlock(priv);
+}
+
+
 /* Send a property assignment and record the accepted value. The radio does not
  * broadcast a status line for these changes, and re-subscribing to force one
  * disturbs audio, so an accepted write updates the tracked value directly. */
@@ -373,23 +397,7 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
 
     if (retval == RIG_OK)
     {
-        smartsdr_state_lock(priv);
-
-        if (smartsdr_props[idx].is_string)
-        {
-            strncpy(priv->props[idx].sval, value,
-                    sizeof(priv->props[idx].sval) - 1);
-            priv->props[idx].sval[sizeof(priv->props[idx].sval) - 1] = '\0';
-        }
-        else
-        {
-            priv->props[idx].dval = strtod(value, NULL);
-            priv->props[idx].ival = (int)priv->props[idx].dval;
-        }
-
-        priv->props[idx].seen = 1;
-        priv->props[idx].stamp_ms = smartsdr_now_ms();
-        smartsdr_state_unlock(priv);
+        smartsdr_prop_record(priv, idx, value);
     }
 
     return retval;

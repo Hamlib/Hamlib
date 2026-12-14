@@ -34,6 +34,7 @@
 #include "misc.h"
 #include "cache.h"
 #include "smartsdr_level.h"
+#include "idx_builtin.h"
 #include "smartsdr_props.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
@@ -55,7 +56,6 @@ static const struct
     { RIG_LEVEL_NB,         SMARTSDR_P_NB_LEVEL,       100.0 },
     { RIG_LEVEL_APF,        SMARTSDR_P_APF_LEVEL,      100.0 },
     { RIG_LEVEL_BALANCE,    SMARTSDR_P_AUDIO_PAN,      100.0 },
-    { RIG_LEVEL_RF,         SMARTSDR_P_RFGAIN,         100.0 },
     { RIG_LEVEL_RFPOWER,    SMARTSDR_P_RFPOWER,        100.0 },
     { RIG_LEVEL_MICGAIN,    SMARTSDR_P_MIC_LEVEL,      100.0 },
     { RIG_LEVEL_COMP,       SMARTSDR_P_SP_LEVEL,       100.0 },
@@ -173,6 +173,45 @@ static int agc_from_flex(const char *flex)
 }
 
 
+/* Learn the RF gain range from the radio, once a panadapter is known, and
+ * publish its steps as the RF level's granularity: Hamlib's 0..1 spans the
+ * range in equal steps, one per value the radio accepts. */
+static void smartsdr_rfgain_range(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    char cmd[64];
+    char resp[SMARTSDR_RESP_LEN];
+    int low, high, step;
+
+    if (!priv->rfgain_queried && priv->slice_pan_id != 0U)
+    {
+        const char *body = NULL;
+
+        priv->rfgain_queried = 1;
+        SNPRINTF(cmd, sizeof(cmd), "display pan rfgain_info 0x%x",
+                 (unsigned)priv->slice_pan_id);
+
+        /* The reply line is "R<seq>|0|low,high,step" and then the radio's
+         * preset values. */
+        if (smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp)) == RIG_OK
+                && (body = strchr(resp, '|')) != NULL
+                && (body = strchr(body + 1, '|')) != NULL
+                && sscanf(body + 1, "%d,%d,%d", &low, &high, &step) == 3
+                && step > 0 && high > low)
+        {
+            priv->rfgain_low = low;
+            priv->rfgain_high = high;
+            priv->rfgain_step = step;
+        }
+    }
+
+    STATE(rig)->level_gran[LVL_RF].min.f = 0.0f;
+    STATE(rig)->level_gran[LVL_RF].max.f = 1.0f;
+    STATE(rig)->level_gran[LVL_RF].step.f =
+        (float)priv->rfgain_step / (float)(priv->rfgain_high - priv->rfgain_low);
+}
+
+
 int smartsdr_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -207,6 +246,20 @@ int smartsdr_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
               : SMARTSDR_P_MON_GAIN_SB;
         snprintf(value, sizeof(value), "%d", (int)(val.f * 100.0 + 0.5));
         RETURNFUNC(smartsdr_prop_set(rig, idx, value));
+    }
+
+    /* Snap to the nearest gain the radio accepts; it refuses anything
+     * between its steps. */
+    if (level == RIG_LEVEL_RF)
+    {
+        int steps, db;
+
+        smartsdr_rfgain_range(rig);
+        steps = (priv->rfgain_high - priv->rfgain_low) / priv->rfgain_step;
+        db = priv->rfgain_low + priv->rfgain_step
+             * (int)lroundf((val.f < 0 ? 0 : val.f > 1 ? 1 : val.f) * steps);
+        snprintf(value, sizeof(value), "%d", db);
+        RETURNFUNC(smartsdr_prop_set(rig, SMARTSDR_P_RFGAIN, value));
     }
 
     idx = level_index(level, &full_scale);
@@ -376,6 +429,23 @@ int smartsdr_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         RETURNFUNC(RIG_OK);
     }
 
+    if (level == RIG_LEVEL_RF)
+    {
+        smartsdr_rfgain_range(rig);
+        smartsdr_state_lock(priv);
+
+        if (!smartsdr_prop_valid(priv, SMARTSDR_P_RFGAIN))
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+
+        val->f = (float)(priv->props[SMARTSDR_P_RFGAIN].ival - priv->rfgain_low)
+                 / (float)(priv->rfgain_high - priv->rfgain_low);
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(RIG_OK);
+    }
+
     idx = level_index(level, &full_scale);
 
     if (idx < 0)
@@ -415,6 +485,27 @@ int smartsdr_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     if (idx < 0)
     {
         RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    /* The radio reports lock= on the slice but refuses it as a slice
+     * setting (SL_BAD_FIELD); locking is a command of its own. */
+    if (func == RIG_FUNC_LOCK)
+    {
+        struct smartsdr_priv_data *priv =
+            (struct smartsdr_priv_data *)STATE(rig)->priv;
+        char cmd[32];
+        int retval;
+
+        SNPRINTF(cmd, sizeof(cmd), "slice %s %d", status ? "lock" : "unlock",
+                 priv->slicenum);
+        retval = smartsdr_transaction(rig, cmd);
+
+        if (retval == RIG_OK)
+        {
+            smartsdr_prop_record(priv, idx, status ? "1" : "0");
+        }
+
+        RETURNFUNC(retval);
     }
 
     RETURNFUNC(smartsdr_prop_set(rig, idx, status ? "1" : "0"));

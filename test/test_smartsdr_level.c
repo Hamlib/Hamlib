@@ -27,12 +27,15 @@
 
 #include "acutest.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 #include <hamlib/rig.h>
 #include <hamlib/riglist.h>
+#include "hamlib/rig_state.h"
+#include "idx_builtin.h"
 
 #include "smartsdr_mock.h"
 
@@ -141,12 +144,95 @@ void test_level_af_scales_to_percent(void)
 }
 
 
-void test_level_rf_scales_to_percent(void)
+/* RF gain is the preamp in dB and the radio refuses anything between its
+ * steps, so 0..1 spans its range (-8..32 by 8 unless it reports another)
+ * and snaps. It was sent as a percentage: 0.20 asked for 20 dB and was
+ * refused. */
+void test_level_rf_snaps_to_radio_steps(void)
 {
     value_t v;
 
-    v.f = 0.25f;
-    check_level(RIG_LEVEL_RF, v, "slice set 0 rfgain=25");
+    v.f = 0.6f;
+    check_level(RIG_LEVEL_RF, v, "slice set 0 rfgain=16");
+    v.f = 0.0f;
+    check_level(RIG_LEVEL_RF, v, "slice set 0 rfgain=-8");
+    v.f = 0.53f;
+    check_level(RIG_LEVEL_RF, v, "slice set 0 rfgain=16");
+}
+
+
+/* The range the radio reports for the panadapter replaces the default, and
+ * becomes the level's granularity. */
+void test_level_rf_uses_the_reported_range(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    value_t v;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "display pan rfgain_info", "-10,20,10,0,10,20");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    v.f = 0.5f;
+    TEST_CHECK(rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_RF, v) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rfgain=10"));
+    TEST_CHECK(fabsf(STATE(rig)->level_gran[LVL_RF].step.f - 1.0f / 3.0f)
+               < 1e-5f);
+    TEST_MSG("RF step %f", STATE(rig)->level_gran[LVL_RF].step.f);
+
+    close_on_mock(rig, &m);
+}
+
+
+/* A frequency outside the receive range never reaches the radio, which acts
+ * on "slice tune 0 0.000000" even while refusing it. */
+void test_freq_out_of_range_is_not_sent(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 0) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 200e6) == -RIG_EINVAL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune"));
+
+    close_on_mock(rig, &m);
+}
+
+
+/* A value the radio refuses must come back as a soft error. As a protocol
+ * error it made rigctld take the rig for lost and reopen it, and a reopen
+ * deletes the session's slices: split, streams and frequency all gone. */
+void test_refused_level_is_a_soft_error(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    value_t v;
+    int rc;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+
+    smartsdr_mock_fail(&m, "slice set 0 audio_level", "50000033");
+    v.f = 0.5f;
+    rc = rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_AF, v);
+    TEST_CHECK(rc < 0 && RIG_IS_SOFT_ERRCODE(rc));
+    TEST_MSG("out of range returned %s", rigerror(rc));
+
+    smartsdr_mock_fail(&m, "slice set 0 audio_level", "5000002D");
+    rc = rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_AF, v);
+    TEST_CHECK(rc < 0 && RIG_IS_SOFT_ERRCODE(rc));
+    TEST_MSG("bad field returned %s", rigerror(rc));
+
+    close_on_mock(rig, &m);
 }
 
 
@@ -274,6 +360,15 @@ void test_func_vox_goes_to_transmit(void)
 void test_func_fbkin_builds_cw_break_in(void)
 {
     check_func(RIG_FUNC_FBKIN, 1, "cw break_in 1");
+}
+
+
+/* The radio reports lock= on the slice but refuses it as a setting; locking
+ * is its own command. */
+void test_func_lock_uses_slice_lock(void)
+{
+    check_func(RIG_FUNC_LOCK, 1, "slice lock 0");
+    check_func(RIG_FUNC_LOCK, 0, "slice unlock 0");
 }
 
 
@@ -633,7 +728,10 @@ void test_tuner_is_not_advertised(void)
 TEST_LIST =
 {
     { "level_af_scales_to_percent",             test_level_af_scales_to_percent },
-    { "level_rf_scales_to_percent",             test_level_rf_scales_to_percent },
+    { "level_rf_snaps_to_radio_steps",          test_level_rf_snaps_to_radio_steps },
+    { "level_rf_uses_the_reported_range",       test_level_rf_uses_the_reported_range },
+    { "refused_level_is_a_soft_error",          test_refused_level_is_a_soft_error },
+    { "freq_out_of_range_is_not_sent",          test_freq_out_of_range_is_not_sent },
     { "level_rfpower_goes_to_transmit",         test_level_rfpower_goes_to_transmit },
     { "level_micgain_writes_miclevel",          test_level_micgain_writes_miclevel },
     { "level_micgain_does_not_write_mic_level", test_level_micgain_does_not_write_mic_level },
@@ -644,6 +742,7 @@ TEST_LIST =
     { "func_mute_goes_to_the_slice",            test_func_mute_goes_to_the_slice },
     { "func_vox_goes_to_transmit",              test_func_vox_goes_to_transmit },
     { "func_fbkin_builds_cw_break_in",          test_func_fbkin_builds_cw_break_in },
+    { "func_lock_uses_slice_lock",              test_func_lock_uses_slice_lock },
     { "func_mon_writes_mon",                    test_func_mon_writes_mon },
     { "func_mon_does_not_write_sb_monitor",     test_func_mon_does_not_write_sb_monitor },
     { "func_off_writes_zero",                   test_func_off_writes_zero },

@@ -72,5 +72,7 @@ extern int smartsdr_prop_build_set_cmd(int idx, int slicenum,
 
 /* Send a property assignment and record the accepted value. */
 extern int smartsdr_prop_set(RIG *rig, int idx, const char *value);
+extern void smartsdr_prop_record(struct smartsdr_priv_data *priv, int idx,
+                                 const char *value);
 
 #endif /* SMARTSDR_PROPS_H */

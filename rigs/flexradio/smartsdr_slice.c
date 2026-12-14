@@ -577,6 +577,16 @@ int smartsdr_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
 }
 
 
+/* A frequency the rig can receive. The radio refuses one it cannot tune, but
+ * not before acting on it: "slice tune 0 0.000000" is refused as malformed
+ * and still moves the slice. */
+int smartsdr_freq_in_range(RIG *rig, freq_t freq)
+{
+    return rig_get_range(rig->caps->rx_range_list1, freq, RIG_MODE_ALL)
+           != NULL;
+}
+
+
 int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -585,6 +595,11 @@ int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     int retval;
 
     ENTERFUNC;
+
+    if (!smartsdr_freq_in_range(rig, tx_freq))
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
 
     smartsdr_state_lock(priv);
     tx_slice = smartsdr_tx_slice(priv);

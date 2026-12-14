@@ -40,6 +40,9 @@ extern int smartsdr_tx_slice(const struct smartsdr_priv_data *priv);
  * the one split_slice names -- or -1. Caller holds the state lock. */
 extern int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv);
 
+/* Whether freq lies in the rig's receive range. */
+extern int smartsdr_freq_in_range(RIG *rig, freq_t freq);
+
 /* Classic operating values, derived from the tracked properties. */
 extern freq_t smartsdr_slice_freq(const struct smartsdr_priv_data *priv);
 extern void smartsdr_slice_set_freq(struct smartsdr_priv_data *priv, freq_t hz);

@@ -62,6 +62,11 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         RETURNFUNC(-RIG_EINVAL);
     }
 
+    if (!smartsdr_freq_in_range(rig, freq))
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
     snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1", priv->slicenum,
              freq / 1e6);
     retval = smartsdr_transaction(rig, cmd);
@@ -104,10 +109,9 @@ static const struct
     { RIG_MODE_PKTLSB, "DIGL", 1 },
     { RIG_MODE_AM,     "AM",   1 },
     { RIG_MODE_FM,     "FM",   1 },
-    { RIG_MODE_FMN,    "FMN",  1 },
+    { RIG_MODE_FMN,    "NFM",  1 },
     { RIG_MODE_SAM,    "SAM",  1 },
     { RIG_MODE_RTTY,   "RTTY", 1 },
-    { RIG_MODE_FMN,    "NFM",  0 },
     /* DFM is the radio's FM for data: it carries its own pre/de-emphasis
      * setting (dfm_pre_de_emphasis) rather than the voice network, which is
      * what Hamlib means by PKTFM -- Yaesu spells it DATA-FM, Icom FM-D. */

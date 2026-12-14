@@ -212,6 +212,13 @@ struct smartsdr_priv_data
     uint8_t slice_explicit;             /* the slice was named, not defaulted */
     uint8_t slice_missing_fails;        /* config: fail open instead of creating */
     uint8_t tx_dax_enabled;             /* we switched the TX source to DAX */
+    /* RF gain is preamp/attenuator gain in dB, in steps (-8..32 by 8 on a
+     * FLEX-8400M). The radio reports its range per panadapter; until it has,
+     * these hold the FLEX-8400M's. */
+    int rfgain_low;
+    int rfgain_high;
+    int rfgain_step;
+    uint8_t rfgain_queried;
     uint8_t dax_tx_routed;              /* this slice's DAX audio is routed to
                                          * the transmitter this session */
     char tx_audio_source[8];            /* config: mic, acc, pc or dax */

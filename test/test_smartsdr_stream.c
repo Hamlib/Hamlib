@@ -1112,8 +1112,10 @@ void test_mode_aliases_parse_but_are_not_emitted(void)
                && m == RIG_MODE_PKTFM);
     TEST_MSG("DFM should read as PKTFM, got %s", rig_strrmode(m));
 
-    TEST_CHECK(strcmp(smartsdr_mode_name(RIG_MODE_FMN), "FMN") == 0);
-    TEST_MSG("FMN must be sent as FMN, not as its alias");
+    /* The radio's name is NFM; sent as FMN it was taken for something
+     * else and the slice ended up in DIGU. */
+    TEST_CHECK(strcmp(smartsdr_mode_name(RIG_MODE_FMN), "NFM") == 0);
+    TEST_MSG("FMN must be sent as NFM, the radio's name for it");
 }
 
 /* Status lines are not case-normalised by the radio, and an unknown token must

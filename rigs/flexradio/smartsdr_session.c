@@ -474,6 +474,30 @@ void smartsdr_command_or_warn(RIG *rig, char *cmd)
 }
 
 
+/* The radio answered, and refused: the link is fine, so the error has to be a
+ * soft one. Reporting it as a protocol error made rigctld take it for an I/O
+ * failure and reopen the rig, and a reopen loses the session's slices, split
+ * and streams -- one out-of-range value from a client tore all of that down.
+ * Codes are SL_ERROR_BASE (0x50000000) plus the offsets in FlexRadio's
+ * "Known API Responses". */
+int smartsdr_status_to_rig_err(uint32_t status)
+{
+    switch (status)
+    {
+    case 0x50000016U:   /* SL_MALFORMED_COMMAND */
+    case 0x50000031U:   /* SL_RFGAIN_OUT_OF_RANGE */
+    case 0x50000033U:   /* SL_PARAM_OUT_OF_RANGE */
+        return -RIG_EINVAL;
+
+    case 0x50000061U:   /* SL_INVALID_DSP_ALG_FOR_MODE */
+        return -RIG_ENAVAIL;
+
+    default:
+        return -RIG_ERJCTED;
+    }
+}
+
+
 int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
                               char *resp_buf, int resp_buf_len)
 {
@@ -556,9 +580,9 @@ int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
         return RIG_OK;
     }
 
-    rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR err=0x%x\n", __func__,
-              waiter.status);
-    return -RIG_EPROTO;
+    rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR err=0x%x for '%s'\n", __func__,
+              waiter.status, cmd_buf);
+    return smartsdr_status_to_rig_err(waiter.status);
 }
 
 

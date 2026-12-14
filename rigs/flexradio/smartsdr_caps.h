@@ -37,12 +37,15 @@
      * percentage settings take an integer 0-100 on the wire, so one percent
      * is their real granularity. The CW and VOX limits were read off a
      * FLEX-8400M: speed clamps to 5 and to 100, vox_delay refuses 200, and
-     * break_in_delay refuses everything up to 10. Pitch is the range
-     * FlexRadio documents -- the radio accepts values outside it without
-     * complaint, so probing cannot establish it. */
+     * break_in_delay refuses everything up to 30 outside CW (in CW it takes
+     * less). Pitch is the range FlexRadio documents -- the radio accepts
+     * values outside it without complaint, so probing cannot establish it.
+     * RF gain is the preamp in dB, -8..32 in steps of 8 on a FLEX-8400M, so
+     * 0..1 spans it in five steps; the open session replaces this with the
+     * range the radio reports. */
     .level_gran = {
         [LVL_AF]           = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.01f } },
-        [LVL_RF]           = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.01f } },
+        [LVL_RF]           = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.2f } },
         [LVL_SQL]          = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.01f } },
         [LVL_NR]           = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.01f } },
         [LVL_NB]           = { .min = { .f = 0 }, .max = { .f = 1 }, .step = { .f = 0.01f } },
@@ -93,6 +96,8 @@
     .transceive =     RIG_TRN_OFF,
     .attenuator =     { RIG_DBLST_END, },
     .preamp =      { RIG_DBLST_END, },
+    .agc_level_count = 4,
+    .agc_levels =  { RIG_AGC_OFF, RIG_AGC_FAST, RIG_AGC_MEDIUM, RIG_AGC_SLOW },
 
     .rx_range_list1 =  { {
             .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
