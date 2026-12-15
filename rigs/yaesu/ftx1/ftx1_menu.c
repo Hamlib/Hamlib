@@ -6,6 +6,7 @@
  * Based on Yaesu FTX-1 CAT Operation Reference Manual Rev 2508-C, Table 3.
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -84,7 +85,7 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_FM_RPT_SHIFT_430,  "FM_RPT_SHIFT_430",   4, 0, 2000, 0 },
     { TOK_FM_SQL_TYPE,       "FM_SQL_TYPE",        1, 0, 5, 0 },
     { TOK_FM_TONE_FREQ,      "FM_TONE_FREQ",       2, 0, 49, 0 },
-    { TOK_FM_DCS_CODE,       "FM_DCS_CODE",        2, 0, 103, 0 },
+    { TOK_FM_DCS_CODE,       "FM_DCS_CODE",        3, 0, 103, 0 },  /* CAT manual says 2 digits; the radio uses 3 */
     { TOK_FM_DCS_RX_REV,     "FM_DCS_RX_REV",      1, 0, 2, 0 },
     { TOK_FM_DCS_TX_REV,     "FM_DCS_TX_REV",      1, 0, 1, 0 },
     { TOK_FM_PR_FREQ,        "FM_PR_FREQ",         4, 300, 3000, 0 },
@@ -186,14 +187,14 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     /* EX0301: GENERAL */
     { TOK_GEN_BEEP_LEVEL,    "GEN_BEEP_LEVEL",     3, 0, 100, 0 },
     { TOK_GEN_RF_SQL_VR,     "GEN_RF_SQL_VR",      1, 0, 2, 0 },
-    { TOK_GEN_TUN_LIN_PORT,  "GEN_TUN_LIN_PORT",   1, 0, 3, 0 },
+    { TOK_GEN_TUN_LIN_PORT,  "GEN_TUN_LIN_PORT",   1, 0, 3, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_TUNER_SELECT,  "GEN_TUNER_SELECT",   1, 0, 1, 0 },  /* EX030104: 0=Option, 1=ATAS */
-    { TOK_GEN_CAT1_RATE,     "GEN_CAT1_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT1_RATE,     "GEN_CAT1_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT1_TIMEOUT,  "GEN_CAT1_TIMEOUT",   1, 0, 3, 0 },
-    { TOK_GEN_CAT1_STOP_BIT, "GEN_CAT1_STOP_BIT",  1, 0, 1, 0 },
-    { TOK_GEN_CAT2_RATE,     "GEN_CAT2_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT1_STOP_BIT, "GEN_CAT1_STOP_BIT",  1, 0, 1, FTX1_MENU_FLAG_LINK },
+    { TOK_GEN_CAT2_RATE,     "GEN_CAT2_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT2_TIMEOUT,  "GEN_CAT2_TIMEOUT",   1, 0, 3, 0 },
-    { TOK_GEN_CAT3_RATE,     "GEN_CAT3_RATE",      1, 0, 4, 0 },
+    { TOK_GEN_CAT3_RATE,     "GEN_CAT3_RATE",      1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_GEN_CAT3_TIMEOUT,  "GEN_CAT3_TIMEOUT",   1, 0, 3, 0 },
     { TOK_GEN_TX_TIMEOUT,    "GEN_TX_TIMEOUT",     2, 0, 30, 0 },
     { TOK_GEN_REF_FREQ_ADJ,  "GEN_REF_FREQ_ADJ",   3, -25, 25, FTX1_MENU_FLAG_SIGNED },
@@ -237,11 +238,15 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_TX_P_EQ3_LEVEL,    "TX_P_EQ3_LEVEL",     3, -20, 10, FTX1_MENU_FLAG_SIGNED },
     { TOK_TX_P_EQ3_BWTH,     "TX_P_EQ3_BWTH",      2, 0, 10, 0 },
 
-    /* EX0305: TX GENERAL (Field Head) */
+    /*
+     * EX0305: TX GENERAL (Field Head). The MAX POWER menus are in tenths of a
+     * watt (060 = 6.0 W); the radio reads 100 for HF and 50M, although the
+     * CAT manual lists those two as 005-010.
+     */
     { TOK_TXGEN_MAX_PWR_BAT, "TXGEN_MAX_PWR_BAT",  3, 5, 60, 0 },
     { TOK_TXGEN_QRP_MODE,    "TXGEN_QRP_MODE",     1, 0, 1, 0 },
-    { TOK_TXGEN_HF_MAX_PWR,  "TXGEN_HF_MAX_PWR",   3, 5, 10, 0 },
-    { TOK_TXGEN_50M_MAX_PWR, "TXGEN_50M_MAX_PWR",  3, 5, 10, 0 },
+    { TOK_TXGEN_HF_MAX_PWR,  "TXGEN_HF_MAX_PWR",   3, 5, 100, 0 },
+    { TOK_TXGEN_50M_MAX_PWR, "TXGEN_50M_MAX_PWR",  3, 5, 100, 0 },
     { TOK_TXGEN_70M_MAX_PWR, "TXGEN_70M_MAX_PWR",  3, 5, 60, 0 },
     { TOK_TXGEN_144M_MAX_PWR,"TXGEN_144M_MAX_PWR", 3, 5, 100, 0 },
     { TOK_TXGEN_430M_MAX_PWR,"TXGEN_430M_MAX_PWR", 3, 5, 100, 0 },
@@ -296,7 +301,7 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     { TOK_DISP_SCREEN_SAVER, "DISP_SCREEN_SAVER",  1, 0, 6, 0 },
     { TOK_DISP_SAVER_BAT,    "DISP_SAVER_BAT",     1, 0, 6, 0 },
     { TOK_DISP_SAVER_TYPE,   "DISP_SAVER_TYPE",    1, 0, 2, 0 },
-    { TOK_DISP_AUTO_PWR_OFF, "DISP_AUTO_PWR_OFF",  1, 0, 24, 0 },
+    { TOK_DISP_AUTO_PWR_OFF, "DISP_AUTO_PWR_OFF",  2, 0, 24, 0 },  /* CAT manual says 1 digit; the radio uses 2 */
     { TOK_DISP_LED_DIMMER,   "DISP_LED_DIMMER",    2, 0, 20, 0 },
 
     /* EX0402: UNIT */
@@ -326,6 +331,8 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
     /* EX0501: DATE&TIME */
     { TOK_DT_TIMEZONE,       "DT_TIMEZONE",        4, -120, 140, FTX1_MENU_FLAG_SIGNED },
     { TOK_DT_GPS_TIME_SET,   "DT_GPS_TIME_SET",    1, 0, 1, 0 },
+
+    /* EX0502: MY POSITION (the CAT manual lists it as EX050108) */
     { TOK_DT_MY_POSITION,    "DT_MY_POSITION",     1, 0, 1, 0 },
 
     /*
@@ -440,9 +447,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
      * EX09: PRESET
      */
     { TOK_PRE1_NAME,         "PRE1_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE1_CAT1_RATE,    "PRE1_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE1_CAT1_RATE,    "PRE1_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE1_CAT1_TIMEOUT, "PRE1_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE1_STOP_BIT,     "PRE1_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE1_STOP_BIT,     "PRE1_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE1_AGC_FAST,     "PRE1_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE1_AGC_MID,      "PRE1_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE1_AGC_SLOW,     "PRE1_AGC_SLOW",      4, 20, 4000, 0 },
@@ -458,9 +465,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 2 */
     { TOK_PRE2_NAME,         "PRE2_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE2_CAT1_RATE,    "PRE2_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE2_CAT1_RATE,    "PRE2_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE2_CAT1_TIMEOUT, "PRE2_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE2_STOP_BIT,     "PRE2_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE2_STOP_BIT,     "PRE2_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE2_AGC_FAST,     "PRE2_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE2_AGC_MID,      "PRE2_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE2_AGC_SLOW,     "PRE2_AGC_SLOW",      4, 20, 4000, 0 },
@@ -476,9 +483,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 3 */
     { TOK_PRE3_NAME,         "PRE3_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE3_CAT1_RATE,    "PRE3_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE3_CAT1_RATE,    "PRE3_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE3_CAT1_TIMEOUT, "PRE3_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE3_STOP_BIT,     "PRE3_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE3_STOP_BIT,     "PRE3_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE3_AGC_FAST,     "PRE3_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE3_AGC_MID,      "PRE3_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE3_AGC_SLOW,     "PRE3_AGC_SLOW",      4, 20, 4000, 0 },
@@ -494,9 +501,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 4 */
     { TOK_PRE4_NAME,         "PRE4_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE4_CAT1_RATE,    "PRE4_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE4_CAT1_RATE,    "PRE4_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE4_CAT1_TIMEOUT, "PRE4_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE4_STOP_BIT,     "PRE4_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE4_STOP_BIT,     "PRE4_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE4_AGC_FAST,     "PRE4_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE4_AGC_MID,      "PRE4_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE4_AGC_SLOW,     "PRE4_AGC_SLOW",      4, 20, 4000, 0 },
@@ -512,9 +519,9 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 
     /* PRESET 5 */
     { TOK_PRE5_NAME,         "PRE5_NAME",          12, 0, 0, FTX1_MENU_FLAG_STRING },
-    { TOK_PRE5_CAT1_RATE,    "PRE5_CAT1_RATE",     1, 0, 4, 0 },
+    { TOK_PRE5_CAT1_RATE,    "PRE5_CAT1_RATE",     1, 0, 4, FTX1_MENU_FLAG_LINK },
     { TOK_PRE5_CAT1_TIMEOUT, "PRE5_CAT1_TIMEOUT",  1, 0, 3, 0 },
-    { TOK_PRE5_STOP_BIT,     "PRE5_STOP_BIT",      1, 0, 1, 0 },
+    { TOK_PRE5_STOP_BIT,     "PRE5_STOP_BIT",      1, 0, 1, FTX1_MENU_FLAG_LINK },
     { TOK_PRE5_AGC_FAST,     "PRE5_AGC_FAST",      4, 20, 4000, 0 },
     { TOK_PRE5_AGC_MID,      "PRE5_AGC_MID",       4, 20, 4000, 0 },
     { TOK_PRE5_AGC_SLOW,     "PRE5_AGC_SLOW",      4, 20, 4000, 0 },
@@ -536,6 +543,47 @@ static const struct ftx1_menu_item ftx1_menu_table[] = {
 };
 
 #define FTX1_MENU_TABLE_SIZE (sizeof(ftx1_menu_table) / sizeof(ftx1_menu_table[0]))
+
+/*
+ * Menu values that step by more than 1. The radio rounds a value off the step
+ * down to it without an error (EX0101040339; sets an AGC delay of 320 ms), so
+ * ftx1_menu_set_token() refuses one rather than set a value nobody asked for.
+ */
+static const struct
+{
+    token_t token;
+    int step;
+} ftx1_menu_steps[] =
+{
+    { TOK_SSB_AGC_FAST, 20 }, { TOK_SSB_AGC_MID, 20 }, { TOK_SSB_AGC_SLOW, 20 },
+    { TOK_AM_AGC_FAST, 20 }, { TOK_AM_AGC_MID, 20 }, { TOK_AM_AGC_SLOW, 20 },
+    { TOK_FM_AGC_FAST, 20 }, { TOK_FM_AGC_MID, 20 }, { TOK_FM_AGC_SLOW, 20 },
+    { TOK_DATA_AGC_FAST, 20 }, { TOK_DATA_AGC_MID, 20 }, { TOK_DATA_AGC_SLOW, 20 },
+    { TOK_RTTY_AGC_FAST, 20 }, { TOK_RTTY_AGC_MID, 20 }, { TOK_RTTY_AGC_SLOW, 20 },
+    { TOK_CW_AGC_FAST, 20 }, { TOK_CW_AGC_MID, 20 }, { TOK_CW_AGC_SLOW, 20 },
+    { TOK_PRE1_AGC_FAST, 20 }, { TOK_PRE1_AGC_MID, 20 }, { TOK_PRE1_AGC_SLOW, 20 },
+    { TOK_PRE2_AGC_FAST, 20 }, { TOK_PRE2_AGC_MID, 20 }, { TOK_PRE2_AGC_SLOW, 20 },
+    { TOK_PRE3_AGC_FAST, 20 }, { TOK_PRE3_AGC_MID, 20 }, { TOK_PRE3_AGC_SLOW, 20 },
+    { TOK_PRE4_AGC_FAST, 20 }, { TOK_PRE4_AGC_MID, 20 }, { TOK_PRE4_AGC_SLOW, 20 },
+    { TOK_PRE5_AGC_FAST, 20 }, { TOK_PRE5_AGC_MID, 20 }, { TOK_PRE5_AGC_SLOW, 20 },
+    { TOK_FM_RPT_SHIFT_28, 10 }, { TOK_FM_RPT_SHIFT_50, 10 },
+    { TOK_FM_PR_FREQ, 100 }, { TOK_DATA_SHIFT_SSB, 10 },
+};
+
+/* the step of a menu item's value: 1 unless listed above */
+int ftx1_menu_step(token_t token)
+{
+    for (size_t i = 0; i < sizeof(ftx1_menu_steps) / sizeof(ftx1_menu_steps[0]);
+            i++)
+    {
+        if (ftx1_menu_steps[i].token == token)
+        {
+            return ftx1_menu_steps[i].step;
+        }
+    }
+
+    return 1;
+}
 
 /*
  * Find a menu item by token
@@ -603,29 +651,68 @@ int ftx1_menu_set_token(RIG *rig, token_t token, value_t val)
     section = FTX1_TOKEN_SECTION(token);
     menu_item = FTX1_TOKEN_ITEM(token);
 
-    /* For numeric types, val.f is used; convert to int for validation/command */
+    /*
+     * For numeric types, val.f is used. Every menu value is a whole number,
+     * so refuse a fraction rather than truncate it (9.5 would send 9).
+     */
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (!isfinite(val.f) || val.f != floorf(val.f)))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s value %g is not a whole number\n",
+                  __func__, item->name, val.f);
+        return -RIG_EINVAL;
+    }
+
+    /* check the range before converting, so a huge value can't overflow */
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (val.f < item->min_val || val.f > item->max_val))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: value %g out of range [%d, %d]\n",
+                  __func__, val.f, item->min_val, item->max_val);
+        return -RIG_EINVAL;
+    }
+
     int int_val = (item->flags & FTX1_MENU_FLAG_STRING) ? 0 : (int)val.f;
+
+    if (!(item->flags & FTX1_MENU_FLAG_STRING)
+            && (int_val - item->min_val) % ftx1_menu_step(token) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %s value %d is not a multiple of %d from %d\n",
+                  __func__, item->name, int_val, ftx1_menu_step(token),
+                  item->min_val);
+        return -RIG_EINVAL;
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s group=%d section=%d item=%d val=%d\n",
               __func__, item->name, group, section, menu_item, int_val);
-
-    /* Validate value */
-    if (!(item->flags & FTX1_MENU_FLAG_STRING))
-    {
-        if (int_val < item->min_val || int_val > item->max_val)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: value %d out of range [%d, %d]\n",
-                      __func__, int_val, item->min_val, item->max_val);
-            return -RIG_EINVAL;
-        }
-    }
 
     /* Build command string */
     if (item->flags & FTX1_MENU_FLAG_STRING)
     {
         /* String parameter - value is a string pointer */
+        const char *text = val.cs ? val.cs : "";
+
+        /* a ; would end the command early, and the item holds digits chars */
+        if (strlen(text) > (size_t) item->digits || strchr(text, ';'))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: %s can't hold '%s'\n", __func__,
+                      item->name, text);
+            return -RIG_EINVAL;
+        }
+
+        for (const char *c = text; *c; c++)
+        {
+            /* plain ASCII: isprint() would pass other bytes in some locales */
+            if ((unsigned char) *c < 0x20 || (unsigned char) *c > 0x7e)
+            {
+                rig_debug(RIG_DEBUG_ERR, "%s: %s can't hold an unprintable "
+                          "character\n", __func__, item->name);
+                return -RIG_EINVAL;
+            }
+        }
+
         SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX%02d%02d%02d%s;",
-                 group, section, menu_item, val.cs ? val.cs : "");
+                 group, section, menu_item, text);
     }
     else if (item->flags & FTX1_MENU_FLAG_SIGNED)
     {
@@ -647,7 +734,23 @@ int ftx1_menu_set_token(RIG *rig, token_t token, value_t val)
                  group, section, menu_item, int_val);
     }
 
-    return newcat_set_cmd(rig);
+    /*
+     * Settings for a CAT port (rates, stop bits, and the TUN/LIN jack, which
+     * can be CAT-3) can change the link a reply would come back on, so they
+     * are sent unchecked.
+     */
+    if (item->flags & FTX1_MENU_FLAG_LINK)
+    {
+        return newcat_set_cmd(rig);
+    }
+
+    /*
+     * Text and signed items aren't read back: the radio keeps text as sent,
+     * but only MY CALL has been tried, and reading a signed item is said to
+     * lock the radio up.
+     */
+    return ftx1_set_ex_checked(rig, !(item->flags & (FTX1_MENU_FLAG_STRING
+                                      | FTX1_MENU_FLAG_SIGNED)));
 }
 
 /*
@@ -695,6 +798,13 @@ int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s group=%d section=%d item=%d\n",
               __func__, item->name, group, section, menu_item);
 
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
     /* Build query command */
     SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "EX%02d%02d%02d;",
              group, section, menu_item);
@@ -703,6 +813,14 @@ int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val)
     if (ret != RIG_OK)
     {
         return ret;
+    }
+
+    /* newcat_get_cmd() only checks the reply's first two characters */
+    if (strncmp(priv->ret_data, priv->cmd_str, 8) != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: reply '%s' to %s is for another item\n",
+                  __func__, priv->ret_data, priv->cmd_str);
+        return -RIG_EPROTO;
     }
 
     /*
@@ -780,7 +898,7 @@ static void ftx1_init_ext_parms(void)
             ftx1_ext_parms[i].type = RIG_CONF_NUMERIC;
             ftx1_ext_parms[i].u.n.min = item->min_val;
             ftx1_ext_parms[i].u.n.max = item->max_val;
-            ftx1_ext_parms[i].u.n.step = 1;
+            ftx1_ext_parms[i].u.n.step = ftx1_menu_step(item->token);
         }
     }
 
@@ -798,141 +916,4 @@ const struct confparams *ftx1_get_ext_parms(void)
 {
     ftx1_init_ext_parms();
     return ftx1_ext_parms;
-}
-
-/*
- * Convenience functions for commonly used menu items
- */
-
-/* Get/Set CW keyer type (EX020201) */
-int ftx1_set_keyer_type(RIG *rig, int type)
-{
-    value_t val;
-    val.i = type;
-    return ftx1_menu_set_token(rig, TOK_KEYER_TYPE, val);
-}
-
-int ftx1_get_keyer_type(RIG *rig, int *type)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_KEYER_TYPE, &val);
-    if (ret == RIG_OK)
-    {
-        *type = val.i;
-    }
-    return ret;
-}
-
-/* Get/Set CW keyer weight (EX020203) */
-int ftx1_set_keyer_weight(RIG *rig, int weight)
-{
-    value_t val;
-    val.i = weight;
-    return ftx1_menu_set_token(rig, TOK_KEYER_WEIGHT, val);
-}
-
-int ftx1_get_keyer_weight(RIG *rig, int *weight)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_KEYER_WEIGHT, &val);
-    if (ret == RIG_OK)
-    {
-        *weight = val.i;
-    }
-    return ret;
-}
-
-/* Get/Set paddle reverse (EX020202) */
-int ftx1_set_paddle_reverse(RIG *rig, int reverse)
-{
-    value_t val;
-    val.i = reverse ? 1 : 0;
-    return ftx1_menu_set_token(rig, TOK_KEYER_DOT_DASH, val);
-}
-
-int ftx1_get_paddle_reverse(RIG *rig, int *reverse)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_KEYER_DOT_DASH, &val);
-    if (ret == RIG_OK)
-    {
-        *reverse = (val.i == 1) ? 1 : 0;
-    }
-    return ret;
-}
-
-/* Get/Set contest number (EX020205) */
-int ftx1_set_contest_number(RIG *rig, int number)
-{
-    value_t val;
-    val.i = number;
-    return ftx1_menu_set_token(rig, TOK_KEYER_CONTEST_NUM, val);
-}
-
-int ftx1_get_contest_number(RIG *rig, int *number)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_KEYER_CONTEST_NUM, &val);
-    if (ret == RIG_OK)
-    {
-        *number = val.i;
-    }
-    return ret;
-}
-
-/* Get/Set SSB dial step (EX030601) */
-int ftx1_set_ssb_dial_step(RIG *rig, int step)
-{
-    value_t val;
-    val.i = step;
-    return ftx1_menu_set_token(rig, TOK_DIAL_SSB_CW_STEP, val);
-}
-
-int ftx1_get_ssb_dial_step(RIG *rig, int *step)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_DIAL_SSB_CW_STEP, &val);
-    if (ret == RIG_OK)
-    {
-        *step = val.i;
-    }
-    return ret;
-}
-
-/* Get/Set NB rejection level (EX030302) */
-int ftx1_set_nb_rejection(RIG *rig, int level)
-{
-    value_t val;
-    val.i = level;
-    return ftx1_menu_set_token(rig, TOK_DSP_NB_REJECTION, val);
-}
-
-int ftx1_get_nb_rejection(RIG *rig, int *level)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_DSP_NB_REJECTION, &val);
-    if (ret == RIG_OK)
-    {
-        *level = val.i;
-    }
-    return ret;
-}
-
-/* Get/Set APF width (EX030304) */
-int ftx1_set_apf_width(RIG *rig, int width)
-{
-    value_t val;
-    val.i = width;
-    return ftx1_menu_set_token(rig, TOK_DSP_APF_WIDTH, val);
-}
-
-int ftx1_get_apf_width(RIG *rig, int *width)
-{
-    value_t val;
-    int ret = ftx1_menu_get_token(rig, TOK_DSP_APF_WIDTH, &val);
-    if (ret == RIG_OK)
-    {
-        *width = val.i;
-    }
-    return ret;
 }

@@ -33,6 +33,7 @@
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream_proto.h"
+#include "network_proto.h"
 
 #define MOCK_SERVER_ID 0xA1A2A3A4u
 
@@ -52,6 +53,11 @@ struct mock_server
     HAMLIB_ATOMIC int saw_civ_cmd;
     /* emit a spectrum frame before each response */
     HAMLIB_ATOMIC int send_spectrum;
+    /* Make that frame this many bytes long instead of the canned one (0 =
+     * canned), as a radio sends a whole scope line over the network. */
+    HAMLIB_ATOMIC int spectrum_length;
+    /* Send that frame after the response instead of before it. */
+    HAMLIB_ATOMIC int spectrum_after_reply;
     HAMLIB_ATOMIC int stale_nak;      /* flush a stale NAK at CI-V stream-open */
     /* Advance the CI-V sequence by this much before the next response, to
      * simulate a burst of loss larger than the replay window. */
@@ -107,7 +113,7 @@ struct mock_server
      * answer retransmit requests. Off by default. */
     HAMLIB_ATOMIC int ctrl_tracked;
     uint16_t ctrl_sequence;
-    int ctrl_logged_in;         /* login reply sent: tracked idles may start */
+    int ctrl_logged_in;         /* login accepted: tracked idles may start */
     int64_t ctrl_last_idle_ms;
     struct
     {
@@ -122,6 +128,7 @@ struct mock_server
     HAMLIB_ATOMIC int drop_capabilities_replies;
     /* The same for login replies: the first tracked packet, sequence 0. */
     HAMLIB_ATOMIC int drop_login_replies;
+    HAMLIB_ATOMIC uint32_t login_error; /* login reply error, 0 = accepted */
     /* Ignore a login/token/connection-info request whose sequence was already
      * received, as the radio does with a resent packet. */
     HAMLIB_ATOMIC int ctrl_ignore_resends;
@@ -146,6 +153,18 @@ struct mock_server
     HAMLIB_ATOMIC int civ_reply_length;
     /* Send each CI-V reply twice with the same sequence number. */
     HAMLIB_ATOMIC int civ_duplicate_reply;
+    /* Send the previous client's packet (a NAK addressed to it) right before
+     * the next CI-V reply, with the reply's number. */
+    HAMLIB_ATOMIC int civ_foreign_before_reply;
+    /* Act as a radio still holding the previous client's CI-V stream (0 =
+     * off, at most 64): first send that stream's packet numbered civ_left_over, in answer
+     * to each probe on the CI-V socket or, with civ_left_over_after_open, right
+     * after the stream open. A retransmit request for a lower number gets that
+     * stream's packet, addressed to the previous client, but not before the
+     * stream is open: one asked for earlier is sent with the open. */
+    HAMLIB_ATOMIC int civ_left_over;
+    HAMLIB_ATOMIC int civ_left_over_after_open;
+    uint64_t civ_previous_asked;
     /* Stop sending anything on the CI-V socket (idles, replies, ping replies)
      * while the control socket carries on, as a radio that stopped serving
      * the CI-V stream does. */
@@ -160,10 +179,25 @@ struct mock_server
      * recall it, and the packet would count as the socket being alive. Set
      * this before connecting when the CI-V stream must be provably quiet. */
     HAMLIB_ATOMIC int civ_no_ping_reply;
+    /* Suppress unsolicited startup audio and audio ping replies, so a test can
+     * keep an injected audio socket error active without an inbound packet
+     * clearing it while still recording client TX audio packets. */
+    HAMLIB_ATOMIC int audio_silent_rx;
     /* Close the CI-V socket, so the client's packets to it are refused. */
     HAMLIB_ATOMIC int close_civ;
     /* Datagrams received on any socket, silent or not. */
     HAMLIB_ATOMIC int rx_packets;
+    HAMLIB_ATOMIC int audio_tx_bytes;
+    HAMLIB_ATOMIC int audio_tx_packets;
+    HAMLIB_ATOMIC int audio_tx_sequences[16];
+    HAMLIB_ATOMIC int audio_idle_count;
+    HAMLIB_ATOMIC int audio_idle_sequence;
+    HAMLIB_ATOMIC int ask_audio_retransmit;
+    HAMLIB_ATOMIC int audio_retransmit_sequence;
+
+    /* First four client TX packets, indexed by their audio send sequence. */
+    uint8_t tx_audio[4][ICOM_NETWORK_AUDIO_MAX_PAYLOAD];
+    HAMLIB_ATOMIC size_t tx_audio_length[4];
 
     /* Scripted audio. Setting audio_script_go sends audio_script_count data
      * packets, in the order listed, with the sequence numbers in audio_script;
@@ -196,5 +230,6 @@ extern const uint8_t mock_audio[16];
 uint16_t bind_ephemeral(int *out_fd);
 void mock_start(struct mock_server *m);
 void mock_stop(struct mock_server *m);
+void mock_request_audio_replay(struct mock_server *m, uint16_t sequence);
 
 #endif /* _ICOM_NETWORK_MOCK_H */

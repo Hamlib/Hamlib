@@ -26,6 +26,7 @@
 #include "test_debug.h"
 #include "stream.h"
 #include <string.h>
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -631,10 +632,272 @@ void test_ringbuf_failed_wakes_timed_wait(void)
 }
 
 
+/* Pausing tells the producer to stop, so an empty buffer afterwards is the
+ * expected state and not a loss of data. Verify poll, finite, and indefinite
+ * reads all return immediately without charging an underrun. */
+void test_ringbuf_paused_is_not_an_underrun(void)
+{
+    struct rig_stream_ringbuf rb;
+    unsigned char data[16] = { 0 };
+    unsigned char dst[64];
+    int before;
+
+    stream_ringbuf_init(&rb, 1024);
+    /* Produce and drain first so write_total > 0 and timeouts would underrun. */
+    stream_ringbuf_write(&rb, data, sizeof(data));
+    TEST_ASSERT(stream_ringbuf_read(&rb, dst, sizeof(data), 20) == sizeof(data));
+
+    pthread_mutex_lock(&rb.lock);
+    rb.paused = 1;
+    pthread_mutex_unlock(&rb.lock);
+    before = rb.underrun_count;
+
+    TEST_CHECK(stream_ringbuf_read(&rb, dst, sizeof(dst), 0) == 0);
+    TEST_CHECK(stream_ringbuf_read(&rb, dst, sizeof(dst), 50) == 0);
+    TEST_CHECK(stream_ringbuf_read(&rb, dst, sizeof(dst), -1) == 0);
+    TEST_CHECK_(rb.underrun_count == before,
+                "paused reads booked underruns: before=%d after=%d",
+                before, rb.underrun_count);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+
+/* Data already buffered when the ring is paused or marked failed still drains
+ * before subsequent empty reads return 0 without underrun accounting. */
+void test_ringbuf_paused_with_buffered_data_delivers(void)
+{
+    struct rig_stream_ringbuf rb;
+    unsigned char data[4] = { 0x11, 0x22, 0x33, 0x44 };
+    unsigned char dst[16] = { 0 };
+
+    stream_ringbuf_init(&rb, 1024);
+    stream_ringbuf_write(&rb, data, sizeof(data));
+
+    pthread_mutex_lock(&rb.lock);
+    rb.paused = 1;
+    pthread_mutex_unlock(&rb.lock);
+
+    TEST_CHECK(stream_ringbuf_read(&rb, dst, sizeof(dst), -1) == sizeof(data));
+    TEST_CHECK(memcmp(dst, data, sizeof(data)) == 0);
+    TEST_CHECK(stream_ringbuf_read(&rb, dst, sizeof(dst), 50) == 0);
+    TEST_CHECK_(rb.underrun_count == 0, "underruns=%d", rb.underrun_count);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+
+struct locked_pause_wake_ctx
+{
+    struct rig_stream_ringbuf *rb;
+    int timeout_ms;
+    int wait_ret;
+    size_t consumed;
+    unsigned char out[16];
+    pthread_cond_t entered;
+    int waiting;
+    pthread_mutex_t done_lock;
+    pthread_cond_t done_cond;
+    int done;
+};
+
+static void *locked_pause_waiter(void *arg)
+{
+    struct locked_pause_wake_ctx *c = arg;
+
+    /* Hold rb->lock from setting c->waiting until pthread_cond_[timed]wait
+     * releases it, giving the controller an exact proof that the waiter is
+     * parked inside stream_ringbuf_wait_data_locked(). */
+    pthread_mutex_lock(&c->rb->lock);
+    c->waiting = 1;
+    pthread_cond_signal(&c->entered);
+    c->wait_ret = stream_ringbuf_wait_data_locked(c->rb, c->timeout_ms);
+
+    if (c->wait_ret == 0)
+    {
+        c->consumed = stream_ringbuf_consume_locked(c->rb, c->out,
+                      sizeof(c->out));
+    }
+
+    pthread_mutex_unlock(&c->rb->lock);
+
+    pthread_mutex_lock(&c->done_lock);
+    c->done = 1;
+    pthread_cond_signal(&c->done_cond);
+    pthread_mutex_unlock(&c->done_lock);
+    return NULL;
+}
+
+static int wait_locked_ctx_done(struct locked_pause_wake_ctx *c,
+                                long watchdog_ms)
+{
+    struct timespec ts;
+    int completed;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += watchdog_ms / 1000;
+    ts.tv_nsec += (watchdog_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&c->done_lock);
+
+    while (!c->done)
+    {
+        if (pthread_cond_timedwait(&c->done_cond, &c->done_lock, &ts)
+                == ETIMEDOUT)
+        {
+            break;
+        }
+    }
+
+    completed = c->done;
+    pthread_mutex_unlock(&c->done_lock);
+    return completed;
+}
+
+static void run_ringbuf_pause_wake_case(int timeout_ms, long watchdog_ms)
+{
+    struct rig_stream_ringbuf rb;
+    unsigned char seed[16] = { 0 };
+    unsigned char dst[16];
+    struct locked_pause_wake_ctx ctx;
+    pthread_t th;
+
+    stream_ringbuf_init(&rb, 1024);
+    /* Produce and drain so an expired timed wait WOULD count as an underrun. */
+    stream_ringbuf_write(&rb, seed, sizeof(seed));
+    TEST_ASSERT(stream_ringbuf_read(&rb, dst, sizeof(dst), 20) == sizeof(seed));
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rb = &rb;
+    ctx.timeout_ms = timeout_ms;
+    ctx.wait_ret = 99;
+    TEST_ASSERT(pthread_cond_init(&ctx.entered, NULL) == 0);
+    TEST_ASSERT(pthread_mutex_init(&ctx.done_lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&ctx.done_cond, NULL) == 0);
+
+    TEST_ASSERT(pthread_create(&th, NULL, locked_pause_waiter, &ctx) == 0);
+
+    pthread_mutex_lock(&rb.lock);
+
+    while (!ctx.waiting)
+    {
+        pthread_cond_wait(&ctx.entered, &rb.lock);
+    }
+
+    rb.paused = 1;
+    pthread_cond_broadcast(&rb.data_available);
+    pthread_mutex_unlock(&rb.lock);
+
+    int completed = wait_locked_ctx_done(&ctx, watchdog_ms);
+
+    if (!completed)
+    {
+        pthread_mutex_lock(&rb.lock);
+        rb.closing = 1;
+        pthread_cond_broadcast(&rb.data_available);
+        pthread_mutex_unlock(&rb.lock);
+    }
+
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&ctx.done_cond);
+    pthread_mutex_destroy(&ctx.done_lock);
+    pthread_cond_destroy(&ctx.entered);
+
+    TEST_CHECK_(completed, "waiter (timeout_ms=%d) did not wake on pause",
+                timeout_ms);
+    TEST_CHECK(ctx.wait_ret == -1);
+    TEST_CHECK(ctx.consumed == 0);
+    TEST_CHECK_(rb.underrun_count == 0, "underruns=%d", rb.underrun_count);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+void test_ringbuf_paused_wakes_indefinite_wait(void)
+{
+    run_ringbuf_pause_wake_case(-1, 3000);
+}
+
+void test_ringbuf_paused_wakes_timed_wait(void)
+{
+    run_ringbuf_pause_wake_case(6000, 2000);
+}
+
+
+/* If data is queued and the ring is marked failed before an indefinite waiter
+ * reacquires the lock, the wait must still succeed so those final bytes drain. */
+void test_ringbuf_failed_with_buffered_data_delivers(void)
+{
+    struct rig_stream_ringbuf rb;
+    struct locked_pause_wake_ctx ctx;
+    pthread_t th;
+
+    stream_ringbuf_init(&rb, 1024);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rb = &rb;
+    ctx.timeout_ms = -1;
+    ctx.wait_ret = 99;
+    TEST_ASSERT(pthread_cond_init(&ctx.entered, NULL) == 0);
+    TEST_ASSERT(pthread_mutex_init(&ctx.done_lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&ctx.done_cond, NULL) == 0);
+
+    TEST_ASSERT(pthread_create(&th, NULL, locked_pause_waiter, &ctx) == 0);
+
+    pthread_mutex_lock(&rb.lock);
+
+    while (!ctx.waiting)
+    {
+        pthread_cond_wait(&ctx.entered, &rb.lock);
+    }
+
+    rb.buffer[rb.write_pos] = 0xAB;
+    rb.write_pos = (rb.write_pos + 1) & (rb.capacity - 1);
+    rb.count++;
+    rb.write_total++;
+    rb.failed = 1;
+    pthread_cond_broadcast(&rb.data_available);
+    pthread_mutex_unlock(&rb.lock);
+
+    int completed = wait_locked_ctx_done(&ctx, 3000);
+
+    if (!completed)
+    {
+        pthread_mutex_lock(&rb.lock);
+        rb.closing = 1;
+        pthread_cond_broadcast(&rb.data_available);
+        pthread_mutex_unlock(&rb.lock);
+    }
+
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&ctx.done_cond);
+    pthread_mutex_destroy(&ctx.done_lock);
+    pthread_cond_destroy(&ctx.entered);
+
+    TEST_CHECK(completed);
+    TEST_CHECK(ctx.wait_ret == 0);
+    TEST_CHECK_(ctx.consumed == 1 && ctx.out[0] == 0xAB,
+                "expected 1 buffered byte (0xAB), got %zu (0x%02x)",
+                ctx.consumed, ctx.out[0]);
+    TEST_CHECK_(rb.underrun_count == 0, "underruns=%d", rb.underrun_count);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+
 TEST_LIST =
 {
     { "stream_ringbuf_failed_drains_then_stops", test_ringbuf_failed_drains_then_stops },
     { "stream_ringbuf_failed_wakes_timed_wait", test_ringbuf_failed_wakes_timed_wait },
+    { "stream_ringbuf_paused_is_not_an_underrun", test_ringbuf_paused_is_not_an_underrun },
+    { "stream_ringbuf_paused_with_buffered_data_delivers", test_ringbuf_paused_with_buffered_data_delivers },
+    { "stream_ringbuf_paused_wakes_indefinite_wait", test_ringbuf_paused_wakes_indefinite_wait },
+    { "stream_ringbuf_paused_wakes_timed_wait", test_ringbuf_paused_wakes_timed_wait },
+    { "stream_ringbuf_failed_with_buffered_data_delivers", test_ringbuf_failed_with_buffered_data_delivers },
     { "stream_ringbuf_init_zero_capacity", test_ringbuf_init_zero_capacity },
     { "stream_ringbuf_init_destroy",   test_ringbuf_init_destroy },
     { "stream_ringbuf_write_read",     test_ringbuf_write_read },

@@ -219,6 +219,24 @@ dnl variables available in Makefiles.
 # macros/ax_pthread.m4
 AX_PTHREAD([], [AC_MSG_ERROR([POSIX threads not found])])
 
+AC_MSG_CHECKING([for pthread_condattr_setclock with CLOCK_MONOTONIC])
+hamlib_saved_CFLAGS="$CFLAGS"
+hamlib_saved_LIBS="$LIBS"
+CFLAGS="$CFLAGS $PTHREAD_CFLAGS"
+LIBS="$PTHREAD_LIBS $LIBS"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <pthread.h>
+#include <time.h>]],
+    [[pthread_condattr_t attr;
+      int (*setclock)(pthread_condattr_t *, clockid_t) =
+          pthread_condattr_setclock;
+      return setclock(&attr, CLOCK_MONOTONIC);]])],
+    [AC_MSG_RESULT([yes])
+     AC_DEFINE([HAVE_PTHREAD_CONDATTR_SETCLOCK], [1],
+         [Define if pthread_condattr_setclock can select CLOCK_MONOTONIC])],
+    [AC_MSG_RESULT([no])])
+CFLAGS="$hamlib_saved_CFLAGS"
+LIBS="$hamlib_saved_LIBS"
+
 AC_SYS_POSIX_TERMIOS()
 
 
@@ -327,7 +345,7 @@ dnl Checks for library functions.
 AC_CHECK_FUNCS([cfmakeraw floor getpagesize getpagesize gettimeofday inet_ntoa \
 ioctl memchr memmove memset pow rint select setitimer setlocale sigaction signal \
 snprintf socket sqrt strchr strdup strerror strncasecmp strrchr strstr strtol \
-glob socketpair ])
+glob socketpair open_memstream ])
 AC_FUNC_ALLOCA
 
 dnl AC_LIBOBJ replacement functions directory

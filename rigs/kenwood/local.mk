@@ -7,7 +7,7 @@ rigs_kenwood_ts_sources = \
 	rigs/kenwood/ts480.c rigs/kenwood/trc80.c rigs/kenwood/ts590.c \
 	rigs/kenwood/ts890s.c rigs/kenwood/ts990s.c rigs/kenwood/ts990s.h \
 	rigs/kenwood/flex6xxx.c rigs/kenwood/pihpsdr.c rigs/kenwood/tx500.c \
-	rigs/kenwood/trusdx.c
+	rigs/kenwood/trusdx.c rigs/kenwood/qmx.c
 
 rigs_kenwood_ic10_sources = \
 	rigs/kenwood/ts440.c rigs/kenwood/ts940.c rigs/kenwood/ts711.c \

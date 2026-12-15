@@ -8,9 +8,12 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#undef rig_monotonic_ms
+#undef read_string_direct
+#undef elapsed_ms
 #include <math.h>
 #include <pthread.h>
-#include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -26,12 +29,28 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "iofunc.h"
 #include "misc.h"
 #include "../rigs/kenwood/kenwood.h"
 
 extern struct rig_caps k4_caps;
 extern struct rig_caps k3_caps;
 extern struct rig_caps k3s_caps;
+
+enum
+{
+    SETTER_TIMEOUT_MS = 1000,
+    PEER_WATCHDOG_MS = 3000,
+    SCRIPT_FRAME_MS = 25,
+    CONFIRMATION_CLOCK_START_MS = 1,
+    CONFIRMATION_READBACK_MS = 600
+};
+
+static int confirmation_clock_ms;
+static int scripted_clock_ms;
+
+static int bound_peer_reads(int fd);
+static void finish_test_writes(int fd);
 
 struct peer_case
 {
@@ -40,7 +59,9 @@ struct peer_case
     const char *const *responses;
     size_t count;
     int status;
-    const int *delay_ms;
+    struct reply_gate *gate;
+    size_t hold_at;
+    bool check_eof;
 };
 
 static int close_test_socket(int fd)
@@ -126,6 +147,25 @@ static int open_test_connection(int sockets[2])
 #endif
 }
 
+static int open_k4_connection(int sockets[2])
+{
+    if (open_test_connection(sockets)) { return -1; }
+    if (!bound_peer_reads(sockets[1])) { return 0; }
+
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+    return -1;
+}
+
+static void close_scripted_peer(const int sockets[2], pthread_t thread)
+{
+    scripted_clock_ms = 0;
+    finish_test_writes(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+}
+
 static int read_command(int fd, char *buffer, size_t capacity)
 {
     size_t used = 0;
@@ -134,6 +174,7 @@ static int read_command(int fd, char *buffer, size_t capacity)
     {
         int count = read_test_socket(fd, buffer + used, 1);
 
+        if (!count && !used) { return 1; }
         if (count != 1) { return -1; }
 
         if (buffer[used++] == ';')
@@ -162,6 +203,8 @@ static int write_all(int fd, const char *buffer, size_t length)
     return 0;
 }
 
+static int hold_reply(struct reply_gate *gate, int stage);
+
 static void *run_peer(void *arg)
 {
     struct peer_case *test = arg;
@@ -178,7 +221,7 @@ static void *run_peer(void *arg)
             return NULL;
         }
 
-        if (test->delay_ms) { hl_usleep(test->delay_ms[i] * 1000); }
+        if (test->gate && i == test->hold_at && hold_reply(test->gate, 1)) { return NULL; }
 
         if (test->responses[i] != NULL
                 && write_all(test->fd, test->responses[i],
@@ -186,6 +229,11 @@ static void *run_peer(void *arg)
         {
             return NULL;
         }
+    }
+
+    if (test->check_eof && read_test_socket(test->fd, command, 1) != 0)
+    {
+        return NULL;
     }
 
     test->status = 0;
@@ -305,7 +353,7 @@ static int run_case(const char *name, const char *fr, const char *ft,
     vfo_t actual_tx_vfo;
     int retval;
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         fprintf(stderr, "test socket setup failed\n");
         return 1;
@@ -324,14 +372,13 @@ static int run_case(const char *name, const char *fr, const char *ft,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
     rig_set_rx_vfo_state(rig, initial_rx_vfo);
@@ -348,9 +395,7 @@ static int run_case(const char *name, const char *fr, const char *ft,
 
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (expected_retval != RIG_OK)
     {
@@ -497,7 +542,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
     pbwidth_t width = 0;
     int retval;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if ((is_k4 ? open_k4_connection(sockets) : open_test_connection(sockets)) != 0) { return 1; }
 
     test.fd = sockets[1];
 
@@ -512,9 +557,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
@@ -523,6 +566,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
     priv->is_k3 = !is_k4;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    if (is_k4) { scripted_clock_ms = CONFIRMATION_CLOCK_START_MS; }
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
@@ -537,9 +581,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
 
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (test.status != 0 || retval != RIG_OK || mode != expected_mode
             || width != 4820)
@@ -702,20 +744,8 @@ cleanup:
     return result || test.status != 0;
 }
 
-static int run_split_mode_set_case(int is_k4, rmode_t mode)
+static int run_k3_split_mode_set_case(rmode_t mode)
 {
-    static const char *k4_packet_commands[] =
-    {
-        "DT0;", "DT$0;", "ID;", "MD$6;", "ID;", "FT1;", "ID;"
-    };
-    static const char *k4_rttyr_commands[] =
-    {
-        "DT2;", "DT$2;", "ID;", "MD$9;", "ID;", "FT1;", "ID;"
-    };
-    static const char *k4_responses[] =
-    {
-        NULL, NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
-    };
     static const char *k3_commands[] =
     {
         "MD$;", "DT;", "DT0;", "ID;", "DT;", "MD$;", "MD$6;", "ID;", "MD$;"
@@ -736,14 +766,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     const char *const *responses;
     size_t count;
 
-    if (is_k4)
-    {
-        commands = mode == RIG_MODE_RTTYR ? k4_rttyr_commands
-                   : k4_packet_commands;
-        responses = k4_responses;
-        count = 7;
-    }
-    else if (mode == RIG_MODE_RTTYR)
+    if (mode == RIG_MODE_RTTYR)
     {
         commands = k3_rttyr_commands;
         responses = k3_rttyr_responses;
@@ -786,7 +809,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
         return 1;
     }
 
-    rig = rig_init(is_k4 ? RIG_MODEL_K4 : RIG_MODEL_K3);
+    rig = rig_init(RIG_MODEL_K3);
 
     if (rig == NULL)
     {
@@ -797,8 +820,7 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     }
 
     priv = STATE(rig)->priv;
-    priv->is_k4 = is_k4;
-    priv->is_k3 = !is_k4;
+    priv->is_k3 = true;
     priv->split = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
@@ -817,8 +839,8 @@ static int run_split_mode_set_case(int is_k4, rmode_t mode)
     if (test.status != 0 || retval != RIG_OK)
     {
         fprintf(stderr,
-                "%s-%s-split-mode-set: expected status/retval 0/%d, "
-                "got %d/%d\n", is_k4 ? "k4" : "k3", rig_strrmode(mode),
+                "k3-%s-split-mode-set: expected status/retval 0/%d, "
+                "got %d/%d\n", rig_strrmode(mode),
                 RIG_OK, test.status, retval);
         return 1;
     }
@@ -966,7 +988,7 @@ cleanup:
 static int run_meter_case(const char *name, setting_t level,
                           const char *command,
                           const char *response, int expected_retval,
-                          float expected_value)
+                          float expected_value, int has_pa)
 {
     const char *commands[] = { command, "ID;" };
     const char *responses[] = { response, "ID017;" };
@@ -984,7 +1006,7 @@ static int run_meter_case(const char *name, setting_t level,
     value_t value = { .f = -1.0f };
     int retval;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     test.fd = sockets[1];
 
@@ -999,28 +1021,30 @@ static int run_meter_case(const char *name, setting_t level,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->has_kpa3 = has_pa;
+    STATE(rig)->comm_state = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
-    retval = rig->caps->get_level(rig, RIG_VFO_CURR, level, &value);
+    retval = rig_get_level(rig, RIG_VFO_CURR, level, &value);
 
+    STATE(rig)->comm_state = 0;
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (test.status != 0 || retval != expected_retval
-            || fabsf(value.f - (retval == RIG_OK ? expected_value : -1.0f))
-            > 0.00001f)
+            || !(fabsf(value.f - (retval == RIG_OK ? expected_value : -1.0f))
+                 <= 0.00001f))
     {
         fprintf(stderr, "%s: expected %d/%.4f, got %d/%.4f (peer %d)\n",
                 name, expected_retval, expected_value, retval, value.f,
@@ -1041,6 +1065,7 @@ static int test_meters(void)
         const char *response;
         int retval;
         float value;
+        int has_pa;
     } cases[] =
     {
         {
@@ -1057,19 +1082,39 @@ static int test_meters(void)
         },
         {
             "110w", RIG_LEVEL_RFPOWER_METER_WATTS,
-            "PO;", "PO1100;", RIG_OK, 110.0f
+            "PO;", "PO1100;", RIG_OK, 110.0f, 1
         },
         {
             "zero-output", RIG_LEVEL_RFPOWER_METER_WATTS,
             "PO;", "PO0000;", RIG_OK, 0.0f
         },
         {
-            "2w-normalized", RIG_LEVEL_RFPOWER_METER,
-            "PO;", "PO0020;", RIG_OK, 0.02f
+            "2w-normalized-qrp", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0020;", RIG_OK, 0.2f
         },
         {
-            "20w-normalized", RIG_LEVEL_RFPOWER_METER,
-            "PO;", "PO0200;", RIG_OK, 0.2f
+            "10w-normalized-qrp", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0100;", RIG_OK, 1.0f
+        },
+        {
+            "20w-normalized-qro", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO0200;", RIG_OK, 20.0f / 110.0f, 1
+        },
+        {
+            "110w-normalized-qro", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO1100;", RIG_OK, 1.0f, 1
+        },
+        {
+            "relative-peak-above-nominal", RIG_LEVEL_RFPOWER_METER,
+            "PO;", "PO1110;", RIG_OK, 1.0f, 1
+        },
+        {
+            "transverter-power-range", RIG_LEVEL_RFPOWER,
+            "PCX;", "PC050X;", -RIG_ENAVAIL, 0.0f
+        },
+        {
+            "malformed-configured-power", RIG_LEVEL_RFPOWER,
+            "PCX;", "PC0a0L;", -RIG_EPROTO, 0.0f
         },
         {
             "swr", RIG_LEVEL_SWR,
@@ -1101,13 +1146,101 @@ static int test_meters(void)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
         if (run_meter_case(cases[i].name, cases[i].level, cases[i].command,
-                           cases[i].response, cases[i].retval, cases[i].value))
+                           cases[i].response, cases[i].retval, cases[i].value,
+                           cases[i].has_pa))
         {
             return 1;
         }
     }
 
     return 0;
+}
+
+static int run_k4_power_control_case(int has_pa, unsigned int mw,
+                                     const char *command)
+{
+    const char *commands[] = {"PCX;", "ID;", command, "ID;", "PCX;", "ID;"};
+    const char *responses[] =
+    {
+        "PC010L;", "ID017;", NULL, "ID017;", command, "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    RIG *rig = rig_init(RIG_MODEL_K4);
+
+    if (!rig) { return 1; }
+
+    int sockets[2];
+
+    if (open_k4_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+    pthread_t thread;
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->has_kpa3 = has_pa;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+
+    const freq_t freq = MHz(14.2);
+    const float expected = (float)mw / (has_pa ? 110000 : 10000);
+    value_t value = {.f = -1};
+    unsigned int converted = 0;
+    int failed = rig_mW2power(rig, &value.f, mw, freq, RIG_MODE_USB) != RIG_OK
+                 || !(fabsf(value.f - expected) <= 0.000001f)
+                 || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER,
+                                  value) != RIG_OK
+                 || rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER,
+                                  &value) != RIG_OK
+                 || !(fabsf(value.f - expected) <= 0.000001f)
+                 || rig_power2mW(rig, &converted, value.f, freq, RIG_MODE_USB)
+                 != RIG_OK || converted != mw;
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    close_scripted_peer(sockets, thread);
+
+    if (failed || peer.status != 0)
+    {
+        fprintf(stderr, "K4 PA=%d: %u mW (%s) round-trip returned %u mW, peer %d\n",
+                has_pa, mw, command, converted, peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_power_control(void)
+{
+    return run_k4_power_control_case(0, 5000, "PC050L;")
+           || run_k4_power_control_case(0, 10000, "PC100L;")
+           || run_k4_power_control_case(1, 10000, "PC100L;")
+           || run_k4_power_control_case(1, 11000, "PC011H;")
+           || run_k4_power_control_case(1, 50000, "PC050H;")
+           || run_k4_power_control_case(1, 110000, "PC110H;");
 }
 
 static int run_k3_passband_readback(void)
@@ -1225,9 +1358,10 @@ struct setter_case
     const char *readback_error;
     const char *queued_error;
     int verify_timeout;
-    int readback_timeout;
+    int timeout_readback;
     int partial_readback;
     int readback_delay_ms;
+    int confirmation_deadline;
     int trailing_id_delay_ms;
     int queued_notifications;
     int post_marker_notification;
@@ -1251,14 +1385,167 @@ struct setter_peer
     int status;
 };
 
+struct reply_gate
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    int waiting;
+    int released;
+    int release_on_timeout;
+};
+
+#define REPLY_GATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 }
+
+static int wait_for_stage(struct reply_gate *gate, int *value, int stage)
+{
+    struct timespec end = {time(NULL) + 6, 0};
+    while (*value < stage)
+    {
+        if (pthread_cond_timedwait(&gate->condition, &gate->mutex, &end))
+        { return -1; }
+    }
+    return 0;
+}
+
+static int hold_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->waiting = stage;
+    pthread_cond_signal(&gate->condition);
+    int result = wait_for_stage(gate, &gate->released, stage);
+    pthread_mutex_unlock(&gate->mutex);
+    return result;
+}
+
+static void release_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->released = stage;
+    pthread_cond_signal(&gate->condition);
+    pthread_mutex_unlock(&gate->mutex);
+}
+
+static void destroy_gate(struct reply_gate *gate)
+{
+    pthread_cond_destroy(&gate->condition);
+    pthread_mutex_destroy(&gate->mutex);
+}
+
+/* Only the CAT reader accesses this script. The peer shares the gate. */
+static struct reply_gate *timeout_gate;
+static const char *timeout_prefix;
+static int timeout_stage;
+
+static void expect_read_timeout(struct reply_gate *gate, const char *prefix)
+{
+    timeout_gate = gate;
+    timeout_prefix = prefix;
+    timeout_stage = gate->released + 1;
+}
+
+static int finish_read_timeout(struct reply_gate *gate)
+{
+    int missed = timeout_gate != NULL;
+    timeout_gate = NULL;
+    if (timeout_stage && gate->released < timeout_stage) { release_reply(gate, timeout_stage); }
+    timeout_stage = 0;
+    return missed;
+}
+
+static int second_confirmation_readback;
+static int confirmation_read_timeout_ms;
+static int confirmation_read_past_deadline;
+
+/* The two IF queries exercise truncation and reuse of the full cached reply. */
+static struct timespec *fresh_if_cache;
+
+double HAMLIB_API testelecraft_elapsed_ms(struct timespec *start, int option)
+{
+    if (fresh_if_cache && start == fresh_if_cache && option == HAMLIB_ELAPSED_GET) { return 0; }
+    return elapsed_ms(start, option);
+}
+
+int64_t testelecraft_monotonic_ms(void)
+{
+    if (scripted_clock_ms) { return scripted_clock_ms; }
+
+    int now = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
+    return now ? now : rig_monotonic_ms();
+}
+
+int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
+                                    size_t size, const char *stopset,
+                                    int stopset_len, int flush, int expected_len)
+{
+    int timeout = port->timeout;
+    int controlled_clock = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
+
+    if (controlled_clock || scripted_clock_ms)
+    {
+        if (controlled_clock >= CONFIRMATION_CLOCK_START_MS + SETTER_TIMEOUT_MS)
+        {
+            confirmation_read_past_deadline = 1;
+        }
+
+        /* Give the real socket a watchdog independent of the test clock. */
+        port->timeout = PEER_WATCHDOG_MS;
+    }
+
+    /* Start the real timeout only after the expected bytes were consumed
+     * and the peer has received the command and withheld its reply. */
+    int expiring = timeout_gate && !*timeout_prefix;
+    if (expiring)
+    {
+        pthread_mutex_lock(&timeout_gate->mutex);
+        int ready = wait_for_stage(timeout_gate, &timeout_gate->waiting, timeout_stage);
+        pthread_mutex_unlock(&timeout_gate->mutex);
+        port->timeout = timeout;
+        if (ready != 0) { return -RIG_EIO; }
+    }
+
+    int retval = read_string_direct(port, buffer, size, stopset, stopset_len,
+                                    flush, expected_len);
+    port->timeout = timeout;
+
+    if (expiring && retval == -RIG_ETIMEOUT)
+    {
+        /* The power query retries inside the same API call. */
+        if (timeout_gate->release_on_timeout) { release_reply(timeout_gate, timeout_stage); }
+        timeout_gate = NULL;
+    }
+    else if (timeout_gate && retval == 1)
+    {
+        if (expiring || buffer[0] != (unsigned char)*timeout_prefix) { return -RIG_EPROTO; }
+        timeout_prefix++;
+    }
+
+    /* Bound repeated confirmation attempts without charging for the length
+     * of a CAT reply or scheduling delays between single-byte reads. */
+    if (scripted_clock_ms && retval == 1 && buffer[0] == ';')
+    {
+        scripted_clock_ms += SCRIPT_FRAME_MS;
+    }
+
+    /* Let the second FA reply start in time and expire before it finishes. */
+    if (controlled_clock && retval == 1 && buffer[0] == 'F'
+            && __atomic_load_n(&second_confirmation_readback, __ATOMIC_ACQUIRE))
+    {
+        confirmation_read_timeout_ms = timeout;
+        __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS
+                         + 2 * CONFIRMATION_READBACK_MS, __ATOMIC_RELAXED);
+    }
+
+    return retval;
+}
+
 static int bound_peer_reads(int fd)
 {
 #ifdef _WIN32
-    DWORD timeout = 3000;
+    DWORD timeout = PEER_WATCHDOG_MS;
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
                       (const char *)&timeout, sizeof(timeout));
 #else
-    struct timeval timeout = { 3, 0 };
+    struct timeval timeout = { PEER_WATCHDOG_MS / 1000, 0 };
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
@@ -1355,7 +1642,8 @@ static int handle_setter_command(struct setter_peer *peer, const char *command)
 
             if (test->verify_timeout) { return 0; }
 
-            if (test->readback_timeout && peer->readbacks != 0) { return 0; }
+            if (test->timeout_readback > 0
+                    && peer->readbacks >= test->timeout_readback) { return 0; }
 
             if (test->retry_id && peer->verification_queries == 1) { return 0; }
 
@@ -1392,12 +1680,27 @@ static int handle_setter_command(struct setter_peer *peer, const char *command)
         {
             peer->readbacks++;
 
+            if (test->confirmation_deadline)
+            {
+                if (peer->readbacks == 2)
+                {
+                    __atomic_store_n(&second_confirmation_readback, 1,
+                                     __ATOMIC_RELEASE);
+                }
+                else if (peer->readbacks == 1)
+                {
+                    __atomic_store_n(&confirmation_clock_ms,
+                                     CONFIRMATION_CLOCK_START_MS + CONFIRMATION_READBACK_MS,
+                                     __ATOMIC_RELAXED);
+                }
+            }
+
             if (test->readback_delay_ms)
             {
                 hl_usleep(test->readback_delay_ms * 1000);
             }
 
-            if (test->readback_timeout)
+            if (peer->readbacks == test->timeout_readback)
             {
                 return test->partial_readback
                        ? write_all(peer->fd, "FA000", 5) : 0;
@@ -1453,7 +1756,8 @@ static void *run_setter_peer(void *arg)
     struct setter_peer *peer = arg;
     char command[64];
 
-    while (read_command(peer->fd, command, sizeof(command)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
     {
         if (handle_setter_command(peer, command) != 0)
         {
@@ -1463,6 +1767,7 @@ static void *run_setter_peer(void *arg)
         }
     }
 
+    if (result < 0) { peer->status = 1; }
     return NULL;
 }
 
@@ -1487,14 +1792,7 @@ static int run_setter_case(const struct setter_case *test)
                              ? test->rollback : test->initial;
     freq_t expected_api = test->retained_api ? test->retained_api : expected_actual;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
-
-    if (bound_peer_reads(sockets[1]) != 0)
-    {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        return 1;
-    }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     peer.fd = sockets[1];
     rig = rig_init(RIG_MODEL_K4);
@@ -1508,9 +1806,7 @@ static int run_setter_case(const struct setter_case *test)
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    /* Confirmation needs time for multiple CAT exchanges and 50 ms polls. */
-    RIGPORT(rig)->timeout = (test->verify_timeout || test->readback_timeout)
-                            ? 160 : 1000;
+    RIGPORT(rig)->timeout = SETTER_TIMEOUT_MS;
     RIGPORT(rig)->retry = test->retry_zero ? 0 : 1;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -1542,6 +1838,19 @@ static int run_setter_case(const struct setter_case *test)
         close_test_socket(sockets[0]);
         close_test_socket(sockets[1]);
         return 1;
+    }
+
+    if (test->confirmation_deadline)
+    {
+        confirmation_read_timeout_ms = 0;
+        confirmation_read_past_deadline = 0;
+        __atomic_store_n(&second_confirmation_readback, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS,
+                         __ATOMIC_RELAXED);
+    }
+    else if (!test->verify_timeout && !test->timeout_readback && !test->retry_id)
+    {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     }
 
     if (test->vfo == RIG_VFO_NONE)
@@ -1615,7 +1924,8 @@ static int run_setter_case(const struct setter_case *test)
     if (retval != RIG_OK
             && (test->verify_error != NULL || test->readback_error != NULL
                 || test->queued_error != NULL
-                || test->verify_timeout || test->readback_timeout)
+                || test->verify_timeout
+                || (test->timeout_readback && test->expected_retval == -RIG_ETIMEOUT))
             && cache_age < cache_timeout)
     {
         fprintf(stderr, "%s: failed operation left a fresh cache (%d ms)\n",
@@ -1651,21 +1961,44 @@ static int run_setter_case(const struct setter_case *test)
     rig_cleanup(rig);
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
+    scripted_clock_ms = 0;
+    __atomic_store_n(&confirmation_clock_ms, 0, __ATOMIC_RELAXED);
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
 
     if (retval != test->expected_retval || peer.status != 0
             || peer.setters != expected_setters
             || (expected_setters && peer.id_queries == 0)
+            || ((test->verify_timeout || test->retry_id)
+                && peer.verification_queries == 0)
+            || (test->verify_timeout && peer.readbacks != 0)
+            || peer.readbacks < test->timeout_readback
+            || (test->confirmation_deadline && peer.readbacks != 2)
             || ((test->behavior == SETTER_DELAY
                  || test->behavior == SETTER_READBACK_ROLLBACK)
                 && peer.readbacks < 3)
             || (test->retry_id && retval == RIG_OK))
     {
         fprintf(stderr, "%s: expected result/setters %d/%d, got %d/%d "
-                "(ID=%d, readbacks=%d, peer=%d)\n", test->name,
-                test->expected_retval, expected_setters, retval, peer.setters,
-                peer.id_queries, peer.readbacks, peer.status);
+                "(ID=%d, post-setter ID=%d, readbacks=%d, peer=%d)\n",
+                test->name, test->expected_retval, expected_setters, retval,
+                peer.setters, peer.id_queries, peer.verification_queries,
+                peer.readbacks, peer.status);
+        failed = 1;
+    }
+
+    if (test->confirmation_deadline
+            && confirmation_read_timeout_ms != SETTER_TIMEOUT_MS - CONFIRMATION_READBACK_MS)
+    {
+        fprintf(stderr, "%s: second readback got %d ms of the confirmation budget\n",
+                test->name, confirmation_read_timeout_ms);
+        failed = 1;
+    }
+
+    if (test->confirmation_deadline && confirmation_read_past_deadline)
+    {
+        fprintf(stderr, "%s: read continued past the confirmation deadline\n",
+                test->name);
         failed = 1;
     }
 
@@ -1686,10 +2019,8 @@ struct recovery_peer
     int generic_setter;
     const char *setter_rejection;
     int partial;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int expect_peer_command(int fd, const char *expected)
@@ -1725,11 +2056,7 @@ static void *run_recovery_peer(void *arg)
 
     if (peer->partial && write_all(peer->fd, "FA000", 5) != 0) { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-
-    while (!peer->released) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (!peer->setter_rejection && hold_reply(&peer->gate, 1)) { return NULL; }
 
     /* The abandoned response must not satisfy the next operation. */
     const char *abandoned = peer->partial ? "28075000;ID017;"
@@ -1771,18 +2098,15 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     {
         .reader = reader, .partial = partial,
         .generic_setter = generic_setter, .setter_rejection = setter_rejection,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     rig = rig_init(RIG_MODEL_K4);
 
-    if (!rig || bound_peer_reads(sockets[1]) != 0)
+    if (!rig)
     {
-        if (rig) { rig_cleanup(rig); }
-
         close_test_socket(sockets[0]);
         close_test_socket(sockets[1]);
         return 1;
@@ -1792,7 +2116,7 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 160;
+    RIGPORT(rig)->timeout = setter_rejection ? 1000 : 300;
 
     if (pthread_create(&thread, NULL, run_recovery_peer, &peer) != 0)
     {
@@ -1803,13 +2127,16 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
         return 1;
     }
 
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (!setter_rejection)
+    {
+        expect_read_timeout(&peer.gate, generic_setter ? "FA000"
+                            : partial ? "ID017;FA000" : "ID017;");
+    }
     first = generic_setter ? kenwood_transaction(rig, "MD1", NULL, 0)
             : kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply));
-    pthread_mutex_lock(&peer.mutex);
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-    RIGPORT(rig)->timeout = 1000;
+    int waited = !finish_read_timeout(&peer.gate);
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
     if (reader == RECOVERY_RAW)
     {
         second = rig_send_raw(rig, (const unsigned char *)"FA;", 3,
@@ -1828,8 +2155,8 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     close_test_socket(sockets[1]);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     int expected_second = reader == RECOVERY_RAW ? 14 : RIG_OK;
     const char *expected_reply = reader == RECOVERY_RAW ? "FA00028076000;"
@@ -1838,12 +2165,13 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     int expected_first = setter_rejection ? -RIG_ERJCTED : -RIG_ETIMEOUT;
 
     if (first != expected_first || second != expected_second
-            || strcmp(reply, expected_reply) != 0 || peer.status != 0)
+            || strcmp(reply, expected_reply) != 0 || peer.status != 0
+            || (!setter_rejection && !waited))
     {
         fprintf(stderr, "recovery getter=%d setter=%d rejection=%s partial=%d: "
-                "results %d/%d, reply=%s, peer=%d\n", reader, generic_setter,
-                setter_rejection ? setter_rejection : "none", partial,
-                first, second, reply, peer.status);
+                "results %d/%d, reply=%s, peer=%d, waiting=%d\n", reader,
+                generic_setter, setter_rejection ? setter_rejection : "none",
+                partial, first, second, reply, peer.status, waited);
         return 1;
     }
 
@@ -1889,7 +2217,7 @@ static int run_failed_write_reset_case(int raw_write)
             || kenwood_transaction(rig, "FA", reply, sizeof(reply)) != -RIG_EIO)
     { failed = 1; }
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         rig_cleanup(rig);
         return 1;
@@ -1898,7 +2226,7 @@ static int run_failed_write_reset_case(int raw_write)
     peer.fd = sockets[1];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
 
     if (rig_send_raw(rig, (const unsigned char *)"FA;", 3, NULL, 0, NULL)
             != -RIG_EIO) { failed = 1; }
@@ -1914,6 +2242,7 @@ static int run_failed_write_reset_case(int raw_write)
         return 1;
     }
 
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     if (kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
@@ -1927,6 +2256,7 @@ static int run_failed_write_reset_case(int raw_write)
     if (kenwood_transaction(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
+    scripted_clock_ms = 0;
     STATE(rig)->comm_state = 0;
 
     finish_test_writes(sockets[0]);
@@ -1964,10 +2294,8 @@ struct raw_exchange_peer
 {
     int fd;
     const struct raw_exchange_case *test;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static void *run_raw_exchange_peer(void *arg)
@@ -1975,6 +2303,8 @@ static void *run_raw_exchange_peer(void *arg)
     struct raw_exchange_peer *peer = arg;
     const struct raw_exchange_case *test = peer->test;
     char byte;
+
+    if (hold_reply(&peer->gate, 1)) { return NULL; }
 
     for (size_t i = 0; i < strlen(test->command); i++)
     {
@@ -1986,14 +2316,7 @@ static void *run_raw_exchange_peer(void *arg)
             && write_all(peer->fd, test->response, strlen(test->response)) != 0)
     { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-
-    while (!peer->released)
-    {
-        pthread_cond_wait(&peer->condition, &peer->mutex);
-    }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (hold_reply(&peer->gate, 2)) { return NULL; }
 
     if (test->late_response
             && write_all(peer->fd, test->late_response,
@@ -2025,9 +2348,7 @@ static void *run_raw_exchange_peer(void *arg)
         {
             size_t prefix = strlen(boundary) - 2;
             if (write_all(peer->fd, boundary, prefix) != 0) { return NULL; }
-            pthread_mutex_lock(&peer->mutex);
-            while (peer->released < 2) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-            pthread_mutex_unlock(&peer->mutex);
+            if (hold_reply(&peer->gate, 3)) { return NULL; }
             boundary += prefix;
         }
         if (write_all(peer->fd, boundary, strlen(boundary)) != 0) { return NULL; }
@@ -2053,21 +2374,20 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     struct raw_exchange_peer peer =
     {
         .test = test, .status = -1,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
 
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
 
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 160;
+    /* The initial raw read uses the generic socket path outside the CAT clock. */
+    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 1500 : PEER_WATCHDOG_MS;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2084,6 +2404,12 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
         rig_cleanup(rig);
         return 1;
     }
+
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (wait_for_stage(&peer.gate, &peer.gate.waiting, 1)) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 1);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
 
     /* Rejected arguments must not create a raw exchange or poison the stream. */
     if (rig_send_raw(rig, (const unsigned char *)"ID;", 3, reply, 0,
@@ -2105,19 +2431,18 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
 
     if (first > 0 && memcmp(reply, test->response, first) != 0) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (test->expected == -RIG_ETIMEOUT && peer.gate.waiting != 2) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 2);
     if (test->partial_marker)
     {
+        RIGPORT(rig)->timeout = 300;
+        expect_read_timeout(&peer.gate, "ID017;RVM03.3");
         if (rig_send_raw(rig, (const unsigned char *)"MD;", 3, reply, sizeof(reply),
                          (unsigned char *)";") != -RIG_ETIMEOUT
                 || priv->k4_frame_length != strlen("RVM03.3")) { failed = 1; }
-        pthread_mutex_lock(&peer.mutex);
-        peer.released = 2;
-        pthread_cond_signal(&peer.condition);
-        pthread_mutex_unlock(&peer.mutex);
+        if (finish_read_timeout(&peer.gate)) { failed = 1; }
     }
     RIGPORT(rig)->timeout = 1000;
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
@@ -2149,8 +2474,8 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     if (failed || peer.status != 0)
     {
@@ -2232,10 +2557,8 @@ struct query_failure_peer
     int tx;
     int setters;
     int failed;
-    int released;
+    struct reply_gate gate;
     freq_t frequency;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int query_failure_command(struct query_failure_peer *peer, const char *command)
@@ -2262,10 +2585,7 @@ static int query_failure_command(struct query_failure_peer *peer, const char *co
 
             if (!test->reply && !test->backlog)
             {
-                pthread_mutex_lock(&peer->mutex);
-                while (!peer->released)
-                { pthread_cond_wait(&peer->condition, &peer->mutex); }
-                pthread_mutex_unlock(&peer->mutex);
+                if (hold_reply(&peer->gate, 1)) { return -1; }
 
                 if (test->missing_marker) { return 0; }
                 const char *stale = test->partial ? "1;" : "TQ1;";
@@ -2296,7 +2616,9 @@ static void *run_query_failure_peer(void *arg)
     struct query_failure_peer *peer = arg;
     char command[64];
 
-    while (read_command(peer->fd, command, sizeof(command)) == 0)
+
+    int result;
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
     {
         if (query_failure_command(peer, command) != 0)
         {
@@ -2306,6 +2628,7 @@ static void *run_query_failure_peer(void *arg)
             break;
         }
     }
+    if (result < 0) { peer->failed = 1; }
     return NULL;
 }
 
@@ -2318,19 +2641,18 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     struct query_failure_peer peer =
     {
         .test = test, .frequency = 7074000,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = serial ? RIG_PORT_SERIAL : RIG_PORT_NETWORK;
-    /* The backlog case must reach the frame limit before its time limit. */
-    RIGPORT(rig)->timeout = test->backlog ? 3000 : 160;
+    /* Budget for the frame limit and for draining the remaining reports on retry. */
+    RIGPORT(rig)->timeout = test->backlog ? test->backlog * SCRIPT_FRAME_MS
+                            : (test->expected == -RIG_ETIMEOUT ? 300 : 1000);
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2347,17 +2669,19 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         return 1;
     }
 
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (test->expected == -RIG_ETIMEOUT)
+    {
+        expect_read_timeout(&peer.gate, test->transmit ? "ID017;" : test->partial ? "TQ" : "");
+    }
     int first = test->transmit ? rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_ON)
                 : rig_get_ptt(rig, RIG_VFO_A, &ptt);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     if (first != test->expected || priv->k4_stream_unusable) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-
-    if (!test->missing_marker) { RIGPORT(rig)->timeout = 1000; }
+    if (finish_read_timeout(&peer.gate)) { failed = 1; }
+    if (test->missing_marker) { scripted_clock_ms = 0; }
+    else if (!test->backlog) { RIGPORT(rig)->timeout = 1000; }
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
     int set_frequency = RIG_OK;
     int stop_transmit = RIG_OK;
@@ -2382,9 +2706,10 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
+    if (!test->missing_marker && peer.queries != 2 + test->transmit) { failed = 1; }
     if (test->missing_marker && (peer.queries != 1 || peer.markers != 1)) { failed = 1; }
     if (!test->missing_marker && peer.setters != 1) { failed = 1; }
     if (peer.tx != test->transmit || peer.rx != test->transmit) { failed = 1; }
@@ -2415,7 +2740,7 @@ static int run_query_contract_case(int power_retry)
     };
     static const char *power_commands[] = { "PS;", "ID;", "PS;", "ID;" };
     static const char *power_responses[] = { NULL, "PS0;ID017;", "PS1;", "ID017;" };
-    static const int power_delays[] = { 0, 650, 0, 0 };
+    struct reply_gate power_gate = REPLY_GATE_INIT;
     static const struct
     {
         const char *command;
@@ -2434,7 +2759,7 @@ static int run_query_contract_case(int power_retry)
         .commands = power_retry ? power_commands : commands,
         .responses = power_retry ? power_responses : responses,
         .count = power_retry ? 4 : sizeof(commands) / sizeof(commands[0]),
-        .delay_ms = power_retry ? power_delays : NULL,
+        .gate = power_retry ? &power_gate : NULL, .hold_at = 1,
         .status = -1
     };
     int sockets[2];
@@ -2444,12 +2769,11 @@ static int run_query_contract_case(int power_retry)
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = 2000;
     RIGPORT(rig)->retry = 0;
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
@@ -2466,11 +2790,16 @@ static int run_query_contract_case(int power_retry)
     {
         powerstat_t power = RIG_POWER_OFF;
         priv->has_ps = 1;
+        power_gate.release_on_timeout = 1;
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+        expect_read_timeout(&power_gate, "");
         if (kenwood_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON)
         { failed = 1; }
+        if (finish_read_timeout(&power_gate)) { failed = 1; }
     }
     else
     {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
         const char *invalid[] = { NULL, "", "FA;FB", "FA;\r" };
         for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
         {
@@ -2481,6 +2810,7 @@ static int run_query_contract_case(int power_retry)
         if (kenwood_transaction(rig, "FA", NULL, sizeof(reply)) != -RIG_EINVAL
                 || priv->k4_stream_unusable || priv->k4_marker_pending)
         { failed = 1; }
+        fresh_if_cache = &priv->cache_start;
         for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
         {
             memset(reply, 'X', sizeof(reply));
@@ -2495,18 +2825,397 @@ static int run_query_contract_case(int power_retry)
         }
     }
 
-    finish_test_writes(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[0]);
-    close_test_socket(sockets[1]);
+    fresh_if_cache = NULL;
+    close_scripted_peer(sockets, thread);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
+    destroy_gate(&power_gate);
     if (failed || peer.status != 0)
     {
         fprintf(stderr, "query contracts power=%d: failed=%d peer=%d\n",
                 power_retry, failed, peer.status);
         return 1;
     }
+
+    return 0;
+}
+
+static RIG *open_k4_fixture(int sockets[2], pthread_t *thread,
+                            void *(*run)(void *), void *data, int *peer_fd)
+{
+    RIG *rig = rig_init(RIG_MODEL_K4);
+
+    if (!rig) { return NULL; }
+
+    if (open_k4_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    *peer_fd = sockets[1];
+
+    if (pthread_create(thread, NULL, run, data))
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    priv->is_k4 = true;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    return rig;
+}
+
+static void close_k4_fixture(RIG *rig, const int sockets[2], pthread_t thread)
+{
+    close_scripted_peer(sockets, thread);
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+}
+
+struct split_mode_peer
+{
+    int fd;
+    split_t split;
+    char md_b, dt_b, wanted_md, wanted_dt;
+    unsigned width_b;
+    unsigned mode_sets, data_sets, width_sets, split_sets;
+    int failed;
+};
+
+static void *run_split_mode_peer(void *arg)
+{
+    struct split_mode_peer *peer = arg;
+    char cmd[32];
+
+    int result;
+    while ((result = read_command(peer->fd, cmd, sizeof(cmd))) == 0)
+    {
+        char response[16] = "";
+
+        if (!strcmp(cmd, "ID;")) { strcpy(response, "ID017;"); }
+        else if (!strcmp(cmd, "FR;")) { strcpy(response, "FR0;"); }
+        else if (!strcmp(cmd, "TQ;")) { strcpy(response, "TQ0;"); }
+        else if (!strcmp(cmd, "FT;")) { snprintf(response, sizeof(response), "FT%d;", peer->split); }
+        else if (!strcmp(cmd, "MD;")) { strcpy(response, "MD6;"); }
+        else if (!strcmp(cmd, "DT;")) { strcpy(response, "DT1;"); }
+        else if (!strcmp(cmd, "BW;")) { strcpy(response, "BW0270;"); }
+        else if (!strcmp(cmd, "MD$;")) { snprintf(response, sizeof(response), "MD$%c;", peer->md_b); }
+        else if (!strcmp(cmd, "DT$;")) { snprintf(response, sizeof(response), "DT$%c;", peer->dt_b); }
+        else if (!strcmp(cmd, "BW$;")) { snprintf(response, sizeof(response), "BW$%04u;", peer->width_b); }
+        else if (strlen(cmd) == 5 && !strncmp(cmd, "MD$", 3)
+                 && cmd[3] == peer->wanted_md)
+        {
+            peer->md_b = cmd[3];
+            peer->split = RIG_SPLIT_OFF;
+            ++peer->mode_sets;
+        }
+        else if (strlen(cmd) == 5 && !strncmp(cmd, "DT$", 3)
+                 && cmd[3] == peer->wanted_dt)
+        {
+            peer->dt_b = cmd[3];
+            ++peer->data_sets;
+        }
+        else if (!strcmp(cmd, "BW$0240;"))
+        {
+            peer->width_b = 240;
+            ++peer->width_sets;
+        }
+        else if (!strcmp(cmd, "FT1;"))
+        {
+            peer->split = RIG_SPLIT_ON;
+            ++peer->split_sets;
+        }
+        else
+        {
+            fprintf(stderr, "K4 split-mode-only unexpected command %s\n", cmd);
+            peer->failed = 1;
+            shutdown_test_socket(peer->fd);
+            break;
+        }
+
+        if (response[0] && write_all(peer->fd, response, strlen(response)))
+        {
+            peer->failed = 1;
+            break;
+        }
+    }
+
+    if (result < 0) { peer->failed = 1; }
+    return NULL;
+}
+
+static int test_k4_split_mode_only(split_t initial)
+{
+    const bool splitting = initial == RIG_SPLIT_ON;
+    const rmode_t wanted_mode = splitting ? RIG_MODE_RTTYR : RIG_MODE_PKTUSB;
+    const pbwidth_t wanted_width = splitting ? 2400 : RIG_PASSBAND_NOCHANGE;
+    const pbwidth_t expected_width = splitting ? 2400 : 2800;
+    struct split_mode_peer peer =
+    {
+        .split = initial,
+        .md_b = '6',
+        .dt_b = splitting ? '0' : '2',
+        .wanted_md = splitting ? '9' : '6',
+        .wanted_dt = splitting ? '2' : '0',
+        .width_b = 280
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_split_mode_peer, &peer,
+                               &peer.fd);
+
+    if (!rig) { return 1; }
+
+    split_t split = RIG_SPLIT_OFF;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+    rmode_t mode_a = RIG_MODE_NONE, mode_b = RIG_MODE_NONE;
+    pbwidth_t width_a = 0, width_b = 0;
+    int rc = rig_set_split_mode(rig, RIG_VFO_B, wanted_mode, wanted_width);
+    int failed = rc != RIG_OK
+                 || rig_get_mode(rig, RIG_VFO_A, &mode_a, &width_a) != RIG_OK
+                 || rig_get_mode(rig, RIG_VFO_B, &mode_b, &width_b) != RIG_OK
+                 || mode_a != RIG_MODE_PKTLSB || width_a != 2700
+                 || mode_b != wanted_mode || width_b != expected_width
+                 || rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+                 || split != initial || tx_vfo != (splitting ? RIG_VFO_B : RIG_VFO_A);
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.failed || peer.mode_sets != 1 || peer.data_sets != 1
+            || peer.width_sets != splitting || peer.split_sets != splitting
+            || peer.md_b != peer.wanted_md || peer.dt_b != peer.wanted_dt)
+    {
+        fprintf(stderr,
+                "K4 split-mode-only initial=%d rc=%d A=%s/%ld B=%s/%ld final=%d\n",
+                initial, rc, rig_strrmode(mode_a), width_a, rig_strrmode(mode_b), width_b,
+                split);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_receiver_functions(void)
+{
+    static const char *const commands[] =
+    {
+        "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;", "AG0;", "ID;", "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;", "AG/;", "ID;", "ID;", "AG;", "ID;",
+        "ID;", "AG;", "ID;",
+        "ID;", "BL;", "ID;",
+        "ID;", "BL;", "ID;", "ID;", "AG$;", "ID;", "AG$/;", "ID;"
+    };
+    static const char *const responses[] =
+    {
+        "ID017;", "AG025;", "ID017;",
+        "ID017;", "AG025;", "ID017;", NULL, "ID017;", "ID017;", "AG000;", "ID017;",
+        "ID017;", "AG000;", "ID017;",
+        "ID017;", "AG000;", "ID017;", NULL, "ID017;", "ID017;", "AG025;", "ID017;",
+        "ID017;", "AG025;", "ID017;",
+        "ID017;", "BL1+00;", "ID017;",
+        "ID017;", "BL0+00;", "ID017;", "ID017;", "AG$000;", "ID017;", NULL, NULL
+    };
+    struct reply_gate mute_gate = REPLY_GATE_INIT;
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .gate = &mute_gate, .hold_at = sizeof(commands) / sizeof(commands[0]) - 1,
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+    if (!rig) { return 1; }
+
+    int failed = rig_set_func(rig, RIG_VFO_MAIN, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
+                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) != -RIG_ENAVAIL;
+
+    if (!failed)
+    {
+        expect_read_timeout(&mute_gate, "ID017;BL0+00;ID017;ID017;AG$000;ID017;");
+        if (rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) != -RIG_ETIMEOUT)
+        { failed = 1; }
+        if (finish_read_timeout(&mute_gate)) { failed = 1; }
+    }
+
+    close_k4_fixture(rig, sockets, thread);
+    destroy_gate(&mute_gate);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "K4 receiver functions failed=%d peer=%d\n", failed,
+                peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_noise_blanker(void)
+{
+    static const char *const commands[] =
+    {
+        "NB$1;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "NB$0;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;"
+    };
+    static const char *const responses[] =
+    {
+        NULL, "ID017;", "ID017;", "NB$1412;", "ID017;",
+        "ID017;", "NB1501;", "ID017;",
+        NULL, "ID017;", "ID017;", "NB$1402;", "ID017;",
+        "ID017;", "NB071;", "ID017;",
+        "ID017;", "NB10;", "ID017;",
+        "ID017;", "NB0;", "ID017;",
+        "ID017;", "NB$1422;", "ID017;",
+        "ID017;", "NB0113;", "ID017;",
+        "ID017;", "NB1610;", "ID017;",
+        "ID017;", "NB11;", "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+    if (!rig) { return 1; }
+
+    int status = -1;
+    int failed = rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_B, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0;
+
+    status = -1;
+    failed = failed
+             || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MEM, RIG_FUNC_NB, &status) != -RIG_ENTARGET
+             || status != -1;
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "K4 noise blanker failed=%d peer=%d\n", failed, peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_vox(void)
+{
+    static const struct
+    {
+        const char *mode, *submode, *reply;
+        int expected;
+    } cases[] =
+    {
+        {"MD2;", NULL, "VXV1;", 1},
+        {"MD7;", NULL, "VXC0;", 0},
+        {"MD6;", "DT0;", "VXD0;", 0},
+        {"MD9;", "DT1;", "VXD1;", 1},
+        {"MD6;", "DT2;", "VXC1;", 1},
+        {"MD9;", "DT3;", "VXC0;", 0},
+        {"MD2;", NULL, "VXD0;", -RIG_EPROTO},
+        {"MD2;", NULL, "VXV2;", -RIG_EPROTO},
+        {"MD2;", NULL, "VX1;", -RIG_EPROTO},
+        {"MD2;", NULL, "VXV11;", -RIG_EPROTO}
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        const char *submode = cases[i].submode;
+        const char *commands[] =
+        {
+            "ID;", "MD;", "ID;", "ID;", submode ? "DT;" : "VX;", "ID;",
+            "ID;", "VX;", "ID;"
+        };
+        const char *responses[] =
+        {
+            "ID017;", cases[i].mode, "ID017;", "ID017;",
+            submode ? submode : cases[i].reply, "ID017;",
+            "ID017;", cases[i].reply, "ID017;"
+        };
+        struct peer_case peer =
+        {
+            .commands = commands, .responses = responses,
+            .count = submode ? 9 : 6, .check_eof = true
+        };
+
+        int sockets[2];
+        pthread_t thread;
+        RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+        if (!rig) { return 1; }
+
+        int status = -1;
+        int rc = rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_VOX, &status);
+        int sub = rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_VOX, &status);
+
+        close_k4_fixture(rig, sockets, thread);
+
+        int expected_rc = cases[i].expected < 0 ? cases[i].expected : RIG_OK;
+        int expected_status = cases[i].expected < 0 ? -1 : cases[i].expected;
+
+        if (peer.status || rc != expected_rc || status != expected_status
+                || sub != -RIG_ENAVAIL)
+        {
+            fprintf(stderr, "K4 VOX %s %s rc=%d status=%d sub=%d peer=%d\n",
+                    cases[i].mode, cases[i].reply, rc, status, sub, peer.status);
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -2540,6 +3249,7 @@ static int run_query_cases(void)
 struct combined_split_peer
 {
     int fd;
+    rmode_t requested_mode;
     int frequency_set;
     int mode_set;
     int data_set;
@@ -2551,11 +3261,17 @@ struct combined_split_peer
 static void *run_combined_split_peer(void *arg)
 {
     struct combined_split_peer *peer = arg;
+    const char *expected_md = peer->requested_mode == RIG_MODE_RTTYR
+                              ? "MD$9;" : "MD$6;";
+    const char *expected_dt = peer->requested_mode == RIG_MODE_RTTYR
+                              ? "DT$2;" : "DT$0;";
     char cmd[32];
 
-    while (read_command(peer->fd, cmd, sizeof(cmd)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, cmd, sizeof(cmd))) == 0)
     {
         const char *reply = NULL;
+
         if (strcmp(cmd, "ID;") == 0) { reply = "ID017;"; }
         else if (strcmp(cmd, "FR;") == 0) { reply = "FR0;"; }
         else if (strcmp(cmd, "TQ;") == 0) { reply = "TQ0;"; }
@@ -2564,42 +3280,52 @@ static void *run_combined_split_peer(void *arg)
         {
             reply = peer->frequency_set ? "FB00007075000;" : "FB00007074000;";
         }
-        else if (strcmp(cmd, "MD$;") == 0) { reply = peer->mode_set ? "MD$6;" : "MD$2;"; }
-        else if (strcmp(cmd, "DT$;") == 0) { reply = peer->data_set ? "DT$0;" : "DT$2;"; }
+        else if (strcmp(cmd, "MD$;") == 0) { reply = peer->mode_set ? expected_md : "MD$2;"; }
+        else if (strcmp(cmd, "DT$;") == 0) { reply = peer->data_set ? expected_dt : "DT$1;"; }
         else if (strcmp(cmd, "BW$;") == 0) { reply = "BW$0280;"; }
         else if (strcmp(cmd, "FB00007075000;") == 0) { peer->frequency_set = 1; }
-        else if (strcmp(cmd, "MD$6;") == 0 && peer->frequency_set) { peer->mode_set = 1; }
-        else if (strcmp(cmd, "DT$0;") == 0 && peer->mode_set) { peer->data_set = !peer->reject_mode; }
+        else if (strcmp(cmd, expected_md) == 0 && peer->frequency_set) { peer->mode_set = 1; }
+        else if (strcmp(cmd, expected_dt) == 0 && peer->mode_set) { peer->data_set = !peer->reject_mode; }
         else if (strcmp(cmd, "FT1;") == 0 && peer->data_set) { peer->split = 1; }
         else
         {
-            fprintf(stderr, "K4 combined split: unexpected %s (frequency=%d mode=%d data=%d)\n",
+            fprintf(stderr,
+                    "K4 combined split: unexpected %s (frequency=%d mode=%d data=%d)\n",
                     cmd, peer->frequency_set, peer->mode_set, peer->data_set);
             peer->failed = 1;
             shutdown_test_socket(peer->fd);
             break;
         }
+
         if (reply && write_all(peer->fd, reply, strlen(reply)) != 0)
         {
             peer->failed = 1;
             break;
         }
     }
+
+    if (result < 0) { peer->failed = 1; }
     return NULL;
 }
 
-static int run_k4_combined_split_case(split_t initial_split, int reject_mode)
+static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
+                                      int reject_mode)
 {
-    struct combined_split_peer peer = { .split = initial_split, .reject_mode = reject_mode };
+    struct combined_split_peer peer =
+    {
+        .requested_mode = mode,
+        .split = initial_split,
+        .reject_mode = reject_mode
+    };
     int sockets[2];
     pthread_t thread;
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
 
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->timeout = 500;
@@ -2614,26 +3340,180 @@ static int run_k4_combined_split_case(split_t initial_split, int reject_mode)
                                 initial_split ? RIG_VFO_B : RIG_VFO_A);
 
     int failed = pthread_create(&thread, NULL, run_combined_split_peer, &peer) != 0;
+
     if (!failed)
     {
-        int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, RIG_MODE_PKTUSB,
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+        int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, mode,
                                          RIG_PASSBAND_NOCHANGE);
+        scripted_clock_ms = 0;
         finish_test_writes(sockets[0]);
         pthread_join(thread, NULL);
+
         if (rc != (reject_mode ? -RIG_ERJCTED : RIG_OK) || peer.failed
-                || !peer.frequency_set || !peer.mode_set || peer.data_set != !reject_mode
-                || peer.split != !reject_mode)
+                || !peer.frequency_set || !peer.mode_set
+                || peer.data_set != !reject_mode || peer.split != !reject_mode)
         {
-            fprintf(stderr, "K4 combined initial split=%d reject_mode=%d: rc=%d peer=%d\n",
-                    initial_split, reject_mode, rc, peer.failed);
+            fprintf(stderr,
+                    "K4 combined mode=%s initial split=%d reject_mode=%d: rc=%d peer=%d\n",
+                    rig_strrmode(mode), initial_split, reject_mode, rc, peer.failed);
             failed = 1;
         }
     }
+
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
     rig_cleanup(rig);
+    return failed;
+}
+
+static int run_mode_set_rttyr_case(int is_k4)
+{
+    static const char *k3_commands[] =
+    {
+        "MD;", "BW;", "MD;", "BW;", "MD$;", "BW$;", "MD9;", "ID;", "DT2;", "ID;"
+    };
+    static const char *k3_responses[] =
+    {
+        "MD2;", "BW0280;", "MD2;", "BW0280;", "MD$2;", "BW$0280;",
+        NULL, "ID017;", NULL, "ID017;"
+    };
+    static const char *k4_commands[] =
+    {
+        "MD;", "ID;", "BW;", "ID;",
+        "MD;", "ID;", "BW;", "ID;",
+        "MD$;", "ID;", "BW$;", "ID;",
+        "MD9;", "ID;", "DT2;", "ID;"
+    };
+    static const char *k4_responses[] =
+    {
+        "MD2;", "ID017;", "BW0280;", "ID017;",
+        "MD2;", "ID017;", "BW0280;", "ID017;",
+        "MD$2;", "ID017;", "BW$0280;", "ID017;",
+        NULL, "ID017;", NULL, "ID017;"
+    };
+    struct peer_case test =
+    {
+        .fd = -1,
+        .commands = is_k4 ? k4_commands : k3_commands,
+        .responses = is_k4 ? k4_responses : k3_responses,
+        .count = is_k4
+        ? sizeof(k4_commands) / sizeof(k4_commands[0])
+        : sizeof(k3_commands) / sizeof(k3_commands[0]),
+        .status = -1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig;
+    struct kenwood_priv_data *priv;
+    int retval;
+
+    if ((is_k4 ? open_k4_connection(sockets) : open_test_connection(sockets)) != 0) { return 1; }
+
+    test.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &test) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    rig = rig_init(is_k4 ? RIG_MODEL_K4 : RIG_MODEL_K3);
+
+    if (rig == NULL)
+    {
+        close_scripted_peer(sockets, thread);
+        return 1;
+    }
+
+    priv = STATE(rig)->priv;
+    priv->is_k4 = is_k4;
+    priv->is_k3 = !is_k4;
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    if (is_k4) { scripted_clock_ms = CONFIRMATION_CLOCK_START_MS; }
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_vfo_state(rig, RIG_VFO_A, RIG_VFO_B);
+
+    retval = rig_set_mode(rig, RIG_VFO_A, RIG_MODE_RTTYR, RIG_PASSBAND_NOCHANGE);
+
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    close_scripted_peer(sockets, thread);
+
+    if (test.status != 0 || retval != RIG_OK)
+    {
+        fprintf(stderr, "%s-rttyr-mode-set: expected status/retval 0/%d, got %d/%d\n",
+                is_k4 ? "k4" : "k3", RIG_OK, test.status, retval);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int run_k4_invalid_freq_cases(void)
+{
+    static const double bad_freqs[] =
+    {
+        -100.0, 0.0, 0.5, 99999.9, NAN, INFINITY, 100000000000.0
+    };
+    int sockets[2];
+    RIG *rig;
+    char wire[16];
+    int n;
+    size_t i;
+    int failed = 0;
+
+    if (open_test_connection(sockets) != 0) { return 1; }
+
+    rig = rig_init(RIG_MODEL_K4);
+
+    if (rig == NULL)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    STATE(rig)->comm_state = 1;
+    rig_set_vfo_state(rig, RIG_VFO_A, RIG_VFO_B);
+
+    for (i = 0; i < sizeof(bad_freqs) / sizeof(bad_freqs[0]); i++)
+    {
+        int ret = rig_set_freq(rig, RIG_VFO_A, bad_freqs[i]);
+
+        if (ret != -RIG_EINVAL)
+        {
+            fprintf(stderr, "k4-invalid-freq[%zu]: expected %d, got %d\n",
+                    i, -RIG_EINVAL, ret);
+            failed = 1;
+        }
+    }
+
+    finish_test_writes(sockets[0]);
+    n = read_test_socket(sockets[1], wire, sizeof(wire));
+
+    if (n != 0)
+    {
+        fprintf(stderr, "k4-invalid-freq: expected no CAT output, got %d bytes\n", n);
+        failed = 1;
+    }
+
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
     return failed;
 }
 
@@ -2677,6 +3557,16 @@ static int run_setter_cases(void)
           .wire_requested = 28075000 },
         { .name = "frequency-sub-accepted", .vfo = RIG_VFO_SUB,
           .initial = 14074000, .requested = 14075000 },
+        { .name = "frequency-xvtr-accepted", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 144200000 },
+        { .name = "frequency-from-xvtr-to-hf-accepted", .vfo = RIG_VFO_A,
+          .initial = 144200000, .requested = 14074000 },
+        { .name = "frequency-microwave-xvtr-accepted", .vfo = RIG_VFO_B,
+          .initial = 28074000, .requested = 10368100000.0 },
+        { .name = "frequency-lowest-cat-value", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 100000 },
+        { .name = "frequency-highest-cat-value", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 99999999999.0 },
         { .name = "frequency-b-unchanged", .vfo = RIG_VFO_B,
           .initial = 14074000, .requested = 14074000 },
         { .name = "frequency-unchanged-match-then-rollback", .vfo = RIG_VFO_A,
@@ -2721,17 +3611,20 @@ static int run_setter_cases(void)
           .behavior = SETTER_REJECT, .queued_error = "ER04;",
           .trailing_id_delay_ms = 100, .getter_after_error = 1,
           .expected_retval = -RIG_ERJCTED },
+        { .name = "frequency-confirmation-deadline", .vfo = RIG_VFO_A,
+          .initial = 28074000, .requested = 28075000,
+          .confirmation_deadline = 1, .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-readback-timeout", .vfo = RIG_VFO_A,
-          .initial = 28074000, .requested = 28075000, .readback_timeout = 1,
+          .initial = 28074000, .requested = 28075000, .timeout_readback = 1,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-partial-readback-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000,
-          .readback_timeout = 1, .partial_readback = 1,
+          .timeout_readback = 1, .partial_readback = 1,
           .getter_after_error = 1, .getter_expected_retval = -RIG_ETIMEOUT,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-notification-then-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000,
-          .behavior = SETTER_NOTIFICATION_ROLLBACK, .readback_timeout = 1,
+          .behavior = SETTER_NOTIFICATION_ROLLBACK, .timeout_readback = 1,
           .expected_retval = -RIG_ETIMEOUT },
         { .name = "frequency-verification-timeout", .vfo = RIG_VFO_A,
           .initial = 28074000, .requested = 28075000, .verify_timeout = 1,
@@ -2771,6 +3664,9 @@ static int run_setter_cases(void)
         { .name = "split-readback-match-rollback", .vfo = RIG_VFO_NONE,
           .requested = 1, .behavior = SETTER_READBACK_ROLLBACK,
           .readback_delay_ms = 60, .expected_retval = -RIG_ERJCTED },
+        { .name = "split-retained-at-confirmation-deadline", .vfo = RIG_VFO_NONE,
+          .requested = 1, .behavior = SETTER_REJECT, .timeout_readback = 3,
+          .expected_retval = -RIG_ERJCTED },
         { .name = "split-second-match-rollback-before-barrier", .vfo = RIG_VFO_NONE,
           .requested = 1, .behavior = SETTER_BARRIER_ROLLBACK,
           .expected_retval = -RIG_ERJCTED },
@@ -2787,15 +3683,19 @@ static int run_setter_cases(void)
           .requested = 1, .queued_error = "ER23: SPLIT unavailable;",
           .expected_retval = -RIG_ERJCTED },
         { .name = "split-readback-timeout", .vfo = RIG_VFO_NONE,
-          .requested = 1, .readback_timeout = 1, .expected_retval = -RIG_ETIMEOUT },
+          .requested = 1, .timeout_readback = 1, .expected_retval = -RIG_ETIMEOUT },
         { .name = "split-malformed-readback", .vfo = RIG_VFO_NONE,
           .requested = 1, .readback_error = "FTX;", .expected_retval = -RIG_EPROTO }
     };
     size_t i;
 
-    if (run_k4_combined_split_case(RIG_SPLIT_OFF, 0)
-            || run_k4_combined_split_case(RIG_SPLIT_OFF, 1)
-            || run_k4_combined_split_case(RIG_SPLIT_ON, 0)) { return 1; }
+    if (run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_PKTUSB, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_PKTUSB, 1)
+            || run_k4_combined_split_case(RIG_SPLIT_ON, RIG_MODE_PKTUSB, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_OFF, RIG_MODE_RTTYR, 0)
+            || run_k4_combined_split_case(RIG_SPLIT_ON, RIG_MODE_RTTYR, 0)
+            || run_mode_set_rttyr_case(0)
+            || run_mode_set_rttyr_case(1)) { return 1; }
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
@@ -2819,7 +3719,262 @@ static int run_setter_cases(void)
                 || run_recovery_case(reader, 0, 1, "?;") != 0) { return 1; }
     }
 
+    if (run_k4_invalid_freq_cases() != 0) { return 1; }
+
     return run_failed_write_reset_case(0);
+}
+
+struct split_vfo_b_peer
+{
+    int fd;
+    long long fa;
+    long long fb;
+    int fr;
+    int ft;
+    int fb_setters;
+    int status;
+};
+
+static int parse_elecraft_freq_setter(const char *command, char vfo,
+                                      long long *out)
+{
+    char trailing = '\0';
+    long long parsed = 0;
+
+    if (command[0] != 'F' || command[1] != vfo || strlen(command) != 14)
+    {
+        return -1;
+    }
+
+    if (sscanf(command + 2, "%11lld%c", &parsed, &trailing) != 2
+            || trailing != ';')
+    {
+        return -1;
+    }
+
+    *out = parsed;
+    return 0;
+}
+
+static int handle_split_vfo_b_command(struct split_vfo_b_peer *peer,
+                                      const char *command)
+{
+    char reply[48];
+
+    if (strcmp(command, "FA;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "FA%011lld;", peer->fa);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "FB;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "FB%011lld;", peer->fb);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "IF;") == 0)
+    {
+        snprintf(reply, sizeof(reply), "IF%011lld     -000000 0001%c0%c001 ;",
+                 peer->fa, '0' + peer->fr, '0' + peer->ft);
+        return write_all(peer->fd, reply, strlen(reply));
+    }
+
+    if (strcmp(command, "ID;") == 0)
+    {
+        return write_all(peer->fd, "ID017;", 6);
+    }
+
+    if (strcmp(command, "FR0;") == 0)
+    {
+        peer->fr = 0;
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FR1;") == 0)
+    {
+        peer->fr = 1;
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FT0;") == 0)
+    {
+        peer->ft = 0;
+        return 0;
+    }
+
+    if (strcmp(command, "FT1;") == 0)
+    {
+        peer->ft = 1;
+        return 0;
+    }
+
+    if (strncmp(command, "FA", 2) == 0)
+    {
+        return parse_elecraft_freq_setter(command, 'A', &peer->fa);
+    }
+
+    if (strncmp(command, "FB", 2) == 0)
+    {
+        peer->fb_setters++;
+        return parse_elecraft_freq_setter(command, 'B', &peer->fb);
+    }
+
+    fprintf(stderr, "split-vfo-b peer: unexpected command %s\n", command);
+    return -1;
+}
+
+static void *run_split_vfo_b_peer(void *arg)
+{
+    struct split_vfo_b_peer *peer = arg;
+    char command[64];
+
+    while (read_command(peer->fd, command, sizeof(command)) == 0)
+    {
+        if (handle_split_vfo_b_command(peer, command) != 0)
+        {
+            peer->status = 1;
+            shutdown_test_socket(peer->fd);
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+static int run_elecraft_split_vfo_b_case(rig_model_t model,
+        bool reenable_split)
+{
+    const long long parked_a = 7155390;
+    const long long parked_b = 7236000;
+    const long long expected_b = reenable_split ? parked_a : parked_b;
+    const int expected_ft = reenable_split ? 1 : 0;
+    const int expected_fb_setters = reenable_split ? 1 : 0;
+    struct split_vfo_b_peer peer =
+    {
+        .fd = -1,
+        .fa = parked_a,
+        .fb = parked_b,
+        .fr = 0,
+        .ft = 1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig;
+    freq_t freq_a = 0;
+    freq_t freq_b = 0;
+    split_t split = RIG_SPLIT_OFF;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+    int failed = 1;
+
+    if (open_test_connection(sockets) != 0) { return 1; }
+
+    if (bound_peer_reads(sockets[1]) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+    rig = rig_init(model);
+
+    if (rig == NULL)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    if (pthread_create(&thread, NULL, run_split_vfo_b_peer, &peer) != 0)
+    {
+        rig_cleanup(rig);
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 10000);
+
+    if (rig_get_freq(rig, RIG_VFO_A, &freq_a) != RIG_OK
+            || freq_a != (freq_t)parked_a)
+    {
+        fprintf(stderr, "%s: initial VFO A read failed (%.0f)\n",
+                rig->caps->model_name, freq_a);
+        goto cleanup;
+    }
+
+    if (rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+            || split != RIG_SPLIT_ON || tx_vfo != RIG_VFO_B)
+    {
+        fprintf(stderr, "%s: initial split read returned %d/%s\n",
+                rig->caps->model_name, split, rig_strvfo(tx_vfo));
+        goto cleanup;
+    }
+
+    if (rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_OFF, RIG_VFO_A) != RIG_OK)
+    {
+        fprintf(stderr, "%s: split-off failed\n", rig->caps->model_name);
+        goto cleanup;
+    }
+
+    rig_invalidate_cache(rig);
+
+    if (rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx_vfo) != RIG_OK
+            || split != RIG_SPLIT_OFF || tx_vfo != RIG_VFO_A
+            || rig_get_freq(rig, RIG_VFO_A, &freq_a) != RIG_OK
+            || rig_get_freq(rig, RIG_VFO_B, &freq_b) != RIG_OK
+            || freq_a != (freq_t)parked_a || freq_b != (freq_t)parked_b)
+    {
+        fprintf(stderr,
+                "%s: split-off state split=%d tx=%s A=%.0f B=%.0f\n",
+                rig->caps->model_name, split, rig_strvfo(tx_vfo), freq_a,
+                freq_b);
+        goto cleanup;
+    }
+
+    if (reenable_split)
+    {
+        if (rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON,
+                              RIG_VFO_B) != RIG_OK)
+        {
+            fprintf(stderr, "%s: split-on failed\n", rig->caps->model_name);
+            goto cleanup;
+        }
+    }
+
+    failed = 0;
+
+cleanup:
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    finish_test_writes(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+
+    if (peer.status != 0 || peer.fr != 0 || peer.ft != expected_ft
+            || peer.fa != parked_a || peer.fb != expected_b
+            || peer.fb_setters != expected_fb_setters)
+    {
+        fprintf(stderr,
+                "model %u (reenable=%d): peer fr=%d ft=%d fa=%lld fb=%lld "
+                "fb_setters=%d status=%d\n",
+                model, reenable_split, peer.fr, peer.ft, peer.fa, peer.fb,
+                peer.fb_setters, peer.status);
+        return 1;
+    }
+
+    return failed;
 }
 
 int main(void)
@@ -2840,6 +3995,8 @@ int main(void)
     rig_register(&k4_caps);
     rig_register(&k3_caps);
     rig_register(&k3s_caps);
+    rig_register(&kx3_caps);
+    rig_register(&kx2_caps);
 
     if (run_case("receive-vfo-a", "FR0;", "FT0;", "TQ0;", RIG_OK,
                  RIG_VFO_A, RIG_VFO_MAIN, RIG_VFO_A) != 0)
@@ -3009,25 +4166,33 @@ int main(void)
         goto cleanup;
     }
 
-    if (run_split_mode_set_case(0, RIG_MODE_PKTUSB) != 0
-            || run_split_mode_set_case(0, RIG_MODE_RTTYR) != 0)
+    if (run_k3_split_mode_set_case(RIG_MODE_PKTUSB) != 0
+            || run_k3_split_mode_set_case(RIG_MODE_RTTYR) != 0)
     {
         failed = 1;
         goto cleanup;
     }
 
-    if (run_split_mode_set_case(1, RIG_MODE_PKTUSB) != 0)
-    {
-        failed = 1;
-        goto cleanup;
-    }
-
-    failed = run_split_mode_set_case(1, RIG_MODE_RTTYR);
+    failed = test_k4_split_mode_only(RIG_SPLIT_OFF)
+             || test_k4_split_mode_only(RIG_SPLIT_ON)
+             || test_k4_receiver_functions()
+             || test_k4_noise_blanker()
+             || test_k4_vox();
 
     if (!failed) { failed = test_meters(); }
+
+    if (!failed) { failed = test_k4_power_control(); }
     if (!failed) { failed = run_setter_cases(); }
     if (!failed) { failed = run_query_cases(); }
     if (!failed) { failed = run_raw_exchange_cases(); }
+
+    if (!failed)
+    {
+        failed = run_elecraft_split_vfo_b_case(RIG_MODEL_KX3, false)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX2, false)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX3, true)
+                 || run_elecraft_split_vfo_b_case(RIG_MODEL_KX2, true);
+    }
 
 cleanup:
 #ifdef _WIN32

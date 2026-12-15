@@ -28,6 +28,7 @@
 #include "hamlib/rig.h"
 
 struct rig_caps;
+struct rig_stream;
 
 struct icom_network_model
 {
@@ -50,5 +51,9 @@ struct icom_network_model
 void icom_network_build_caps(struct rig_caps *out,
                              struct rig_stream_caps *stream_caps,
                              const struct icom_network_model *m);
+
+/* Force the next non-passthrough TX codec encode on this stream to fail
+ * through rig_audio_convert_from_pcm() with a zero output capacity. */
+void icom_network_stream_test_fail_next_tx_encode(struct rig_stream *stream);
 
 #endif /* _ICOM_NETWORK_H */

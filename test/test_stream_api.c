@@ -30,7 +30,9 @@
 #include "test_debug.h"
 #include "stream.h"
 #include "cache.h"
+#include <errno.h>
 #include <limits.h>
+#include <sched.h>
 #include <string.h>
 #include <stddef.h>
 #include <unistd.h>
@@ -1864,6 +1866,462 @@ void test_pause_resume(void)
     teardown_rig(rig);
 }
 
+struct pause_wake_ctx
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int timeout_ms;
+    int read_ret;
+    size_t bytes_read;
+    pthread_mutex_t done_lock;
+    pthread_cond_t done_cond;
+    int done;
+};
+
+static void *pause_wake_reader(void *arg)
+{
+    struct pause_wake_ctx *c = arg;
+    unsigned char buf[64];
+
+    c->read_ret = rig_stream_read(c->rig, c->stream, buf, sizeof(buf),
+                                  &c->bytes_read, c->timeout_ms, NULL);
+
+    pthread_mutex_lock(&c->done_lock);
+    c->done = 1;
+    pthread_cond_signal(&c->done_cond);
+    pthread_mutex_unlock(&c->done_lock);
+    return NULL;
+}
+
+static int wait_for_blocked_reader(rig_stream_t *stream, long watchdog_ms)
+{
+    struct timespec t0, t1;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    for (;;)
+    {
+        int blocked;
+        long elapsed_ms;
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        blocked = stream->blocked_waiters;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+
+        if (blocked > 0)
+        {
+            return 1;
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000
+                     + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+
+        if (elapsed_ms >= watchdog_ms)
+        {
+            return 0;
+        }
+
+        sched_yield();
+    }
+}
+
+static int wait_for_reader_done(struct pause_wake_ctx *c, long watchdog_ms)
+{
+    struct timespec ts;
+    int completed;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += watchdog_ms / 1000;
+    ts.tv_nsec += (watchdog_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&c->done_lock);
+
+    while (!c->done)
+    {
+        if (pthread_cond_timedwait(&c->done_cond, &c->done_lock, &ts)
+                == ETIMEDOUT)
+        {
+            break;
+        }
+    }
+
+    completed = c->done;
+    pthread_mutex_unlock(&c->done_lock);
+    return completed;
+}
+
+/* An indefinite rig_stream_read() already blocked on an empty ring must wake
+ * promptly when rig_stream_pause() is called, report -RIG_ETIMEOUT without
+ * booking an underrun, and preserve data queued before rig_stream_resume(). */
+void test_pause_wakes_indefinite_reader(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->format = RIG_STREAM_FORMAT_PCM_S16;
+    config->sample_rate = 48000;
+    config->channels = 1;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+    rig_stream_config_free(config);
+
+    /* Produce and drain once so write_total > 0 and timeouts would underrun. */
+    int16_t seed[4] = { 10, 20, 30, 40 };
+    int16_t out[4] = { 0 };
+    size_t got = 0;
+    stream_ringbuf_write(&stream->ringbuf, seed, sizeof(seed));
+    TEST_ASSERT(rig_stream_read(rig, stream, out, sizeof(out), &got, 100,
+                                NULL) == RIG_OK);
+    TEST_ASSERT(got == sizeof(seed));
+
+    struct pause_wake_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rig = rig;
+    ctx.stream = stream;
+    ctx.timeout_ms = -1;
+    ctx.read_ret = 999;
+    ctx.bytes_read = 999;
+    TEST_ASSERT(pthread_mutex_init(&ctx.done_lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&ctx.done_cond, NULL) == 0);
+
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, pause_wake_reader, &ctx) == 0);
+    TEST_ASSERT(wait_for_blocked_reader(stream, 3000));
+
+    TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
+
+    int completed = wait_for_reader_done(&ctx, 3000);
+
+    if (!completed)
+    {
+        /* Unblock the stuck reader so the test cleans up instead of hanging. */
+        rig_stream_close(rig, stream);
+        stream = NULL;
+    }
+
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&ctx.done_cond);
+    pthread_mutex_destroy(&ctx.done_lock);
+
+    TEST_CHECK_(completed, "indefinite reader did not wake on rig_stream_pause");
+    TEST_CHECK_(ctx.read_ret == -RIG_ETIMEOUT, "read returned %d", ctx.read_ret);
+    TEST_CHECK(ctx.bytes_read == 0);
+
+    if (stream != NULL)
+    {
+        struct rig_stream_stats st;
+        TEST_CHECK(rig_stream_get_stats(rig, stream, &st) == RIG_OK);
+        TEST_CHECK_(st.underruns == 0, "underruns=%u", st.underruns);
+
+        /* Data buffered while paused stays intact until resume. */
+        int16_t queued[4] = { 111, -222, 333, -444 };
+        stream_ringbuf_write(&stream->ringbuf, queued, sizeof(queued));
+        TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 100,
+                                   NULL) == -RIG_ETIMEOUT);
+        TEST_CHECK(got == 0);
+        TEST_CHECK(rig_stream_get_stats(rig, stream, &st) == RIG_OK);
+        TEST_CHECK_(st.underruns == 0, "underruns=%u", st.underruns);
+
+        TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
+        TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 100,
+                                   NULL) == RIG_OK);
+        TEST_CHECK(got == sizeof(queued));
+        TEST_CHECK(memcmp(out, queued, sizeof(queued)) == 0);
+
+        rig_stream_close(rig, stream);
+    }
+
+    teardown_rig(rig);
+}
+
+/* A finite-timeout rig_stream_read() already waiting on an empty ring must
+ * wake on rig_stream_pause() before its deadline and must not book an
+ * underrun; after resume, genuine starvation still increments underruns. */
+void test_pause_wakes_timed_reader_without_underrun(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->format = RIG_STREAM_FORMAT_PCM_S16;
+    config->sample_rate = 48000;
+    config->channels = 1;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+    rig_stream_config_free(config);
+
+    int16_t seed[4] = { 1, 2, 3, 4 };
+    int16_t out[4] = { 0 };
+    size_t got = 0;
+    stream_ringbuf_write(&stream->ringbuf, seed, sizeof(seed));
+    TEST_ASSERT(rig_stream_read(rig, stream, out, sizeof(out), &got, 100,
+                                NULL) == RIG_OK);
+
+    struct pause_wake_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rig = rig;
+    ctx.stream = stream;
+    ctx.timeout_ms = 6000;
+    ctx.read_ret = 999;
+    ctx.bytes_read = 999;
+    TEST_ASSERT(pthread_mutex_init(&ctx.done_lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&ctx.done_cond, NULL) == 0);
+
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, pause_wake_reader, &ctx) == 0);
+    TEST_ASSERT(wait_for_blocked_reader(stream, 3000));
+
+    TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
+
+    int completed = wait_for_reader_done(&ctx, 2000);
+
+    if (!completed)
+    {
+        rig_stream_close(rig, stream);
+        stream = NULL;
+    }
+
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&ctx.done_cond);
+    pthread_mutex_destroy(&ctx.done_lock);
+
+    TEST_CHECK_(completed,
+                "timed reader did not wake on rig_stream_pause before watchdog");
+    TEST_CHECK_(ctx.read_ret == -RIG_ETIMEOUT, "read returned %d", ctx.read_ret);
+    TEST_CHECK(ctx.bytes_read == 0);
+
+    if (stream != NULL)
+    {
+        struct rig_stream_stats st;
+        TEST_CHECK(rig_stream_get_stats(rig, stream, &st) == RIG_OK);
+        TEST_CHECK_(st.underruns == 0, "underruns=%u", st.underruns);
+
+        TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
+        TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 20,
+                                   NULL) == -RIG_ETIMEOUT);
+        TEST_CHECK(got == 0);
+        TEST_CHECK(rig_stream_get_stats(rig, stream, &st) == RIG_OK);
+        TEST_CHECK_(st.underruns == 1, "expected 1 underrun after resume, got %u",
+                    st.underruns);
+
+        rig_stream_close(rig, stream);
+    }
+
+    teardown_rig(rig);
+}
+
+/* Pause preserves already-buffered data across a failure until resume drains
+ * it, while a paused empty stream that fails reports -RIG_EIO without booking
+ * an underrun. */
+void test_pause_with_buffered_data_and_failure(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->format = RIG_STREAM_FORMAT_PCM_S16;
+    config->sample_rate = 48000;
+    config->channels = 1;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+    rig_stream_config_free(config);
+
+    int16_t samples[4] = { 12, -34, 56, -78 };
+    int16_t out[4] = { 0 };
+    size_t got = 0;
+    stream_ringbuf_write(&stream->ringbuf, samples, sizeof(samples));
+
+    TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
+    stream_mark_failed(stream, RIG_COMM_REASON_PEER_DISCONNECT);
+
+    /* Buffered data stays withheld while paused. */
+    TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 50,
+                               NULL) == -RIG_ETIMEOUT);
+    TEST_CHECK(got == 0);
+
+    /* Resume delivers buffered data, then reports the failure. */
+    TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
+    TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 100,
+                               NULL) == RIG_OK);
+    TEST_CHECK(got == sizeof(samples));
+    TEST_CHECK(memcmp(out, samples, sizeof(samples)) == 0);
+
+    /* Pausing an already-empty failed stream still surfaces -RIG_EIO. */
+    TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
+    TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &got, 50,
+                               NULL) == -RIG_EIO);
+    TEST_CHECK(got == 0);
+
+    struct rig_stream_stats st;
+    TEST_CHECK(rig_stream_get_stats(rig, stream, &st) == RIG_OK);
+    TEST_CHECK_(st.underruns == 0, "underruns=%u", st.underruns);
+
+    rig_stream_close(rig, stream);
+    teardown_rig(rig);
+}
+
+struct tx_pause_wait_ctx
+{
+    struct rig_stream_ringbuf *rb;
+    int wait_ret;
+    size_t got;
+    float buf[4];
+    pthread_mutex_t sync_lock;
+    pthread_cond_t sync_cond;
+    int entered;
+    int done;
+};
+
+static void *tx_pause_ringbuf_waiter(void *arg)
+{
+    struct tx_pause_wait_ctx *c = arg;
+
+    pthread_mutex_lock(&c->rb->lock);
+    pthread_mutex_lock(&c->sync_lock);
+    c->entered = 1;
+    pthread_cond_signal(&c->sync_cond);
+    pthread_mutex_unlock(&c->sync_lock);
+
+    c->wait_ret = stream_ringbuf_wait_data_locked(c->rb, -1);
+
+    if (c->wait_ret == 0)
+    {
+        c->got = stream_ringbuf_consume_locked(c->rb,
+                                               (unsigned char *)c->buf,
+                                               sizeof(c->buf));
+    }
+
+    pthread_mutex_unlock(&c->rb->lock);
+
+    pthread_mutex_lock(&c->sync_lock);
+    c->done = 1;
+    pthread_cond_signal(&c->sync_cond);
+    pthread_mutex_unlock(&c->sync_lock);
+
+    return NULL;
+}
+
+/* Pausing a TX stream sets stream->paused for backend workers that check it,
+ * but must leave ringbuf.paused clear so TX workers blocked in
+ * stream_ringbuf_wait_data_locked() (such as Icom LAN TX) do not spin or
+ * treat pause as a mid-frame underrun. */
+void test_pause_tx_keeps_ringbuf_unpaused(void)
+{
+    RIG *rig = setup_rig(&stub_caps_ratio_stream);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_TX;
+    config->format = RIG_STREAM_FORMAT_PCM_F32;
+    config->sample_rate = 2056000;
+    config->channels = 1;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+    rig_stream_config_free(config);
+
+    TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    TEST_CHECK(stream->paused == 1);
+    TEST_CHECK(stream->ringbuf.paused == 0);
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+
+    struct tx_pause_wait_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rb = &stream->ringbuf;
+    ctx.wait_ret = 999;
+    TEST_ASSERT(pthread_mutex_init(&ctx.sync_lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&ctx.sync_cond, NULL) == 0);
+
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, tx_pause_ringbuf_waiter, &ctx) == 0);
+
+    /* Wait until the waiter has acquired rb->lock, then acquire rb->lock so
+     * it has either parked inside pthread_cond_wait() or returned early. */
+    pthread_mutex_lock(&ctx.sync_lock);
+
+    while (!ctx.entered)
+    {
+        pthread_cond_wait(&ctx.sync_cond, &ctx.sync_lock);
+    }
+
+    pthread_mutex_unlock(&ctx.sync_lock);
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+
+    float samples[4] = { 0.25f, -0.5f, 0.75f, -1.0f };
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
+                                &written, 100, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(samples));
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 3;
+
+    pthread_mutex_lock(&ctx.sync_lock);
+
+    while (!ctx.done)
+    {
+        if (pthread_cond_timedwait(&ctx.sync_cond, &ctx.sync_lock, &ts)
+                == ETIMEDOUT)
+        {
+            break;
+        }
+    }
+
+    int completed = ctx.done;
+    pthread_mutex_unlock(&ctx.sync_lock);
+
+    if (!completed)
+    {
+        rig_stream_close(rig, stream);
+        stream = NULL;
+    }
+
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&ctx.sync_cond);
+    pthread_mutex_destroy(&ctx.sync_lock);
+
+    TEST_CHECK_(completed, "TX ringbuf waiter did not complete on write");
+    TEST_CHECK_(ctx.wait_ret == 0,
+                "TX ringbuf wait returned %d while paused", ctx.wait_ret);
+    TEST_CHECK(ctx.got == sizeof(samples));
+    TEST_CHECK(memcmp(ctx.buf, samples, sizeof(samples)) == 0);
+
+    if (stream != NULL)
+    {
+        TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        TEST_CHECK(stream->paused == 0);
+        TEST_CHECK(stream->ringbuf.paused == 0);
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+        rig_stream_close(rig, stream);
+    }
+
+    teardown_rig(rig);
+}
+
 void test_mute_unmute(void)
 {
     RIG *rig = setup_rig(&stub_caps_with_stream);
@@ -2445,27 +2903,70 @@ void test_stream_conf_tokens(void)
                              sizeof(val)) == RIG_OK);
     TEST_CHECK(strcmp(val, "50") == 0);
 
-    /* Resampler quality: combo defaults to medium, accepts the three
-     * levels, rejects anything else (value kept on failed set). */
+    /* Resampler quality: combo advertises lowercase values and defaults to
+     * medium, accepts any ASCII case, reads back canonical lowercase, and
+     * rejects invalid values while keeping the previous setting. */
+    const struct confparams *qcfp = rig_confparam_lookup(rig,
+                                    "stream_resample_quality");
+    TEST_ASSERT(qcfp != NULL);
+    TEST_CHECK(qcfp->type == RIG_CONF_COMBO);
+    TEST_CHECK(strcmp(qcfp->dflt, "medium") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[0] != NULL
+               && strcmp(qcfp->u.c.combostr[0], "medium") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[1] != NULL
+               && strcmp(qcfp->u.c.combostr[1], "best") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[2] != NULL
+               && strcmp(qcfp->u.c.combostr[2], "fast") == 0);
+    TEST_CHECK(qcfp->u.c.combostr[3] == NULL);
+
     TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
                              sizeof(val)) == RIG_OK);
     TEST_CHECK(strcmp(val, "medium") == 0);
     TEST_MSG("default quality: got '%s', expected 'medium'", val);
 
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "best") == RIG_OK);
-    TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
-                             sizeof(val)) == RIG_OK);
-    TEST_CHECK(strcmp(val, "best") == 0);
+    const struct
+    {
+        const char *input;
+        const char *expected;
+    } quality_cases[] =
+    {
+        { "best", "best" },
+        { "BEST", "best" },
+        { "Best", "best" },
+        { "medium", "medium" },
+        { "MEDIUM", "medium" },
+        { "MeDiUm", "medium" },
+        { "fast", "fast" },
+        { "FAST", "fast" },
+        { "Fast", "fast" },
+    };
 
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "fast") == RIG_OK);
-    TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
-                            "bogus") == -RIG_EINVAL);
-    TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
-                             sizeof(val)) == RIG_OK);
-    TEST_CHECK(strcmp(val, "fast") == 0);
-    TEST_MSG("after rejected set: got '%s', expected 'fast'", val);
+    for (size_t i = 0; i < sizeof(quality_cases) / sizeof(quality_cases[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
+                                quality_cases[i].input) == RIG_OK);
+        TEST_MSG("set quality '%s' failed", quality_cases[i].input);
+        TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
+                                 sizeof(val)) == RIG_OK);
+        TEST_CHECK(strcmp(val, quality_cases[i].expected) == 0);
+        TEST_MSG("quality '%s': got '%s', expected '%s'",
+                 quality_cases[i].input, val, quality_cases[i].expected);
+    }
+
+    const char *invalid_qualities[] = { "bogus", "", "best ", " fast" };
+
+    for (size_t i = 0;
+            i < sizeof(invalid_qualities) / sizeof(invalid_qualities[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, TOK_STREAM_RESAMPLE_QUALITY,
+                                invalid_qualities[i]) == -RIG_EINVAL);
+        TEST_MSG("expected -RIG_EINVAL for '%s'", invalid_qualities[i]);
+        TEST_CHECK(rig_get_conf2(rig, TOK_STREAM_RESAMPLE_QUALITY, val,
+                                 sizeof(val)) == RIG_OK);
+        TEST_CHECK(strcmp(val, "fast") == 0);
+        TEST_MSG("after rejected set '%s': got '%s', expected 'fast'",
+                 invalid_qualities[i], val);
+    }
 
     /* out-of-range rejected */
     TEST_CHECK(rig_set_conf(rig, TOK_STREAM_TRANSPORT_BUFFER_MS,
@@ -2894,36 +3395,30 @@ void test_fill_gap_scaled_under_rate_conversion(void)
 }
 
 
-struct failed_writer_ctx
+struct codec_writer_ctx
 {
     RIG *rig;
     rig_stream_t *stream;
     int ret;
+    size_t written;
 };
 
 static void *blocked_codec_writer(void *arg)
 {
-    struct failed_writer_ctx *c = arg;
+    struct codec_writer_ctx *c = arg;
     struct rig_stream_write_info winfo;
     uint8_t frame[400];
-    size_t written = 0;
 
     memset(&winfo, 0, sizeof(winfo));
     winfo.codec_frame_samples = 480;
     memset(frame, 0x11, sizeof(frame));
     c->ret = rig_stream_write(c->rig, c->stream, frame, sizeof(frame),
-                              &written, 5000, &winfo);
+                              &c->written, 5000, &winfo);
     return NULL;
 }
 
-/* The TX side of the same contract: a writer waiting for ring space wakes with
- * -RIG_EIO, later writes are refused outright, and the write-status waiter
- * delivers the events recorded before the failure and then -RIG_EIO. */
-void test_failed_tx_write_and_status(void)
+static rig_stream_t *open_full_codec_tx(RIG *rig)
 {
-    RIG *rig = setup_rig(&stub_caps_codec_stream);
-    TEST_ASSERT(rig != NULL);
-
     struct rig_stream_config *cfg = rig_stream_config_alloc();
     TEST_ASSERT(cfg != NULL);
     cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
@@ -2943,32 +3438,91 @@ void test_failed_tx_write_and_status(void)
     memset(&winfo, 0, sizeof(winfo));
     winfo.codec_frame_samples = 480;
     memset(frame, 0x22, sizeof(frame));
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 100,
-                                &winfo) == RIG_OK);
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 100,
-                                &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
+                                 &winfo) == -RIG_ETIMEOUT);
+    return st;
+}
+
+/* The stub has no consumer, so a writer that holds a reference can only
+ * return when the stream stops or the write times out. */
+static void wait_for_codec_writer(struct codec_writer_ctx *ctx)
+{
+    struct rig_stream_state *ss = STATE(ctx->rig)->stream_state;
+    int64_t deadline = api_now_ms() + 3000;
+    int in_use;
+
+    do
+    {
+        pthread_mutex_lock(&ss->stream_mutex);
+        in_use = ctx->stream->in_use;
+        pthread_mutex_unlock(&ss->stream_mutex);
+
+        if (in_use)
+        {
+            return;
+        }
+
+        usleep(1000);
+    }
+    while (api_now_ms() < deadline);
+
+    TEST_ASSERT_(in_use, "writer never acquired the stream");
+}
+
+void test_close_wakes_blocked_codec_writer(void)
+{
+    RIG *rig = setup_rig(&stub_caps_codec_stream);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *st = open_full_codec_tx(rig);
+    struct codec_writer_ctx ctx = { rig, st, 999, SIZE_MAX };
+    pthread_t th;
+
+    TEST_ASSERT(pthread_create(&th, NULL, blocked_codec_writer, &ctx) == 0);
+    wait_for_codec_writer(&ctx);
+    TEST_CHECK(rig_stream_close(rig, st) == RIG_OK);
+    pthread_join(th, NULL);
+    TEST_CHECK(ctx.ret == -RIG_ENAVAIL);
+    TEST_CHECK(ctx.written == 0);
+    teardown_rig(rig);
+}
+
+/* The TX side of the same contract: a writer waiting for ring space wakes with
+ * -RIG_EIO, later writes are refused outright, and the write-status waiter
+ * delivers the events recorded before the failure and then -RIG_EIO. */
+void test_failed_tx_write_and_status(void)
+{
+    RIG *rig = setup_rig(&stub_caps_codec_stream);
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *st = open_full_codec_tx(rig);
 
     struct rig_stream_write_status ev;
     memset(&ev, 0, sizeof(ev));
     ev.event = RIG_STREAM_WRITE_EVENT_UNDERRUN;
     stream_record_write_status(st, &ev, 0);
 
-    struct failed_writer_ctx ctx = { rig, st, 999 };
+    struct codec_writer_ctx ctx = { rig, st, 999, SIZE_MAX };
     struct timespec t0;
     pthread_t th;
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     TEST_ASSERT(pthread_create(&th, NULL, blocked_codec_writer, &ctx) == 0);
-    usleep(150 * 1000);
+    wait_for_codec_writer(&ctx);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     stream_mark_failed(st, RIG_COMM_REASON_LINK_TIMEOUT);
     pthread_join(th, NULL);
 
     TEST_CHECK_(ctx.ret == -RIG_EIO, "blocked write returned %d", ctx.ret);
+    TEST_CHECK(ctx.written == 0);
     TEST_CHECK_(ms_since(&t0) < 2000, "writer woke after %ld ms",
                 ms_since(&t0));
 
-    TEST_CHECK(rig_stream_write(rig, st, frame, sizeof(frame), &written, 0,
-                                &winfo) == -RIG_EIO);
+    uint8_t frame = 0;
+    size_t written = SIZE_MAX;
+    TEST_CHECK(rig_stream_write(rig, st, &frame, sizeof(frame), &written, 0,
+                                NULL) == -RIG_EIO);
     TEST_CHECK(written == 0);
 
     struct rig_stream_write_status got;
@@ -3263,6 +3817,10 @@ TEST_LIST =
     { "get_type_id",              test_get_type_id },
     { "per_type_namespace",       test_per_type_namespace },
     { "pause_resume",             test_pause_resume },
+    { "pause_wakes_indefinite_reader", test_pause_wakes_indefinite_reader },
+    { "pause_wakes_timed_reader_without_underrun", test_pause_wakes_timed_reader_without_underrun },
+    { "pause_with_buffered_data_and_failure", test_pause_with_buffered_data_and_failure },
+    { "pause_tx_keeps_ringbuf_unpaused", test_pause_tx_keeps_ringbuf_unpaused },
     { "mute_unmute",              test_mute_unmute },
     { "flush",                    test_flush },
     { "set_buffer_size",          test_set_buffer_size },
@@ -3273,6 +3831,7 @@ TEST_LIST =
     { "close_unknown_stream",     test_close_unknown_stream },
     { "close_error_releases_stream", test_close_error_releases_stream },
     { "close_wakes_blocked_reader", test_close_wakes_blocked_reader },
+    { "close_wakes_blocked_codec_writer", test_close_wakes_blocked_codec_writer },
     { "failed_wakes_timed_reader", test_failed_wakes_timed_reader },
     { "failed_read_drains_then_eio", test_failed_read_drains_then_eio },
     { "closing_wins_over_failed", test_closing_wins_over_failed },

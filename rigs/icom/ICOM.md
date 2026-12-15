@@ -29,12 +29,15 @@ support differ.
 | 3096 | IC-9700 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Beta — hardware tested |
 | 3097 | IC-705 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Beta — hardware tested |
 | 3098 | IC-905 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
-| 3099 | IC-7760 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
+| 3099 | IC-7760 (Network) | AUDIO_RX, AUDIO_TX | Beta — hardware tested |
 | 3100 | IC-7300MK2 (Network) | AUDIO_RX, AUDIO_TX, IQ_RX | Untested over the network |
 
 "Untested" means the model descriptor was written from the shared
 implementation but no one has run it against that radio. It is expected to work;
 it has not been shown to.
+
+The IC-7760 offers no `IQ_RX`: its [LAN] connector carries AF or a 12 kHz IF,
+and its I/Q leaves only through the RF deck's USB port.
 
 ## 2. Connecting
 
@@ -72,7 +75,7 @@ their ranges at runtime.
 | `net_control_port` | Control port | 0–65535, 0 = 50001 | 0 |
 | `net_radio_index` | Which advertised radio to use | −1 = select by name, else 0–7 | −1 |
 | `net_radio_name` | Radio to select by name | empty = this model's own name | empty |
-| `net_iq_mode` | Present stereo RX as I/Q | 0 / 1 | 0 |
+| `net_iq_mode` | Use stereo 16-bit LPCM for RX unless `net_rx_codec` is set explicitly. With this codec, models that offer `IQ_RX` can deliver the two channels as I and Q when the radio is set to I/Q output; on models without `IQ_RX` the channels carry receive audio | 0 / 1 | 0 |
 | `net_rx_codec` | RX wire codec | **index** into the list below | 0 |
 | `net_tx_codec` | TX wire codec | **index** into the list below | 0 |
 | `net_sample_rate` | Wire sample rate | **index**: 0=48000, 1=24000, 2=16000, 3=12000, 4=8000 | 0 |
@@ -318,8 +321,10 @@ included: it numbers its idles in the same sequence as its CI-V frames, so
 tracking only the frames saw a false gap for every idle. A CI-V frame that
 arrives twice is delivered once, since a repeated ACK or reply would be taken as
 the answer to the next command. A sender that starts counting again (a reopened
-stream) is recognised and tracking restarts from it. Audio and I/Q follow their
-own rules, below.
+stream) is recognised and tracking restarts from it. A packet addressed to
+another client is dropped: a radio still holding the previous client's stream
+may send that client's packets, e.g. in answer to a retransmit request. Audio
+and I/Q follow their own rules, below.
 
 Packets are classified by the socket they arrive on. Lengths alone are
 ambiguous: a CI-V or audio packet can be exactly as long as a token or status
@@ -335,6 +340,24 @@ is 0, the capabilities reply 1), and tracking expects that, so even the very
 first reply is recovered when it is lost. A connect that fails part-way hands its token back and disconnects
 before returning. Otherwise the radio would keep the half-open session's slot
 and refuse the next attempts for tens of seconds.
+
+### Draining TX audio
+
+After the last write, `rig_stream_drain()` waits for the native TX ring to
+empty and for the worker to finish submitting its last frame, including every
+fragment, to the local UDP socket. A successful drain establishes host-side
+submission. The radio does not acknowledge playout. The ring retains its
+normal overwrite policy.
+
+A partial frame can wait for up to 100 ms for more input. If the wait expires,
+the worker pads the frame with silence and records an underrun. A zero-time
+drain checks progress without forcing the worker to pad.
+
+If the worker cannot send a fragment, subsequent drains return `-RIG_EIO`
+immediately, even if newer audio is pending, while the worker continues
+attempting later frames. If the worker cannot encode a frame, or if the
+underlying session ends, the TX stream is marked failed so further writes and
+drains return `-RIG_EIO`. Reopening the stream clears the error.
 
 ### Packet loss on audio and I/Q
 
@@ -466,8 +489,9 @@ static const struct icom_network_model ic9700net_model =
 Then:
 
 1. A model number in `include/hamlib/riglist.h`.
-2. `<model>net_init_caps(); rig_register(&<model>net_caps);` in `icom.c`,
-   next to the serial model.
+2. In `icom.c`, call `<model>net_init_caps()` in `icom_init_network_caps()`
+   and register `&<model>net_caps` next to the serial model in the backend
+   initializer.
 3. The file in `rigs/icom/local.mk`.
 4. Declarations in `icom.h`.
 5. The model in `bindings/python/test_Hamlib_class.py`, alphabetically.
@@ -502,10 +526,12 @@ a local peer, so there the same refusal simply looks like silence. They do
 not end the session by themselves: a path that fails for a moment is ridden out
 for as long as `net_liveness_timeout` allows, and `0` still means never. They
 name the cause instead: a socket that went silent after reporting an error is
-lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While a socket reports
-errors, a CI-V command or TX audio packet sent on it fails at once with
-`-RIG_EIO`; the next packet received clears that, which on a working CI-V
-socket is a few tens of milliseconds away.
+lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While the CI-V socket
+reports errors, a CI-V command sent on it fails at once with `-RIG_EIO`; the
+next packet received clears that, which on a working CI-V socket is a few tens
+of milliseconds away. TX audio sends report the outcome of their own local
+socket submission, while receive-side audio socket errors still classify
+sustained audio silence as `SOCKET_ERROR`.
 
 An unsolicited disconnect from the radio ends the session immediately. Either
 way:
@@ -592,7 +618,8 @@ and back to `RIG_COMM_STATUS_OK` once the background retry has it again — see
 | Symptom | Error | Cause |
 |---|---|---|
 | Stream read fails mid-session | `-RIG_EIO` | The session was lost; see §7. Check `comm_reason` for which cause. |
-| Rejected at login | `-RIG_ESECURITY` | Wrong username or password. The message mentions crypto, but the radio simply refused them. Run with `-vvvv` to see `login rejected`. |
+| Credentials rejected at login | `-RIG_ESECURITY` | The radio returned `0xfeffffff`. Check the username and password. |
+| Other login rejection | `-RIG_ERJCTED` | Run with `-vvvv` to see the radio's error code in the `login rejected` message. |
 | Nothing answers | `-RIG_ETIMEOUT` | Wrong address, radio's network function off, or the previous session is still held. |
 | Opens, then fails | `-RIG_ECONF` | The named radio is not among those advertised, or the configured sample rate is not one the radio offers. The log names what it does offer. |
 | Malformed reply | `-RIG_EPROTO` | Capabilities response unusable. |
