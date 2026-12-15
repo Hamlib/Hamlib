@@ -1367,8 +1367,14 @@ int main(int argc, char *argv[])
 static FILE *get_fsockout(struct handle_data *handle_data_arg)
 {
 #ifdef __MINGW32__
-    int sock_osfhandle = _open_osfhandle(handle_data_arg->sock, _O_RDONLY);
-    return _fdopen(sock_osfhandle, "wb");
+    /* Reuse the osfhandle get_fsockin() already opened on this socket instead of
+     * opening a second one -- see struct handle_data's own sock_osfhandle comment
+     * for why (this used to double-open, and handle_exit's fclose() calls on the
+     * two independently-wrapped handles then double-closed the same underlying
+     * Windows handle). get_fsockin() is always called before get_fsockout() in
+     * handle_socket(), so sock_osfhandle is already set by the time we get here.
+     */
+    return _fdopen(handle_data_arg->sock_osfhandle, "wb");
 #else
     return daemon_client_fdopen_dup(handle_data_arg->sock, "wb");
 #endif
@@ -1377,15 +1383,15 @@ static FILE *get_fsockout(struct handle_data *handle_data_arg)
 static FILE *get_fsockin(struct handle_data *handle_data_arg)
 {
 #ifdef __MINGW32__
-    int sock_osfhandle = _open_osfhandle(handle_data_arg->sock, _O_RDONLY);
+    handle_data_arg->sock_osfhandle = _open_osfhandle(handle_data_arg->sock, _O_RDONLY);
 
-    if (sock_osfhandle == -1)
+    if (handle_data_arg->sock_osfhandle == -1)
     {
         rig_debug(RIG_DEBUG_ERR, "_open_osfhandle error: %s\n", strerror(errno));
         return NULL;
     }
 
-    return _fdopen(sock_osfhandle,  "rb");
+    return _fdopen(handle_data_arg->sock_osfhandle,  "rb");
 #else
     return daemon_client_fdopen_dup(handle_data_arg->sock, "rb");
 #endif
@@ -1421,9 +1427,10 @@ void *handle_socket(void *arg)
     int my_client_slot = handle_data_arg->client_slot;
     unsigned int clients;
 
-    if (auth_timeout_active
-            && rigctld_socket_set_timeout(handle_data_arg->sock,
-                                          RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+    if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                    auth_timeout_active
+                                    ? RIGCTLD_AUTH_TIMEOUT_SECONDS : 0,
+                                    RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
     {
         goto handle_exit;
     }
@@ -1471,14 +1478,30 @@ void *handle_socket(void *arg)
 
     do
     {
+        struct rigctld_reply reply;
+        int reply_status;
+
         rig_debug(RIG_DEBUG_TRACE, "%s: doing rigctl_parse vfo_mode=%d, secure=%d\n",
                   __func__, handle_data_arg->vfo_mode,
                   handle_data_arg->use_password);
-        retcode = rigctl_parse(handle_data_arg->rig, fsockin, fsockout, NULL, 0,
+
+        if (rigctld_reply_open(&reply, fsockout) != RIG_OK)
+        {
+            break;
+        }
+
+        /* The reply is prepared while rigctl_parse() holds the rig lock and
+         * sent once it has released it, so a client that has stopped reading
+         * stalls only its own thread. A command that prompts for more input
+         * flushes the reply so far through handle_data.reply. */
+        handle_data_arg->reply = &reply;
+        retcode = rigctl_parse(handle_data_arg->rig, fsockin, reply.stream, NULL, 0,
                                mutex_rigctld, 1, 0,
                                &handle_data_arg->vfo_mode, send_cmd_term,
                                &ext_resp, &my_resp_sep,
                                handle_data_arg->use_password);
+        handle_data_arg->reply = NULL;
+        reply_status = rigctld_reply_send(&reply);
 
         if (retcode != 0)
         {
@@ -1488,7 +1511,8 @@ void *handle_socket(void *arg)
 
         if (auth_timeout_active && handle_data_arg->is_passwordOK)
         {
-            if (rigctld_socket_set_timeout(handle_data_arg->sock, 0) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock, 0,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }
@@ -1508,8 +1532,9 @@ void *handle_socket(void *arg)
         {
             powerstat_refreshed = 0;
 
-            if (rigctld_socket_set_timeout(handle_data_arg->sock,
-                                           RIGCTLD_AUTH_TIMEOUT_SECONDS) != RIG_OK)
+            if (rigctld_socket_set_timeouts(handle_data_arg->sock,
+                                            RIGCTLD_AUTH_TIMEOUT_SECONDS,
+                                            RIGCTLD_SEND_TIMEOUT_SECONDS) != RIG_OK)
             {
                 break;
             }
@@ -1563,10 +1588,21 @@ void *handle_socket(void *arg)
             }
         }
 
-        // if we get a hard error we try to reopen the rig again
+        // A hard error that rigctl_parse() traced to the request or to its
+        // own stream setup has been reported to the client; the rig is fine,
+        // so keep it open for the other clients and keep serving this one.
+        if (retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode)
+                && handle_data_arg->request_failed)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: request failed with %d; rig stays open\n",
+                      __func__, retcode);
+            retcode = RIG_OK;
+        }
+
+        // if we get a hard error from the rig we try to reopen it
         // this should cover short dropouts that can occur
         if ((!handle_data_arg->use_password || handle_data_arg->is_passwordOK)
-                && retcode < 0 && !RIG_IS_SOFT_ERRCODE(retcode))
+                && rigctld_rig_failed(retcode, handle_data_arg->request_failed))
         {
             int retry = 3;
             int rig_opened;
@@ -1610,6 +1646,15 @@ void *handle_socket(void *arg)
             while (!ctrl_c && !rig_opened && retry-- > 0
                     && retcode != RIG_OK);
         }
+
+        /* The client stopped reading or went away. Its command's result has
+         * been handled above for the shared rig; now close this connection. */
+        if (reply_status != RIG_OK)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: write to client failed, closing connection\n",
+                      __func__);
+            break;
+        }
     }
     while (!ctrl_c && (retcode == RIG_OK || RIG_IS_SOFT_ERRCODE(retcode)));
 
@@ -1638,17 +1683,23 @@ handle_exit:
     rigctld_client_detach_socket(&client_pool,
                                  handle_data_arg->client_slot);
 
-// for MINGW we close the handle before fclose
 #ifdef __MINGW32__
-    retcode = closesocket(handle_data_arg->sock);
-
-    if (retcode != 0) { rig_debug(RIG_DEBUG_ERR, "%s: fclose(fsockin) %s\n", __func__, strerror(retcode)); }
-
-#endif
-
+    /* fsockin/fsockout share one CRT fd wrapping handle_data_arg->sock (see
+     * get_fsockin()/get_fsockout()) -- closing it via either FILE*'s fclose()
+     * already releases the underlying Windows handle. A prior closesocket() call
+     * here, plus fclose()-ing BOTH streams, each independently closed the same
+     * handle again, fatal on Windows (CloseHandle() on an already-closed handle,
+     * unlike POSIX's harmless EBADF on a redundant close()). fclose() only the
+     * one that's actually set; the other's now-detached FILE* is simply
+     * abandoned rather than closed a second time.
+     */
+    if (fsockin) { fclose(fsockin); }
+    else if (fsockout) { fclose(fsockout); }
+#else
     if (fsockin) { fclose(fsockin); }
 
     if (fsockout) { fclose(fsockout); }
+#endif
 
 // for everybody else we close the handle after fclose
 #ifndef __MINGW32__

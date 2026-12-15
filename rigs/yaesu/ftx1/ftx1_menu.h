@@ -349,7 +349,13 @@
 /* EX0501: DATE&TIME */
 #define TOK_DT_TIMEZONE         FTX1_TOKEN(5, 1, 1)
 #define TOK_DT_GPS_TIME_SET     FTX1_TOKEN(5, 1, 7)
-#define TOK_DT_MY_POSITION      FTX1_TOKEN(5, 1, 8)
+
+/*
+ * EX0502: MY POSITION. The CAT manual lists it as EX050108; the radio
+ * answers ?; there and keeps it at EX050201 (latitude and longitude at 02
+ * and 03).
+ */
+#define TOK_DT_MY_POSITION      FTX1_TOKEN(5, 2, 1)
 
 /*
  * ===========================================================================
@@ -455,7 +461,8 @@
 #define TOK_RING_RX_BCN         FTX1_TOKEN(8, 4, 2)
 #define TOK_RING_TX_MSG         FTX1_TOKEN(8, 4, 3)
 #define TOK_RING_RX_MSG         FTX1_TOKEN(8, 4, 4)
-#define TOK_RING_MY_PACKET      FTX1_TOKEN(8, 4, 7)
+/* item 05 on the radio; the CAT manual lists it as 07, which answers ?; */
+#define TOK_RING_MY_PACKET      FTX1_TOKEN(8, 4, 5)
 
 /* EX0806: MSG FILTER */
 #define TOK_MSGFILT_GRP1        FTX1_TOKEN(8, 6, 1)
@@ -591,6 +598,7 @@ struct ftx1_menu_item {
 #define FTX1_MENU_FLAG_SPA1     0x01    /* Requires SPA-1 */
 #define FTX1_MENU_FLAG_STRING   0x02    /* Value is a string, not numeric */
 #define FTX1_MENU_FLAG_SIGNED   0x04    /* Value can be negative */
+#define FTX1_MENU_FLAG_LINK     0x08    /* Can change the CAT link */
 
 /*
  * Function prototypes
@@ -598,6 +606,7 @@ struct ftx1_menu_item {
 extern int ftx1_menu_set_token(RIG *rig, token_t token, value_t val);
 extern int ftx1_menu_get_token(RIG *rig, token_t token, value_t *val);
 extern const struct ftx1_menu_item *ftx1_menu_find_token(token_t token);
+extern int ftx1_menu_step(token_t token);
 extern const struct confparams *ftx1_get_ext_parms(void);
 extern int ftx1_get_ext_parm_count(void);
 

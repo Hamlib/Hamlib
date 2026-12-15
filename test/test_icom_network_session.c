@@ -32,6 +32,7 @@
 #include "network_proto.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -81,10 +82,9 @@ void test_session_handshake_and_civ_roundtrip(void)
         TEST_CHECK(memcmp(rx, mock_freq_resp, n) == 0);
     }
 
-    TEST_CHECK(mock.saw_civ_cmd == 1);
-
     icom_network_session_free(s);
     mock_stop(&mock);
+    TEST_CHECK(mock.saw_civ_cmd == 1);
 }
 
 
@@ -134,21 +134,32 @@ void test_session_stale_frame_drain(void)
 }
 
 
-/* test router: classify spectrum (cmd 0x27) frames as async and count them */
-static volatile int test_async_count;
-
+/* test router: classify spectrum (cmd 0x27) frames as async and store the
+ * length of the last one in the atomic_size_t behind ctx */
 static int test_async_router(void *ctx, const unsigned char *frame,
                              size_t length)
 {
-    (void)ctx;
-
     if (length >= 6 && frame[4] == 0x27)
     {
-        test_async_count++;
+        atomic_store((atomic_size_t *)ctx, length);
         return 1; /* consumed */
     }
 
     return 0; /* let the session queue it as a response */
+}
+
+/* The scope frame and the command's reply may come in either order: wait up
+ * to 1 s for the frame's length, 0 if none came. */
+static size_t wait_async_frame(atomic_size_t *length)
+{
+    int i;
+
+    for (i = 0; i < 100 && atomic_load(length) == 0; i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return atomic_load(length);
 }
 
 void test_session_async_routing(void)
@@ -158,9 +169,10 @@ void test_session_async_routing(void)
     struct icom_network_session *s;
     uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
     uint8_t rx[256];
+    atomic_size_t async_length;
     int n;
 
-    test_async_count = 0;
+    atomic_init(&async_length, 0);
     mock_start(&mock);
     mock.send_spectrum = 1; /* emit a spectrum frame before each response */
 
@@ -175,7 +187,7 @@ void test_session_async_routing(void)
 
     s = icom_network_session_alloc(&config);
     TEST_CHECK(s != NULL);
-    icom_network_session_set_async_cb(s, test_async_router, NULL);
+    icom_network_session_set_async_cb(s, test_async_router, &async_length);
 
     TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
     TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
@@ -190,7 +202,7 @@ void test_session_async_routing(void)
     }
 
     /* the spectrum frame was routed to the async callback, not queued */
-    TEST_CHECK(test_async_count >= 1);
+    TEST_CHECK(wait_async_frame(&async_length) > 0);
 
     icom_network_session_free(s);
     mock_stop(&mock);
@@ -564,6 +576,50 @@ void test_session_civ_reply_with_management_length(void)
     mock_stop(&mock);
 }
 
+/* Over the network a radio sends a whole scope line as one CI-V frame (27 00,
+ * division 01 of 01): 704 bytes of data on a 689-point scope (IC-7610), 711
+ * with the frame around them. The backend must get all of it. */
+void test_session_async_long_frame(void)
+{
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    int after_reply;
+
+    for (after_reply = 0; after_reply <= 1; after_reply++)
+    {
+        struct mock_server mock;
+        struct icom_network_session_config config;
+        struct icom_network_session *s;
+        atomic_size_t async_length;
+        uint8_t rx[256];
+        size_t length;
+
+        TEST_CASE(after_reply ? "scope line after the reply"
+                  : "scope line before the reply");
+        atomic_init(&async_length, 0);
+        mock_start(&mock);
+        mock.send_spectrum = 1;
+        mock.spectrum_length = 711;
+        mock.spectrum_after_reply = after_reply;
+
+        capability_config(&config, &mock, "IC-7610");
+        s = icom_network_session_alloc(&config);
+        TEST_ASSERT(s != NULL);
+        icom_network_session_set_async_cb(s, test_async_router, &async_length);
+        TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        TEST_CHECK(icom_network_civ_recv(s, rx, sizeof(rx), 1000) > 0);
+
+        length = wait_async_frame(&async_length);
+        TEST_CHECK_(length == 711,
+                    "spectrum frame of %zu bytes reached the backend, 711 sent",
+                    length);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
 /* The radio numbers its CI-V-socket idles in the same sequence as its frames.
  * Tracking only the frames saw a gap for every idle and kept asking the radio
  * to resend idles (and resynced whenever idles outnumbered the window). */
@@ -622,6 +678,63 @@ void test_session_civ_duplicate_dropped(void)
     mock_stop(&mock);
 }
 
+/* A radio still holding the previous client's CI-V stream first sends one
+ * packet of it, numbered past 0, before or just after the stream is opened,
+ * and then numbers the new stream from 0. Asked for the numbers below that
+ * packet, it sends the previous stream's packets, addressed to the previous
+ * client, once the stream is open. The new stream's packets with those
+ * numbers, the reply to the first command among them, must not be taken for
+ * copies. */
+void test_session_civ_reply_after_left_over_packet(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n, after_open;
+
+    for (after_open = 0; after_open <= 1; after_open++)
+    {
+        mock_start(&mock);
+        mock.civ_left_over = 40;
+        mock.civ_left_over_after_open = after_open;
+        s = civ_session(&mock);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == (int)sizeof(mock_freq_resp),
+                    "first reply, left-over packet %s the open: %d",
+                    after_open ? "after" : "before", n);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+/* A packet addressed to the previous client is not this stream's, even with
+ * the number of the reply that follows it: the reply is the frame read. */
+void test_session_civ_reply_after_packet_for_previous_client(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n;
+
+    mock_start(&mock);
+    mock.civ_foreign_before_reply = 1;
+    s = civ_session(&mock);
+
+    TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+    TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                "first frame read: %d bytes", n);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 /* A socket error the system would pass on as momentary, and one it would not.
  * The session must tell them apart, and the codes differ per platform. */
 #ifdef __MINGW32__
@@ -660,15 +773,19 @@ void test_session_civ_silence_is_link_timeout(void)
 
     mock_start(&mock);
     capability_config(&config, &mock, "IC-7610");
-    config.liveness_timeout_ms = 1000;
+    config.liveness_timeout_ms = 60000;
+    /* Connection setup drains the handshake traffic, leaving no packet that
+     * can refresh the injected CI-V age. */
+    mock.civ_idle_ms = 0;
+    mock.civ_no_ping_reply = 1;
     s = icom_network_session_alloc(&config);
     TEST_ASSERT(s != NULL);
     TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
 
-    /* healthy for longer than the timeout first */
-    TEST_CHECK(wait_lost(s, 1500) < 0);
-
     mock.civ_silent = 1;
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CONTROL, 0);
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CIV,
+                                         config.liveness_timeout_ms + 1);
     waited = wait_lost(s, 3000);
     TEST_CHECK_(waited >= 0, "still valid 3 s after CI-V went silent");
     TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
@@ -690,22 +807,90 @@ void test_session_civ_pings_alone_are_link_timeout(void)
 
     mock_start(&mock);
     capability_config(&config, &mock, "IC-7610");
-    config.liveness_timeout_ms = 1000;
+    config.liveness_timeout_ms = 60000;
+    mock.civ_idle_ms = 0;
     s = icom_network_session_alloc(&config);
     TEST_ASSERT(s != NULL);
     TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
 
-    TEST_CHECK(wait_lost(s, 1500) < 0);
-
     mock.civ_pings_only = 1;
-    waited = wait_lost(s, 3000);
-    TEST_CHECK_(waited >= 0, "still valid 3 s after the CI-V stream stopped");
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CONTROL, 0);
+    /* Leave time for the ping round trip. A ping that wrongly refreshes
+     * liveness moves expiry a full 60 seconds away. */
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_CIV,
+                                         config.liveness_timeout_ms - 5000);
+
+    mock.saw_ping_reply = 0;
+    mock.ask_ping = 1;
+    for (waited = 0; waited < 300 && !mock.saw_ping_reply; waited++)
+    {
+        hl_usleep(10000);
+    }
+    TEST_ASSERT_(mock.saw_ping_reply, "no CI-V ping reply within 3 s");
+
+    waited = wait_lost(s, 7000);
+    TEST_CHECK_(waited >= 0, "still valid 7 s after the CI-V stream stopped");
     TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_LINK_TIMEOUT,
                 "reason %u", icom_network_session_loss_reason(s));
 
     icom_network_session_free(s);
     mock_stop(&mock);
 }
+
+#ifndef __MINGW32__
+static void test_session_civ_send_after_shutdown(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    const uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    struct sigaction action = { 0 }, previous, observed;
+    int fd;
+
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    TEST_ASSERT(sigaction(SIGPIPE, &action, &previous) == 0);
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    s = icom_network_session_alloc(&config);
+
+    if (!TEST_CHECK(s != NULL)
+            || !TEST_CHECK(icom_network_session_connect(s) == RIG_OK))
+    {
+        goto cleanup;
+    }
+
+    /* The session owns its descriptors. Identify the client socket by the
+     * mock's unique loopback endpoint to induce EPIPE on the real send. */
+    for (fd = 0; fd < FD_SETSIZE; ++fd)
+    {
+        struct sockaddr_in peer;
+        socklen_t length = sizeof(peer);
+
+        if (getpeername(fd, (struct sockaddr *)&peer, &length) == 0
+                && peer.sin_family == AF_INET
+                && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+                && peer.sin_port == htons(mock.civ_port))
+        {
+            break;
+        }
+    }
+
+    if (TEST_CHECK(fd < FD_SETSIZE) && TEST_CHECK(shutdown(fd, SHUT_WR) == 0))
+    {
+        TEST_CHECK(icom_network_civ_send(s, cmd, sizeof(cmd)) == -RIG_EIO);
+    }
+
+cleanup:
+    icom_network_session_free(s);
+    mock_stop(&mock);
+
+    if (TEST_CHECK(sigaction(SIGPIPE, &previous, &observed) == 0))
+    {
+        TEST_CHECK(observed.sa_handler == SIG_DFL);
+    }
+}
+#endif
 
 /* The radio's CI-V port refuses packets. Where the system reports that (an
  * ICMP port-unreachable reaching a connected UDP socket), it shows up as a
@@ -1242,6 +1427,50 @@ void test_session_failed_connect_releases_slot(void)
     mock_stop(&mock);
 }
 
+
+static void check_login_rejection(uint32_t error, int expected)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    int waited;
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    mock.login_error = error;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == expected);
+
+    for (waited = 0; waited < 100 && !mock.saw_ctrl_disconnect; waited++)
+    {
+        usleep(10 * 1000);
+    }
+
+    TEST_CHECK(mock.saw_ctrl_disconnect >= 1);
+    TEST_CHECK(mock.saw_connection_info == 0);
+    TEST_CHECK(mock.saw_token_remove == 0);
+    icom_network_session_free(s);
+
+    mock.login_error = 0;
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(icom_network_session_connect(s) == RIG_OK);
+    TEST_CHECK(mock.saw_connection_info >= 1);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+void test_session_login_credentials_rejected(void)
+{
+    check_login_rejection(0xfeffffffu, -RIG_ESECURITY);
+}
+
+void test_session_login_unknown_rejection(void)
+{
+    check_login_rejection(0xffffffffu, -RIG_ERJCTED);
+    check_login_rejection(0xfffffffeu, -RIG_ERJCTED); /* wire fe ff ff ff */
+}
 
 /* ---- audio ordering and loss (reorder window) ---- */
 
@@ -2293,13 +2522,96 @@ void test_session_audio_users(void)
     mock_stop(&mock);
 }
 
+/* A receive-side error recorded on the shared audio socket must not make a
+ * locally successful TX audio send report -RIG_EIO, nor clear the socket error
+ * flag that classifies sustained audio silence as SOCKET_ERROR. */
+void test_session_audio_send_succeeds_despite_receive_error(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    unsigned gen = 0;
+    uint8_t first[16], second[16];
+    int waited;
+    int i;
+
+    for (i = 0; i < (int)sizeof(first); i++)
+    {
+        first[i] = (uint8_t)(0x20 + i);
+        second[i] = (uint8_t)(0x60 + i);
+    }
+
+    mock_start(&mock);
+    /* Suppress unsolicited startup audio and audio ping replies so the injected
+     * audio socket error stays active across both TX sends and the subsequent
+     * liveness check. */
+    mock.audio_silent_rx = 1;
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    config.liveness_timeout_ms = 60000;
+
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX,
+                                         &gen) == RIG_OK);
+
+    icom_network_session_test_fail_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                          TEST_HARD_SOCKET_ERROR);
+
+    TEST_CHECK(icom_network_audio_send(s, gen, first, sizeof(first))
+               == (int)sizeof(first));
+    TEST_CHECK(icom_network_audio_send(s, gen, second, sizeof(second))
+               == (int)sizeof(second));
+
+    for (i = 0; i < 2000 && (mock.audio_tx_packets < 2
+                             || mock.audio_tx_bytes < (int)(sizeof(first)
+                                     + sizeof(second))); i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(mock.audio_tx_packets == 2);
+    TEST_CHECK(mock.audio_tx_bytes == (int)(sizeof(first) + sizeof(second)));
+
+    if (TEST_CHECK(mock.tx_audio_length[0] == sizeof(first)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[0], first, sizeof(first)) == 0);
+    }
+
+    if (TEST_CHECK(mock.tx_audio_length[1] == sizeof(second)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[1], second, sizeof(second)) == 0);
+    }
+
+    TEST_CHECK(icom_network_session_is_valid(s));
+
+    /* Successful TX sends must not clear the audio socket error: once the
+     * audio socket stays silent past liveness_timeout_ms, the session still
+     * ends with SOCKET_ERROR rather than LINK_TIMEOUT. */
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                         config.liveness_timeout_ms + 5000);
+    waited = wait_lost(s, 3000);
+    TEST_CHECK_(waited >= 0,
+                "session stayed valid after silent failing audio socket");
+    TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_SOCKET_ERROR,
+                "reason %u, expected SOCKET_ERROR",
+                icom_network_session_loss_reason(s));
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
     { "stale_frame_drain",           test_session_stale_frame_drain },
     { "async_routing",               test_session_async_routing },
+    { "async_long_frame",            test_session_async_long_frame },
     { "audio_rx",                    test_session_audio_rx },
     { "failed_connect_releases_slot", test_session_failed_connect_releases_slot },
+    { "login_credentials_rejected", test_session_login_credentials_rejected },
+    { "login_unknown_rejection", test_session_login_unknown_rejection },
     { "handshake_recovers_lost_reply", test_session_handshake_recovers_lost_reply },
     { "handshake_recovers_lost_first_reply", test_session_handshake_recovers_lost_first_reply },
     { "audio_window0_gap",           test_session_audio_window0_gap },
@@ -2322,8 +2634,13 @@ TEST_LIST =
     { "civ_reply_with_management_length", test_session_civ_reply_with_management_length },
     { "civ_idles_not_requested",     test_session_civ_idles_not_requested },
     { "civ_duplicate_dropped",       test_session_civ_duplicate_dropped },
+    { "civ_reply_after_left_over_packet", test_session_civ_reply_after_left_over_packet },
+    { "civ_reply_after_packet_for_previous_client", test_session_civ_reply_after_packet_for_previous_client },
     { "civ_silence_is_link_timeout", test_session_civ_silence_is_link_timeout },
     { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
+#ifndef __MINGW32__
+    { "civ_send_after_shutdown", test_session_civ_send_after_shutdown },
+#endif
     { "civ_port_refusing_is_socket_error", test_session_civ_port_refusing_is_socket_error },
     { "injected_socket_error_is_socket_error", test_session_injected_socket_error_is_socket_error },
     { "socket_error_wins_over_a_silent_link", test_session_socket_error_wins_over_a_silent_link },
@@ -2350,5 +2667,6 @@ TEST_LIST =
     { "auto_reconnect",              test_session_auto_reconnect },
     { "reconnect_refuses_old_audio_users", test_session_reconnect_refuses_old_audio_users },
     { "audio_users",                 test_session_audio_users },
+    { "audio_send_succeeds_despite_receive_error", test_session_audio_send_succeeds_despite_receive_error },
     { NULL, NULL }
 };

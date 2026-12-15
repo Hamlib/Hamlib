@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 
 #include "mutex.h"
 #include "serial.h"
@@ -2439,6 +2440,11 @@ static int skip_freq(RIG *rig, vfo_t vfo)
 }
 
 
+static double freq_last_two_digits(freq_t freq)
+{
+    return fmod(trunc(freq), 100.0);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2478,6 +2484,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         return -RIG_EINVAL;
     }
 
+    if (!isfinite(freq)) { return -RIG_EINVAL; }
+
     rs = STATE(rig);
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2515,13 +2523,15 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (rs->doppler == 0)
     {
+        int last_two_digits = (int)freq_last_two_digits(freq);
+
         if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN || (vfo == RIG_VFO_CURR
                 && routing.current_vfo == RIG_VFO_A))
         {
             rig_get_cache_freq(rig, RIG_VFO_A, &cached_freq, NULL);
 
-            if (cached_freq != freq && (((int)freq % 10) != 0)
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2536,8 +2546,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         {
             rig_get_cache_freq(rig, RIG_VFO_B, &cached_freq, NULL);
 
-            if (cached_freq != freq && ((int)freq % 10) != 0
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2739,8 +2749,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         // verify our freq to ensure HZ mods are seen
         // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
         // we'll try this all the time and if it works out OK eliminate the #else
-        if (((unsigned long long)freq % 100 != 0 // only need to do if < 100Hz interval
-                || freq > 100e6))  // or if we are in the VHF and up range
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
@@ -2947,7 +2956,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     // WSJT-X senses rig precision with 55 and 56 Hz values
     // We do not want to allow cache response with these values
-    int wsjtx_special = ((long) * freq % 100) == 55 || ((long) * freq % 100) == 56;
+    double last_two_digits = freq_last_two_digits(*freq);
+    int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
     int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
     if (!rig_special && !wsjtx_special && *freq != 0 && (cache_ms_freq < cache_timeout_ms
@@ -5497,7 +5507,8 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
  * from the current value or default for the mode determined by the
  * rig.
  *
- *  Sets the split(TX) mode.
+ *  Sets the split(TX) mode. On the Elecraft K4, this sets VFO B's mode
+ *  without changing the split enable state.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -5530,6 +5541,14 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
 
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
+    {
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     if (rig_has_fixed_k3_split(caps) && caps->set_split_mode
             && routing.ptt == RIG_PTT_OFF)
@@ -6551,7 +6570,9 @@ static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
  * \param vfo   The target VFO
  * \param rit   The RIT offset to adjust to
  *
- *  Sets the current RIT offset. A value of 0 for \a rit disables RIT.
+ *  Sets the RIT offset in Hz. Zero clears the offset. The effect on
+ *  RIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_RIT to enable or disable RIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -6701,7 +6722,9 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
  * \param vfo   The target VFO
  * \param xit   The XIT offset to adjust to
  *
- *  Sets the current XIT offset. A value of 0 for \a xit disables XIT.
+ *  Sets the XIT offset in Hz. Zero clears the offset. The effect on
+ *  XIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_XIT to enable or disable XIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -9071,6 +9094,13 @@ int rig_async_data_handler_start(RIG *rig,
         rig_debug(RIG_DEBUG_TRACE,
                   "%s: async data support disabled since async_data_enabled=%d\n", __func__,
                   rs->async_data_enabled);
+        RETURNFUNC(RIG_OK);
+    }
+
+    /* A backend without read_frame_direct() takes the frames the rig sends on
+     * its own itself (e.g. the Icom network session). */
+    if (rig->caps->read_frame_direct == NULL)
+    {
         RETURNFUNC(RIG_OK);
     }
 

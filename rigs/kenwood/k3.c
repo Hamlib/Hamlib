@@ -61,6 +61,8 @@
 
 #define K3_ANTS (RIG_ANT_1|RIG_ANT_2)
 #define K4_ANTS (RIG_ANT_1|RIG_ANT_2|RIG_ANT_3|RIG_ANT_4)
+#define K4_QRP_MAX_MW 10000
+#define K4_QRO_MAX_MW 110000
 
 #define KX3_FUNC_ALL (RIG_FUNC_NB|RIG_FUNC_VOX|RIG_FUNC_APF|\
     RIG_FUNC_DUAL_WATCH|RIG_FUNC_LOCK|RIG_FUNC_RIT|RIG_FUNC_XIT)
@@ -189,12 +191,20 @@ static int k3_get_nb_level(RIG *rig, float *dsp_nb, float *if_nb);
 static int k3_get_bar_graph_level(RIG *rig, float *smeter, float *pwr,
                                   float *alc,
                                   int *mode_tx);
-static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc);
+static int k4_get_bar_graph_level(RIG *rig, float *swr, int *alc_bars);
 
 /* K4 functions */
+static int k4_power2mW(RIG *rig, unsigned int *mwpower, float power,
+                       freq_t freq, rmode_t mode);
+static int k4_mW2power(RIG *rig, float *power, unsigned int mwpower,
+                       freq_t freq, rmode_t mode);
+static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
+static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
 static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int k4_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                   rmode_t mode, pbwidth_t width);
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width);
 static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
                          int both_vfos);
 static int k4_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo);
@@ -675,7 +685,7 @@ struct rig_caps k4_caps =
     .get_mode =     k3_get_mode,
     .set_vfo =      k3_set_vfo,
     .get_vfo =      elecraft_get_vfo_tq,
-    .set_split_mode =   k3_set_split_mode,
+    .set_split_mode =   k4_set_split_mode,
     .get_split_mode =   k3_get_split_mode,
     .set_split_vfo =    k4_set_split_vfo,
     .get_split_vfo =    k4_get_split_vfo,
@@ -690,8 +700,8 @@ struct rig_caps k4_caps =
     .get_func =     k3_get_func,
     .set_ext_parm =     kenwood_set_ext_parm,
     .get_ext_parm =     kenwood_get_ext_parm,
-    .set_level =        k3_set_level,
-    .get_level =        k3_get_level,
+    .set_level =        k4_set_level,
+    .get_level =        k4_get_level,
     .set_ext_level =    k3_set_ext_level,
     .get_ext_level =    k3_get_ext_level,
     .vfo_op =       k3_vfo_op,
@@ -706,7 +716,8 @@ struct rig_caps k4_caps =
     .stop_morse =       k4_stop_morse,
     .send_voice_mem =   kenwood_send_voice_mem,
     .stop_voice_mem =   kenwood_stop_voice_mem,
-    .power2mW =     k3_power2mW,
+    .power2mW =     k4_power2mW,
+    .mW2power =     k4_mW2power,
     .morse_qsize = 24,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
@@ -1275,7 +1286,7 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     case RIG_MODE_RTTYR:
         mode = RIG_MODE_RTTYR; // in "DT2" Subband RIG_MODE_RTTY = LSB and RIG_MODE_RTTYR = USB
         SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "%s1", dtcmd); /* FSK D mode - direct FSK keying, LSB is "normal", VFO dial is MARK */
+                 "%s2", dtcmd); /* FSK D mode - direct FSK keying, LSB is "normal", VFO dial is MARK */
         break;
 
     case RIG_MODE_PSK:
@@ -1420,12 +1431,19 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     return RIG_OK;
 }
 
-static int k4_read_value(RIG *rig, const char *command, freq_t *value)
+static int k4_valid_frequency(freq_t freq)
+{
+    return freq >= kHz(100) && freq <= 99999999999.0;
+}
+
+static int k4_read_value(RIG *rig, const char *command, freq_t *value,
+                         int64_t deadline)
 {
     char reply[KENWOOD_MAX_BUF_LEN];
     size_t length = command[1] == 'T' ? 3 : 13;
     size_t i;
-    int retval = kenwood_transaction_k4_read(rig, command, reply, sizeof(reply));
+    int retval = kenwood_transaction_k4_read_until(rig, command, reply,
+                 sizeof(reply), deadline);
 
     if (retval != RIG_OK) { return retval; }
 
@@ -1442,7 +1460,7 @@ static int k4_read_value(RIG *rig, const char *command, freq_t *value)
     {
         if (*value > 1) { return -RIG_EPROTO; }
     }
-    else if (*value < 100000 || *value > 54000000)
+    else if (!k4_valid_frequency(*value))
     {
         return -RIG_EPROTO;
     }
@@ -1453,21 +1471,28 @@ static int k4_read_value(RIG *rig, const char *command, freq_t *value)
 static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
                             freq_t *observed, int *confirmed, int matches)
 {
-    struct timespec started = {0};
+    int64_t deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+    const int settle_interval_ms = 50;
     freq_t previous = -1;
-    int retval;
+    int settle_ms = matches ? settle_interval_ms : 0;
+    int retained = 0;
 
     *confirmed = 0;
-    elapsed_ms(&started, HAMLIB_ELAPSED_SET);
 
-    if (matches) { hl_usleep(50 * 1000); }
-
-    do
+    while (deadline - rig_monotonic_ms() > settle_ms)
     {
-        retval = k4_read_value(rig, command, observed);
+        freq_t sample;
+        int retval;
 
+        if (settle_ms) { hl_usleep(settle_ms * 1000); }
+        if (rig_monotonic_ms() >= deadline) { break; }
+
+        retval = k4_read_value(rig, command, &sample, deadline);
+        if (retval == -RIG_ETIMEOUT) { break; }
         if (retval != RIG_OK) { return retval; }
+        if (rig_monotonic_ms() >= deadline) { break; }
 
+        *observed = sample;
         matches = *observed == requested ? matches + 1 : 0;
 
         /* CAT replies are untagged: a matching notification can precede rollback.
@@ -1479,24 +1504,21 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
             return RIG_OK;
         }
 
-        if (elapsed_ms(&started, HAMLIB_ELAPSED_GET) >= RIGPORT(rig)->timeout)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
-                      __func__, command, requested, *observed);
-
-            if (*observed != requested && *observed == previous)
-            {
-                *confirmed = 1;
-                return -RIG_ERJCTED;
-            }
-
-            return -RIG_ETIMEOUT;
-        }
-
+        retained = *observed != requested && *observed == previous;
         previous = *observed;
-        hl_usleep(50 * 1000);
+        settle_ms = settle_interval_ms;
     }
-    while (1);
+
+    /* Only complete readbacks within the deadline can establish retention. */
+    if (retained)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
+                  __func__, command, requested, *observed);
+        *confirmed = 1;
+        return -RIG_ERJCTED;
+    }
+
+    return -RIG_ETIMEOUT;
 }
 
 static void k4_invalidate_state(RIG *rig)
@@ -1541,10 +1563,15 @@ static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_EINVAL; }
 
+    if (!k4_valid_frequency(freq))
+    {
+        return -RIG_EINVAL;
+    }
+
     freq = trunc(freq);
     SNPRINTF(command, sizeof(command), "F%c", vfo == RIG_VFO_A ? 'A' : 'B');
     rig_set_cache_freq(rig, vfo, 0);
-    retval = k4_read_value(rig, command, &observed);
+    retval = k4_read_value(rig, command, &observed, 0);
 
     if (retval != RIG_OK) { return retval; }
 
@@ -1575,7 +1602,7 @@ static int k4_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 static int k4_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split, vfo_t *txvfo)
 {
     freq_t observed;
-    int retval = k4_read_value(rig, "FT", &observed);
+    int retval = k4_read_value(rig, "FT", &observed, 0);
 
     if (retval != RIG_OK)
     {
@@ -1628,7 +1655,7 @@ static int k4_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
     { return -RIG_EINVAL; }
 
     k4_invalidate_state(rig);
-    retval = k4_read_value(rig, "FT", &observed);
+    retval = k4_read_value(rig, "FT", &observed, 0);
 
     if (retval != RIG_OK) { return retval; }
 
@@ -1694,6 +1721,55 @@ static int k4_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
     }
 
     return rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B);
+}
+
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width)
+{
+    split_t initial, observed;
+    vfo_t tx_vfo;
+    rmode_t actual = RIG_MODE_NONE;
+    pbwidth_t actual_width;
+    int err, restore;
+
+    if (mode == RIG_MODE_NONE && width == RIG_PASSBAND_NOCHANGE) { return RIG_OK; }
+
+    rig_lock(rig, 1);
+    err = k4_get_split_vfo(rig, RIG_VFO_A, &initial, &tx_vfo);
+
+    if (err == RIG_OK && mode == RIG_MODE_NONE)
+    {
+        err = k3_get_split_mode(rig, RIG_VFO_B, &mode, &actual_width);
+    }
+
+    if (err == RIG_OK)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_B);
+        err = k3_write_mode(rig, RIG_VFO_B, mode, width, 0);
+
+        if (err == RIG_OK)
+        {
+            err = k3_get_split_mode(rig, RIG_VFO_B, &actual, &actual_width);
+
+            if (err == RIG_OK && actual != mode) { err = -RIG_ERJCTED; }
+        }
+
+        /* The radio can cancel split while changing a mode. */
+        restore = k4_get_split_vfo(rig, RIG_VFO_A, &observed, &tx_vfo);
+
+        if (restore == RIG_OK && observed != initial)
+        {
+            restore = k4_set_split_vfo(rig, RIG_VFO_A, initial,
+                                       initial == RIG_SPLIT_ON ? RIG_VFO_B : RIG_VFO_A);
+        }
+
+        if (err == RIG_OK) { err = restore; }
+
+        if (err == RIG_OK) { rig_set_cache_mode(rig, RIG_VFO_B, actual, actual_width); }
+    }
+
+    rig_lock(rig, 0);
+    return err;
 }
 
 /* Elecraft rigs don't really know about swappings vfos.
@@ -2035,9 +2111,7 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
     char buf[32];
     int kmode;
     int err;
-    char cmd_m[16];
     char dt = '\0';
-    const struct kenwood_priv_data *priv = STATE(rig)->priv;
     const int is_k3 = RIG_IS_K3 || RIG_IS_K3S;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -2046,93 +2120,22 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
     {
     case RIG_MODE_PKTLSB:
         dt = '0';
-        tx_mode = RIG_MODE_RTTYR; // "DT0" RIG_MODE_RTTY = LSB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT0;"); /* DATA A mode - DATA-R LSB, suppressed carrier */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$0;");
-        }
-
+        tx_mode = RIG_MODE_RTTYR;
         break;
 
     case RIG_MODE_PKTUSB:
         dt = '0';
-        tx_mode = RIG_MODE_RTTY; // "DT0" RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT0;"); /* DATA A mode - DATA on USB, suppressed carrier */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$0;");
-        }
-
+        tx_mode = RIG_MODE_RTTY;
         break;
 
     case RIG_MODE_RTTY:
-        dt = '2';
-        tx_mode = RIG_MODE_RTTY; // DT1" RIG_MODE_RTTY = LSB and RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT2;"); /* FSK D mode - direct FSK on LSB optimized for RTTY, VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$2;");
-        }
-
-        break;
-
     case RIG_MODE_RTTYR:
-        dt = '2';
-        tx_mode = RIG_MODE_RTTYR; // "DT2" RIG_MODE_RTTY = USB and RIG_MODE_RTTYR = USB
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT2;"); /* FSK D mode - direct FSK on USB optimized for RTTY, VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$2;");
-        }
-
-        break;
-
-    case RIG_MODE_PSK:
-        tx_mode = RIG_MODE_PSK;
-        SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "DT3;FT1;"); /* PSK D Mode - direct PSK keying, USB is "normal", VFO dial is MARK */
-
-        if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-        {
-            strcat(cmd_m, "DT$3;");
-        }
-
+        dt = '0' + K3_MODE_FSK_D;
         break;
 
     default:
         break;
     }
-
-// Enabling this clause for just the K4 for now
-#if 1
-
-    if (priv->is_k4 || priv->is_k4d || priv->is_k4hd)
-    {
-        /* Set data sub-mode.  K3 needs to be in a DATA mode before setting
-         * the sub-mode or switching to VFOB so we do this before the MD$ command.
-         */
-        if (tx_mode == RIG_MODE_PKTLSB || tx_mode == RIG_MODE_PKTUSB
-                || tx_mode == RIG_MODE_RTTY || tx_mode == RIG_MODE_RTTYR)
-        {
-            err = kenwood_transaction(rig, cmd_m, NULL, 0);
-
-            if (err != RIG_OK)
-            {
-                return err;
-            }
-        }
-    }
-
-#endif
 
     kmode = rmode2kenwood(tx_mode, caps->mode_table);
 
@@ -2211,17 +2214,6 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
 
         SNPRINTF(cmd_s, sizeof(cmd_s), "BW$%04ld", tx_width / 10);
         err = kenwood_transaction(rig, cmd_s, NULL, 0);
-
-        if (err != RIG_OK)
-        {
-            return err;
-        }
-    }
-
-    if ((priv->is_k4 || priv->is_k4d || priv->is_k4hd) && priv->split)
-    {
-        /* A K4 mode change can cancel split. */
-        err = kenwood_transaction(rig, "FT1", NULL, 0);
 
         if (err != RIG_OK)
         {
@@ -2417,6 +2409,108 @@ static int k3_power2mW(RIG *rig,
     return RIG_OK;
 }
 
+static unsigned int k4_nominal_max_mw(RIG *rig)
+{
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
+    return priv->has_kpa3 ? K4_QRO_MAX_MW : K4_QRP_MAX_MW;
+}
+
+static int k4_power2mW(RIG *rig, unsigned int *mwpower, float power,
+                       freq_t freq, rmode_t mode)
+{
+    if (!isfinite(power) || power < 0.0f || power > 1.0f)
+    {
+        return -RIG_EINVAL;
+    }
+
+    *mwpower = (unsigned int)lround((double)power * k4_nominal_max_mw(rig));
+    return RIG_OK;
+}
+
+static int k4_mW2power(RIG *rig, float *power, unsigned int mwpower,
+                       freq_t freq, rmode_t mode)
+{
+    unsigned int maximum = k4_nominal_max_mw(rig);
+    *power = fminf((float)mwpower / maximum, 1.0f);
+    return mwpower > maximum ? RIG_ETRUNC : RIG_OK;
+}
+
+static int k4_read_configured_power(RIG *rig, unsigned int *mwpower)
+{
+    char reply[16];
+    int rc = kenwood_transaction(rig, "PCX", reply, sizeof(reply));
+
+    if (rc != RIG_OK) { return rc; }
+
+    unsigned int units;
+
+    if (strlen(reply) != 6 || strspn(reply + 2, "0123456789") != 3
+            || sscanf(reply, "PC%3u", &units) != 1 || units == 0)
+    {
+        return -RIG_EPROTO;
+    }
+
+    switch (reply[5])
+    {
+    case 'L':
+        if (units * 100 > K4_QRP_MAX_MW) { return -RIG_EPROTO; }
+
+        *mwpower = units * 100;
+        return RIG_OK;
+
+    case 'H':
+        if (units * 1000 > k4_nominal_max_mw(rig)) { return -RIG_EPROTO; }
+
+        *mwpower = units * 1000;
+        return RIG_OK;
+
+    case 'X':
+        return units <= 100 ? -RIG_ENAVAIL : -RIG_EPROTO;
+
+    default:
+        return -RIG_EPROTO;
+    }
+}
+
+static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
+{
+    if (level != RIG_LEVEL_RFPOWER) { return k3_set_level(rig, vfo, level, val); }
+
+    unsigned int requested;
+    int rc = k4_power2mW(rig, &requested, val.f, 0, RIG_MODE_NONE);
+
+    if (rc != RIG_OK) { return rc; }
+
+    int low = requested <= K4_QRP_MAX_MW;
+    unsigned int units = low ? (requested + 50) / 100 : (requested + 500) / 1000;
+
+    if (units == 0) { return -RIG_EINVAL; }
+
+    /* Check the range before setting HF power on a transverter band. */
+    unsigned int current;
+    rc = k4_read_configured_power(rig, &current);
+
+    if (rc != RIG_OK) { return rc; }
+
+    char command[16];
+    SNPRINTF(command, sizeof(command), "PC%03u%c", units, low ? 'L' : 'H');
+    return kenwood_transaction_k4_set_once(rig, command);
+}
+
+static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
+{
+    if (level != RIG_LEVEL_RFPOWER) { return k3_get_level(rig, vfo, level, val); }
+
+    if (!val) { return -RIG_EINVAL; }
+
+    unsigned int mwpower;
+    int rc = k4_read_configured_power(rig, &mwpower);
+
+    if (rc != RIG_OK) { return rc; }
+
+    return k4_mW2power(rig, &val->f, mwpower, 0, RIG_MODE_NONE);
+}
+
 static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 {
     char levelbuf[16];
@@ -2607,13 +2701,15 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         if (RIG_IS_K4)
         {
-            retval = k4_get_bar_graph_level(rig, NULL, &alc);
-            tx_mode = 1;  // Assume ALC is zero when in Tx so we don't care about ptt status
+            int bars;
+            retval = k4_get_bar_graph_level(rig, NULL, &bars);
+
+            if (retval == RIG_OK) { val->f = bars; }
+
+            return retval;
         }
-        else
-        {
-            retval = k3_get_bar_graph_level(rig, NULL, NULL, &alc, &tx_mode);
-        }
+
+        retval = k3_get_bar_graph_level(rig, NULL, NULL, &alc, &tx_mode);
 
         if (retval != RIG_OK)
         {
@@ -2656,9 +2752,18 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
                 return -RIG_EPROTO;
             }
 
-            // PO reports tenths of a watt in both power ranges.
-            val->f = atoi(levelbuf + 2) /
-                     (level == RIG_LEVEL_RFPOWER_METER_WATTS ? 10.0f : 1000.0f);
+            unsigned int mwpower = atoi(levelbuf + 2) * 100;
+
+            if (level == RIG_LEVEL_RFPOWER_METER_WATTS)
+            {
+                val->f = mwpower / 1000.0f;
+            }
+            else
+            {
+                /* A relative reading saturates at nominal full scale. */
+                k4_mW2power(rig, &val->f, mwpower, 0, RIG_MODE_NONE);
+            }
+
             return RIG_OK;
         }
 
@@ -3052,6 +3157,93 @@ static int kx3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 }
 
 
+vfo_t k4_receiver_vfo(RIG *rig, vfo_t vfo)
+{
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
+    {
+        vfo = rig_get_current_vfo_state(rig);
+
+        if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE) { vfo = RIG_VFO_A; }
+    }
+
+    if (vfo == RIG_VFO_MAIN) { return RIG_VFO_A; }
+
+    if (vfo == RIG_VFO_SUB) { return RIG_VFO_B; }
+
+    return vfo;
+}
+
+static int k4_read_gain(RIG *rig, const char *query, int *value)
+{
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, query, reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    size_t prefix = strlen(query);
+
+    if (strlen(reply) != prefix + 3 || memcmp(reply, query, prefix)
+            || strspn(reply + prefix, "0123456789") != 3)
+    {
+        return -RIG_EPROTO;
+    }
+
+    *value = atoi(reply + prefix);
+    return *value <= 60 ? RIG_OK : -RIG_EPROTO;
+}
+
+static int k4_set_mute(RIG *rig, vfo_t vfo, int status)
+{
+    const char *query;
+    char command[5];
+    int gain, err = RIG_OK;
+
+    if (RIGPORT(rig)->type.rig != RIG_PORT_SERIAL
+            && RIGPORT(rig)->type.rig != RIG_PORT_NETWORK)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    rig_lock(rig, 1);
+    vfo = k4_receiver_vfo(rig, vfo);
+    query = vfo == RIG_VFO_B ? "AG$" : "AG";
+
+    if (vfo == RIG_VFO_B)
+    {
+        char reply[16];
+        err = kenwood_transaction_k4_read(rig, "BL", reply, sizeof(reply));
+
+        if (err == RIG_OK)
+        {
+            if (strlen(reply) != 6 || strncmp(reply, "BL", 2)
+                    || (reply[2] != '0' && reply[2] != '1')
+                    || (reply[3] != '+' && reply[3] != '-')
+                    || strspn(reply + 4, "0123456789") != 2
+                    || atoi(reply + 4) > 50)
+            {
+                err = -RIG_EPROTO;
+            }
+            else if (reply[2] == '1') { err = -RIG_ENAVAIL; }
+        }
+    }
+    else if (vfo != RIG_VFO_A) { err = -RIG_ENTARGET; }
+
+    if (err == RIG_OK) { err = k4_read_gain(rig, query, &gain); }
+
+    if (err == RIG_OK && ((gain == 0) != !!status))
+    {
+        SNPRINTF(command, sizeof(command), "%s%c", query, status ? '0' : '/');
+        err = kenwood_transaction_k4_set_once(rig, command);
+
+        if (err == RIG_OK) { err = k4_read_gain(rig, query, &gain); }
+
+        if (err == RIG_OK && ((gain == 0) != !!status)) { err = -RIG_ERJCTED; }
+    }
+
+    rig_lock(rig, 0);
+    return err;
+}
+
 static int k3_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
 {
     char buf[10];
@@ -3077,9 +3269,22 @@ static int k3_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         snprintf(buf, sizeof(buf), "KYW%c", status);
         break;
 
-    case RIG_FUNC_MUTE: // K4 Only that we know of
-        SNPRINTF(buf, sizeof(buf), "AG%c", (status == 0) ? '/' : '0');
-        break;
+    case RIG_FUNC_MUTE:
+        return RIG_IS_K4 ? k4_set_mute(rig, vfo, status) : -RIG_ENAVAIL;
+
+    case RIG_FUNC_NB:
+        if (RIG_IS_K4)
+        {
+            vfo = k4_receiver_vfo(rig, vfo);
+
+            if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_ENTARGET; }
+
+            SNPRINTF(buf, sizeof(buf), "%s%d", vfo == RIG_VFO_B ? "NB$" : "NB",
+                     !!status);
+            break;
+        }
+
+        return kenwood_set_func(rig, vfo, func, status);
 
     case RIG_FUNC_TUNER: // K2 KX2 K3 K3S KX3 K4
         SNPRINTF(buf, sizeof(buf), "SWT16");
@@ -3164,6 +3369,130 @@ static int k3_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     RETURNFUNC(kenwood_transaction(rig, buf, NULL, 0));
 }
 
+static int k4_vox_group(RIG *rig, char *group)
+{
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, "MD", reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    if (strlen(reply) != 3 || strncmp(reply, "MD", 2)) { return -RIG_EPROTO; }
+
+    switch (reply[2])
+    {
+    case '3':
+    case '7':
+        *group = 'C';
+        return RIG_OK;
+
+    case '1':
+    case '2':
+    case '4':
+    case '5':
+        *group = 'V';
+        return RIG_OK;
+
+    case '6':
+    case '9':
+        err = kenwood_transaction_k4_read(rig, "DT", reply, sizeof(reply));
+
+        if (err != RIG_OK) { return err; }
+
+        if (strlen(reply) != 3 || strncmp(reply, "DT", 2)
+                || reply[2] < '0' || reply[2] > '3')
+        {
+            return -RIG_EPROTO;
+        }
+
+        *group = reply[2] >= '0' + K3_MODE_FSK_D ? 'C' : 'D';
+        return RIG_OK;
+
+    default:
+        return -RIG_EPROTO;
+    }
+}
+
+static int k4_get_nb(RIG *rig, vfo_t vfo, int *status)
+{
+    vfo = k4_receiver_vfo(rig, vfo);
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_ENTARGET; }
+
+    const char *command = vfo == RIG_VFO_B ? "NB$" : "NB";
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, command, reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    size_t prefix = strlen(command);
+
+    if (strncmp(reply, command, prefix) != 0) { return -RIG_EPROTO; }
+
+    const char *fields = reply + prefix;
+    size_t len = strlen(fields);
+    char enabled;
+
+    switch (len)
+    {
+    case 1:
+    case 2:
+        if (len == 2 && fields[1] != '0') { return -RIG_EPROTO; }
+
+        enabled = fields[0];
+        break;
+
+    case 3:
+    case 4:
+        if (strspn(fields, "0123456789") != len
+                || (fields[0] - '0') * 10 + fields[1] - '0' > 15
+                || (len == 4 && fields[3] > '2'))
+        {
+            return -RIG_EPROTO;
+        }
+
+        enabled = fields[2];
+        break;
+
+    default:
+        return -RIG_EPROTO;
+    }
+
+    if (enabled != '0' && enabled != '1') { return -RIG_EPROTO; }
+
+    *status = enabled - '0';
+    return RIG_OK;
+}
+
+static int k4_get_vox(RIG *rig, vfo_t vfo, int *status)
+{
+    char group, reply[16];
+    int err;
+
+    rig_lock(rig, 1);
+
+    /* VX has no VFO selector. Check its group against the main mode. */
+    if (k4_receiver_vfo(rig, vfo) != RIG_VFO_A) { err = -RIG_ENAVAIL; }
+    else { err = k4_vox_group(rig, &group); }
+
+    if (err == RIG_OK)
+    {
+        err = kenwood_transaction_k4_read(rig, "VX", reply, sizeof(reply));
+
+        if (err == RIG_OK)
+        {
+            if (strlen(reply) != 4 || strncmp(reply, "VX", 2)
+                    || reply[2] != group || (reply[3] != '0' && reply[3] != '1'))
+            {
+                err = -RIG_EPROTO;
+            }
+            else { *status = reply[3] - '0'; }
+        }
+    }
+
+    rig_lock(rig, 0);
+    return err;
+}
+
 /*
  * Some functions, notably RIT and XIT On/Off status, can be queried
  * on the K3.  Those functions are handled here and others are passed
@@ -3181,6 +3510,8 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     switch (func)
     {
     case RIG_FUNC_NB:
+        if (RIG_IS_K4) { return k4_get_nb(rig, vfo, status); }
+
         if (RIG_IS_K3 || RIG_IS_K3S)
         {
             char buf[16];
@@ -3204,6 +3535,10 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         }
 
         return kenwood_get_func(rig, vfo, func, status);
+
+    case RIG_FUNC_VOX:
+        return RIG_IS_K4 ? k4_get_vox(rig, vfo, status)
+               : kenwood_get_func(rig, vfo, func, status);
 
     case RIG_FUNC_RIT:
         return get_kenwood_func(rig, "RT", status);
@@ -3354,10 +3689,10 @@ static int k3_get_nb_level(RIG *rig, float *dsp_nb, float *if_nb)
     return RIG_OK;
 }
 
-static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc)
+static int k4_get_bar_graph_level(RIG *rig, float *swr, int *alc_bars)
 {
     int retval;
-    int ialc, icmp, ifwd, iswr;
+    int ialc, iswr;
     char levelbuf[16];
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -3369,14 +3704,15 @@ static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc)
         return retval;
     }
 
-    if (sscanf(levelbuf, "TM%03d%03d%03d%03d", &ialc, &icmp, &ifwd, &iswr) != 4)
+    if (strspn(levelbuf + 2, "0123456789") != 12
+            || sscanf(levelbuf, "TM%3d%*3d%*3d%3d", &ialc, &iswr) != 2)
     {
         return -RIG_EPROTO;
     }
 
     if (swr) { *swr = iswr / 10.0; }
 
-    if (alc) { *alc = ialc; }
+    if (alc_bars) { *alc_bars = ialc; }
 
     return RIG_OK;
 }

@@ -193,7 +193,7 @@ static RIG *prepare_rig(int fd)
     RIGPORT(rig)->fd = fd;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->retry = 0;
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = 1000;
     ((struct icom_priv_data *) STATE(rig)->priv)->serial_USB_echo_off = 1;
     return rig;
 }
@@ -239,8 +239,11 @@ static int run_case(const char *name, const struct exchange *exchanges,
 
         for (i = 0; i < count; i++)
         {
-            int retval = rig_set_rit(rig, RIG_VFO_CURR,
-                                     exchanges[i].offset);
+            int retval;
+
+            RIGPORT(rig)->timeout = exchanges[i].expected_retval == -RIG_ETIMEOUT
+                                    ? 100 : 1000;
+            retval = rig_set_rit(rig, RIG_VFO_CURR, exchanges[i].offset);
 
             if (retval != exchanges[i].expected_retval)
             {
