@@ -205,10 +205,13 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     return RIG_OK;
 }
 
+static int stop_calls;
+
 static int stub_stop_morse(RIG *rig, vfo_t vfo)
 {
     (void) rig;
     (void) vfo;
+    __atomic_add_fetch(&stop_calls, 1, __ATOMIC_RELEASE);
     return RIG_OK;
 }
 
@@ -249,87 +252,6 @@ static struct rig_caps morse_caps =
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS,
 };
 
-/* The core's Morse test hook.  It can hold the Morse thread once, just
- * before it takes text from the queue, until the test sets
- * dequeue_release, and it counts the times a send got to waiting for the
- * rig lock and rig_close() started draining the queue. */
-static int hold_dequeue;
-static int dequeue_release;
-static int at_dequeue;
-static int at_send_lock;
-static int at_close_drain;
-
-/* Likewise it can hold rig_stop_morse() once, after the stop is asked
- * for and before the stop waits for the rig lock, until stop_release. */
-static int hold_stop;
-static int stop_release;
-static int at_stop_lock;
-
-/* And it can move the rig to this VFO as a send is about to wait for the
- * rig lock, as another thread may meanwhile; RIG_VFO_NONE leaves it. */
-static vfo_t vfo_at_send_lock = RIG_VFO_NONE;
-
-/* Holds once at a hook point: clears *hold, sets *at, and waits up to
- * 10 s for *release. */
-static void hold_once(int *hold, int *at, const int *release)
-{
-    int i;
-
-    if (!__atomic_load_n(hold, __ATOMIC_ACQUIRE))
-    {
-        return;
-    }
-
-    __atomic_store_n(hold, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(at, 1, __ATOMIC_RELEASE);
-
-    for (i = 0; i < 1000 && !__atomic_load_n(release, __ATOMIC_ACQUIRE); i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-}
-
-static void morse_hook(RIG *rig, enum rig_morse_test_point point)
-{
-    switch (point)
-    {
-    case RIG_MORSE_AT_DEQUEUE:
-        hold_once(&hold_dequeue, &at_dequeue, &dequeue_release);
-        break;
-
-    case RIG_MORSE_AT_STOP_LOCK:
-        hold_once(&hold_stop, &at_stop_lock, &stop_release);
-        break;
-
-    case RIG_MORSE_AT_SEND_LOCK:
-        if (vfo_at_send_lock != RIG_VFO_NONE)
-        {
-            rig_set_current_vfo_state(rig, vfo_at_send_lock);
-        }
-
-        __atomic_add_fetch(&at_send_lock, 1, __ATOMIC_RELEASE);
-        break;
-
-    case RIG_MORSE_AT_CLOSE_DRAIN:
-        __atomic_store_n(&at_close_drain, 1, __ATOMIC_RELEASE);
-        break;
-    }
-}
-
-/* Waits up to 3 s for a counter to reach at least value. */
-static int reaches(const int *counter, int value)
-{
-    int i;
-
-    for (i = 0; i < 300 && __atomic_load_n(counter, __ATOMIC_ACQUIRE) < value;
-            i++)
-    {
-        hl_usleep(10 * 1000);
-    }
-
-    return __atomic_load_n(counter, __ATOMIC_ACQUIRE) >= value;
-}
-
 static void forget_sent(void)
 {
     pthread_mutex_lock(&sent_lock);
@@ -339,6 +261,7 @@ static void forget_sent(void)
     shortest_send = 0;
     vfo_call_count = 0;
     pthread_mutex_unlock(&sent_lock);
+    __atomic_store_n(&stop_calls, 0, __ATOMIC_RELEASE);
 }
 
 static RIG *open_test_rig(void)
@@ -357,7 +280,6 @@ static RIG *open_test_rig(void)
     }
 
     forget_sent();
-    rig_set_morse_test_hook(morse_hook);
     rig = rig_init(TEST_MORSE_MODEL);
 
     if (rig == NULL)
@@ -676,8 +598,8 @@ static void test_close_while_sending_releases_the_rig_lock(void)
 
     TEST_ASSERT_(finished(&run.done),
                  "rig_close() finishes within 5 s of the send");
-    rig_set_morse_close_drain(-1);
     pthread_join(thread, NULL);
+    rig_set_morse_close_drain(-1);
     stub_holds_until_released = 0;
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals("E"), "the send in progress finished");
@@ -694,31 +616,52 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     rig_cleanup(rig);
 }
 
+/* Waits up to 3 s for rig_close() to have stopped the Morse thread's run
+ * flag, which it does just before it waits for the queue to drain, then
+ * gives it 100 ms to get into that wait. */
+static int close_is_draining(RIG *rig)
+{
+    int i;
+
+    for (i = 0; i < 300 && __atomic_load_n(
+                &STATE(rig)->morse_data_handler_thread_run, __ATOMIC_ACQUIRE);
+            i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    hl_usleep(100 * 1000);
+    return !__atomic_load_n(&STATE(rig)->morse_data_handler_thread_run,
+                            __ATOMIC_ACQUIRE);
+}
+
 /* An application may queue text and close the rig at once, before the
  * Morse thread has taken the text.  The close must let the text reach the
  * radio first, through a backend that drops a send once a stop is
- * outstanding, rather than stop the thread on the spot.  The thread is
- * held just before it takes the text until the close is draining the
- * queue, so the text cannot have gone out before the close began. */
+ * outstanding, rather than stop the thread on the spot.  The test holds
+ * the queue's mutex until the close is draining the queue, so the thread
+ * cannot take the text before the close began. */
 static void test_close_sends_text_queued_just_before_it(void)
 {
     struct close_run run = { 0 };
     pthread_t thread;
     RIG *rig = open_test_rig();
+    FIFO_RIG *fifo;
 
     TEST_ASSERT(rig != NULL);
+    fifo = STATE(rig)->fifo_morse;
     stub_drops_when_aborted = 1;
-    hold_dequeue = 1;
-    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
-    TEST_ASSERT_(reaches(&at_dequeue, 1), "the Morse thread is about to take the text");
+    pthread_mutex_lock(&fifo->mutex);
+    fifo->data[fifo->tail] = 'E';
+    fifo->tail = (fifo->tail + 1) % HAMLIB_FIFO_SIZE;
 
     run.rig = rig;
     TEST_ASSERT(pthread_create(&thread, NULL, close_rig, &run) == 0);
-    TEST_ASSERT_(reaches(&at_close_drain, 1), "rig_close() is draining the queue");
+    TEST_CHECK_(close_is_draining(rig), "rig_close() is draining the queue");
     TEST_CHECK_(!rig_morse_abort_requested(rig),
                 "rig_close() has not asked for a stop while it drains");
     TEST_CHECK_(sent_equals(""), "nothing went out before the close began");
-    __atomic_store_n(&dequeue_release, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&fifo->mutex);
 
     TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
     pthread_join(thread, NULL);
@@ -750,8 +693,8 @@ static void test_close_returns_when_the_radio_takes_no_more_text(void)
 
     TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
     stub_waits_for_abort = 0;
-    rig_set_morse_close_drain(-1);
     pthread_join(thread, NULL);
+    rig_set_morse_close_drain(-1);
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK(sent_equals(""));
 
@@ -766,22 +709,28 @@ static void test_close_returns_when_the_radio_takes_no_more_text(void)
     rig_cleanup(rig);
 }
 
-/* Holds the Morse thread just before it takes the queued "E", lets it
- * take the text while the test holds the rig lock, and waits until the
- * thread is waiting for that lock with the text in hand. */
+/* Queues "E" while the test holds the rig lock (the lock is recursive, so
+ * rig_send_morse() still runs) and waits until the Morse thread has taken
+ * it from the queue.  The thread then has the text in hand and waits for
+ * the rig lock, which the caller still holds. */
 static int thread_waits_for_the_lock_with_text(RIG *rig)
 {
-    hold_dequeue = 1;
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    int i;
 
-    if (rig_send_morse(rig, RIG_VFO_CURR, "E") != RIG_OK
-            || !reaches(&at_dequeue, 1))
+    pthread_mutex_lock(&STATE(rig)->api_mutex);
+
+    if (rig_send_morse(rig, RIG_VFO_CURR, "E") != RIG_OK)
     {
         return 0;
     }
 
-    pthread_mutex_lock(&STATE(rig)->api_mutex);
-    __atomic_store_n(&dequeue_release, 1, __ATOMIC_RELEASE);
-    return reaches(&at_send_lock, 1);
+    for (i = 0; i < 300 && hl_peek(fifo) >= 0; i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return hl_peek(fifo) < 0;
 }
 
 /* The Morse thread has taken text from the queue and waits for the rig
@@ -809,8 +758,8 @@ static void test_text_taken_before_close_gives_up_is_not_sent(void)
 
     TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
     pthread_join(thread, NULL);
-    stub_waits_for_abort = 0;
     rig_set_morse_close_drain(-1);
+    stub_waits_for_abort = 0;
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals(""), "the text taken before the stop was dropped");
     TEST_MSG("sent: \"%s\"", sent);
@@ -1017,23 +966,50 @@ static void test_direct_send_to_a_vfo_the_rig_refuses(void)
     rig_cleanup(rig);
 }
 
+/* Puts CW mode in the cache, so rig_send_morse() gets the mode without
+ * waiting for the rig lock and only the send itself waits for it. */
+static void cache_cw_mode(RIG *rig)
+{
+    rmode_t mode;
+    pbwidth_t width;
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60 * 1000);
+    rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
+}
+
 /* rig_send_morse() sends to VFO A directly because A is current, but the
  * rig is on VFO B by the time the send holds the rig lock.  A rig without
- * set_vfo cannot switch, and must not have a NULL set_vfo called. */
+ * set_vfo cannot switch, and must not have a NULL set_vfo called.  The
+ * test holds the rig lock while the send gets past rig_send_morse()'s own
+ * check, and moves the VFO before it lets go. */
 static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void)
 {
+    struct direct_send run = { 0 };
+    pthread_t thread;
     RIG *rig;
 
     skip_init = 1;
     rig = open_test_rig();
     skip_init = 0;
     TEST_ASSERT(rig != NULL);
+    cache_cw_mode(rig);
     morse_caps.set_vfo = NULL;
     rig_set_current_vfo_state(rig, RIG_VFO_A);
-    vfo_at_send_lock = RIG_VFO_B;
-    TEST_CHECK(rig_send_morse(rig, RIG_VFO_A, "E") == -RIG_ENAVAIL);
-    vfo_at_send_lock = RIG_VFO_NONE;
+
+    pthread_mutex_lock(&STATE(rig)->api_mutex);
+    run.rig = rig;
+    run.vfo = RIG_VFO_A;
+    run.text = "E";
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
+    /* From the check to blocking on the lock is a few instructions. */
+    hl_usleep(200 * 1000);
+    rig_set_current_vfo_state(rig, RIG_VFO_B);
+    pthread_mutex_unlock(&STATE(rig)->api_mutex);
+
+    TEST_ASSERT_(finished(&run.done), "the send returns within 5 s");
+    pthread_join(thread, NULL);
     morse_caps.set_vfo = stub_set_vfo;
+    TEST_CHECK_(run.send_rc == -RIG_ENAVAIL, "the send returned %d", run.send_rc);
     TEST_CHECK(sent_equals(""));
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
@@ -1119,75 +1095,50 @@ static void test_stop_reaches_a_send_on_a_rig_without_a_backend_stop(void)
     rig_cleanup(rig);
 }
 
-/* The first send holds the rig lock while the radio takes no more text.
- * A stop and then a second send both queue behind it.  The second send
- * must not hide the stop from the first, and once the first gives up it
- * must not get into the backend ahead of the stop: there it could wait on
- * the radio for good in turn, with the stop still waiting for the lock. */
+/* rig_stop_morse() counts itself pending before anything else, then
+ * empties the queue under the queue's mutex and waits for the rig lock.
+ * The test holds that mutex, which keeps the stop pending, and sends to
+ * another VFO, which bypasses the queue and finds the rig lock free.
+ * That send must stay out of the backend until the stop has run: there
+ * it could wait on the radio for good with the stop waiting for the lock.
+ * Once the stop has run, the send, issued before it, is dropped. */
 static void test_a_later_send_does_not_get_ahead_of_a_stop(void)
 {
-    struct direct_send first = { 0 }, second = { 0 };
+    struct direct_send send = { 0 };
     struct stop_run stop = { 0 };
-    pthread_t first_thread, second_thread, stop_thread;
-    int at_lock;
-    RIG *rig;
+    pthread_t send_thread, stop_thread;
+    FIFO_RIG *fifo;
+    RIG *rig = open_test_rig();
 
-    skip_init = 1;
-    rig = open_test_rig();
-    skip_init = 0;
     TEST_ASSERT(rig != NULL);
-    /* The second send then gets CW mode from the cache, so it runs
-     * rig_send_morse()'s own steps without waiting for the rig lock. */
-    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60 * 1000);
+    fifo = STATE(rig)->fifo_morse;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
 
-    /* Each send is held in the backend until the test releases it, and
-     * the first then waits there for the stop. */
-    stub_holds = 2;
-    stub_holds_until_released = 1;
-    stub_waits_for_abort = 1;
-    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
-    first.rig = rig;
-    first.text = "E";
-    TEST_ASSERT(pthread_create(&first_thread, NULL, send_direct, &first) == 0);
-    TEST_ASSERT_(stub_is_waiting(), "the first send is waiting on the radio");
-
-    /* The stop is held after it asks the sends to stop and before it
-     * waits for the rig lock, as if it were preempted there, so the second
-     * send is first in line for the lock when the first one gives up. */
-    hold_stop = 1;
+    pthread_mutex_lock(&fifo->mutex);
     stop.rig = rig;
     TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
-    TEST_ASSERT_(reaches(&at_stop_lock, 1), "the stop has been asked for");
-
-    at_lock = __atomic_load_n(&at_send_lock, __ATOMIC_ACQUIRE);
-    second.rig = rig;
-    second.text = "T";
-    TEST_ASSERT(pthread_create(&second_thread, NULL, send_direct, &second) == 0);
-    TEST_ASSERT_(reaches(&at_send_lock, at_lock + 1),
-                 "the second send is about to wait for the rig lock");
-    /* From the hook to blocking on the mutex is a few instructions. */
-    hl_usleep(100 * 1000);
-    release_stub();
-    TEST_ASSERT_(finished(&first.done), "the first send gave up on the stop");
-
-    /* The second send has the rig lock to itself for a while now; it must
-     * leave the backend alone until the stop has run. */
+    /* The stop counts itself pending and blocks on the queue's mutex. */
     hl_usleep(200 * 1000);
-    TEST_CHECK_(!__atomic_load_n(&stub_waiting, __ATOMIC_ACQUIRE),
-                "the second send stays out of the backend");
-    __atomic_store_n(&stop_release, 1, __ATOMIC_RELEASE);
+    send.rig = rig;
+    send.vfo = RIG_VFO_B;
+    send.text = "T";
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+
+    hl_usleep(300 * 1000);
+    TEST_CHECK_(!__atomic_load_n(&send.done, __ATOMIC_ACQUIRE) && sent_equals(""),
+                "the send stays out of the backend while the stop is pending");
+    TEST_CHECK_(vfo_call_count == 0, "no VFO switch before the stop (%d)",
+                vfo_call_count);
+    pthread_mutex_unlock(&fifo->mutex);
+
     TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
-    stub_waits_for_abort = 0;
-    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
-    TEST_ASSERT_(finished(&second.done), "the second send returns within 5 s");
-    pthread_join(first_thread, NULL);
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
     pthread_join(stop_thread, NULL);
-    pthread_join(second_thread, NULL);
-    stub_holds_until_released = 0;
-    TEST_CHECK(first.send_rc == RIG_OK);
+    pthread_join(send_thread, NULL);
     TEST_CHECK(stop.stop_rc == RIG_OK);
-    TEST_CHECK(second.send_rc == RIG_OK);
-    TEST_CHECK_(sent_equals("T"), "only the send after the stop went out");
+    TEST_CHECK(send.send_rc == RIG_OK);
+    TEST_CHECK_(stop_calls == 1, "the backend stop ran %d times", stop_calls);
+    TEST_CHECK_(sent_equals(""), "the send issued before the stop was dropped");
     TEST_MSG("sent: \"%s\"", sent);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);

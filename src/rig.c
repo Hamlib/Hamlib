@@ -225,24 +225,6 @@ struct rig_private
     int morse_stop_pending;
 };
 
-static rig_morse_test_hook_t morse_test_hook;
-
-static void morse_test_point(RIG *rig, enum rig_morse_test_point point)
-{
-    rig_morse_test_hook_t hook = __atomic_load_n(&morse_test_hook,
-                                 __ATOMIC_ACQUIRE);
-
-    if (hook != NULL)
-    {
-        hook(rig, point);
-    }
-}
-
-void rig_set_morse_test_hook(rig_morse_test_hook_t hook)
-{
-    __atomic_store_n(&morse_test_hook, hook, __ATOMIC_RELEASE);
-}
-
 static void morse_stop_request(RIG *rig)
 {
     __atomic_add_fetch(&rig->private_addr->morse_stop_seq, 1, __ATOMIC_RELEASE);
@@ -260,7 +242,6 @@ static void morse_send_lock(RIG *rig, int seq)
 {
     struct rig_private *priv = rig->private_addr;
 
-    morse_test_point(rig, RIG_MORSE_AT_SEND_LOCK);
     rig_lock(rig, 1);
 
     while (__atomic_load_n(&priv->morse_stop_pending, __ATOMIC_ACQUIRE) > 0)
@@ -8225,7 +8206,6 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     // A rig without a backend stop (TS-480, TS-2000) still gets this, and
     // waits for the lock only so the send it stopped has let go of it.
     morse_stop_begin(rig);
-    morse_test_point(rig, RIG_MORSE_AT_STOP_LOCK);
 
     LOCK(1);
     retcode = caps->stop_morse ? morse_stop_backend(rig, vfo) : -RIG_ENAVAIL;
@@ -9269,8 +9249,6 @@ static int morse_data_handler_stop(RIG *rig)
             // time to reach the radio; after that the stop request makes a
             // backend that is waiting for the radio return instead, so the
             // join cannot hang on a radio that never takes more text.
-            morse_test_point(rig, RIG_MORSE_AT_CLOSE_DRAIN);
-
             for (waited = 0; waited < morse_close_drain_ms; waited += 10)
             {
                 if (__atomic_load_n(&morse_data_handler_priv->exited,
@@ -9432,7 +9410,6 @@ static void *morse_data_handler(void *arg)
 
         if (hl_peek(rs->fifo_morse) >= 0)
         {
-            morse_test_point(rig, RIG_MORSE_AT_DEQUEUE);
             // rig_stop_morse() may empty the queue meanwhile
             n = morse_take_queued(rig, c, qsize, &seq);
         }
