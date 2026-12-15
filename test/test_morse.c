@@ -578,7 +578,7 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     int lock_rc;
 
     TEST_ASSERT(rig != NULL);
-    rig_set_morse_close_drain(200);
+    rig_set_morse_close_drain(rig, 200);
     stub_holds = 1;
     stub_holds_until_released = 1;
     __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
@@ -599,7 +599,6 @@ static void test_close_while_sending_releases_the_rig_lock(void)
     TEST_ASSERT_(finished(&run.done),
                  "rig_close() finishes within 5 s of the send");
     pthread_join(thread, NULL);
-    rig_set_morse_close_drain(-1);
     stub_holds_until_released = 0;
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals("E"), "the send in progress finished");
@@ -680,7 +679,7 @@ static void test_close_returns_when_the_radio_takes_no_more_text(void)
     int lock_rc;
 
     TEST_ASSERT(rig != NULL);
-    rig_set_morse_close_drain(200);
+    rig_set_morse_close_drain(rig, 200);
     stub_holds = 1;
     stub_waits_for_abort = 1;
     TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
@@ -694,7 +693,6 @@ static void test_close_returns_when_the_radio_takes_no_more_text(void)
     TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
     stub_waits_for_abort = 0;
     pthread_join(thread, NULL);
-    rig_set_morse_close_drain(-1);
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK(sent_equals(""));
 
@@ -745,7 +743,7 @@ static void test_text_taken_before_close_gives_up_is_not_sent(void)
     RIG *rig = open_test_rig();
 
     TEST_ASSERT(rig != NULL);
-    rig_set_morse_close_drain(200);
+    rig_set_morse_close_drain(rig, 200);
     stub_holds = 1;
     stub_waits_for_abort = 1;
     TEST_ASSERT_(thread_waits_for_the_lock_with_text(rig),
@@ -758,7 +756,6 @@ static void test_text_taken_before_close_gives_up_is_not_sent(void)
 
     TEST_ASSERT_(finished(&run.done), "rig_close() finishes within 5 s");
     pthread_join(thread, NULL);
-    rig_set_morse_close_drain(-1);
     stub_waits_for_abort = 0;
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals(""), "the text taken before the stop was dropped");
