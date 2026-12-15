@@ -18,6 +18,11 @@
 #  include "hamlib/config.h"
 #endif
 
+/* Every test starts from the stub's defaults, also when acutest runs them
+ * all in one process (--no-exec, under a debugger or a sanitizer). */
+static void reset_test_state(void);
+#define TEST_INIT reset_test_state()
+
 #include "acutest.h"
 #include "test_debug.h"
 
@@ -262,6 +267,23 @@ static void forget_sent(void)
     vfo_call_count = 0;
     pthread_mutex_unlock(&sent_lock);
     __atomic_store_n(&stop_calls, 0, __ATOMIC_RELEASE);
+}
+
+static void reset_test_state(void)
+{
+    forget_sent();
+    __atomic_store_n(&stub_holds, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_leaves, 0, __ATOMIC_RELEASE);
+    stub_waits_for_abort = 0;
+    stub_holds_until_released = 0;
+    stub_drops_when_aborted = 0;
+    stub_set_vfo_rc = RIG_OK;
+    morse_caps.morse_qsize = 0;
+    morse_caps.set_vfo = stub_set_vfo;
+    morse_caps.stop_morse = stub_stop_morse;
+    skip_init = 0;
 }
 
 static RIG *open_test_rig(void)
