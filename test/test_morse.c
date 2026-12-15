@@ -1206,9 +1206,7 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     rig = rig_init(TEST_MORSE_MODEL);
     TEST_ASSERT(rig != NULL);
     STATE(rig)->poll_interval = 0;
-    rig_set_thread_start(failing_thread_start);
-    TEST_CHECK(rig_open(rig) != RIG_OK);
-    rig_set_thread_start(NULL);
+    TEST_CHECK(rig_open_with_thread_start(rig, failing_thread_start) != RIG_OK);
     TEST_CHECK_(STATE(rig)->comm_state == 0,
                 "a failed open leaves the rig closed");
     /* The same handle must be usable again without a rig_close(). */
@@ -1372,9 +1370,7 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     DCDPORT(rig)->parm.serial.handshake = RIG_HANDSHAKE_NONE;
 
     lowest_free_fds(before);
-    rig_set_thread_start(failing_thread_start);
-    TEST_CHECK(rig_open(rig) != RIG_OK);
-    rig_set_thread_start(NULL);
+    TEST_CHECK(rig_open_with_thread_start(rig, failing_thread_start) != RIG_OK);
     conn = accept_within(listener, 1000);
     TEST_ASSERT_(conn >= 0, "the open connected to the rig port");
 

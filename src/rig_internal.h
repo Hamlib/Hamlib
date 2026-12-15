@@ -23,10 +23,10 @@ rig_async_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_morse_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 
-/* The thread starter rig_open() uses for its handler threads; NULL restores
- * pthread_create().  Lets a test make a late startup step fail. */
-HL_PRIVATE extern HAMLIB_EXPORT(void)
-rig_set_thread_start(hamlib_thread_start_t thread_start);
+/* rig_open() with the given starter for its handler threads; rig_open()
+ * passes pthread_create().  Lets a test make a late startup step fail. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start);
 
 /* How long rig_close() waits for queued Morse to reach the radio before it
  * tells the send in progress to give up; a negative value restores the

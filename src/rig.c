@@ -445,7 +445,6 @@ typedef struct async_data_handler_priv_data_s
 } async_data_handler_priv_data;
 
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg);
-static hamlib_thread_start_t rig_thread_start = start_pthread;
 static int async_data_handler_stop(RIG *rig);
 static void *async_data_handler(void *arg);
 
@@ -1211,22 +1210,6 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
 }
 
 
-/**
- * \brief open the communication to the rig
- * \param rig   The #RIG handle of the radio to be opened
- *
- * Opens communication to a radio which \a RIG handle has been passed
- * by argument.
- *
- * \return RIG_OK if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- *
- * \retval -RIG_EINVAL   \a rig is NULL or inconsistent.
- * \retval -RIG_ENIMPL   port type communication is not implemented yet.
- *
- * \sa rig_init(), rig_close()
- */
 /*
  * Closes the PTT, DCD and rig ports, in that order; a PTT or DCD port
  * that shares the rig port's descriptor is left to the rig port, and one
@@ -1444,7 +1427,11 @@ static void rig_open_unwind(RIG *rig, int status, int retry_save,
     rs->comm_status = RIG_COMM_STATUS_ERROR;
 }
 
-int HAMLIB_API rig_open(RIG *rig)
+/*
+ * rig_open(), starting the handler threads with thread_start: a test can
+ * make a late startup step fail with a starter that refuses.
+ */
+int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 {
     struct rig_caps *caps;
     struct rig_cache_routing_snapshot routing;
@@ -1980,7 +1967,7 @@ int HAMLIB_API rig_open(RIG *rig)
         RETURNFUNC2(RIG_OK);
     }
 
-    status = rig_async_data_handler_start(rig, rig_thread_start);
+    status = rig_async_data_handler_start(rig, thread_start);
 
     if (status < 0)
     {
@@ -1991,7 +1978,7 @@ int HAMLIB_API rig_open(RIG *rig)
     // Some models don't support CW so don't need morse handler
     if (rig->caps->send_morse)
     {
-        status = rig_morse_data_handler_start(rig, rig_thread_start);
+        status = rig_morse_data_handler_start(rig, thread_start);
 
         if (status < 0)
         {
@@ -2117,6 +2104,27 @@ int HAMLIB_API rig_open(RIG *rig)
     add_opened_rig(rig);
 
     RETURNFUNC2(RIG_OK);
+}
+
+/**
+ * \brief open the communication to the rig
+ * \param rig   The #RIG handle of the radio to be opened
+ *
+ * Opens communication to a radio which \a RIG handle has been passed
+ * by argument.
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ * \retval -RIG_EINVAL   \a rig is NULL or inconsistent.
+ * \retval -RIG_ENIMPL   port type communication is not implemented yet.
+ *
+ * \sa rig_init(), rig_close()
+ */
+int HAMLIB_API rig_open(RIG *rig)
+{
+    return rig_open_with_thread_start(rig, start_pthread);
 }
 
 
@@ -9048,11 +9056,6 @@ void rig_lock(RIG *rig, int lock)
 static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg)
 {
     return pthread_create(thread, NULL, routine, arg);
-}
-
-void rig_set_thread_start(hamlib_thread_start_t thread_start)
-{
-    rig_thread_start = thread_start ? thread_start : start_pthread;
 }
 
 void rig_set_morse_close_drain(int ms)
