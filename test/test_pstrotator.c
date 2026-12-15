@@ -73,6 +73,8 @@ static ROT *open_pstrotator(void)
     return rot;
 }
 
+/* Sends msg from source to source's own address: the backend listens on
+ * every address, so the report never has to cross interfaces. */
 static int send_report(const char *source, const void *msg, size_t len)
 {
     struct sockaddr_in from = { 0 };
@@ -89,7 +91,7 @@ static int send_report(const char *source, const void *msg, size_t len)
     inet_pton(AF_INET, source, &from.sin_addr);
     to.sin_family = AF_INET;
     to.sin_port = htons(PSTROTATOR_REPLY_PORT);
-    inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+    to.sin_addr = from.sin_addr;
 
     if (bind(sock, (struct sockaddr *)&from, sizeof(from)) != 0)
     {
@@ -129,7 +131,8 @@ static int can_bind(const char *source)
 
 /* Finds a local IPv4 address other than 127.0.0.1 that reports can be sent
  * from: 127.0.0.2 where the whole loopback block is configured (Linux), else
- * the address of any other interface that is up.  Returns 0 if there is none. */
+ * the address of any other interface that is up and running and not a
+ * point-to-point link such as a VPN tunnel.  Returns 0 if there is none. */
 static int find_other_source(char *source, size_t source_len)
 {
     struct ifaddrs *addrs;
@@ -149,10 +152,12 @@ static int find_other_source(char *source, size_t source_len)
 
     for (ifa = addrs; ifa != NULL && !found; ifa = ifa->ifa_next)
     {
+        const unsigned int usable = IFF_UP | IFF_RUNNING;
         const struct sockaddr_in *sin;
 
         if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET
-                || !(ifa->ifa_flags & IFF_UP))
+                || (ifa->ifa_flags & usable) != usable
+                || (ifa->ifa_flags & IFF_POINTOPOINT))
         {
             continue;
         }
