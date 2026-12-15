@@ -8009,7 +8009,24 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
     text[len] = '\0';
     piece = text;
 
+    // Nothing left to send: no reason to touch the rig or its VFO.
+    if (len == 0)
+    {
+        free(text);
+        return RIG_OK;
+    }
+
     morse_send_lock(rig, morse_send_issued(rig));
+
+    // A stop that came while this send waited for the lock: nothing will be
+    // sent, so leave the VFO alone too.
+    if (rig_morse_abort_requested(rig))
+    {
+        LOCK(0);
+        free(text);
+        return RIG_OK;
+    }
+
     curr_vfo = rig_get_current_vfo_state(rig);
     switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
 

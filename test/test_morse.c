@@ -1012,6 +1012,66 @@ static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void
     rig_cleanup(rig);
 }
 
+/* A text the filter empties has nothing to send to the other VFO, so the
+ * rig is not switched there and back for it. */
+static void test_direct_send_of_nothing_leaves_the_vfo_alone(void)
+{
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_B, "\r\n") == RIG_OK);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_B, "") == RIG_OK);
+    TEST_CHECK_(vfo_call_count == 0, "%d VFO switches", vfo_call_count);
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+/* A send to another VFO is waiting for the rig lock when a stop comes.
+ * Once it gets the lock it has nothing to send, so it must not switch
+ * the rig to that VFO and back either. */
+static void test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone(void)
+{
+    struct direct_send send = { 0 };
+    struct stop_run stop = { 0 };
+    pthread_t send_thread, stop_thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    cache_cw_mode(rig);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    pthread_mutex_lock(&STATE(rig)->api_mutex);
+    send.rig = rig;
+    send.vfo = RIG_VFO_B;
+    send.text = "E";
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+    /* The send takes the stop count and blocks on the lock. */
+    hl_usleep(200 * 1000);
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+    TEST_CHECK_(stop_requested(rig), "rig_stop_morse() asked the send to stop");
+    pthread_mutex_unlock(&STATE(rig)->api_mutex);
+
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
+    pthread_join(send_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(send.send_rc == RIG_OK);
+    TEST_CHECK_(vfo_call_count == 0, "%d VFO switches", vfo_call_count);
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_stop_reaches_a_direct_send_without_a_queue(void)
 {
     struct direct_send send = { 0 };
@@ -1445,6 +1505,10 @@ TEST_LIST =
       test_direct_send_to_a_vfo_the_rig_refuses },
     { "direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo",
       test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo },
+    { "direct_send_of_nothing_leaves_the_vfo_alone",
+      test_direct_send_of_nothing_leaves_the_vfo_alone },
+    { "direct_send_stopped_before_the_lock_leaves_the_vfo_alone",
+      test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",
