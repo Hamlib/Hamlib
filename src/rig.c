@@ -226,6 +226,9 @@ struct rig_private
     /* How long rig_close() lets the Morse thread hand queued text to the
      * radio before it tells a send to give up; see morse_data_handler_stop(). */
     int morse_close_drain_ms;
+    /* How many times the thread that holds the rig lock has taken it:
+     * rig_lock() is recursive.  Changed and read only by that thread. */
+    int api_lock_depth;
 };
 
 static void morse_stop_request(RIG *rig)
@@ -239,9 +242,13 @@ static int morse_send_issued(const RIG *rig)
     return __atomic_load_n(&rig->private_addr->morse_stop_seq, __ATOMIC_ACQUIRE);
 }
 
-/* Takes the rig lock for a send issued under stop count seq, once no
- * rig_stop_morse() is pending. */
-static void morse_send_lock(RIG *rig, int seq)
+/*
+ * Takes the rig lock for a send issued under stop count seq, once no
+ * rig_stop_morse() is pending.  A caller that already holds the rig lock
+ * (rig_lock() is recursive) cannot let a pending stop have it, so then
+ * returns -RIG_BUSBUSY without the lock: the caller can let go and retry.
+ */
+static int morse_send_lock(RIG *rig, int seq)
 {
     struct rig_private *priv = rig->private_addr;
 
@@ -249,12 +256,21 @@ static void morse_send_lock(RIG *rig, int seq)
 
     while (__atomic_load_n(&priv->morse_stop_pending, __ATOMIC_ACQUIRE) > 0)
     {
+        if (priv->api_lock_depth > 1)
+        {
+            rig_lock(rig, 0);
+            rig_debug(RIG_DEBUG_WARN, "%s: a stop waits for the rig lock the "
+                      "caller holds; not sending\n", __func__);
+            return -RIG_BUSBUSY;
+        }
+
         rig_lock(rig, 0);
         hl_usleep(10 * 1000);
         rig_lock(rig, 1);
     }
 
     __atomic_store_n(&priv->morse_send_seq, seq, __ATOMIC_RELAXED);
+    return RIG_OK;
 }
 
 /*
@@ -8125,7 +8141,13 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
         return RIG_OK;
     }
 
-    morse_send_lock(rig, seq);
+    retcode = morse_send_lock(rig, seq);
+
+    if (retcode != RIG_OK)
+    {
+        free(text);
+        return retcode;
+    }
 
     // A stop that came while this send waited for the lock: nothing will be
     // sent, so leave the VFO alone too.
@@ -8201,6 +8223,10 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
  * set appropriately).
+ *
+ * \retval -RIG_BUSBUSY  a text that goes to the radio directly (no Morse
+ * thread, or another VFO) while rig_stop_morse() waits for the rig lock the
+ * caller holds with rig_lock(): nothing was sent; release the lock and retry.
  *
  */
 int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
@@ -9164,14 +9190,23 @@ void rig_lock(RIG *rig, int lock)
 
     struct rig_state *rs = STATE(rig);
 
+    struct rig_private *priv = rig->private_addr;
+
     if (lock)
     {
         pthread_mutex_lock(&rs->api_mutex);
+        priv->api_lock_depth++;
         rig_debug(RIG_DEBUG_VERBOSE, "%s: client lock engaged\n", __func__);
     }
     else
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: client lock disengaged\n", __func__);
+
+        if (priv->api_lock_depth > 0)
+        {
+            priv->api_lock_depth--;
+        }
+
         pthread_mutex_unlock(&rs->api_mutex);
     }
 
@@ -9613,6 +9648,8 @@ static void *morse_data_handler(void *arg)
             int nloops = 10;
 
             morse_busy_store(rs, true);
+            /* This thread never holds the rig lock beforehand, so the lock
+             * is always taken here. */
             morse_send_lock(rig, seq);
 
             /* A stop, or a close that gave up on the queue, may have

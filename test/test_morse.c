@@ -1230,6 +1230,79 @@ static void test_queued_send_stopped_during_the_mode_query_is_dropped(void)
     rig_cleanup(rig);
 }
 
+struct locked_send
+{
+    RIG *rig;
+    int holding;    /* the thread holds the rig lock */
+    int go;         /* the test lets it send */
+    int send_rc;
+    int done;
+};
+
+/* Holds the rig lock with rig_lock() around a direct send, as an
+ * application may to keep a sequence of calls together. */
+static void *send_under_the_rig_lock(void *arg)
+{
+    struct locked_send *run = arg;
+    int i;
+
+    rig_lock(run->rig, 1);
+    __atomic_store_n(&run->holding, 1, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 500 && !__atomic_load_n(&run->go, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    run->send_rc = rig_send_morse(run->rig, RIG_VFO_CURR, "E");
+    rig_lock(run->rig, 0);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* An application holds the rig lock while a stop waits for it, then sends.
+ * rig_lock() is recursive, so giving back the send's own hold on the lock
+ * does not let the stop in: the send must fail, so that the application
+ * can let go of the lock and retry, rather than wait for the stop for
+ * good. */
+static void test_send_under_an_outer_rig_lock_does_not_wait_for_a_stop(void)
+{
+    struct locked_send send = { 0 };
+    struct stop_run stop = { 0 };
+    pthread_t send_thread, stop_thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    cache_cw_mode(rig);
+
+    send.rig = rig;
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_under_the_rig_lock,
+                               &send) == 0);
+    TEST_ASSERT_(finished(&send.holding), "the application holds the rig lock");
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+    TEST_ASSERT_(stop_requested(rig), "the stop is waiting for the rig lock");
+    __atomic_store_n(&send.go, 1, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    pthread_join(send_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    TEST_CHECK_(send.send_rc == -RIG_BUSBUSY, "the send returned %d", send.send_rc);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+
+    /* Once nobody holds the lock, the retry goes out. */
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_CHECK(sent_equals("E"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 static void test_stop_reaches_a_direct_send_without_a_queue(void)
 {
     struct direct_send send = { 0 };
@@ -1680,6 +1753,8 @@ TEST_LIST =
       test_queued_send_stopped_during_the_mode_query_is_dropped },
     { "send_to_a_vfo_another_send_switched_to_goes_there",
       test_send_to_a_vfo_another_send_switched_to_goes_there },
+    { "send_under_an_outer_rig_lock_does_not_wait_for_a_stop",
+      test_send_under_an_outer_rig_lock_does_not_wait_for_a_stop },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",
