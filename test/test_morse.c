@@ -59,10 +59,29 @@ static char sent[256];
 static vfo_t vfo_calls[8];
 static int vfo_call_count;
 
+/* With stub_get_mode_waits_for_stop, the mode query holds until a stop has
+ * been requested, like a backend waiting on the radio's answer while
+ * rig_stop_morse() comes in. */
+static int stub_get_mode_waits_for_stop;
+static int stub_get_mode_waiting;
+
 static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
-    (void) rig;
     (void) vfo;
+
+    if (__atomic_load_n(&stub_get_mode_waits_for_stop, __ATOMIC_ACQUIRE))
+    {
+        int i;
+
+        __atomic_store_n(&stub_get_mode_waiting, 1, __ATOMIC_RELEASE);
+
+        /* 10 s is far beyond what a stop should take to be requested. */
+        for (i = 0; i < 1000 && !rig_morse_abort_requested(rig); i++)
+        {
+            hl_usleep(10 * 1000);
+        }
+    }
+
     *mode = RIG_MODE_CW;
     *width = 500;
     return RIG_OK;
@@ -279,6 +298,8 @@ static void reset_test_state(void)
     stub_waits_for_abort = 0;
     stub_holds_until_released = 0;
     stub_drops_when_aborted = 0;
+    __atomic_store_n(&stub_get_mode_waits_for_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_get_mode_waiting, 0, __ATOMIC_RELEASE);
     stub_set_vfo_rc = RIG_OK;
     morse_caps.morse_qsize = 0;
     morse_caps.set_vfo = stub_set_vfo;
@@ -1050,44 +1071,81 @@ static void test_direct_send_of_nothing_leaves_the_vfo_alone(void)
     rig_cleanup(rig);
 }
 
-/* A send to another VFO is waiting for the rig lock when a stop comes.
- * Once it gets the lock it has nothing to send, so it must not switch
- * the rig to that VFO and back either. */
-static void test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone(void)
+/* Waits up to 3 s for the stub's mode query to be holding. */
+static int get_mode_is_waiting(void)
+{
+    int i;
+
+    for (i = 0; i < 300
+            && !__atomic_load_n(&stub_get_mode_waiting, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(&stub_get_mode_waiting, __ATOMIC_ACQUIRE);
+}
+
+/* Sends text to vfo while the stub's mode query, uncached, holds until a
+ * stop has been requested.  The send was issued before the stop, so it
+ * must be dropped once the mode is known, however long the query took. */
+static void send_stopped_during_the_mode_query(RIG *rig, vfo_t vfo)
 {
     struct direct_send send = { 0 };
     struct stop_run stop = { 0 };
     pthread_t send_thread, stop_thread;
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    __atomic_store_n(&stub_get_mode_waits_for_stop, 1, __ATOMIC_RELEASE);
+
+    send.rig = rig;
+    send.vfo = vfo;
+    send.text = "E";
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(get_mode_is_waiting(), "the send is in its mode query");
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
+    pthread_join(send_thread, NULL);
+    pthread_join(stop_thread, NULL);
+    __atomic_store_n(&stub_get_mode_waits_for_stop, 0, __ATOMIC_RELEASE);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+    TEST_CHECK(send.send_rc == RIG_OK);
+}
+
+/* A send to another VFO is stopped while it asks for the mode.  It has
+ * nothing to send once it gets the lock, so it must not switch the rig
+ * to that VFO and back either. */
+static void test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone(void)
+{
     RIG *rig;
 
     skip_init = 1;
     rig = open_test_rig();
     skip_init = 0;
     TEST_ASSERT(rig != NULL);
-    cache_cw_mode(rig);
-    rig_set_current_vfo_state(rig, RIG_VFO_A);
-
-    pthread_mutex_lock(&STATE(rig)->api_mutex);
-    send.rig = rig;
-    send.vfo = RIG_VFO_B;
-    send.text = "E";
-    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
-    /* The send takes the stop count and blocks on the lock. */
-    hl_usleep(200 * 1000);
-    stop.rig = rig;
-    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
-    TEST_CHECK_(stop_requested(rig), "rig_stop_morse() asked the send to stop");
-    pthread_mutex_unlock(&STATE(rig)->api_mutex);
-
-    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
-    TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
-    pthread_join(send_thread, NULL);
-    pthread_join(stop_thread, NULL);
-    TEST_CHECK(stop.stop_rc == RIG_OK);
-    TEST_CHECK(send.send_rc == RIG_OK);
+    send_stopped_during_the_mode_query(rig, RIG_VFO_B);
     TEST_CHECK_(vfo_call_count == 0, "%d VFO switches", vfo_call_count);
     TEST_CHECK(sent_equals(""));
+    TEST_MSG("sent: \"%s\"", sent);
     TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+/* The same for text bound for the queue: the stop has already emptied it,
+ * so the text must not be queued after it.  The close would send it. */
+static void test_queued_send_stopped_during_the_mode_query_is_dropped(void)
+{
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse != NULL);
+    send_stopped_during_the_mode_query(rig, RIG_VFO_NONE);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(sent_equals(""));
+    TEST_MSG("sent: \"%s\"", sent);
     rig_cleanup(rig);
 }
 
@@ -1537,6 +1595,8 @@ TEST_LIST =
       test_direct_send_of_nothing_leaves_the_vfo_alone },
     { "direct_send_stopped_before_the_lock_leaves_the_vfo_alone",
       test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone },
+    { "queued_send_stopped_during_the_mode_query_is_dropped",
+      test_queued_send_stopped_during_the_mode_query_is_dropped },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",

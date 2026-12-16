@@ -51,11 +51,11 @@ int hl_morse_char(char c)
     return !(c & 0x80) && c != 0x0d && c != 0x0a;
 }
 
+// Like hl_push(), for a caller that holds fifo->mutex.
 // returns RIG_OK if added
 // returns -RIG_EDOM, adding nothing, if the text does not fit
-int hl_push(FIFO_RIG *fifo, const char *msg)
+int hl_push_locked(FIFO_RIG *fifo, const char *msg)
 {
-    pthread_mutex_lock(&fifo->mutex);
     int len = strlen(msg);
     // Readers see the text only once fifo->tail is stored
     int tail = fifo->tail;
@@ -69,7 +69,6 @@ int hl_push(FIFO_RIG *fifo, const char *msg)
 
         if (next == fifo->head)
         {
-            pthread_mutex_unlock(&fifo->mutex);
             return -RIG_EDOM;
         }
 
@@ -86,8 +85,19 @@ int hl_push(FIFO_RIG *fifo, const char *msg)
     }
 
     fifo->tail = tail;
-    pthread_mutex_unlock(&fifo->mutex);
     return RIG_OK;
+}
+
+// returns RIG_OK if added
+// returns -RIG_EDOM, adding nothing, if the text does not fit
+int hl_push(FIFO_RIG *fifo, const char *msg)
+{
+    int retval;
+
+    pthread_mutex_lock(&fifo->mutex);
+    retval = hl_push_locked(fifo, msg);
+    pthread_mutex_unlock(&fifo->mutex);
+    return retval;
 }
 
 int hl_peek(FIFO_RIG *fifo)

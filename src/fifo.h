@@ -44,6 +44,7 @@ void initFIFO(FIFO_RIG *fifo);
 void resetFIFO(FIFO_RIG *fifo);
 int hl_morse_char(char c);
 int hl_push(FIFO_RIG *fifo, const char *msg);
+int hl_push_locked(FIFO_RIG *fifo, const char *msg);
 int hl_pop(FIFO_RIG *fifo);
 int hl_peek(FIFO_RIG *fifo);
 

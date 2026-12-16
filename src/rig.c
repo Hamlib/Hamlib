@@ -281,6 +281,33 @@ static void morse_stop_and_empty_queue(RIG *rig)
 }
 
 /*
+ * Queues text issued under stop count seq, in one step under the queue's
+ * mutex, the one morse_stop_and_empty_queue() counts up a stop under: text
+ * issued before a stop that has already emptied the queue is dropped, not
+ * queued after it.
+ */
+static int morse_queue_issued(RIG *rig, const char *msg, int seq)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    int retcode = RIG_OK;
+
+    pthread_mutex_lock(&fifo->mutex);
+
+    if (morse_send_issued(rig) == seq)
+    {
+        retcode = hl_push_locked(fifo, msg);
+    }
+    else
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: text issued before a stop dropped\n",
+                  __func__);
+    }
+
+    pthread_mutex_unlock(&fifo->mutex);
+    return retcode;
+}
+
+/*
  * How many of the len characters still to send go in the next call, at
  * most chunk.  A text of one character means a stored message on several
  * rigs (newcat and the FTX-1 play keyer memory "1".."5", and refuse other
@@ -8060,9 +8087,10 @@ static int morse_chunk_size(const RIG *rig)
  * The text is filtered as the queue filters it (hl_morse_char()) first:
  * on the FTX-1, "2\n" must play memory 2 here too, not be stored as text.
  * A send to another VFO switches to it and back under the same lock, so
- * no other call sees the rig on the wrong VFO in between.
+ * no other call sees the rig on the wrong VFO in between.  seq is the stop
+ * count rig_send_morse() was called under: a stop since then drops msg.
  */
-static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
+static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
 {
     const struct rig_caps *caps = rig->caps;
     const int chunk = morse_chunk_size(rig);
@@ -8096,7 +8124,7 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg)
         return RIG_OK;
     }
 
-    morse_send_lock(rig, morse_send_issued(rig));
+    morse_send_lock(rig, seq);
 
     // A stop that came while this send waited for the lock: nothing will be
     // sent, so leave the VFO alone too.
@@ -8198,6 +8226,9 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_EINVAL);
     }
 
+    // Taken before the mode query, which may wait for the rig lock and the
+    // radio: a stop that comes meanwhile drops this text.
+    int seq = morse_send_issued(rig);
     rmode_t mode;
     pbwidth_t width;
     rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
@@ -8216,11 +8247,11 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         // queue, so send directly.
         if (rs->fifo_morse == NULL)
         {
-            retcode = morse_send_direct(rig, vfo, msg);
+            retcode = morse_send_direct(rig, vfo, msg, seq);
         }
         else
         {
-            retcode = hl_push(rs->fifo_morse, msg);
+            retcode = morse_queue_issued(rig, msg, seq);
         }
 
         RETURNFUNC(retcode);
@@ -8232,7 +8263,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     }
 
     // Another VFO bypasses the queue: the thread sends to the current VFO.
-    retcode = morse_send_direct(rig, vfo, msg);
+    retcode = morse_send_direct(rig, vfo, msg, seq);
     RETURNFUNC(retcode);
 }
 
