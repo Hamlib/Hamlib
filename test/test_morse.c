@@ -1074,6 +1074,11 @@ static void cache_cw_mode(RIG *rig)
 struct morse_checkpoints
 {
     int stop_pending;
+    int hold_stop;
+    int release_stop;
+    int before_queue_push;
+    int hold_queue_push;
+    int release_queue_push;
     int send_waiting;
     int before_send_lock;
     int release_send;
@@ -1089,13 +1094,39 @@ static void record_morse_checkpoint(enum morse_checkpoint checkpoint, void *arg)
     {
     case MORSE_STOP_PENDING:
         __atomic_store_n(&state->stop_pending, 1, __ATOMIC_RELEASE);
+
+        if (state->hold_stop)
+        {
+            if (!finished(&state->release_stop))
+            {
+                __atomic_store_n(&state->timed_out, 1, __ATOMIC_RELEASE);
+            }
+        }
+
+        break;
+
+    case MORSE_BEFORE_QUEUE_PUSH:
+        if (state->hold_queue_push)
+        {
+            __atomic_store_n(&state->before_queue_push, 1, __ATOMIC_RELEASE);
+
+            if (!finished(&state->release_queue_push))
+            {
+                __atomic_store_n(&state->timed_out, 1, __ATOMIC_RELEASE);
+            }
+        }
+
         break;
 
     case MORSE_BEFORE_SEND_LOCK:
         if (state->hold_send)
         {
             __atomic_store_n(&state->before_send_lock, 1, __ATOMIC_RELEASE);
-            state->timed_out = !finished(&state->release_send);
+
+            if (!finished(&state->release_send))
+            {
+                __atomic_store_n(&state->timed_out, 1, __ATOMIC_RELEASE);
+            }
         }
 
         break;
@@ -1137,6 +1168,149 @@ static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(
     TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(stub_entered == 0);
     morse_caps.set_vfo = stub_set_vfo;
+    rig_cleanup(rig);
+}
+
+static void test_queued_send_racing_close_is_rejected_and_reopen_is_clean(void)
+{
+    struct morse_checkpoints checkpoint = { .hold_queue_push = 1 };
+    struct direct_send send = { .vfo = RIG_VFO_CURR, .text = "LATE" };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse != NULL);
+    send.rig = rig;
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
+
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(finished(&checkpoint.before_queue_push),
+                 "the queued send passed its mode query");
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->fifo_morse == NULL);
+    __atomic_store_n(&checkpoint.release_queue_push, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&send.done), "the late queued send returns");
+    pthread_join(thread, NULL);
+
+    rig_set_morse_checkpoint(rig, NULL, NULL);
+    TEST_CHECK(!__atomic_load_n(&checkpoint.timed_out, __ATOMIC_ACQUIRE));
+    TEST_CHECK_(send.send_rc == -RIG_EINVAL,
+                "late queued send returned %d", send.send_rc);
+    TEST_CHECK(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 0);
+    TEST_CHECK(sent_equals(""));
+
+    /* Reopen must start with a clean queue and no stale text from the race. */
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "OK") == RIG_OK);
+    wait_until_sent("OK");
+    TEST_CHECK_(sent_equals("OK"), "reopen sent only fresh text");
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_queued_send_during_close_drain_is_rejected(void)
+{
+    struct close_run close_op = { 0 };
+    pthread_t close_thread;
+    FIFO_RIG *fifo;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    cache_cw_mode(rig);
+    fifo = STATE(rig)->fifo_morse;
+    TEST_ASSERT(fifo != NULL);
+
+    pthread_mutex_lock(&fifo->mutex);
+    fifo->data[fifo->tail] = 'A';
+    fifo->tail = (fifo->tail + 1) % HAMLIB_FIFO_SIZE;
+
+    close_op.rig = rig;
+    TEST_ASSERT(pthread_create(&close_thread, NULL, close_rig, &close_op) == 0);
+    TEST_ASSERT_(close_is_draining(rig), "rig_close() is draining the queue");
+
+    /* Close has shut queue admission while draining pre-close text; a new
+     * send must be rejected rather than fall back to direct backend I/O. */
+    TEST_CHECK_(rig_send_morse(rig, RIG_VFO_CURR, "LATE") == -RIG_EINVAL,
+                "send during close drain is rejected");
+    TEST_CHECK_(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 0,
+                "rejected send did not bypass to backend");
+
+    pthread_mutex_unlock(&fifo->mutex);
+    TEST_ASSERT_(finished(&close_op.done), "rig_close() finishes draining");
+    pthread_join(close_thread, NULL);
+    TEST_CHECK(close_op.close_rc == RIG_OK);
+    TEST_CHECK_(sent_equals("A"), "only pre-close queued text was drained");
+    TEST_MSG("sent: \"%s\"", sent);
+    rig_cleanup(rig);
+}
+
+static void test_named_same_vfo_send_racing_close_is_rejected(void)
+{
+    struct morse_checkpoints checkpoint = { .hold_send = 1 };
+    struct direct_send send = { .vfo = RIG_VFO_A, .text = "LATE" };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    send.rig = rig;
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
+
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(finished(&checkpoint.before_send_lock),
+                 "the named-VFO send passed its mode query");
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    __atomic_store_n(&checkpoint.release_send, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&send.done), "the late named-VFO send returns");
+    pthread_join(thread, NULL);
+
+    rig_set_morse_checkpoint(rig, NULL, NULL);
+    TEST_CHECK(!__atomic_load_n(&checkpoint.timed_out, __ATOMIC_ACQUIRE));
+    TEST_CHECK_(send.send_rc == -RIG_EINVAL,
+                "late named-VFO send returned %d", send.send_rc);
+    TEST_CHECK(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 0);
+    rig_cleanup(rig);
+}
+
+static void test_stop_morse_racing_close_skips_freed_fifo_and_closed_backend(
+    void)
+{
+    struct morse_checkpoints checkpoint = { .hold_stop = 1 };
+    struct stop_run stop = { 0 };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse != NULL);
+    stop.rig = rig;
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
+
+    TEST_ASSERT(pthread_create(&thread, NULL, stop_direct, &stop) == 0);
+    TEST_ASSERT_(finished(&checkpoint.stop_pending),
+                 "stop reached checkpoint before touching FIFO");
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->fifo_morse == NULL);
+    __atomic_store_n(&checkpoint.release_stop, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&stop.done), "stop returns cleanly after close");
+    pthread_join(thread, NULL);
+
+    rig_set_morse_checkpoint(rig, NULL, NULL);
+    TEST_CHECK(!__atomic_load_n(&checkpoint.timed_out, __ATOMIC_ACQUIRE));
+    TEST_CHECK_(stop.stop_rc == -RIG_EINVAL,
+                "stop after close returned %d", stop.stop_rc);
+    TEST_CHECK_(__atomic_load_n(&stop_calls, __ATOMIC_ACQUIRE) == 0,
+                "backend stop_morse must not run on a closed rig");
+
+    /* Confirm morse_stop_pending balanced back to 0 so reopen+send works. */
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    wait_until_sent("E");
+    TEST_CHECK(sent_equals("E"));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
 }
 
@@ -1967,6 +2141,14 @@ TEST_LIST =
       test_close_cancels_alternate_vfo_send_with_worker },
     { "direct_send_waiting_for_the_lock_after_close",
       test_direct_send_waiting_for_the_lock_after_close },
+    { "queued_send_racing_close_is_rejected_and_reopen_is_clean",
+      test_queued_send_racing_close_is_rejected_and_reopen_is_clean },
+    { "queued_send_during_close_drain_is_rejected",
+      test_queued_send_during_close_drain_is_rejected },
+    { "named_same_vfo_send_racing_close_is_rejected",
+      test_named_same_vfo_send_racing_close_is_rejected },
+    { "stop_morse_racing_close_skips_freed_fifo_and_closed_backend",
+      test_stop_morse_racing_close_skips_freed_fifo_and_closed_backend },
     { "close_sends_text_queued_just_before_it",
       test_close_sends_text_queued_just_before_it },
     { "close_returns_when_the_radio_takes_no_more_text",

@@ -32,8 +32,17 @@ void initFIFO(FIFO_RIG *fifo)
 {
     fifo->head = 0;
     fifo->tail = 0;
-    static pthread_mutex_t t = PTHREAD_MUTEX_INITIALIZER;
-    fifo->mutex = t;
+    pthread_mutex_init(&fifo->mutex, NULL);
+}
+
+void destroyFIFO(FIFO_RIG *fifo)
+{
+    if (fifo == NULL)
+    {
+        return;
+    }
+
+    pthread_mutex_destroy(&fifo->mutex);
 }
 
 void resetFIFO(FIFO_RIG *fifo)
