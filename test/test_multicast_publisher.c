@@ -1,5 +1,5 @@
 /*
- * Tests of the multicast publisher that need a system call to fail: the
+ * Tests of multicast worker lifetimes and I/O failures. On POSIX the
  * program is built with its own copy of src/network.c, which calls the hooks
  * below in place of send(), setsockopt(), rig_monotonic_ms(), hl_usleep(),
  * pthread_create() and pthread_join().
@@ -561,6 +561,27 @@ static void test_publisher_stopped_before_its_thread_runs_ends(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
 }
+
+static void test_receiver_stopped_before_its_thread_runs(void)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+
+    TEST_ASSERT(rig != NULL);
+    reset_hooks();
+    new_thread_is_held = 1;
+    TEST_ASSERT(network_multicast_receiver_start(rig, "239.255.0.1", 0) == RIG_OK);
+    new_thread_is_held = 0;
+    TEST_CHECK(__atomic_load_n(&STATE(rig)->multicast_receiver_run,
+                               __ATOMIC_ACQUIRE));
+    TEST_CHECK(!__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE));
+    alarm(5);
+    TEST_CHECK(network_multicast_receiver_stop(rig) == RIG_OK);
+    alarm(0);
+    TEST_CHECK(__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE));
+    TEST_CHECK(!STATE(rig)->multicast_receiver_run);
+    TEST_CHECK(STATE(rig)->multicast_receiver_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
 #else
 #include "asyncpipe.h"
 
@@ -641,6 +662,8 @@ TEST_LIST =
     { "full_pipe_releases_overlapped_write",
       test_full_pipe_releases_overlapped_write },
 #else
+    { "receiver_stopped_before_its_thread_runs",
+      test_receiver_stopped_before_its_thread_runs },
     { "writer_gives_up_a_record_the_queue_does_not_take",
       test_writer_gives_up_a_record_the_queue_does_not_take },
 #ifndef __ANDROID__
