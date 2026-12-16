@@ -59,6 +59,13 @@ static char sent[256];
 static vfo_t vfo_calls[8];
 static int vfo_call_count;
 
+/* The current VFO at each send_morse() call, in order. */
+static vfo_t sent_on[8];
+
+/* Like icom_set_vfo(), stub_set_vfo() then moves the current VFO in the
+ * rig state, before it holds (if asked) or returns. */
+static int stub_set_vfo_moves_current;
+
 /* With stub_get_mode_waits_for_stop, the mode query holds until a stop has
  * been requested, like a backend waiting on the radio's answer while
  * rig_stop_morse() comes in. */
@@ -213,6 +220,12 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
     pthread_mutex_lock(&sent_lock);
     strncat(sent, msg, sizeof(sent) - strlen(sent) - 1);
+
+    if (send_calls < (int)(sizeof(sent_on) / sizeof(sent_on[0])))
+    {
+        sent_on[send_calls] = rig_get_current_vfo_state(rig);
+    }
+
     send_calls++;
 
     if ((int) strlen(msg) > longest_send)
@@ -244,6 +257,11 @@ static int stub_set_vfo_rc;
 
 static int stub_set_vfo(RIG *rig, vfo_t vfo)
 {
+    if (stub_set_vfo_moves_current && stub_set_vfo_rc == RIG_OK)
+    {
+        rig_set_current_vfo_state(rig, vfo);
+    }
+
     hold_if_asked(rig);
     pthread_mutex_lock(&sent_lock);
 
@@ -301,6 +319,7 @@ static void reset_test_state(void)
     __atomic_store_n(&stub_get_mode_waits_for_stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_get_mode_waiting, 0, __ATOMIC_RELEASE);
     stub_set_vfo_rc = RIG_OK;
+    stub_set_vfo_moves_current = 0;
     morse_caps.morse_qsize = 0;
     morse_caps.set_vfo = stub_set_vfo;
     morse_caps.stop_morse = stub_stop_morse;
@@ -1052,6 +1071,68 @@ static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void
     rig_cleanup(rig);
 }
 
+/* A send to VFO B switches the rig there, which (as on Icom) makes B the
+ * current VFO in the rig state until it switches back.  A second send to
+ * B that looks meanwhile must not take B for the current VFO and queue
+ * its text: the Morse thread would send it once the rig is back on A.
+ * Whether B is current is decided under the rig lock instead. */
+static void test_send_to_a_vfo_another_send_switched_to_goes_there(void)
+{
+    struct direct_send first = { 0 };
+    struct direct_send second = { 0 };
+    pthread_t first_thread, second_thread;
+    RIG *rig = open_test_rig();
+    int i;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->fifo_morse != NULL);
+    /* CW is cached on both VFOs, so the second send's mode query does not
+     * wait for the rig lock the first send holds. */
+    rig_set_current_vfo_state(rig, RIG_VFO_B);
+    cache_cw_mode(rig);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    cache_cw_mode(rig);
+    stub_set_vfo_moves_current = 1;
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+
+    first.rig = rig;
+    first.vfo = RIG_VFO_B;
+    first.text = "E";
+    TEST_ASSERT(pthread_create(&first_thread, NULL, send_direct, &first) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "the first send is switching to VFO B");
+    TEST_ASSERT(rig_get_current_vfo_state(rig) == RIG_VFO_B);
+
+    second.rig = rig;
+    second.vfo = RIG_VFO_B;
+    second.text = "T";
+    TEST_ASSERT(pthread_create(&second_thread, NULL, send_direct, &second) == 0);
+
+    /* The old code queued the text at once; the new one waits for the rig
+     * lock and decides then, which is right whenever it gets there. */
+    for (i = 0; i < 20 && !__atomic_load_n(&second.done, __ATOMIC_ACQUIRE); i++)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    release_stub();
+    TEST_ASSERT_(finished(&first.done), "the first send returns within 5 s");
+    TEST_ASSERT_(finished(&second.done), "the second send returns within 5 s");
+    pthread_join(first_thread, NULL);
+    pthread_join(second_thread, NULL);
+    TEST_CHECK(first.send_rc == RIG_OK);
+    TEST_CHECK(second.send_rc == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+
+    TEST_CHECK(sent_equals("ET"));
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(send_calls == 2 && sent_on[0] == RIG_VFO_B
+                && sent_on[1] == RIG_VFO_B,
+                "both texts went out on VFO B (%s, %s)",
+                rig_strvfo(sent_on[0]), rig_strvfo(sent_on[1]));
+    rig_cleanup(rig);
+}
+
 /* A text the filter empties has nothing to send to the other VFO, so the
  * rig is not switched there and back for it. */
 static void test_direct_send_of_nothing_leaves_the_vfo_alone(void)
@@ -1597,6 +1678,8 @@ TEST_LIST =
       test_direct_send_stopped_before_the_lock_leaves_the_vfo_alone },
     { "queued_send_stopped_during_the_mode_query_is_dropped",
       test_queued_send_stopped_during_the_mode_query_is_dropped },
+    { "send_to_a_vfo_another_send_switched_to_goes_there",
+      test_send_to_a_vfo_another_send_switched_to_goes_there },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",

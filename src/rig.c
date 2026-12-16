@@ -8087,7 +8087,8 @@ static int morse_chunk_size(const RIG *rig)
  * The text is filtered as the queue filters it (hl_morse_char()) first:
  * on the FTX-1, "2\n" must play memory 2 here too, not be stored as text.
  * A send to another VFO switches to it and back under the same lock, so
- * no other call sees the rig on the wrong VFO in between.  seq is the stop
+ * no other call sees the rig on the wrong VFO in between; text for the
+ * current VFO goes to the Morse queue if there is one.  seq is the stop
  * count rig_send_morse() was called under: a stop since then drops msg.
  */
 static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
@@ -8138,7 +8139,16 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
     curr_vfo = rig_get_current_vfo_state(rig);
     switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
 
-    // The current VFO may have changed since rig_send_morse() looked.
+    // The rig is on that VFO and no other send can move it now: the Morse
+    // thread sends there, after the text already queued.
+    if (!switch_vfo && STATE(rig)->fifo_morse != NULL)
+    {
+        retcode = morse_queue_issued(rig, text, seq);
+        LOCK(0);
+        free(text);
+        return retcode;
+    }
+
     if (switch_vfo && caps->set_vfo == NULL)
     {
         retcode = -RIG_ENAVAIL;
@@ -8240,30 +8250,20 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    // The Morse thread sends to the current VFO.  Without one (rig opened
+    // with skip_init) there is no queue, so the text goes directly; so does
+    // text for a named VFO, which morse_send_direct() queues only if that
+    // VFO is current once it holds the rig lock: before, another send may
+    // have switched the rig to it for a moment.
+    if (vfo == RIG_VFO_CURR && rs->fifo_morse != NULL)
     {
-        // Without a Morse thread (rig opened with skip_init) there is no
-        // queue, so send directly.
-        if (rs->fifo_morse == NULL)
-        {
-            retcode = morse_send_direct(rig, vfo, msg, seq);
-        }
-        else
-        {
-            retcode = morse_queue_issued(rig, msg, seq);
-        }
-
-        RETURNFUNC(retcode);
+        retcode = morse_queue_issued(rig, msg, seq);
+    }
+    else
+    {
+        retcode = morse_send_direct(rig, vfo, msg, seq);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    // Another VFO bypasses the queue: the thread sends to the current VFO.
-    retcode = morse_send_direct(rig, vfo, msg, seq);
     RETURNFUNC(retcode);
 }
 
