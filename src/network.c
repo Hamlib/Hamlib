@@ -1207,9 +1207,6 @@ static void *multicast_publisher(void *arg)
 {
     unsigned char record[MULTICAST_PUBLISHER_RECORD_SIZE];
     char snapshot_buffer[HAMLIB_MAX_SNAPSHOT_PACKET_SIZE];
-#ifdef __MINGW32__
-    char ip4[32];
-#endif
 
     /* Not in the rig state yet when this thread starts */
     multicast_publisher_priv_data *mcast_publisher_priv = arg;
@@ -1225,17 +1222,6 @@ static void *multicast_publisher(void *arg)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Starting multicast publisher\n", __FILE__,
               __LINE__);
-
-#ifdef __MINGW32__
-
-    if (!is_networked(ip4, sizeof(ip4)))
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: no IPV4 network detected...multicast disabled\n",
-                  __func__);
-        return NULL;
-    }
-
-#endif
 
     snapshot_init();
 
