@@ -8880,13 +8880,13 @@ int rig_async_data_handler_start(RIG *rig,
     async_data_handler_priv->args.rig = rig;
     // Raised before the thread exists, so this write does not race the thread
     RIGPORT(rig)->asyncio = 1;
-    rs->async_data_handler_thread_run = 1;
+    async_handler_set_running(rs, 1);
     int err = thread_start(&async_data_handler_priv->thread_id,
                            async_data_handler, &async_data_handler_priv->args);
 
     if (err)
     {
-        rs->async_data_handler_thread_run = 0;
+        async_handler_set_running(rs, 0);
         free(rs->async_data_handler_priv_data);
         rs->async_data_handler_priv_data = NULL;
         port_cleanup_async(RIGPORT(rig));
@@ -8965,7 +8965,7 @@ static int async_data_handler_stop(RIG *rig)
 
     ENTERFUNC;
 
-    rs->async_data_handler_thread_run = 0;
+    async_handler_set_running(rs, 0);
 
     async_data_handler_priv = (async_data_handler_priv_data *)
                               rs->async_data_handler_priv_data;
@@ -9073,7 +9073,7 @@ static void *async_data_handler(void *arg)
     // TODO: add initial support for async in Kenwood kenwood_transaction (+one) functions -> add transaction_active flag usage
     // TODO: add initial support for async in Yaesu newcat_get_cmd/set_cmd (+validate) functions -> add transaction_active flag usage
 
-    while (rs->async_data_handler_thread_run)
+    while (async_handler_is_running(rs))
     {
         int frame_length;
         int async_frame;

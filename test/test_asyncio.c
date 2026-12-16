@@ -106,7 +106,7 @@ static int stub_read_frame_direct(RIG *rig, size_t buffer_length,
     __atomic_store_n(&reader_waits_for_frame, 1, __ATOMIC_RELEASE);
 
     /* Keep the reader alive until the normal stop path asks it to exit. */
-    while (STATE(rig)->async_data_handler_thread_run)
+    while (async_handler_is_running(STATE(rig)))
     {
         if (__atomic_exchange_n(&reader_gets_async_frame, 0, __ATOMIC_ACQ_REL))
         {
@@ -343,7 +343,7 @@ static void test_reader_owns_port_only_while_running(void)
     TEST_CHECK(backend_opened_in_direct_mode);
     TEST_CHECK(RIGPORT(rig)->asyncio);
     TEST_CHECK(port_async_is_prepared(RIGPORT(rig)));
-    TEST_CHECK(STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(async_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data != NULL);
     TEST_CHECK(read_block(RIGPORT(rig), &received, 1) == 1);
     TEST_CHECK(received == TEST_FRAME_BYTE);
@@ -353,7 +353,7 @@ static void test_reader_owns_port_only_while_running(void)
     TEST_CHECK(backend_closed_in_direct_mode);
     TEST_CHECK(!RIGPORT(rig)->asyncio);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
-    TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(!async_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
@@ -778,7 +778,7 @@ static void test_disabled_async_never_prepares_routing(void)
     TEST_CHECK(backend_opened_in_direct_mode);
     TEST_CHECK(!RIGPORT(rig)->asyncio);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
-    TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(!async_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
 
     TEST_CHECK(rig_close(rig) == RIG_OK);
@@ -803,7 +803,7 @@ static void test_skip_init_never_prepares_routing(void)
     TEST_CHECK(backend_opened_in_direct_mode);
     TEST_CHECK(!RIGPORT(rig)->asyncio);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
-    TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(!async_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
 
     TEST_CHECK(rig_close(rig) == RIG_OK);
@@ -825,7 +825,7 @@ static void test_rig_close_with_skip_init_stops_the_reader(void)
     frame_sent = 0;
     TEST_ASSERT(rig != NULL);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
-    TEST_ASSERT(STATE(rig)->async_data_handler_thread_run);
+    TEST_ASSERT(async_handler_is_running(STATE(rig)));
 #ifndef _WIN32
     pipe_fd[0] = RIGPORT(rig)->fd_sync_read;
     pipe_fd[1] = RIGPORT(rig)->fd_sync_write;
@@ -839,7 +839,7 @@ static void test_rig_close_with_skip_init_stops_the_reader(void)
 
     TEST_CHECK(status == RIG_OK);
     /* Fatal: rig_cleanup() would free the memory a remaining reader uses. */
-    TEST_ASSERT_(!STATE(rig)->async_data_handler_thread_run
+    TEST_ASSERT_(!async_handler_is_running(STATE(rig))
                  && STATE(rig)->async_data_handler_priv_data == NULL,
                  "the reader still runs on the closed port");
     TEST_CHECK(!RIGPORT(rig)->asyncio);
@@ -868,7 +868,7 @@ static void test_failed_reader_start_rolls_back_state(void)
                == -RIG_EINTERNAL);
     TEST_CHECK(!RIGPORT(rig)->asyncio);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
-    TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(!async_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
 
     TEST_CHECK(port_close(RIGPORT(rig), RIGPORT(rig)->type.rig) == RIG_OK);
@@ -913,7 +913,7 @@ static void test_second_rig_open_stops_the_reader(void)
 #endif
 
     TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
-    TEST_ASSERT_(!STATE(rig)->async_data_handler_thread_run
+    TEST_ASSERT_(!async_handler_is_running(STATE(rig))
                  && STATE(rig)->async_data_handler_priv_data == NULL,
                  "the reader still runs on the closed port");
     TEST_CHECK(!RIGPORT(rig)->asyncio);
@@ -929,7 +929,7 @@ static void test_second_rig_open_stops_the_reader(void)
 #endif
 
     TEST_CHECK(rig_open(rig) == RIG_OK);
-    TEST_CHECK(STATE(rig)->async_data_handler_thread_run);
+    TEST_CHECK(async_handler_is_running(STATE(rig)));
     TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
