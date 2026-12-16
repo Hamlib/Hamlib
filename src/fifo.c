@@ -104,13 +104,12 @@ int hl_peek(FIFO_RIG *fifo)
 {
     if (fifo == NULL) { return -1; }
 
-    if (fifo->tail < 0 || fifo->head < 0) { return -1; }
-
-    if (fifo->tail > 1023 || fifo->head > 1023) { return -1; }
-
+    // head and tail change under the mutex, so they are read under it too
     pthread_mutex_lock(&fifo->mutex);
 
-    if (fifo->tail == fifo->head)
+    if (fifo->tail < 0 || fifo->head < 0
+            || fifo->tail >= HAMLIB_FIFO_SIZE || fifo->head >= HAMLIB_FIFO_SIZE
+            || fifo->tail == fifo->head)
     {
         pthread_mutex_unlock(&fifo->mutex);
         return -1;
