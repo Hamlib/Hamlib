@@ -3134,7 +3134,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     LOCK(1);
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    rig_debug(RIG_DEBUG_CACHE, "%s: depth=%d\n", __func__, rs->depth);
+    rig_debug(RIG_DEBUG_CACHE, "%s: depth=%d\n", __func__,
+              HAMLIB_DEPTH_LOAD(rig));
 
     // there are some rigs that can't get VFOA freq while VFOB is transmitting
     // so we'll return the cached VFOA freq for them
