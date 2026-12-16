@@ -9512,117 +9512,120 @@ static void *morse_data_handler(void *arg)
 
     c = calloc(1, qsize + 1);
 
-    while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
-            && (morse_handler_is_running(rs)
-                || hl_peek(rs->fifo_morse) >= 0))
+    while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE))
     {
-        int n = 0;
+        /* Read before the queue: text queued before rig_close() cleared
+         * the flag is still taken, and then sent or dropped below. */
+        int running = morse_handler_is_running(rs);
         int seq = 0;
+        int n = morse_take_queued(rig, c, qsize, &seq);
 
-        if (hl_peek(rs->fifo_morse) >= 0)
+        if (n == 0)
         {
-            // rig_stop_morse() may empty the queue meanwhile
-            n = morse_take_queued(rig, c, qsize, &seq);
+            if (!running)
+            {
+                break;
+            }
+
+            hl_usleep(100 * 1000);
+            continue;
         }
 
-        if (n > 0)
-        {
 #if 0
 // this does not work well at all -- rigs do not queue keyspd so any change is immediate
 // don't know if we can ever implement this
-            char *p;
-            // if we have + or - we will adjust speed and send before/speed/after which hopefully works
-            // I suspect some rigs will change speed immediately and not wait for queued character to flush
-            morse_data_handler_priv_data *morse_data_handler_priv =
-                (morse_data_handler_priv_data *) rs->morse_data_handler_priv_data;
-            value_t keyspd;
-            keyspd.i = morse_data_handler_priv->keyspd;
+        char *p;
+        // if we have + or - we will adjust speed and send before/speed/after which hopefully works
+        // I suspect some rigs will change speed immediately and not wait for queued character to flush
+        morse_data_handler_priv_data *morse_data_handler_priv =
+            (morse_data_handler_priv_data *) rs->morse_data_handler_priv_data;
+        value_t keyspd;
+        keyspd.i = morse_data_handler_priv->keyspd;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                  keyspd.i);
+
+        if ((p = strchr(c, '+')) || (p = strchr(c, '-')))
+        {
+            HAMLIB_TRACE;
+            char spdchg = *p;
+            *p = 0;
+
+            if (strlen(c) > 0) { rig->caps->send_morse(rig, RIG_VFO_CURR, c); }
+
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                      keyspd.i);
+            keyspd.i += spdchg == '+' ? 5 : -5;
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
                       keyspd.i);
 
-            if ((p = strchr(c, '+')) || (p = strchr(c, '-')))
+            while (p[1] == '+' || p[1] == '-')
             {
                 HAMLIB_TRACE;
-                char spdchg = *p;
-                *p = 0;
-
-                if (strlen(c) > 0) { rig->caps->send_morse(rig, RIG_VFO_CURR, c); }
-
+                keyspd.i += p[1] == '+' ? 5 : -5;
                 rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
                           keyspd.i);
-                keyspd.i += spdchg == '+' ? 5 : -5;
-                rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                          keyspd.i);
-
-                while (p[1] == '+' || p[1] == '-')
-                {
-                    HAMLIB_TRACE;
-                    keyspd.i += p[1] == '+' ? 5 : -5;
-                    rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                              keyspd.i);
-                    p++;
-                }
-
                 p++;
-                rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                          keyspd.i);
-                rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD,  keyspd);
-                morse_data_handler_priv->keyspd = keyspd.i;
-                memmove(c, p, p - c + 1);
             }
+
+            p++;
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                      keyspd.i);
+            rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD,  keyspd);
+            morse_data_handler_priv->keyspd = keyspd.i;
+            memmove(c, p, p - c + 1);
+        }
 
 #endif
 
-            if (strlen(c) > 0)
+        if (strlen(c) > 0)
+        {
+            int nloops = 10;
+
+            morse_busy_store(rs, true);
+            morse_send_lock(rig, seq);
+
+            /* A stop, or a close that gave up on the queue, may have
+             * come while this text waited for the lock. */
+            if (__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
+                    || rig_morse_abort_requested(rig))
             {
-                int nloops = 10;
-
-                morse_busy_store(rs, true);
-                morse_send_lock(rig, seq);
-
-                /* A stop, or a close that gave up on the queue, may have
-                 * come while this text waited for the lock. */
-                if (__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
-                        || rig_morse_abort_requested(rig))
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: dropped %d characters "
+                          "taken before a stop\n", __func__, n);
+            }
+            else
+            {
+                do
                 {
-                    rig_debug(RIG_DEBUG_VERBOSE, "%s: dropped %d characters "
-                              "taken before a stop\n", __func__, n);
-                }
-                else
-                {
-                    do
+                    result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
+
+                    if (result != RIG_OK)
                     {
-                        result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
+                        rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__,
+                                  rigerror(result));
 
-                        if (result != RIG_OK)
+                        if (result == -RIG_EINVAL)
                         {
-                            rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__,
-                                      rigerror(result));
-
-                            if (result == -RIG_EINVAL)
-                            {
-                                // severe error -- so flush it and stop
-                                resetFIFO(rs->fifo_morse);
-                                nloops = 0;
-                            }
-
-                            hl_usleep(100 * 1000);
+                            // severe error -- so flush it and stop
+                            resetFIFO(rs->fifo_morse);
+                            nloops = 0;
                         }
 
-                        //wait_morse_ptt(rig, RIG_VFO_CURR);
-
+                        hl_usleep(100 * 1000);
                     }
-                    while (result != RIG_OK && !rig_morse_abort_requested(rig)
-                           && --nloops > 0);
-                }
 
-                rig_lock(rig, 0);
-                morse_busy_store(rs, false);
+                    //wait_morse_ptt(rig, RIG_VFO_CURR);
 
-                if (nloops == 0)
-                {
-                    rig_debug(RIG_DEBUG_ERR, "%s: send_morse failed\n", __func__);
                 }
+                while (result != RIG_OK && !rig_morse_abort_requested(rig)
+                       && --nloops > 0);
+            }
+
+            rig_lock(rig, 0);
+            morse_busy_store(rs, false);
+
+            if (nloops == 0)
+            {
+                rig_debug(RIG_DEBUG_ERR, "%s: send_morse failed\n", __func__);
             }
         }
 
