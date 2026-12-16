@@ -225,7 +225,9 @@ static void *pstrotator_handler_start(void *arg)
     while (pstrotator_handler_priv->pstrotator_handler_thread_run)
     {
         int az = 0, el = 0;
-        char buf[256];
+        /* A 256-byte report plus the NUL: Winsock fails a datagram larger
+         * than the buffer (WSAEMSGSIZE) instead of truncating it. */
+        char buf[257];
 
         if (readPacket(priv->sockfd2, buf, sizeof(buf), 1,
                        priv->have_peer ? &priv->peer : NULL) < 0)

@@ -260,8 +260,9 @@ static void test_report_from_another_host_is_dropped(void)
     rot_cleanup(rot);
 }
 
-/* The report is as long as the receiver's buffer and carries the azimuth
- * itself, so the position only changes if that report was read. */
+/* The report is the longest the receiver takes whole, 256 bytes, and
+ * carries the azimuth itself, so the position only changes if that report
+ * was read. */
 static void test_report_filling_the_buffer_is_applied(void)
 {
     char full[256];
