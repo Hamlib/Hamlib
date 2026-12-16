@@ -627,12 +627,12 @@ static enum multicast_publisher_write_outcome multicast_publisher_write_data(
 
     if (!stopping)
     {
-        *result = async_pipe_write(mcast_publisher_args->data_pipe, data,
-                                   length, MULTICAST_DATA_PIPE_TIMEOUT_MILLIS);
+        *result = async_pipe_write_quiet(
+                      mcast_publisher_args->data_pipe, data, length,
+                      MULTICAST_DATA_PIPE_TIMEOUT_MILLIS, error);
     }
 
     pthread_cleanup_pop(1);
-    *error = 0;
 
     if (stopping)
     {
@@ -1027,9 +1027,15 @@ static int multicast_publisher_write_record(RIG *rig, size_t length,
         break;
 
     case MULTICAST_PUBLISHER_WRITE_FAILED:
+#if defined(WIN32) && defined(HAVE_WINDOWS_H)
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: multicast pipe write failed, result=%d, Windows error %d\n",
+                  __func__, (int) result, error);
+#else
         rig_debug(RIG_DEBUG_ERR,
                   "%s: error writing to multicast publisher data pipe, result=%d, err=%s\n",
                   __func__, (int) result, error != 0 ? strerror(error) : "-");
+#endif
         break;
 
     case MULTICAST_PUBLISHER_WRITE_SHORT:
