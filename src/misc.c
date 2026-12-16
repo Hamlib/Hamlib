@@ -2138,17 +2138,23 @@ vfo_t HAMLIB_API vfo_fixup_current2a(RIG *rig, vfo_t vfo,
 // Hamlib uses VFO_A  and VFO_B as TX/RX as of 2021-04-13
 // So we map these to Main/Sub as required
 // We need to add some exceptions to this like the ID-5100
-vfo_t HAMLIB_API vfo_fixup_from_snapshot(
+static vfo_t vfo_fixup_worker(
     RIG *rig, vfo_t vfo, split_t split,
     const struct rig_cache_routing_snapshot *routing,
-    const char *func, int line)
+    const char *func, int line, int log)
 {
+    // the name its messages have always carried
+    static const char name[] = "vfo_fixup_from_snapshot";
     const struct rig_state *rs = STATE(rig);
     vfo_t currvfo = routing->current_vfo;
 
-    rig_debug(RIG_DEBUG_TRACE, "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
-              __func__, func, line,
-              rig_strvfo(vfo), rig_strvfo(currvfo), split);
+    if (log)
+    {
+        rig_debug(RIG_DEBUG_TRACE,
+                  "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
+                  name, func, line,
+                  rig_strvfo(vfo), rig_strvfo(currvfo), split);
+    }
 
     if (rig->caps->rig_model == RIG_MODEL_ID5100
             || rig->caps->rig_model == RIG_MODEL_IC9700)
@@ -2195,7 +2201,11 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
 
     if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
     {
-        rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", __func__);
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", name);
+        }
+
         return vfo;  // don't modify vfo for RIG_VFO_CURR
     }
 
@@ -2237,8 +2247,13 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
     {
         int satmode = routing->satmode;
 
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", __func__,
-                  __LINE__, split, rig_strvfo(vfo), rig_strvfo(routing->tx_vfo));
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE,
+                      "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", name,
+                      __LINE__, split, rig_strvfo(vfo),
+                      rig_strvfo(routing->tx_vfo));
+        }
 
         if (VFO_HAS_MAIN_SUB_ONLY && !split && !satmode && vfo != RIG_VFO_B) { vfo = RIG_VFO_MAIN; }
 
@@ -2250,9 +2265,12 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
 
         else if (VFO_HAS_A_B_ONLY) { vfo = split ? RIG_VFO_B : RIG_VFO_A; }
 
-        rig_debug(RIG_DEBUG_TRACE,
-                  "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n", __func__,
-                  rig_strvfo(vfo), split, satmode);
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_TRACE,
+                      "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n",
+                      name, rig_strvfo(vfo), split, satmode);
+        }
     }
     else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
@@ -2261,9 +2279,27 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
         if (VFO_HAS_MAIN_SUB_ONLY) { vfo = RIG_VFO_SUB; }
     }
 
-    rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", __func__, rig_strvfo(vfo));
+    if (log)
+    {
+        rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", name, rig_strvfo(vfo));
+    }
 
     return vfo;
+}
+
+vfo_t HAMLIB_API vfo_fixup_from_snapshot(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *routing,
+    const char *func, int line)
+{
+    return vfo_fixup_worker(rig, vfo, split, routing, func, line, 1);
+}
+
+vfo_t vfo_fixup_from_snapshot_quiet(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *routing)
+{
+    return vfo_fixup_worker(rig, vfo, split, routing, NULL, 0, 0);
 }
 
 vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
