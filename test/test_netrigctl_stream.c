@@ -5061,6 +5061,7 @@ void test_each_handle_advertises_its_servers_tones(void)
     RIG *first;
     RIG *second;
     RIG *quisk;
+    char pathname[64];
 
     if (start_rigctld(&proc) < 0)
     {
@@ -5102,12 +5103,15 @@ void test_each_handle_advertises_its_servers_tones(void)
                                      server_caps->dcs_list),
                 "the first handle's tones changed when the second was freed");
 
+    /* Reopened against the front, the handle's arrays get the shorter
+     * lists, which only end where they should if each is terminated. */
     TEST_CHECK(rig_close(first) == RIG_OK);
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", front.port);
+    rig_set_conf(first, rig_token_lookup(first, "rig_pathname"), pathname);
     TEST_ASSERT(rig_open(first) == RIG_OK);
     TEST_CHECK_(first->caps == first_caps
-                && handle_advertises(first, server_caps->ctcss_list,
-                                     server_caps->dcs_list),
-                "the tones did not survive a reopen");
+                && handle_advertises(first, front_ctcss, front_dcs),
+                "a reopen did not replace the tones");
     rig_close(first);
     rig_cleanup(first);
 
