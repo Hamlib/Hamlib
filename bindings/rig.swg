@@ -46,6 +46,14 @@
 %apply int *OUTPUT { split_t * };
 %apply unsigned int *OUTPUT { vfo_t * };
 
+#ifdef SWIGPYTHON
+/* Rig.caps points at memory the Rig may own: netrigctl and quisk give each
+ * handle its own caps, which rig_cleanup() frees.  The Python property
+ * below returns the caps with a reference to their Rig, so the Rig is not
+ * freed while the caps are still in use. */
+%rename(_caps) Rig::caps;
+#endif
+
 %inline %{
 
 #pragma SWIG nowarn=451
@@ -455,6 +463,19 @@ int rig_spectrum_cb_python(RIG *rig, struct rig_spectrum_line *rig_spectrum_line
 
 #ifndef SWIGJAVA
 %apply char *OUTPUT { char *returnstr };
+#endif
+
+#ifdef SWIGPYTHON
+%extend Rig {
+%pythoncode %{
+    @property
+    def caps(self):
+        caps = self._caps
+        if caps is not None:
+            caps._rig = self
+        return caps
+%}
+}
 #endif
 
 /*
