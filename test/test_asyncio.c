@@ -400,6 +400,13 @@ static void *close_rig(void *arg)
     return NULL;
 }
 
+static void *open_again(void *arg)
+{
+    close_status = rig_open((RIG *) arg);
+    __atomic_store_n(&close_returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 /* The debug lock is one for the process.  With it lost, or held by a reader
  * that nothing stops, the next test that logs would hang if it ran in this
  * process, as it does with --no-exec. */
@@ -409,16 +416,15 @@ static void fail_and_end_process(const char *what)
     exit(EXIT_FAILURE);
 }
 
-/* rig_close() on its own thread, so that a hang fails the test instead of
- * stopping it. */
-static int rig_close_returns(RIG *rig, pthread_t *closer)
+static int shutdown_returns(RIG *rig, pthread_t *closer,
+                            void *(*operation)(void *))
 {
     __atomic_store_n(&close_returned, 0, __ATOMIC_RELEASE);
 
-    if (pthread_create(closer, NULL, close_rig, rig) != 0)
+    if (pthread_create(closer, NULL, operation, rig) != 0)
     {
         /* The reader a test holds in a callback stays there. */
-        fail_and_end_process("no thread for rig_close()");
+        fail_and_end_process("no thread for shutdown");
     }
 
     return wait_for(&close_returned);
@@ -428,12 +434,10 @@ static int rig_close_returns(RIG *rig, pthread_t *closer)
 static int hold_reader_in_log(enum rig_debug_level_e level, rig_ptr_t arg,
                               const char *fmt, va_list ap)
 {
-    (void) level;
     (void) arg;
-    (void) fmt;
     (void) ap;
 
-    if (!pthread_equal(pthread_self(), test_thread))
+    if (level == RIG_DEBUG_ERR && strstr(fmt, "%02000d") != NULL)
     {
         __atomic_store_n(&reader_in_log, 1, __ATOMIC_RELEASE);
 
@@ -455,25 +459,77 @@ static void *log_one_error(void *arg)
     return NULL;
 }
 
+static int morse_sending;
+static int morse_logging;
+static int morse_finished;
+
+static int stub_get_cw_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
+                            pbwidth_t *width)
+{
+    (void) rig;
+    (void) vfo;
+    *mode = RIG_MODE_CW;
+    *width = 500;
+    return RIG_OK;
+}
+
+static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
+{
+    (void) vfo;
+    (void) msg;
+    __atomic_store_n(&morse_sending, 1, __ATOMIC_RELEASE);
+
+    if (wait_for(&reader_in_log))
+    {
+        __atomic_store_n(&morse_logging, 1, __ATOMIC_RELEASE);
+        rig_debug(RIG_DEBUG_VERBOSE, "Morse send complete\n");
+        __atomic_store_n(&morse_finished, port_async_is_prepared(RIGPORT(rig)),
+                         __ATOMIC_RELEASE);
+    }
+
+    return RIG_OK;
+}
+
 /* Stopping the reader cancels its thread.  A reader cancelled while it logs
  * must not keep the debug lock, or every later rig_debug() call would hang. */
-static void test_reader_stopped_while_logging_releases_debug_lock(void)
+static void check_shutdown_while_logging(int reopen)
 {
-    RIG *rig = new_test_rig(1);
+    static struct rig_caps caps;
+    RIG *rig;
     pthread_t closer;
     pthread_t logger;
 
+    if (reopen)
+    {
+        rig = new_variant_rig(&caps, RIG_MAKE_MODEL(RIG_DUMMY, 996),
+                              RIG_PORT_NONE, stub_read_frame_direct);
+        caps.get_mode = stub_get_cw_mode;
+        caps.send_morse = stub_send_morse;
+        __atomic_store_n(&morse_sending, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&morse_logging, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&morse_finished, 0, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        rig = new_test_rig(1);
+    }
+
     TEST_ASSERT(rig != NULL);
-    test_thread = pthread_self();
-    /* Only error messages reach the callback. */
-    rig_set_debug(RIG_DEBUG_ERR);
+    rig_set_debug(RIG_DEBUG_VERBOSE);
     rig_set_debug_callback(hold_reader_in_log, NULL);
     __atomic_store_n(&hold_reader_log, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&reader_in_log, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&log_returned, 0, __ATOMIC_RELEASE);
     /* The reader has no frame to deliver, it only waits. */
     frame_sent = 1;
 
     TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    if (reopen)
+    {
+        TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+        TEST_ASSERT(wait_for(&morse_sending));
+    }
 
     /* Only now: rig_open() logs too, and would wait for the held lock. */
     __atomic_store_n(&reader_logs_error, 1, __ATOMIC_RELEASE);
@@ -483,14 +539,27 @@ static void test_reader_stopped_while_logging_releases_debug_lock(void)
         fail_and_end_process("the reader logged no error");
     }
 
-    /* The callback holds the reader, and the lock, until this has returned. */
-    if (!rig_close_returns(rig, &closer))
+    if (reopen && !wait_for(&morse_logging))
     {
-        fail_and_end_process(
-            "rig_close() does not stop a reader that is logging");
+        fail_and_end_process("Morse sender did not reach the reader's log");
+    }
+
+    /* The callback holds the reader, and the lock, until this has returned. */
+    if (!shutdown_returns(rig, &closer, reopen ? open_again : close_rig))
+    {
+        fail_and_end_process("shutdown waits for the reader's debug lock");
     }
 
     TEST_CHECK(pthread_join(closer, NULL) == 0);
+    TEST_CHECK(close_status == (reopen ? -RIG_EINVAL : RIG_OK));
+
+    if (reopen)
+    {
+        TEST_CHECK_(__atomic_load_n(&morse_finished, __ATOMIC_ACQUIRE),
+                    "Morse must finish before its reply pipes close");
+        TEST_CHECK(STATE(rig)->morse_data_handler_priv_data == NULL);
+    }
+
     __atomic_store_n(&hold_reader_log, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&reader_logs_error, 0, __ATOMIC_RELEASE);
 
@@ -510,6 +579,16 @@ static void test_reader_stopped_while_logging_releases_debug_lock(void)
     rig_set_debug_callback(NULL, NULL);
     test_debug_init();
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+static void test_reader_stopped_while_logging_releases_debug_lock(void)
+{
+    check_shutdown_while_logging(0);
+}
+
+static void test_second_open_stops_reader_while_logging(void)
+{
+    check_shutdown_while_logging(1);
 }
 
 static int cache_used;
@@ -576,7 +655,7 @@ static void test_reader_stopped_in_a_cache_log_keeps_no_lock(void)
     }
 
     /* The callback holds the reader until rig_close() has returned. */
-    if (!rig_close_returns(rig, &closer))
+    if (!shutdown_returns(rig, &closer, close_rig))
     {
         fail_and_end_process(
             "rig_close() does not return with the reader in a cache log");
@@ -649,7 +728,7 @@ static void test_rig_close_stops_a_reader_waiting_in_an_event_callback(void)
     TEST_ASSERT_(wait_for(&reader_in_callback),
                  "the reader did not call the mode callback");
 
-    closed = rig_close_returns(rig, &closer);
+    closed = shutdown_returns(rig, &closer, close_rig);
     __atomic_store_n(&hold_reader_callback, 0, __ATOMIC_RELEASE);
     TEST_CHECK_(closed, "rig_close() waits for the application's callback");
     TEST_CHECK(pthread_join(closer, NULL) == 0);
@@ -788,7 +867,9 @@ static void test_rig_close_with_skip_init_stops_the_reader(void)
 
     frame_sent = 0;
     TEST_ASSERT(rig != NULL);
+    STATE(rig)->poll_interval = 1000;
     TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data != NULL);
     TEST_ASSERT(async_handler_is_running(STATE(rig)));
 #ifndef _WIN32
     pipe_fd[0] = RIGPORT(rig)->fd_sync_read;
@@ -802,6 +883,7 @@ static void test_rig_close_with_skip_init_stops_the_reader(void)
     skip_init = 0;
 
     TEST_CHECK(status == RIG_OK);
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data == NULL);
     /* Fatal: rig_cleanup() would free the memory a remaining reader uses. */
     TEST_ASSERT_(!async_handler_is_running(STATE(rig))
                  && STATE(rig)->async_data_handler_priv_data == NULL,
@@ -965,7 +1047,7 @@ static void check_rig_close_waits_for_no_writer(RIG *rig)
 {
     pthread_t closer;
 
-    if (!rig_close_returns(rig, &closer))
+    if (!shutdown_returns(rig, &closer, close_rig))
     {
         fail_and_end_process("rig_close() waits for a writer that is gone");
     }
@@ -1359,6 +1441,8 @@ TEST_LIST =
 #ifndef __ANDROID__
     { "reader_stopped_while_logging_releases_debug_lock",
       test_reader_stopped_while_logging_releases_debug_lock },
+    { "second_open_stops_reader_while_logging",
+      test_second_open_stops_reader_while_logging },
     { "reader_stopped_in_a_cache_log_keeps_no_lock",
       test_reader_stopped_in_a_cache_log_keeps_no_lock },
     { "rig_close_stops_a_reader_waiting_in_an_event_callback",

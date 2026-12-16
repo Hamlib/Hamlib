@@ -1890,8 +1890,6 @@ int HAMLIB_API rig_close(RIG *rig)
         return -RIG_EINVAL;
     }
 
-    ENTERFUNC;
-
     caps = rig->caps;
     rs = STATE(rig);
     rp = RIGPORT(rig);
@@ -1900,26 +1898,26 @@ int HAMLIB_API rig_close(RIG *rig)
 
     if (!rs->comm_state)
     {
-        RETURNFUNC(-RIG_EINVAL);
+        return -RIG_EINVAL;
     }
 
     remove_opened_rig(rig);
 
     rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
 
-    if (!skip_init)
+    /* The reader may hold the debug lock. Cancel it before logging or
+     * waiting for any other worker that might log. */
+    async_data_handler_stop(rig);
+    ENTERFUNC;
+
+    if (rs->morse_data_handler_priv_data)
     {
         morse_data_handler_stop(rig);
-        async_data_handler_stop(rig);
-        rig_poll_routine_stop(rig);
-        network_multicast_receiver_stop(rig);
-        network_multicast_publisher_stop(rig);
     }
-    else
-    {
-        /* skip_init may have been set after rig_open() started the reader. */
-        async_data_handler_stop(rig);
-    }
+
+    rig_poll_routine_stop(rig);
+    network_multicast_receiver_stop(rig);
+    network_multicast_publisher_stop(rig);
 
     /* Streams go first, before the backend closes and before the ports do.
      * Their threads run on backend resources, so a backend that releases
@@ -8957,8 +8955,6 @@ static int async_data_handler_stop(RIG *rig)
     struct rig_state *rs = STATE(rig);
     async_data_handler_priv_data *async_data_handler_priv;
 
-    ENTERFUNC;
-
     async_handler_set_running(rs, 0);
 
     async_data_handler_priv = (async_data_handler_priv_data *)
@@ -8987,8 +8983,20 @@ static int async_data_handler_stop(RIG *rig)
         rs->async_data_handler_priv_data = NULL;
     }
 
-    port_cleanup_async(RIGPORT(rig));
-    RETURNFUNC(RIG_OK);
+    /* A Morse command holds the API mutex while using the reply pipes.
+     * Switch queued commands to direct I/O between commands. */
+    if (rs->morse_data_handler_priv_data && RIGPORT(rig)->asyncio)
+    {
+        pthread_mutex_lock(&rs->api_mutex);
+        port_cleanup_async(RIGPORT(rig));
+        pthread_mutex_unlock(&rs->api_mutex);
+    }
+    else
+    {
+        port_cleanup_async(RIGPORT(rig));
+    }
+
+    return RIG_OK;
 }
 
 static int morse_data_handler_stop(RIG *rig)
