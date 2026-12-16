@@ -72,6 +72,7 @@ testrigcaps
 testrigcaps.sh
 testrigctlprotocol
 testrigopen
+testsecurity
 testthd75emu
 testthd7x
 testtrn
