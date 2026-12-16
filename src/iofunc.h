@@ -26,6 +26,8 @@
 
 extern HAMLIB_EXPORT(int) port_open(hamlib_port_t *p);
 extern HAMLIB_EXPORT(int) port_close(hamlib_port_t *p, rig_port_t port_type);
+/* Whoever calls port_prepare_async() closes the pipes with
+ * port_cleanup_async(); port_close() leaves them open. */
 extern HAMLIB_EXPORT(int) port_prepare_async(hamlib_port_t *p);
 extern HAMLIB_EXPORT(void) port_cleanup_async(hamlib_port_t *p);
 extern HAMLIB_EXPORT(int) port_async_is_prepared(const hamlib_port_t *p);

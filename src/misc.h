@@ -127,6 +127,10 @@ extern HAMLIB_EXPORT(vfo_t) vfo_fixup_from_snapshot(
     RIG *rig, vfo_t vfo, split_t split,
     const struct rig_cache_routing_snapshot *snapshot,
     const char *func, int line);
+/* The same answer with no log call, for a caller that holds a lock */
+extern vfo_t vfo_fixup_from_snapshot_quiet(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *snapshot);
 extern HAMLIB_EXPORT(vfo_t) vfo_fixup_current2a(
     RIG *rig, vfo_t vfo, const char *func, int line);
 #define vfo_fixup_current(r,v) vfo_fixup_current2a(r,v,__func__,__LINE__)

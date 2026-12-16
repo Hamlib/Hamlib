@@ -37,6 +37,13 @@ test_asyncio_SOURCES = test_asyncio.c
 test_asyncio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_asyncio_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
+# Its own copy of network.c, with system calls replaced by the test's hooks
+check_PROGRAMS += test_multicast_publisher
+test_multicast_publisher_SOURCES = test_multicast_publisher.c multicast_test_hooks.h $(top_srcdir)/src/network.c
+test_multicast_publisher_CPPFLAGS = $(AM_CPPFLAGS) -DHAMLIB_TEST_MULTICAST
+test_multicast_publisher_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_multicast_publisher_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
 check_PROGRAMS += test_morse
 test_morse_SOURCES = test_morse.c
 test_morse_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
