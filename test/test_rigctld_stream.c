@@ -3440,7 +3440,10 @@ static const char *drain_replies[] =
     "stream_drain: 6\nRPRT -5\n",
     "stream_drain: 6\nRPRT 0\n",
     "stream_drain: 6\nRPRT -6\n",
-    "stream_drain: 6\ninvalid status\n"
+    "stream_drain: 6\ninvalid status\n",
+    "RPRT 0\n",
+    "RPRT -5\n",
+    "stream_drain: 6\n"
 };
 
 static void *serve_drain_replies(void *arg)
@@ -3516,7 +3519,11 @@ void test_net_stream_drain_status(void)
     struct rig_stream stream = { .backend_priv = &session };
     pthread_t server;
     TEST_ASSERT(pthread_create(&server, NULL, serve_drain_replies, &fixture) == 0);
-    const int expected[] = { -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO };
+    const int expected[] =
+    {
+        -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO,
+        RIG_OK, -RIG_ETIMEOUT, -RIG_ETIMEOUT
+    };
 
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
     {
@@ -3528,7 +3535,7 @@ void test_net_stream_drain_status(void)
 
     TEST_CHECK(pthread_join(server, NULL) == 0);
     TEST_CHECK(!fixture.failed);
-    TEST_CHECK(fixture.completed == 4);
+    TEST_CHECK(fixture.completed == sizeof(drain_replies) / sizeof(drain_replies[0]));
     socket_close(RIGPORT(rig)->fd);
     socket_close(fixture.peer);
     RIGPORT(rig)->fd = -1;
