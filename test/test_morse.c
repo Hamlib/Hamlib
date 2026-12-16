@@ -65,6 +65,7 @@ static vfo_t sent_on[8];
 /* Like icom_set_vfo(), stub_set_vfo() then moves the current VFO in the
  * rig state, before it holds (if asked) or returns. */
 static int stub_set_vfo_moves_current;
+static int stub_set_vfo_skips_hold;
 
 /* With stub_get_mode_waits_for_stop, the mode query holds until a stop has
  * been requested, like a backend waiting on the radio's answer while
@@ -276,7 +277,11 @@ static int stub_set_vfo(RIG *rig, vfo_t vfo)
         rig_set_current_vfo_state(rig, vfo);
     }
 
-    hold_if_asked(rig);
+    if (!stub_set_vfo_skips_hold)
+    {
+        hold_if_asked(rig);
+    }
+
     pthread_mutex_lock(&sent_lock);
 
     if (vfo_call_count < (int)(sizeof(vfo_calls) / sizeof(vfo_calls[0])))
@@ -287,6 +292,17 @@ static int stub_set_vfo(RIG *rig, vfo_t vfo)
     vfo_call_count++;
     pthread_mutex_unlock(&sent_lock);
     return stub_set_vfo_rc;
+}
+
+static int close_saw_send_leave;
+
+static int stub_rig_close(RIG *rig)
+{
+    (void) rig;
+    __atomic_store_n(&close_saw_send_leave,
+                     __atomic_load_n(&stub_leaves, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    return RIG_OK;
 }
 
 static struct rig_caps morse_caps =
@@ -301,6 +317,7 @@ static struct rig_caps morse_caps =
     .port_type = RIG_PORT_NONE,
     .timeout = 200,
     .retry = 0,
+    .rig_close = stub_rig_close,
     .get_mode = stub_get_mode,
     .set_vfo = stub_set_vfo,
     .send_morse = stub_send_morse,
@@ -323,6 +340,7 @@ static void forget_sent(void)
 static void reset_test_state(void)
 {
     forget_sent();
+    __atomic_store_n(&close_saw_send_leave, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_holds, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
@@ -336,6 +354,7 @@ static void reset_test_state(void)
     __atomic_store_n(&stub_get_mode_waiting, 0, __ATOMIC_RELEASE);
     stub_set_vfo_rc = RIG_OK;
     stub_set_vfo_moves_current = 0;
+    stub_set_vfo_skips_hold = 0;
     morse_caps.morse_qsize = 0;
     morse_caps.set_vfo = stub_set_vfo;
     morse_caps.stop_morse = stub_stop_morse;
@@ -606,9 +625,10 @@ static void *stop_direct(void *arg)
 /* Waits up to 5 s for a run's done flag; a stuck call fails the test. */
 static int finished(const int *done)
 {
-    int i;
+    int64_t deadline = rig_monotonic_ms() + 5000;
 
-    for (i = 0; i < 500 && !__atomic_load_n(done, __ATOMIC_ACQUIRE); i++)
+    while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)
+            && rig_monotonic_ms() < deadline)
     {
         hl_usleep(10 * 1000);
     }
@@ -1087,6 +1107,110 @@ static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void
     TEST_CHECK(sent_equals(""));
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
+}
+
+struct send_checkpoint
+{
+    int reached;
+    int release;
+    int timed_out;
+};
+
+static void hold_before_send_lock(enum morse_checkpoint checkpoint, void *arg)
+{
+    struct send_checkpoint *state = arg;
+
+    if (checkpoint == MORSE_BEFORE_SEND_LOCK)
+    {
+        __atomic_store_n(&state->reached, 1, __ATOMIC_RELEASE);
+        state->timed_out = !finished(&state->release);
+    }
+}
+
+static void test_direct_send_waiting_for_the_lock_after_close(void)
+{
+    struct send_checkpoint checkpoint = { 0 };
+    struct direct_send send = { .text = "E" };
+    pthread_t thread;
+    RIG *rig;
+
+    skip_init = 1;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    send.rig = rig;
+    rig_set_morse_checkpoint(rig, hold_before_send_lock, &checkpoint);
+
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(finished(&checkpoint.reached), "the send passed its mode query");
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    __atomic_store_n(&checkpoint.release, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&send.done), "the send returns after close");
+    pthread_join(thread, NULL);
+
+    rig_set_morse_checkpoint(rig, NULL, NULL);
+    TEST_CHECK(!checkpoint.timed_out);
+    TEST_CHECK(send.send_rc == -RIG_EINVAL);
+    TEST_CHECK(stub_entered == 0);
+    rig_cleanup(rig);
+}
+
+static void check_close_cancels_direct_send(int with_worker)
+{
+    struct direct_send send = { .vfo = RIG_VFO_CURR, .text = "TEST" };
+    struct close_run close = { 0 };
+    pthread_t send_thread, close_thread;
+    RIG *rig;
+
+    skip_init = !with_worker;
+    rig = open_test_rig();
+    skip_init = 0;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(morse_handler_is_running(STATE(rig)) == with_worker);
+
+    if (with_worker)
+    {
+        rig_set_current_vfo_state(rig, RIG_VFO_A);
+        send.vfo = RIG_VFO_B;
+    }
+
+    send.rig = close.rig = rig;
+    stub_set_vfo_skips_hold = 1;
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+    stub_waits_for_abort = 1;
+    TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
+    TEST_ASSERT_(stub_is_waiting(), "a direct send holds the backend");
+    TEST_CHECK(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 1);
+
+    TEST_ASSERT(pthread_create(&close_thread, NULL, close_rig, &close) == 0);
+    TEST_CHECK_(stop_requested(rig), "close requests cancellation");
+    TEST_CHECK_(!__atomic_load_n(&close.done, __ATOMIC_ACQUIRE),
+                "close waits for the active backend send");
+    __atomic_store_n(&stub_release, 1, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_(finished(&close.done), "close finishes after releasing the send");
+    TEST_ASSERT_(finished(&send.done), "the active send returns");
+    pthread_join(close_thread, NULL);
+    pthread_join(send_thread, NULL);
+
+    TEST_CHECK(close.close_rc == RIG_OK);
+    TEST_CHECK(send.send_rc == RIG_OK);
+    TEST_CHECK_(close_saw_send_leave == 1, "the send left before backend close");
+    TEST_CHECK(stub_entered == 1);
+    TEST_CHECK(sent_equals(""));
+    TEST_CHECK(!morse_handler_is_running(STATE(rig)));
+    rig_cleanup(rig);
+}
+
+static void test_close_cancels_direct_send_without_worker(void)
+{
+    check_close_cancels_direct_send(0);
+}
+
+static void test_close_cancels_alternate_vfo_send_with_worker(void)
+{
+    check_close_cancels_direct_send(1);
 }
 
 /* A send to VFO B switches the rig there, which (as on Icom) makes B the
@@ -1822,6 +1946,12 @@ TEST_LIST =
       test_stop_waits_until_the_queue_is_free },
     { "close_while_sending_releases_the_rig_lock",
       test_close_while_sending_releases_the_rig_lock },
+    { "close_cancels_direct_send_without_worker",
+      test_close_cancels_direct_send_without_worker },
+    { "close_cancels_alternate_vfo_send_with_worker",
+      test_close_cancels_alternate_vfo_send_with_worker },
+    { "direct_send_waiting_for_the_lock_after_close",
+      test_direct_send_waiting_for_the_lock_after_close },
     { "close_sends_text_queued_just_before_it",
       test_close_sends_text_queued_just_before_it },
     { "close_returns_when_the_radio_takes_no_more_text",

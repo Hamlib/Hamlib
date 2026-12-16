@@ -65,6 +65,18 @@ rig_set_morse_close_drain(RIG *rig, int ms);
  * when it is set, so the stop can get the rig lock the send holds. */
 HL_PRIVATE extern HAMLIB_EXPORT(int) rig_morse_abort_requested(RIG *rig);
 
+enum morse_checkpoint
+{
+    MORSE_BEFORE_SEND_LOCK,
+};
+
+typedef void (*morse_checkpoint_fn)(enum morse_checkpoint checkpoint,
+                                    void *arg);
+
+/* Install or clear with no Morse API calls in flight. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg);
+
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
 
