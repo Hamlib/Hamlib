@@ -61,6 +61,27 @@ typedef struct rig_poll_routine_priv_data_s
     rig_poll_routine_args args;
 } rig_poll_routine_priv_data;
 
+static int rig_poll_routine_is_running(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->poll_routine_thread_run, __ATOMIC_ACQUIRE);
+}
+
+static void rig_poll_routine_set_running(struct rig_state *rs, int running)
+{
+    __atomic_store_n(&rs->poll_routine_thread_run, running, __ATOMIC_RELEASE);
+}
+
+int rig_get_poll_interval(RIG *rig)
+{
+    return __atomic_load_n(&STATE(rig)->poll_interval, __ATOMIC_ACQUIRE);
+}
+
+void rig_set_poll_interval(RIG *rig, int interval_ms)
+{
+    __atomic_store_n(&STATE(rig)->poll_interval, interval_ms,
+                     __ATOMIC_RELEASE);
+}
+
 void *rig_poll_routine(void *arg)
 {
     rig_poll_routine_args *args = (rig_poll_routine_args *)arg;
@@ -82,9 +103,6 @@ void *rig_poll_routine(void *arg)
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Starting rig poll routine thread\n",
               __FILE__, __LINE__);
 
-    // Rig cache time should be equal to rig poll interval (should be set automatically by rigctld at least)
-    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, rs->poll_interval);
-
     // Attempt to detect changes with the interval below (in milliseconds)
     int change_detection_interval = 50;
     int interval_count = 0;
@@ -93,7 +111,7 @@ void *rig_poll_routine(void *arg)
 
     network_publish_rig_poll_data(rig);
 
-    while (rs->poll_routine_thread_run)
+    while (rig_poll_routine_is_running(rs))
     {
         if (rs->current_vfo != vfo)
         {
@@ -238,7 +256,8 @@ void *rig_poll_routine(void *arg)
         interval_count++;
 
         // Publish updates every poll_interval if no changes have been detected
-        if (interval_count >= (rs->poll_interval / change_detection_interval))
+        if (interval_count >=
+                (rig_get_poll_interval(rig) / change_detection_interval))
         {
             interval_count = 0;
             network_publish_rig_poll_data(rig);
@@ -265,10 +284,13 @@ int rig_poll_routine_start(RIG *rig)
 {
     struct rig_state *rs = STATE(rig);
     rig_poll_routine_priv_data *poll_routine_priv;
+    int poll_interval;
 
     ENTERFUNC;
 
-    if (rs->poll_interval < 1)
+    poll_interval = rig_get_poll_interval(rig);
+
+    if (poll_interval < 1)
     {
         rig_debug(RIG_DEBUG_ERR,
                   "%s(%d): rig poll routine disabled, poll interval set to zero\n", __FILE__,
@@ -283,7 +305,6 @@ int rig_poll_routine_start(RIG *rig)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    rs->poll_routine_thread_run = 1;
     rs->poll_routine_priv_data = calloc(1, sizeof(rig_poll_routine_priv_data));
 
     if (rs->poll_routine_priv_data == NULL)
@@ -293,6 +314,8 @@ int rig_poll_routine_start(RIG *rig)
 
     poll_routine_priv = (rig_poll_routine_priv_data *) rs->poll_routine_priv_data;
     poll_routine_priv->args.rig = rig;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, poll_interval);
+    rig_poll_routine_set_running(rs, 1);
     int err = pthread_create(&poll_routine_priv->thread_id, NULL,
                              rig_poll_routine, &poll_routine_priv->args);
 
@@ -300,7 +323,10 @@ int rig_poll_routine_start(RIG *rig)
     {
         rig_debug(RIG_DEBUG_ERR, "%s(%d) pthread_create error: %s\n", __FILE__,
                   __LINE__,
-                  strerror(errno));
+                  strerror(err));
+        rig_poll_routine_set_running(rs, 0);
+        free(rs->poll_routine_priv_data);
+        rs->poll_routine_priv_data = NULL;
         RETURNFUNC(-RIG_EINTERNAL);
     }
 
@@ -323,17 +349,12 @@ int rig_poll_routine_stop(RIG *rig)
 
     ENTERFUNC;
 
-    if (rs->poll_interval < 1)
-    {
-        RETURNFUNC(RIG_OK);
-    }
-
     if (rs->poll_routine_priv_data == NULL)
     {
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    rs->poll_routine_thread_run = 0;
+    rig_poll_routine_set_running(rs, 0);
 
     poll_routine_priv = (rig_poll_routine_priv_data *) rs->poll_routine_priv_data;
 

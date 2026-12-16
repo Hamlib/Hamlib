@@ -26,6 +26,8 @@
 
 int rig_poll_routine_start(RIG *rig);
 int rig_poll_routine_stop(RIG *rig);
+int rig_get_poll_interval(RIG *rig);
+void rig_set_poll_interval(RIG *rig, int interval_ms);
 
 int rig_fire_freq_event(RIG *rig, vfo_t vfo, freq_t freq);
 int rig_fire_mode_event(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
