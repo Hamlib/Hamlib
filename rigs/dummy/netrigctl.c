@@ -61,7 +61,24 @@ struct netrigctl_priv_data
     /* The server rig's tones, with room for the 0 terminator. */
     tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
     tone_t dcs_list[DCS_LIST_SIZE + 1];
+    /* The string parm granularities the server advertised (BANDSELECT,
+     * KEYERTYPE), which this handle's caps and state point at. */
+    char *parm_strings[RIG_SETTING_MAX];
 };
+
+/* Frees the advertised string for parm idx and the pointers to it. */
+static void netrigctl_forget_parm_string(RIG *rig, int idx)
+{
+    struct netrigctl_priv_data *priv = STATE(rig)->priv;
+
+    if (priv->parm_strings[idx] != NULL)
+    {
+        free(priv->parm_strings[idx]);
+        priv->parm_strings[idx] = NULL;
+        rig->caps->parm_gran[idx].step.s = NULL;
+        STATE(rig)->parm_gran[idx].step.s = NULL;
+    }
+}
 
 static int parse_rprt_status(const char *response)
 {
@@ -272,6 +289,11 @@ static int netrigctl_cleanup(RIG *rig)
 
     if (priv)
     {
+        for (int idx = 0; idx < RIG_SETTING_MAX; idx++)
+        {
+            netrigctl_forget_parm_string(rig, idx);
+        }
+
         rig->caps = priv->model_caps;
         free(priv);
     }
@@ -960,6 +982,7 @@ static int netrigctl_open(RIG *rig)
                     idx = (int)parsed_index;
                     level = rig_idx2setting(idx);
 
+                    netrigctl_forget_parm_string(rig, idx);
                     rig->caps->parm_gran[idx].step.s = 0;
 
                     if (RIG_PARM_IS_FLOAT(level))
@@ -980,6 +1003,7 @@ static int netrigctl_open(RIG *rig)
                             RETURNFUNC(-RIG_ENOMEM);
                         }
 
+                        priv->parm_strings[idx] = string_value;
                         rig->caps->parm_gran[idx].step.s = string_value;
                         rs->parm_gran[idx].step.s = string_value;
                     }
