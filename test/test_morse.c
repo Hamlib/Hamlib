@@ -1480,6 +1480,31 @@ static void test_a_later_send_does_not_get_ahead_of_a_stop(void)
     rig_cleanup(rig);
 }
 
+/* skip_init is one variable for all rigs: an application may set it for
+ * another handle and then close a rig whose Morse thread runs.  rig_close()
+ * must stop that thread whatever skip_init says, or rig_cleanup() frees the
+ * state it uses. */
+static void test_close_with_skip_init_stops_the_morse_thread(void)
+{
+    RIG *rig = open_test_rig();
+    int status;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(morse_handler_is_running(STATE(rig)));
+
+    skip_init = 1;
+    status = rig_close(rig);
+    skip_init = 0;
+
+    TEST_CHECK(status == RIG_OK);
+    /* Fatal: rig_cleanup() would free what a remaining thread uses. */
+    TEST_ASSERT_(!morse_handler_is_running(STATE(rig))
+                 && STATE(rig)->morse_data_handler_priv_data == NULL,
+                 "the Morse thread still runs after rig_close()");
+    TEST_CHECK(STATE(rig)->fifo_morse == NULL);
+    rig_cleanup(rig);
+}
+
 static void test_skip_init_sends_without_a_queue(void)
 {
     RIG *rig;
@@ -1801,6 +1826,10 @@ TEST_LIST =
     { "text_taken_before_a_stop_is_not_sent",
       test_text_taken_before_a_stop_is_not_sent },
     { "skip_init_sends_without_a_queue", test_skip_init_sends_without_a_queue },
+    {
+        "close_with_skip_init_stops_the_morse_thread",
+        test_close_with_skip_init_stops_the_morse_thread
+    },
     { "direct_send_honors_the_backend_chunk_size",
       test_direct_send_honors_the_backend_chunk_size },
     { "text_never_ends_in_a_lone_character",

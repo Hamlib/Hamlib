@@ -2309,7 +2309,9 @@ int HAMLIB_API rig_close(RIG *rig)
     }
     else
     {
-        /* skip_init may have been set after rig_open() started the reader. */
+        /* skip_init may have been set after rig_open() started the reader
+         * and the Morse thread. */
+        morse_data_handler_stop(rig);
         async_data_handler_stop(rig);
     }
 
