@@ -6254,6 +6254,18 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
                 RETURNFUNC(retval);
             }
 
+            // A radio that never makes room (not keying) would hold the rig
+            // lock here for good; a stop or close asks us to give up.  A
+            // stop that came during the sleep or the query is waiting for
+            // the rig lock, so no more text may go out ahead of it.
+            if (rig_morse_abort_requested(rig))
+            {
+                rig_debug(RIG_DEBUG_VERBOSE,
+                          "%s: send abandoned, %d characters not sent\n",
+                          __func__, msg_len);
+                RETURNFUNC(RIG_OK);
+            }
+
             // If answer is "KY0;", there is space in buffer and we can proceed.
             // If answer is "KY1;", we have to wait a while
             // If answer is "KY2;", there is space in buffer and we aren't sending so we can proceed.
@@ -6263,8 +6275,9 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
             if (!strncmp(m2, "KY2", 3)) { break; }
 
-            if (!strncmp(m2, "KY1", 3)) { hl_usleep(50 * 1000); }
-            else { RETURNFUNC(-RIG_EINVAL); }
+            if (strncmp(m2, "KY1", 3) != 0) { RETURNFUNC(-RIG_EINVAL); }
+
+            hl_usleep(50 * 1000);
         }
 
         buff_len = msg_len > 24 ? 24 : msg_len;

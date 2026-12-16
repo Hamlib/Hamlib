@@ -33,6 +33,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "icom.h"
+#include "rig_internal.h"
 #include "icom_defs.h"
 #include "network_session.h"
 #include "network_proto.h"
@@ -102,9 +103,8 @@ static void icom_network_session_state_changed(void *ctx, unsigned reason)
 {
     RIG *rig = ctx;
 
-    STATE(rig)->comm_status = reason == RIG_COMM_REASON_NONE
-                              ? RIG_COMM_STATUS_OK
-                              : RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(STATE(rig), reason == RIG_COMM_REASON_NONE
+                          ? RIG_COMM_STATUS_OK : RIG_COMM_STATUS_DISCONNECTED);
     STATE(rig)->comm_reason = reason;
 }
 

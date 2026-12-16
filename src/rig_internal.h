@@ -15,6 +15,17 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 
+static inline rig_comm_status_t rig_comm_status_load(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->comm_status, __ATOMIC_RELAXED);
+}
+
+static inline void rig_comm_status_store(struct rig_state *rs,
+                                         rig_comm_status_t status)
+{
+    __atomic_store_n(&rs->comm_status, status, __ATOMIC_RELAXED);
+}
+
 static inline int async_handler_is_running(const struct rig_state *rs)
 {
     return __atomic_load_n(&rs->async_data_handler_thread_run,
@@ -27,6 +38,18 @@ static inline void async_handler_set_running(struct rig_state *rs, int running)
                      __ATOMIC_RELEASE);
 }
 
+static inline int morse_handler_is_running(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->morse_data_handler_thread_run,
+                           __ATOMIC_ACQUIRE);
+}
+
+static inline void morse_handler_set_running(struct rig_state *rs, int running)
+{
+    __atomic_store_n(&rs->morse_data_handler_thread_run, running,
+                     __ATOMIC_RELEASE);
+}
+
 typedef int (*hamlib_thread_start_t)(pthread_t *thread,
                                      void *(*routine)(void *), void *arg);
 
@@ -34,6 +57,38 @@ HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_async_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_morse_data_handler_start(RIG *rig, hamlib_thread_start_t thread_start);
+
+/* rig_open() with the given starter for its handler threads; rig_open()
+ * passes pthread_create().  Lets a test make a late startup step fail. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start);
+
+/* How long rig_close() waits for this rig's queued Morse to reach the radio
+ * before it tells the send in progress to give up; a negative value
+ * restores the default.  Lets a test reach that point without the full
+ * wait. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_morse_close_drain(RIG *rig, int ms);
+
+/* Whether rig_stop_morse() or rig_close() has asked the send_morse() call
+ * in progress to give up.  A backend that waits for the radio to take more
+ * text (Kenwood KY1, the FTX-1 playing a memory) polls this and returns
+ * when it is set, so the stop can get the rig lock the send holds. */
+HL_PRIVATE extern HAMLIB_EXPORT(int) rig_morse_abort_requested(RIG *rig);
+
+enum morse_checkpoint
+{
+    MORSE_STOP_PENDING,
+    MORSE_BEFORE_SEND_LOCK,
+    MORSE_SEND_WAITING_FOR_STOP,
+};
+
+typedef void (*morse_checkpoint_fn)(enum morse_checkpoint checkpoint,
+                                    void *arg);
+
+/* Install or clear with no Morse API calls in flight. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg);
 
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);

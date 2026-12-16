@@ -929,7 +929,7 @@ static void test_failed_morse_thread_start_rolls_back_state(void)
     TEST_ASSERT(rig != NULL);
     TEST_CHECK(rig_morse_data_handler_start(rig, fail_thread_start)
                == -RIG_EINTERNAL);
-    TEST_CHECK(!STATE(rig)->morse_data_handler_thread_run);
+    TEST_CHECK(!morse_handler_is_running(STATE(rig)));
     TEST_CHECK(STATE(rig)->morse_data_handler_priv_data == NULL);
     TEST_CHECK(STATE(rig)->fifo_morse == NULL);
 

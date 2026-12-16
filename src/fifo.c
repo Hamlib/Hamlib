@@ -41,15 +41,21 @@ void resetFIFO(FIFO_RIG *fifo)
     rig_debug(RIG_DEBUG_TRACE, "%s: fifo flushed\n", __func__);
     pthread_mutex_lock(&fifo->mutex);
     fifo->head = fifo->tail;
-    fifo->flush = 1;
     pthread_mutex_unlock(&fifo->mutex);
 }
 
+// Whether c belongs in Morse text: CR, LF and characters with the high
+// bit set don't work with CW and are dropped.
+int hl_morse_char(char c)
+{
+    return !(c & 0x80) && c != 0x0d && c != 0x0a;
+}
+
+// Like hl_push(), for a caller that holds fifo->mutex.
 // returns RIG_OK if added
 // returns -RIG_EDOM, adding nothing, if the text does not fit
-int hl_push(FIFO_RIG *fifo, const char *msg)
+int hl_push_locked(FIFO_RIG *fifo, const char *msg)
 {
-    pthread_mutex_lock(&fifo->mutex);
     int len = strlen(msg);
     // Readers see the text only once fifo->tail is stored
     int tail = fifo->tail;
@@ -57,21 +63,12 @@ int hl_push(FIFO_RIG *fifo, const char *msg)
     for (int i = 0; i < len; ++i)
     {
         // FIFO is meant for CW use only
-        // So we skip some chars that don't work with CW
-        if (msg[i] & 0x80) { continue; } // drop any chars that have high bit set
-
-        switch (msg[i])
-        {
-        case 0x0d:
-        case 0x0a:
-            continue;
-        }
+        if (!hl_morse_char(msg[i])) { continue; }
 
         int next = (tail + 1) % HAMLIB_FIFO_SIZE;
 
         if (next == fifo->head)
         {
-            pthread_mutex_unlock(&fifo->mutex);
             return -RIG_EDOM;
         }
 
@@ -88,8 +85,19 @@ int hl_push(FIFO_RIG *fifo, const char *msg)
     }
 
     fifo->tail = tail;
-    pthread_mutex_unlock(&fifo->mutex);
     return RIG_OK;
+}
+
+// returns RIG_OK if added
+// returns -RIG_EDOM, adding nothing, if the text does not fit
+int hl_push(FIFO_RIG *fifo, const char *msg)
+{
+    int retval;
+
+    pthread_mutex_lock(&fifo->mutex);
+    retval = hl_push_locked(fifo, msg);
+    pthread_mutex_unlock(&fifo->mutex);
+    return retval;
 }
 
 int hl_peek(FIFO_RIG *fifo)
