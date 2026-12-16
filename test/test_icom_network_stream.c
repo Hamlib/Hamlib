@@ -42,6 +42,7 @@
 
 #include "hamlib/rig.h"
 #include "hamlib/riglist.h"
+#include "rig_internal.h"
 #include "stream.h"
 #include "network_proto.h"
 #include "icom.h"
@@ -2592,7 +2593,7 @@ static void test_drain_reports_stale_generation_after_reconnect(void)
 
     for (int i = 0; i < 150; i++)
     {
-        if (STATE(rig)->comm_status == RIG_COMM_STATUS_OK
+        if (rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_OK
                 && icom_network_session_is_valid(session)
                 && icom_network_session_generation(session) != old_gen)
         {

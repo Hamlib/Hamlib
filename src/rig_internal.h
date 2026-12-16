@@ -15,6 +15,17 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 
+static inline rig_comm_status_t rig_comm_status_load(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->comm_status, __ATOMIC_RELAXED);
+}
+
+static inline void rig_comm_status_store(struct rig_state *rs,
+                                         rig_comm_status_t status)
+{
+    __atomic_store_n(&rs->comm_status, status, __ATOMIC_RELAXED);
+}
+
 static inline int async_handler_is_running(const struct rig_state *rs)
 {
     return __atomic_load_n(&rs->async_data_handler_thread_run,

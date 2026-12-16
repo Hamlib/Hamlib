@@ -1041,7 +1041,7 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
     rs->async_data_enabled = 0;
     //    rs->depth = 1;
     rs->comm_state = 0;
-    rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_DISCONNECTED);
     rs->tuner_control_pathname = DEFAULT_TUNER_CONTROL_PATHNAME;
     rs->stream_source_id = -1;
     strncpy(rs->client_version, "Hamlib", sizeof(rs->client_version));
@@ -1549,7 +1549,7 @@ static void rig_open_unwind(RIG *rig, int status, int retry_save,
         rs->comm_state = 0;
     }
 
-    rs->comm_status = RIG_COMM_STATUS_ERROR;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
 }
 
 /*
@@ -1735,7 +1735,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         }
     }
 
-    rs->comm_status = RIG_COMM_STATUS_CONNECTING;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_CONNECTING);
 
     rp->fd = -1;
 
@@ -1783,7 +1783,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     {
         //rig_debug(RIG_DEBUG_VERBOSE, "%s: rs->comm_state==0?=%d\n", __func__, rs->comm_state);
         rs->comm_state = 0;
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
         RETURNFUNC2(status);
     }
 
@@ -2001,7 +2001,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     if (status < 0)
     {
         rig_close_ports(rig);
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
         RETURNFUNC2(status);
     }
 
@@ -2217,7 +2217,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         // we will consider this non-fatal for now
     }
 
-    rs->comm_status = RIG_COMM_STATUS_OK;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_OK);
 
     /* Initialize streaming subsystem state — unless the backend already
      * created it from its rig_open hook by publishing session caps
@@ -2310,7 +2310,7 @@ int HAMLIB_API rig_close(RIG *rig)
 
     remove_opened_rig(rig);
 
-    rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_DISCONNECTED);
 
     /* The reader may hold the debug lock. Cancel it before logging or
      * waiting for any other worker that might log. */
