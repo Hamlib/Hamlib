@@ -1526,13 +1526,33 @@ static void test_second_open_closes_the_rig_and_its_morse_thread(void)
     rig_cleanup(rig);
 }
 
+static int failing_thread_starts;
+
+/* Refuses to start a thread, as pthread_create() may when the system has
+ * none to spare, and counts the refusals. */
 static int failing_thread_start(pthread_t *thread, void *(*routine)(void *),
                                 void *arg)
 {
     (void) thread;
     (void) routine;
     (void) arg;
+    __atomic_add_fetch(&failing_thread_starts, 1, __ATOMIC_ACQ_REL);
     return EAGAIN;
+}
+
+/* Opens rig with handler threads that cannot start.  The open must fail
+ * there, at the Morse thread (the test rig has no async reader), and not
+ * earlier on something else. */
+static void open_failing_at_the_thread_start(RIG *rig)
+{
+    int rc;
+
+    __atomic_store_n(&failing_thread_starts, 0, __ATOMIC_RELEASE);
+    rc = rig_open_with_thread_start(rig, failing_thread_start);
+    TEST_CHECK_(rc == -RIG_EINTERNAL, "the open failed with %d", rc);
+    TEST_CHECK_(__atomic_load_n(&failing_thread_starts, __ATOMIC_ACQUIRE) == 1,
+                "the open reached the thread start (%d starts)",
+                __atomic_load_n(&failing_thread_starts, __ATOMIC_ACQUIRE));
 }
 
 #ifdef _WIN32
@@ -1551,7 +1571,7 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     rig = rig_init(TEST_MORSE_MODEL);
     TEST_ASSERT(rig != NULL);
     STATE(rig)->poll_interval = 0;
-    TEST_CHECK(rig_open_with_thread_start(rig, failing_thread_start) != RIG_OK);
+    open_failing_at_the_thread_start(rig);
     TEST_CHECK_(STATE(rig)->comm_state == 0,
                 "a failed open leaves the rig closed");
     /* The same handle must be usable again without a rig_close(). */
@@ -1715,7 +1735,7 @@ static void test_open_that_fails_late_closes_what_it_opened(void)
     DCDPORT(rig)->parm.serial.handshake = RIG_HANDSHAKE_NONE;
 
     lowest_free_fds(before);
-    TEST_CHECK(rig_open_with_thread_start(rig, failing_thread_start) != RIG_OK);
+    open_failing_at_the_thread_start(rig);
     conn = accept_within(listener, 1000);
     TEST_ASSERT_(conn >= 0, "the open connected to the rig port");
 
