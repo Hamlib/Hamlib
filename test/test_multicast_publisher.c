@@ -562,17 +562,84 @@ static void test_publisher_stopped_before_its_thread_runs_ends(void)
     close(listener);
 }
 #else
-/* The cases need POSIX sockets and alarm(). */
-static void test_not_run_on_windows(void)
+#include "asyncpipe.h"
+
+static int pipe_error_logs;
+
+static int count_pipe_errors(enum rig_debug_level_e level, rig_ptr_t arg,
+                             const char *fmt, va_list ap)
 {
-    TEST_SKIP("the cases replace POSIX calls of the publisher");
+    (void) arg;
+    (void) fmt;
+    (void) ap;
+
+    if (level == RIG_DEBUG_ERR)
+    {
+        pipe_error_logs++;
+    }
+
+    return 0;
+}
+
+static void test_pipe_error_is_returned_without_logging(void)
+{
+    hamlib_async_pipe_t *pipe;
+    unsigned char data = 1;
+    ssize_t result;
+    int error = 0;
+
+    TEST_ASSERT(async_pipe_create(&pipe, 4096, 1000) == RIG_OK);
+    TEST_ASSERT(CloseHandle(pipe->read));
+    pipe->read = NULL;
+    pipe_error_logs = 0;
+    rig_set_debug(RIG_DEBUG_ERR);
+    rig_set_debug_callback(count_pipe_errors, NULL);
+    result = async_pipe_write_quiet(pipe, &data, 1, 1000, &error);
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+    TEST_CHECK(result == -RIG_EIO);
+    TEST_CHECK(error != 0);
+    TEST_CHECK(pipe_error_logs == 0);
+    async_pipe_close(pipe);
+}
+
+static void test_full_pipe_releases_overlapped_write(void)
+{
+    hamlib_async_pipe_t *pipe;
+    unsigned char data[4096] = { 0 };
+    ssize_t result;
+    int error;
+    int i;
+
+    TEST_ASSERT(async_pipe_create(&pipe, sizeof(data), 1000) == RIG_OK);
+
+    /* The system may round up the pipe quota. Leave its reader idle. */
+    for (i = 0; i < 16; i++)
+    {
+        result = async_pipe_write_quiet(pipe, data, sizeof(data), 0, &error);
+
+        if (result < 0)
+        {
+            break;
+        }
+
+        TEST_CHECK(result == sizeof(data));
+    }
+
+    TEST_CHECK(result == -RIG_ETIMEOUT);
+    TEST_CHECK(error == ERROR_OPERATION_ABORTED);
+    TEST_CHECK(HasOverlappedIoCompleted(&pipe->write_overlapped));
+    async_pipe_close(pipe);
 }
 #endif
 
 TEST_LIST =
 {
 #ifdef _WIN32
-    { "not_run_on_windows", test_not_run_on_windows },
+    { "pipe_error_is_returned_without_logging",
+      test_pipe_error_is_returned_without_logging },
+    { "full_pipe_releases_overlapped_write",
+      test_full_pipe_releases_overlapped_write },
 #else
     { "writer_gives_up_a_record_the_queue_does_not_take",
       test_writer_gives_up_a_record_the_queue_does_not_take },
