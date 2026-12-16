@@ -376,9 +376,10 @@ static int quisk_open(RIG *rig)
     priv = (struct quisk_priv_data *)rs->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_A;
-    /* until dump_state says otherwise */
-    priv->caps.ctcss_list = priv->model_caps->ctcss_list;
-    priv->caps.dcs_list = priv->model_caps->dcs_list;
+    /* Start from the model's caps: dump_state below takes out what the
+     * server lacks, and a reopen must not keep what an earlier server
+     * took out. */
+    priv->caps = *priv->model_caps;
     rs->ctcss_list = priv->caps.ctcss_list;
     rs->dcs_list = priv->caps.dcs_list;
 

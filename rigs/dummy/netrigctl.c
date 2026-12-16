@@ -348,9 +348,15 @@ static int netrigctl_open(RIG *rig)
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
-    /* until dump_state says otherwise */
-    priv->caps.ctcss_list = priv->model_caps->ctcss_list;
-    priv->caps.dcs_list = priv->model_caps->dcs_list;
+    /* Start from the model's caps: dump_state below takes out what the
+     * server lacks, and a reopen must not keep what an earlier server
+     * took out. */
+    for (i = 0; i < RIG_SETTING_MAX; i++)
+    {
+        netrigctl_forget_parm_string(rig, i);
+    }
+
+    priv->caps = *priv->model_caps;
     rs->ctcss_list = priv->caps.ctcss_list;
     rs->dcs_list = priv->caps.dcs_list;
 

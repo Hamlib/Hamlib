@@ -4762,6 +4762,7 @@ struct tone_front
     int upstream_port;
     const char *ctcss;      /* as dump_state prints them: "100.0 123.0" */
     const char *dcs;        /* "23 25 26" */
+    int hide_get_freq;      /* report has_get_freq=0; atomic */
     int stop;
 };
 
@@ -4785,6 +4786,11 @@ static int tone_front_send_line(struct tone_front *front, int sock,
     else if (len > 9 && memcmp(line, "dcs_list=", 9) == 0)
     {
         n = snprintf(rewritten, sizeof(rewritten), "dcs_list=%s\n", front->dcs);
+    }
+    else if (len > 13 && memcmp(line, "has_get_freq=", 13) == 0
+             && __atomic_load_n(&front->hide_get_freq, __ATOMIC_ACQUIRE))
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "has_get_freq=0\n");
     }
 
     if (n < 0)
@@ -5129,6 +5135,52 @@ void test_each_handle_advertises_its_servers_tones(void)
     stop_rigctld(&proc);
 }
 
+/* dump_state takes out of a handle's caps what its server lacks.  A
+ * reopen against a server that has it must put it back. */
+void test_a_reopen_restores_what_an_earlier_server_lacked(void)
+{
+    static const rig_model_t models[] = { RIG_MODEL_NETRIGCTL, RIG_MODEL_QUISK };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    char pathname[64];
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    __atomic_store_n(&front.hide_get_freq, 1, __ATOMIC_RELEASE);
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", proc.port);
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++)
+    {
+        RIG *rig = open_model(models[i], front.port);
+
+        TEST_CASE_("model %u", (unsigned) models[i]);
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK_(rig->caps->get_freq == NULL,
+                    "the front's has_get_freq=0 was not applied");
+        TEST_CHECK(rig_close(rig) == RIG_OK);
+        rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), pathname);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        TEST_CHECK_(rig->caps->get_freq != NULL,
+                    "get_freq stayed out after a reopen against rigctld");
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     {
@@ -5137,6 +5189,10 @@ TEST_LIST =
     },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
     { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
+    {
+        "a_reopen_restores_what_an_earlier_server_lacked",
+        test_a_reopen_restores_what_an_earlier_server_lacked
+    },
     { "rx_metadata_no_false_link_loss", test_rx_metadata_no_false_link_loss },
     { "source_ip_equal_decision",       test_source_ip_equal_decision },
     { "rx_wrong_token_rejected",        test_rx_wrong_token_rejected },
