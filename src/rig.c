@@ -9086,8 +9086,7 @@ static void *async_data_handler(void *arg)
             // Timeouts occur always if there is nothing to receive, so they are not really errors in this case
             if (result != -RIG_ETIMEOUT)
             {
-                // TODO: it may be necessary to have mutex locking on transaction_active flag
-                if (rs->transaction_active)
+                if (rig_transaction_active(rs))
                 {
                     unsigned char data = (unsigned char) result;
                     write_block_sync_error(RIGPORT(rig), &data, 1);

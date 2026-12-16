@@ -26,12 +26,35 @@
 #include "hamlib/config.h"
 #include "hamlib/rig.h"
 
-
-/*
- */
 #include <pthread.h>
-#define set_transaction_active(rig) {pthread_mutex_lock(&STATE(rig)->mutex_set_transaction);STATE(rig)->transaction_active = 1;}
-#define set_transaction_inactive(rig) {STATE(rig)->transaction_active = 0;pthread_mutex_unlock(&STATE(rig)->mutex_set_transaction);}
+
+#ifdef IN_HAMLIB
+#include "hamlib/rig_state.h"
+
+/* The caller holds mutex_set_transaction while waiting for its reply.
+ * The async reader must be able to report errors without taking that lock. */
+static inline int rig_transaction_active(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->transaction_active, __ATOMIC_ACQUIRE);
+}
+
+static inline void rig_set_transaction_flag(struct rig_state *rs, int active)
+{
+    __atomic_store_n(&rs->transaction_active, active, __ATOMIC_RELEASE);
+}
+
+static inline void set_transaction_active(RIG *rig)
+{
+    pthread_mutex_lock(&STATE(rig)->mutex_set_transaction);
+    rig_set_transaction_flag(STATE(rig), 1);
+}
+
+static inline void set_transaction_inactive(RIG *rig)
+{
+    rig_set_transaction_flag(STATE(rig), 0);
+    pthread_mutex_unlock(&STATE(rig)->mutex_set_transaction);
+}
+#endif
 
 #if defined(IN_HAMLIB) && defined(__ANDROID__)
 #define pthread_cancel(x) ((void)0)

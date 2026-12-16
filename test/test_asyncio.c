@@ -47,6 +47,10 @@
 #include "network.h"
 #include "rig_internal.h"
 
+#ifdef _WIN32
+#include "asyncpipe.h"
+#endif
+
 /* A private model number avoids loading or modifying a production backend. */
 #define TEST_ASYNC_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 999)
 #define TEST_FRAME_BYTE 0x5a
@@ -355,6 +359,88 @@ static void test_reader_owns_port_only_while_running(void)
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
     TEST_CHECK(!STATE(rig)->async_data_handler_thread_run);
     TEST_CHECK(STATE(rig)->async_data_handler_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+enum { READER_IDLE, INJECT_ERROR, ERROR_SENT };
+static int error_state;
+
+static int read_transaction_error(RIG *rig, size_t length,
+                                  const unsigned char *buffer)
+{
+    (void) rig;
+    (void) length;
+    (void) buffer;
+
+    switch (__atomic_load_n(&error_state, __ATOMIC_ACQUIRE))
+    {
+    case INJECT_ERROR:
+        __atomic_store_n(&error_state, ERROR_SENT, __ATOMIC_RELEASE);
+        return -RIG_EIO;
+
+    case ERROR_SENT:
+        /* The next read proves the handler finished routing the error. */
+        __atomic_store_n(&error_state, READER_IDLE, __ATOMIC_RELEASE);
+        break;
+    }
+
+    return -RIG_ETIMEOUT;
+}
+
+static void check_reader_error(hamlib_port_t *port, int expected)
+{
+    unsigned char error = 0;
+    int i;
+
+    __atomic_store_n(&error_state, INJECT_ERROR, __ATOMIC_RELEASE);
+
+    for (i = 0; i < 1000; i++)
+    {
+        if (__atomic_load_n(&error_state, __ATOMIC_ACQUIRE) == READER_IDLE)
+        {
+            break;
+        }
+
+        hl_usleep(10000);
+    }
+
+    TEST_ASSERT(i < 1000);
+#ifdef _WIN32
+    DWORD available;
+    TEST_ASSERT(PeekNamedPipe(port->sync_data_error_pipe->read, &error, 1,
+                              NULL, &available, NULL));
+    TEST_CHECK(available == (DWORD) expected);
+#else
+    /* The error pipe is nonblocking. */
+    ssize_t n = read(port->fd_sync_error_read, &error, 1);
+    TEST_CHECK(expected ? n == 1 : (n == -1 && errno == EAGAIN));
+#endif
+
+    if (expected)
+    {
+        TEST_CHECK(error == (unsigned char) -RIG_EIO);
+    }
+}
+
+static void test_reader_error_requires_active_transaction(void)
+{
+    static struct rig_caps caps;
+    RIG *rig = new_variant_rig(&caps, RIG_MAKE_MODEL(RIG_DUMMY, 996),
+                               RIG_PORT_NONE, read_transaction_error);
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* An error after a request ends must not leak into the next one. */
+    set_transaction_active(rig);
+    set_transaction_inactive(rig);
+    check_reader_error(RIGPORT(rig), 0);
+
+    set_transaction_active(rig);
+    check_reader_error(RIGPORT(rig), 1);
+    set_transaction_inactive(rig);
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
@@ -1597,6 +1683,8 @@ TEST_LIST =
       test_sync_pipe_is_separate_from_active_routing },
     { "reader_owns_port_only_while_running",
       test_reader_owns_port_only_while_running },
+    { "reader_error_requires_active_transaction",
+      test_reader_error_requires_active_transaction },
     { "backend_managed_port_keeps_its_reader",
       test_backend_managed_port_keeps_its_reader },
     { "backend_without_frame_reader_starts_no_reader",

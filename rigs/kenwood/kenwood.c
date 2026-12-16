@@ -330,7 +330,7 @@ static int kenwood_transaction_retry(RIG *rig, const char *cmdstr, char *data,
 
     if (RIG_IS_K4 && priv->k4_stream_unusable) { return -RIG_EIO; }
 
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
     /* Emulators don't need any post_write_delay */
     if (priv->is_emulation) { rp->post_write_delay = 0; }
@@ -450,7 +450,7 @@ transaction_write:
 
     if (!datasize && strncmp(cmdstr, "KY", 2) != 0)
     {
-        rs->transaction_active = 0;
+        rig_set_transaction_flag(rs, 0);
 
         // there are some commands that have problems with immediate follow-up
         // so we'll just ignore them
@@ -786,7 +786,7 @@ transaction_quit:
         strncpy(priv->last_if_response, buffer, caps->if_len);
     }
 
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
     RETURNFUNC2(retval);
 }
 
@@ -1197,12 +1197,12 @@ static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
         return RIG_OK;
     }
 
-    STATE(rig)->transaction_active = 1;
+    rig_set_transaction_flag(STATE(rig), 1);
     if (priv->is_emulation) { RIGPORT(rig)->post_write_delay = 0; }
 
     deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
     retval = k4_query_reply(rig, command, reply, sizeof(reply), deadline);
-    STATE(rig)->transaction_active = 0;
+    rig_set_transaction_flag(STATE(rig), 0);
 
     if (retval == RIG_OK)
     {
