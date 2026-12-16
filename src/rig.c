@@ -9268,13 +9268,13 @@ int rig_morse_data_handler_start(RIG *rig,
     morse_data_handler_priv->keyspd = keyspd.i;
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
               keyspd.i);
-    rs->morse_data_handler_thread_run = 1;
+    morse_handler_set_running(rs, 1);
     int err = thread_start(&morse_data_handler_priv->thread_id,
                            morse_data_handler, &morse_data_handler_priv->args);
 
     if (err)
     {
-        rs->morse_data_handler_thread_run = 0;
+        morse_handler_set_running(rs, 0);
         free(rs->morse_data_handler_priv_data);
         rs->morse_data_handler_priv_data = NULL;
         free(rs->fifo_morse);
@@ -9334,7 +9334,7 @@ static int morse_data_handler_stop(RIG *rig)
 
     ENTERFUNC;
 
-    rs->morse_data_handler_thread_run = 0;
+    morse_handler_set_running(rs, 0);
 
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
@@ -9513,7 +9513,7 @@ static void *morse_data_handler(void *arg)
     c = calloc(1, qsize + 1);
 
     while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
-            && (rs->morse_data_handler_thread_run
+            && (morse_handler_is_running(rs)
                 || hl_peek(rs->fifo_morse) >= 0))
     {
         int n = 0;

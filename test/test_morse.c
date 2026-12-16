@@ -644,16 +644,13 @@ static int close_is_draining(RIG *rig)
 {
     int i;
 
-    for (i = 0; i < 300 && __atomic_load_n(
-                &STATE(rig)->morse_data_handler_thread_run, __ATOMIC_ACQUIRE);
-            i++)
+    for (i = 0; i < 300 && morse_handler_is_running(STATE(rig)); i++)
     {
         hl_usleep(10 * 1000);
     }
 
     hl_usleep(100 * 1000);
-    return !__atomic_load_n(&STATE(rig)->morse_data_handler_thread_run,
-                            __ATOMIC_ACQUIRE);
+    return !morse_handler_is_running(STATE(rig));
 }
 
 /* An application may queue text and close the rig at once, before the

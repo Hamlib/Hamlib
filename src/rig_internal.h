@@ -27,6 +27,18 @@ static inline void async_handler_set_running(struct rig_state *rs, int running)
                      __ATOMIC_RELEASE);
 }
 
+static inline int morse_handler_is_running(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->morse_data_handler_thread_run,
+                           __ATOMIC_ACQUIRE);
+}
+
+static inline void morse_handler_set_running(struct rig_state *rs, int running)
+{
+    __atomic_store_n(&rs->morse_data_handler_thread_run, running,
+                     __ATOMIC_RELEASE);
+}
+
 typedef int (*hamlib_thread_start_t)(pthread_t *thread,
                                      void *(*routine)(void *), void *arg);
 
