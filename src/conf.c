@@ -40,6 +40,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "event.h"
 #include "token.h"
 
 
@@ -702,7 +703,7 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
-        rs->poll_interval = val_i;
+        rig_set_poll_interval(rig, val_i);
         // Make sure cache times out before next poll cycle
         rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, atol(val));
         break;
@@ -1111,7 +1112,7 @@ static int frontend_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         break;
 
     case TOK_POLL_INTERVAL:
-        SNPRINTF(val, val_len, "%d", rs->poll_interval);
+        SNPRINTF(val, val_len, "%d", rig_get_poll_interval(rig));
         break;
 
     case TOK_PTT_TYPE:

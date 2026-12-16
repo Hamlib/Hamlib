@@ -803,7 +803,7 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
     rs->vfo_ops = caps->vfo_ops;
     rs->rx_vfo = RIG_VFO_CURR;  /* we don't know yet! */
     rs->tx_vfo = RIG_VFO_CURR;  /* we don't know yet! */
-    rs->poll_interval = 1000; // enable polling by default
+    rig_set_poll_interval(rig, 1000); // enable polling by default
 #if 0
     rs->multicast_data_addr =
         "224.0.0.1"; // do not enable multicast data publishing by default
