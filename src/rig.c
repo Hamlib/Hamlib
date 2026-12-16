@@ -8536,11 +8536,104 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     RETURNFUNC(retcode);
 }
 
+/* Sleeps up to ms without holding the API lock, aborting early on close. */
+static int wait_morse_sleep(RIG *rig, int ms)
+{
+    int elapsed;
+
+    for (elapsed = 0; elapsed < ms; elapsed += 10)
+    {
+        if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+                || morse_is_closing(rig))
+        {
+            return -RIG_EINVAL;
+        }
+
+        hl_usleep(10 * 1000);
+    }
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
+    {
+        return -RIG_EINVAL;
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * Polls PTT once under the API lock.  When targeting an alternate VFO on a
+ * rig without RIG_TARGETABLE_PTT, switches to that VFO and restores the
+ * previous VFO inside the same lock hold so competing commands never observe
+ * the rig left on the wrong VFO.
+ */
+static int wait_morse_poll_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
+{
+    const struct rig_caps *caps = rig->caps;
+    vfo_t curr_vfo;
+    int need_switch;
+    int retcode;
+
+    LOCK(1);
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
+    {
+        LOCK(0);
+        return -RIG_EINVAL;
+    }
+
+    curr_vfo = rig_get_current_vfo_state(rig);
+    need_switch = !(caps->targetable_vfo & RIG_TARGETABLE_PTT)
+                  && vfo != RIG_VFO_CURR
+                  && vfo != curr_vfo;
+
+    if (need_switch)
+    {
+        if (!caps->set_vfo)
+        {
+            LOCK(0);
+            return -RIG_ENAVAIL;
+        }
+
+        HAMLIB_TRACE;
+        retcode = caps->set_vfo(rig, vfo);
+
+        if (retcode != RIG_OK)
+        {
+            LOCK(0);
+            return retcode;
+        }
+    }
+
+    rig_invalidate_cache_ptt(rig);
+    HAMLIB_TRACE;
+    retcode = rig_get_ptt(rig, need_switch ? RIG_VFO_CURR : vfo, ptt);
+
+    if (need_switch)
+    {
+        int rc2;
+
+        /* try and revert even if we had an error above */
+        HAMLIB_TRACE;
+        rc2 = caps->set_vfo(rig, curr_vfo);
+
+        if (RIG_OK == retcode)
+        {
+            /* Return the first error code */
+            retcode = rc2;
+        }
+    }
+
+    LOCK(0);
+    return retcode;
+}
+
 /*
  * wait_morse_ptt
  * generic routine to wait for ptt=0
  * should work on any full break-in CW morse send
- * Assumes rig!=NULL, msg!=NULL
+ * Assumes rig!=NULL
  */
 static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 {
@@ -8549,27 +8642,38 @@ static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 
     ENTERFUNC;
 
-    hl_usleep(200 * 1000); // give little time for CW to start PTT
+    /* Give a little time for CW to start PTT without holding the API lock. */
+    if (wait_morse_sleep(rig, 200) != RIG_OK)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
 
-    do
+    for (;;)
     {
         int retval;
+
         rig_debug(RIG_DEBUG_TRACE, "%s: loop#%d until ptt=0, ptt=%d\n", __func__, loops,
                   pttStatus);
-        rig_invalidate_cache_ptt(rig);
-        HAMLIB_TRACE;
-        retval = rig_get_ptt(rig, vfo, &pttStatus);
+        retval = wait_morse_poll_ptt(rig, vfo, &pttStatus);
 
         if (retval != RIG_OK)
         {
             RETURNFUNC(retval);
         }
 
-        // every 25ms should be short enough
-        hl_usleep(50 * 1000);
+        if (pttStatus != RIG_PTT_ON || loops >= 600)
+        {
+            break;
+        }
+
+        /* Release the API lock between polls so competing calls can run. */
+        if (wait_morse_sleep(rig, 50) != RIG_OK)
+        {
+            RETURNFUNC(-RIG_EINVAL);
+        }
+
         ++loops;
     }
-    while (pttStatus == RIG_PTT_ON && loops <= 600);
 
     RETURNFUNC(RIG_OK);
 }
@@ -8589,8 +8693,7 @@ static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 int HAMLIB_API rig_wait_morse(RIG *rig, vfo_t vfo)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -8603,42 +8706,26 @@ int HAMLIB_API rig_wait_morse(RIG *rig, vfo_t vfo)
     caps = rig->caps;
 
     LOCK(1);
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
     {
-        retcode = wait_morse_ptt(rig, vfo);
         LOCK(0);
-        RETURNFUNC(retcode);
+        RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (!caps->set_vfo)
+    if (!(caps->targetable_vfo & RIG_TARGETABLE_PTT)
+            && vfo != RIG_VFO_CURR
+            && vfo != rig_get_current_vfo_state(rig)
+            && !caps->set_vfo)
     {
         LOCK(0);
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        LOCK(0);
-        RETURNFUNC(retcode);
-    }
+    LOCK(0);
 
     retcode = wait_morse_ptt(rig, vfo);
-    /* try and revert even if we had an error above */
-    HAMLIB_TRACE;
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
-
-    LOCK(0);
     RETURNFUNC(retcode);
 }
 
