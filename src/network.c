@@ -516,6 +516,15 @@ void network_flush(hamlib_port_t *rp)
 
 
 //! @cond Doxygen_Suppress
+static int network_close_socket(int fd)
+{
+#ifdef __MINGW32__
+    return closesocket(fd);
+#else
+    return close(fd);
+#endif
+}
+
 int network_close(hamlib_port_t *rp)
 {
     int ret = 0;
@@ -523,11 +532,7 @@ int network_close(hamlib_port_t *rp)
     /* -1 marks a closed port; a process started without stdin gets socket 0 */
     if (rp->fd != -1)
     {
-#ifdef __MINGW32__
-        ret = closesocket(rp->fd);
-#else
-        ret = close(rp->fd);
-#endif
+        ret = network_close_socket(rp->fd);
         rig_debug(RIG_DEBUG_VERBOSE, "%s: close socket ret=%d\n", __func__, ret);
         rp->fd = -1;
         /* the reference network_open() took for this socket; a port that was
@@ -627,12 +632,12 @@ static enum multicast_publisher_write_outcome multicast_publisher_write_data(
 
     if (!stopping)
     {
-        *result = async_pipe_write(mcast_publisher_args->data_pipe, data,
-                                   length, MULTICAST_DATA_PIPE_TIMEOUT_MILLIS);
+        *result = async_pipe_write_quiet(
+                      mcast_publisher_args->data_pipe, data, length,
+                      MULTICAST_DATA_PIPE_TIMEOUT_MILLIS, error);
     }
 
     pthread_cleanup_pop(1);
-    *error = 0;
 
     if (stopping)
     {
@@ -1027,9 +1032,15 @@ static int multicast_publisher_write_record(RIG *rig, size_t length,
         break;
 
     case MULTICAST_PUBLISHER_WRITE_FAILED:
+#if defined(WIN32) && defined(HAVE_WINDOWS_H)
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: multicast pipe write failed, result=%d, Windows error %d\n",
+                  __func__, (int) result, error);
+#else
         rig_debug(RIG_DEBUG_ERR,
                   "%s: error writing to multicast publisher data pipe, result=%d, err=%s\n",
                   __func__, (int) result, error != 0 ? strerror(error) : "-");
+#endif
         break;
 
     case MULTICAST_PUBLISHER_WRITE_SHORT:
@@ -1201,9 +1212,6 @@ static void *multicast_publisher(void *arg)
 {
     unsigned char record[MULTICAST_PUBLISHER_RECORD_SIZE];
     char snapshot_buffer[HAMLIB_MAX_SNAPSHOT_PACKET_SIZE];
-#ifdef __MINGW32__
-    char ip4[32];
-#endif
 
     /* Not in the rig state yet when this thread starts */
     multicast_publisher_priv_data *mcast_publisher_priv = arg;
@@ -1219,17 +1227,6 @@ static void *multicast_publisher(void *arg)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Starting multicast publisher\n", __FILE__,
               __LINE__);
-
-#ifdef __MINGW32__
-
-    if (!is_networked(ip4, sizeof(ip4)))
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: no IPV4 network detected...multicast disabled\n",
-                  __func__);
-        return NULL;
-    }
-
-#endif
 
     snapshot_init();
 
@@ -1547,12 +1544,13 @@ static void *multicast_receiver(void *arg)
             arg;
     RIG *rig = args->rig;
     struct rig_state *rs = STATE(rig);
-    multicast_receiver_priv_data *mcast_receiver_priv =
-        (multicast_receiver_priv_data *)
-        rs->multicast_receiver_priv_data;
-
     struct sockaddr_in dest_addr;
     int socket_fd = args->socket_fd;
+
+    if (!__atomic_load_n(&rs->multicast_receiver_run, __ATOMIC_ACQUIRE))
+    {
+        return NULL;
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Starting multicast receiver\n", __FILE__,
               __LINE__);
@@ -1561,7 +1559,7 @@ static void *multicast_receiver(void *arg)
     {
         rig_debug(RIG_DEBUG_WARN,
                   "%s: no network detected...disabling multicast receive\n", __func__);
-        return NULL;
+        goto done;
     }
 
     int optval = 1;
@@ -1577,7 +1575,7 @@ static void *multicast_receiver(void *arg)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling UDP address reuse: %s\n", __func__,
                   strerror(errno));
-        return NULL;
+        goto done;
     }
 
     // Windows does not have SO_REUSEPORT. However, SO_REUSEADDR works in a similar way.
@@ -1588,7 +1586,7 @@ static void *multicast_receiver(void *arg)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling UDP port reuse: %s\n", __func__,
                   strerror(errno));
-        return NULL;
+        goto done;
     }
 
 
@@ -1624,7 +1622,7 @@ static void *multicast_receiver(void *arg)
         rig_debug(RIG_DEBUG_ERR, "%s: error binding UDP socket to %s:%d: %s\n",
                   __func__,
                   args->multicast_addr, args->multicast_port, strerror(errno));
-        return NULL;
+        goto done;
     }
 
     struct ip_mreq mreq;
@@ -1663,15 +1661,13 @@ static void *multicast_receiver(void *arg)
 
         if (errno != 0)
         {
-            return NULL;
+            goto done;
         }
 
         rig_debug(RIG_DEBUG_VERBOSE, "%s: errno==0 so trying to continue\n", __func__);
     }
 
-    rs->multicast_receiver_run = 1;
-
-    while (rs->multicast_receiver_run)
+    while (__atomic_load_n(&rs->multicast_receiver_run, __ATOMIC_ACQUIRE))
     {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
@@ -1688,7 +1684,7 @@ static void *multicast_receiver(void *arg)
 
         select_result = select(socket_fd + 1, &rfds, NULL, &efds, &timeout);
 
-        if (!rs->multicast_receiver_run)
+        if (!__atomic_load_n(&rs->multicast_receiver_run, __ATOMIC_ACQUIRE))
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): pselect signal\n", __func__, __LINE__);
             break;
@@ -1748,8 +1744,8 @@ static void *multicast_receiver(void *arg)
         // TODO: new logic in publisher needs to be written for other types of responses
     }
 
-    rs->multicast_receiver_run = 0;
-    mcast_receiver_priv->thread_id = 0;
+done:
+    __atomic_store_n(&rs->multicast_receiver_run, 0, __ATOMIC_RELEASE);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): Stopped multicast receiver\n", __FILE__,
               __LINE__);
@@ -1841,7 +1837,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling non-blocking mode for socket: %s",
                   __func__,
                   strerror(errno));
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EIO);
     }
@@ -1853,7 +1849,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling non-blocking mode for socket: %s",
                   __func__,
                   strerror(errno));
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EIO);
     }
@@ -1878,7 +1874,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
 
     if (mcast_publisher_priv == NULL)
     {
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_ENOMEM);
     }
@@ -1893,7 +1889,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
     if (status < 0)
     {
         free(mcast_publisher_priv);
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         rig_debug(RIG_DEBUG_ERR,
                   "%s: multicast publisher data pipe creation failed, result=%d\n", __func__,
@@ -1915,7 +1911,7 @@ int network_multicast_publisher_start(RIG *rig, const char *multicast_addr,
         __atomic_store_n(&rs->multicast_publisher_run, 0, __ATOMIC_RELEASE);
         multicast_publisher_close_data_pipe(mcast_publisher_priv);
         free(mcast_publisher_priv);
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EINTERNAL);
     }
@@ -1972,7 +1968,7 @@ int network_multicast_publisher_stop(RIG *rig)
 
     if (mcast_publisher_priv->args.socket_fd >= 0)
     {
-        close(mcast_publisher_priv->args.socket_fd);
+        network_close_socket(mcast_publisher_priv->args.socket_fd);
         mcast_publisher_priv->args.socket_fd = -1;
     }
 
@@ -2056,7 +2052,7 @@ int network_multicast_receiver_start(RIG *rig, const char *multicast_addr,
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling non-blocking mode for socket: %s",
                   __func__,
                   strerror(errno));
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EIO);
     }
@@ -2068,20 +2064,19 @@ int network_multicast_receiver_start(RIG *rig, const char *multicast_addr,
         rig_debug(RIG_DEBUG_ERR, "%s: error enabling non-blocking mode for socket: %s",
                   __func__,
                   strerror(errno));
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EIO);
     }
 
 #endif
 
-    rs->multicast_receiver_run = 0;
     rs->multicast_receiver_priv_data = calloc(1,
                                        sizeof(multicast_receiver_priv_data));
 
     if (rs->multicast_receiver_priv_data == NULL)
     {
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_ENOMEM);
     }
@@ -2093,6 +2088,8 @@ int network_multicast_receiver_start(RIG *rig, const char *multicast_addr,
     mcast_receiver_priv->args.multicast_port = multicast_port;
     mcast_receiver_priv->args.rig = rig;
 
+    /* An immediate stop must win even if the receiver has not run yet. */
+    __atomic_store_n(&rs->multicast_receiver_run, 1, __ATOMIC_RELEASE);
     int err = pthread_create(&mcast_receiver_priv->thread_id, NULL,
                              multicast_receiver,
                              &mcast_receiver_priv->args);
@@ -2101,9 +2098,10 @@ int network_multicast_receiver_start(RIG *rig, const char *multicast_addr,
     {
         rig_debug(RIG_DEBUG_ERR, "%s(%d) pthread_create error %s\n", __FILE__, __LINE__,
                   strerror(errno));
+        __atomic_store_n(&rs->multicast_receiver_run, 0, __ATOMIC_RELEASE);
         free(mcast_receiver_priv);
         rs->multicast_receiver_priv_data = NULL;
-        close(socket_fd);
+        network_close_socket(socket_fd);
         network_deinit();
         RETURNFUNC(-RIG_EINTERNAL);
     }
@@ -2125,7 +2123,7 @@ int network_multicast_receiver_stop(RIG *rig)
 
     ENTERFUNC;
 
-    rs->multicast_receiver_run = 0;
+    __atomic_store_n(&rs->multicast_receiver_run, 0, __ATOMIC_RELEASE);
 
     mcast_receiver_priv = (multicast_receiver_priv_data *)
                           rs->multicast_receiver_priv_data;
@@ -2135,17 +2133,8 @@ int network_multicast_receiver_stop(RIG *rig)
         RETURNFUNC(RIG_OK);
     }
 
-    // Close the socket first to stop the routine
-    if (mcast_receiver_priv->args.socket_fd >= 0)
-    {
-#ifdef __MINGW32__
-        shutdown(mcast_receiver_priv->args.socket_fd, SD_BOTH);
-#else
-        shutdown(mcast_receiver_priv->args.socket_fd, SHUT_RDWR);
-#endif
-        close(mcast_receiver_priv->args.socket_fd);
-    }
-
+    /* The nonblocking receiver checks the flag on each select timeout.
+     * Keep its descriptor reserved until it can no longer use it. */
     if (mcast_receiver_priv->thread_id != 0)
     {
         int err = pthread_join(mcast_receiver_priv->thread_id, NULL);
@@ -2162,6 +2151,7 @@ int network_multicast_receiver_stop(RIG *rig)
 
     if (mcast_receiver_priv->args.socket_fd >= 0)
     {
+        network_close_socket(mcast_receiver_priv->args.socket_fd);
         mcast_receiver_priv->args.socket_fd = -1;
     }
 

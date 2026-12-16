@@ -1,5 +1,5 @@
 /*
- * Tests of the multicast publisher that need a system call to fail: the
+ * Tests of multicast worker lifetimes and I/O failures. On POSIX the
  * program is built with its own copy of src/network.c, which calls the hooks
  * below in place of send(), setsockopt(), rig_monotonic_ms(), hl_usleep(),
  * pthread_create() and pthread_join().
@@ -39,10 +39,17 @@
 #ifndef _WIN32
 #include "multicast_test_hooks.h"
 
-/* How many calls of send() fail with ENOBUFS from now on; -1 for all. */
-static int sends_refused;
-/* Set when a call of send() has failed so. */
-static int writer_waits;
+struct spectrum_writer
+{
+    RIG *rig;
+    unsigned char level;
+    int refused;
+    int waiting;
+    int status;
+};
+
+static _Thread_local struct spectrum_writer *current_writer;
+
 /* The longest socket buffer the "system" grants; 0 for any. */
 static int largest_buffer;
 /* The clock of the code under test stands still unless that code sleeps. */
@@ -71,8 +78,6 @@ static void *held_arg;
 
 static void reset_hooks(void)
 {
-    __atomic_store_n(&sends_refused, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&writer_waits, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&queue_is_closed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&sends_to_closed_queue, 0, __ATOMIC_RELEASE);
     largest_buffer = 0;
@@ -134,28 +139,27 @@ int multicast_test_pthread_join(pthread_t thread, void **result)
 
 ssize_t multicast_test_send(int fd, const void *data, size_t length, int flags)
 {
-    int refused = __atomic_load_n(&sends_refused, __ATOMIC_ACQUIRE);
-
     if (__atomic_load_n(&queue_is_closed, __ATOMIC_ACQUIRE))
     {
         __atomic_fetch_add(&sends_to_closed_queue, 1, __ATOMIC_ACQ_REL);
     }
 
+    if (current_writer && !__atomic_load_n(&writer_let_go, __ATOMIC_ACQUIRE))
+    {
+        current_writer->refused = 1;
+        errno = EAGAIN;
+        return -1;
+    }
+
     if (clock_is_controlled)
     {
         last_send_at_ms = clock_ms;
-        refused = clock_ms < room_comes_at_ms;
-    }
-    else if (refused > 0)
-    {
-        __atomic_fetch_sub(&sends_refused, 1, __ATOMIC_ACQ_REL);
-    }
 
-    if (refused != 0)
-    {
-        __atomic_store_n(&writer_waits, 1, __ATOMIC_RELEASE);
-        errno = ENOBUFS;
-        return -1;
+        if (clock_ms < room_comes_at_ms)
+        {
+            errno = ENOBUFS;
+            return -1;
+        }
     }
 
     return send(fd, data, length, flags);
@@ -177,6 +181,12 @@ int multicast_test_setsockopt(int fd, int level, int name, const void *value,
 
 int64_t multicast_test_monotonic_ms(void)
 {
+    /* Holding a writer at its retry must not consume its one-second budget. */
+    if (current_writer)
+    {
+        return 0;
+    }
+
     return clock_is_controlled ? clock_ms : rig_monotonic_ms();
 }
 
@@ -188,11 +198,14 @@ int multicast_test_usleep(rig_useconds_t usec)
         return hl_usleep(usec);
     }
 
-    if (writer_is_held
-            && __atomic_load_n(&writer_thread_known, __ATOMIC_ACQUIRE)
-            && pthread_equal(pthread_self(), writer_thread))
+    if ((current_writer && current_writer->refused)
+            || (writer_is_held
+                && __atomic_load_n(&writer_thread_known, __ATOMIC_ACQUIRE)
+                && pthread_equal(pthread_self(), writer_thread)))
     {
-        __atomic_store_n(&writer_sleeps, 1, __ATOMIC_RELEASE);
+        int *waiting = current_writer ? &current_writer->waiting : &writer_sleeps;
+
+        __atomic_store_n(waiting, 1, __ATOMIC_RELEASE);
 
         while (!__atomic_load_n(&writer_let_go, __ATOMIC_ACQUIRE))
         {
@@ -291,6 +304,106 @@ static void *publish_one_record(void *arg)
     writer_status = network_publish_rig_transceive_data((RIG *) arg);
     return NULL;
 }
+
+#ifndef __ANDROID__
+#define SPECTRUM_LINE_LENGTH 1024
+
+static int publish_spectrum(RIG *rig, unsigned char level)
+{
+    unsigned char data[SPECTRUM_LINE_LENGTH];
+    struct rig_spectrum_line line =
+    {
+        .data_level_max = 160,
+        .spectrum_data_length = sizeof(data),
+        .spectrum_data = data,
+    };
+
+    memset(data, level, sizeof(data));
+    return network_publish_rig_spectrum_data(rig, &line);
+}
+
+static void *publish_while_full(void *arg)
+{
+    struct spectrum_writer *writer = arg;
+
+    current_writer = writer;
+    writer->status = publish_spectrum(writer->rig, writer->level);
+    return NULL;
+}
+
+/* Each writer reaches its own retry after EAGAIN. Cancelling one must not
+ * strand a writer reference or corrupt the next complete spectrum line. */
+static void check_cancel_waiting_writer(int behind_writer)
+{
+    int listener;
+    RIG *rig;
+    struct spectrum_writer first = { .level = 0x22, .status = -RIG_EIO };
+    struct spectrum_writer target = { .level = 0x11 };
+    pthread_t peer;
+    pthread_t thread;
+    void *result;
+    char packet[HAMLIB_MAX_SNAPSHOT_PACKET_SIZE];
+    char marker[2 * SPECTRUM_LINE_LENGTH + 3];
+    ssize_t length;
+
+    reset_hooks();
+    rig = rig_with_publisher(&listener);
+    first.rig = target.rig = rig;
+
+    alarm(20);
+
+    if (behind_writer)
+    {
+        TEST_ASSERT(pthread_create(&peer, NULL, publish_while_full, &first) == 0);
+        TEST_CHECK_(wait_for(&first.waiting), "first writer missed its retry");
+    }
+
+    TEST_ASSERT(pthread_create(&thread, NULL, publish_while_full, &target) == 0);
+    TEST_CHECK_(wait_for(&target.waiting), "target writer missed its retry");
+    TEST_CHECK(pthread_cancel(thread) == 0);
+    TEST_ASSERT(pthread_join(thread, &result) == 0);
+    TEST_CHECK(result == PTHREAD_CANCELED);
+
+    __atomic_store_n(&writer_let_go, 1, __ATOMIC_RELEASE);
+
+    if (behind_writer)
+    {
+        TEST_ASSERT(pthread_join(peer, NULL) == 0);
+        TEST_CHECK(first.status == RIG_OK);
+    }
+    else
+    {
+        TEST_CHECK(publish_spectrum(rig, first.level) == RIG_OK);
+    }
+
+    length = recv(listener, packet, sizeof(packet) - 1, 0);
+
+    if (TEST_CHECK(length > 0))
+    {
+        packet[length] = '\0';
+        marker[0] = '"';
+        memset(marker + 1, '2', 2 * SPECTRUM_LINE_LENGTH);
+        marker[sizeof(marker) - 2] = '"';
+        marker[sizeof(marker) - 1] = '\0';
+        TEST_CHECK_(strstr(packet, marker) != NULL, "damaged spectrum line");
+    }
+
+    TEST_CHECK(network_multicast_publisher_stop(rig) == RIG_OK);
+    alarm(0);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
+
+static void test_cancel_writer_waiting_for_room(void)
+{
+    check_cancel_waiting_writer(0);
+}
+
+static void test_cancel_writer_waiting_behind_another(void)
+{
+    check_cancel_waiting_writer(1);
+}
+#endif
 
 /* A stop closes the queue, and what the application opens next can get the
  * same descriptor numbers.  A thread that waits for room in the queue must
@@ -448,21 +561,116 @@ static void test_publisher_stopped_before_its_thread_runs_ends(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
 }
-#else
-/* The cases need POSIX sockets and alarm(). */
-static void test_not_run_on_windows(void)
+
+static void test_receiver_stopped_before_its_thread_runs(void)
 {
-    TEST_SKIP("the cases replace POSIX calls of the publisher");
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+
+    TEST_ASSERT(rig != NULL);
+    reset_hooks();
+    new_thread_is_held = 1;
+    TEST_ASSERT(network_multicast_receiver_start(rig, "239.255.0.1", 0) == RIG_OK);
+    new_thread_is_held = 0;
+    TEST_CHECK(__atomic_load_n(&STATE(rig)->multicast_receiver_run,
+                               __ATOMIC_ACQUIRE));
+    TEST_CHECK(!__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE));
+    alarm(5);
+    TEST_CHECK(network_multicast_receiver_stop(rig) == RIG_OK);
+    alarm(0);
+    TEST_CHECK(__atomic_load_n(&thread_let_go, __ATOMIC_ACQUIRE));
+    TEST_CHECK(!STATE(rig)->multicast_receiver_run);
+    TEST_CHECK(STATE(rig)->multicast_receiver_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+#else
+#include "asyncpipe.h"
+
+static int pipe_error_logs;
+
+static int count_pipe_errors(enum rig_debug_level_e level, rig_ptr_t arg,
+                             const char *fmt, va_list ap)
+{
+    (void) arg;
+    (void) fmt;
+    (void) ap;
+
+    if (level == RIG_DEBUG_ERR)
+    {
+        pipe_error_logs++;
+    }
+
+    return 0;
+}
+
+static void test_pipe_error_is_returned_without_logging(void)
+{
+    hamlib_async_pipe_t *pipe;
+    unsigned char data = 1;
+    ssize_t result;
+    int error = 0;
+
+    TEST_ASSERT(async_pipe_create(&pipe, 4096, 1000) == RIG_OK);
+    TEST_ASSERT(CloseHandle(pipe->read));
+    pipe->read = NULL;
+    pipe_error_logs = 0;
+    rig_set_debug(RIG_DEBUG_ERR);
+    rig_set_debug_callback(count_pipe_errors, NULL);
+    result = async_pipe_write_quiet(pipe, &data, 1, 1000, &error);
+    rig_set_debug_callback(NULL, NULL);
+    test_debug_init();
+    TEST_CHECK(result == -RIG_EIO);
+    TEST_CHECK(error != 0);
+    TEST_CHECK(pipe_error_logs == 0);
+    async_pipe_close(pipe);
+}
+
+static void test_full_pipe_releases_overlapped_write(void)
+{
+    hamlib_async_pipe_t *pipe;
+    unsigned char data[4096] = { 0 };
+    ssize_t result;
+    int error;
+    int i;
+
+    TEST_ASSERT(async_pipe_create(&pipe, sizeof(data), 1000) == RIG_OK);
+
+    /* The system may round up the pipe quota. Leave its reader idle. */
+    for (i = 0; i < 16; i++)
+    {
+        result = async_pipe_write_quiet(pipe, data, sizeof(data), 0, &error);
+
+        if (result < 0)
+        {
+            break;
+        }
+
+        TEST_CHECK(result == sizeof(data));
+    }
+
+    TEST_CHECK(result == -RIG_ETIMEOUT);
+    TEST_CHECK(error == ERROR_OPERATION_ABORTED);
+    TEST_CHECK(HasOverlappedIoCompleted(&pipe->write_overlapped));
+    async_pipe_close(pipe);
 }
 #endif
 
 TEST_LIST =
 {
 #ifdef _WIN32
-    { "not_run_on_windows", test_not_run_on_windows },
+    { "pipe_error_is_returned_without_logging",
+      test_pipe_error_is_returned_without_logging },
+    { "full_pipe_releases_overlapped_write",
+      test_full_pipe_releases_overlapped_write },
 #else
+    { "receiver_stopped_before_its_thread_runs",
+      test_receiver_stopped_before_its_thread_runs },
     { "writer_gives_up_a_record_the_queue_does_not_take",
       test_writer_gives_up_a_record_the_queue_does_not_take },
+#ifndef __ANDROID__
+    { "cancel_writer_waiting_for_room", test_cancel_writer_waiting_for_room },
+    { "cancel_writer_waiting_behind_another",
+      test_cancel_writer_waiting_behind_another },
+#endif
     { "stop_waits_for_a_writer_before_it_closes_the_queue",
       test_stop_waits_for_a_writer_before_it_closes_the_queue },
     { "stop_does_not_wait_for_a_writer_that_logs",

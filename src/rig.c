@@ -1546,20 +1546,26 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
     /* Before any logging: the application's debug callback runs under the
      * debug lock and can call this from the reader too */
-    if (called_by_own_reader(rig))
+    if (!rig || !rig->caps || called_by_own_reader(rig))
     {
+        return -RIG_EINVAL;
+    }
+
+    rs = STATE(rig);
+
+    if (rs->comm_state)
+    {
+        int auto_power_off = rs->auto_power_off;
+
+        rs->auto_power_off = 0;
+        rig_close(rig);
+        rs->auto_power_off = auto_power_off;
         return -RIG_EINVAL;
     }
 
     ENTERFUNC2;
 
-    if (!rig || !rig->caps)
-    {
-        RETURNFUNC2(-RIG_EINVAL);
-    }
-
     caps = rig->caps;
-    rs = STATE(rig);
     rp = RIGPORT(rig);
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
@@ -1702,22 +1708,6 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
 #endif
         }
-    }
-
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
-                  __LINE__, &rs->comm_state,
-                  rs->comm_state);
-        /* The reader and the Morse thread use this port, so they stop
-         * first, as in rig_close().  A Morse thread left running would be
-         * joined by nothing: the next rig_open() starts another over it,
-         * and rig_close() finds this rig closed. */
-        morse_data_handler_stop(rig);
-        async_data_handler_stop(rig);
-        rig_close_ports(rig);
-        rs->comm_state = 0;
-        RETURNFUNC2(-RIG_EINVAL);
     }
 
     rs->comm_status = RIG_COMM_STATUS_CONNECTING;
@@ -2285,35 +2275,31 @@ int HAMLIB_API rig_close(RIG *rig)
         return -RIG_EINVAL;
     }
 
-    ENTERFUNC;
-
     caps = rig->caps;
     rs = STATE(rig);
 
     if (!rs->comm_state)
     {
-        RETURNFUNC(-RIG_EINVAL);
+        return -RIG_EINVAL;
     }
 
     remove_opened_rig(rig);
 
     rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
 
-    if (!skip_init)
+    /* The reader may hold the debug lock. Cancel it before logging or
+     * waiting for any other worker that might log. */
+    async_data_handler_stop(rig);
+    ENTERFUNC;
+
+    if (rs->morse_data_handler_priv_data)
     {
         morse_data_handler_stop(rig);
-        async_data_handler_stop(rig);
-        rig_poll_routine_stop(rig);
-        network_multicast_receiver_stop(rig);
-        network_multicast_publisher_stop(rig);
     }
-    else
-    {
-        /* skip_init may have been set after rig_open() started the reader
-         * and the Morse thread. */
-        morse_data_handler_stop(rig);
-        async_data_handler_stop(rig);
-    }
+
+    rig_poll_routine_stop(rig);
+    network_multicast_receiver_stop(rig);
+    network_multicast_publisher_stop(rig);
 
     /* Streams go first, before the backend closes and before the ports do.
      * Their threads run on backend resources, so a backend that releases
@@ -9381,8 +9367,6 @@ static int async_data_handler_stop(RIG *rig)
     struct rig_state *rs = STATE(rig);
     async_data_handler_priv_data *async_data_handler_priv;
 
-    ENTERFUNC;
-
     async_handler_set_running(rs, 0);
 
     async_data_handler_priv = (async_data_handler_priv_data *)
@@ -9411,8 +9395,20 @@ static int async_data_handler_stop(RIG *rig)
         rs->async_data_handler_priv_data = NULL;
     }
 
-    port_cleanup_async(RIGPORT(rig));
-    RETURNFUNC(RIG_OK);
+    /* A Morse command holds the API mutex while using the reply pipes.
+     * Switch queued commands to direct I/O between commands. */
+    if (rs->morse_data_handler_priv_data && RIGPORT(rig)->asyncio)
+    {
+        pthread_mutex_lock(&rs->api_mutex);
+        port_cleanup_async(RIGPORT(rig));
+        pthread_mutex_unlock(&rs->api_mutex);
+    }
+    else
+    {
+        port_cleanup_async(RIGPORT(rig));
+    }
+
+    return RIG_OK;
 }
 
 static int morse_data_handler_stop(RIG *rig)
