@@ -1242,20 +1242,29 @@ static void test_skip_init_sends_without_a_queue(void)
     rig_cleanup(rig);
 }
 
-static void test_second_open_is_refused_and_the_rig_keeps_working(void)
+/* A second rig_open() on an open rig fails and closes it, so that the next
+ * rig_open() starts over (as test_asyncio checks for the reader).  The
+ * Morse thread of the first open must stop with it: left running, it would
+ * use state that rig_cleanup() frees, since rig_close() then finds the rig
+ * closed and stops nothing. */
+static void test_second_open_closes_the_rig_and_its_morse_thread(void)
 {
     RIG *rig = open_test_rig();
 
     TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(STATE(rig)->morse_data_handler_priv_data != NULL);
     TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
-    TEST_CHECK_(STATE(rig)->comm_state != 0,
-                "the refused open leaves the rig open");
+    TEST_CHECK_(STATE(rig)->comm_state == 0, "the second open closes the rig");
+    TEST_CHECK_(STATE(rig)->morse_data_handler_priv_data == NULL
+                && STATE(rig)->fifo_morse == NULL,
+                "the first open's Morse thread stopped with it");
+    TEST_CHECK(rig_close(rig) == -RIG_EINVAL);
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
     TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
     wait_until_sent("E");
     TEST_CHECK(sent_equals("E"));
     TEST_MSG("sent: \"%s\"", sent);
-    /* rig_close() must still stop the handler threads the first open
-     * started, before rig_cleanup() frees the state they use. */
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
 }
@@ -1537,8 +1546,8 @@ TEST_LIST =
       test_stop_reaches_a_send_on_a_rig_without_a_backend_stop },
     { "a_later_send_does_not_get_ahead_of_a_stop",
       test_a_later_send_does_not_get_ahead_of_a_stop },
-    { "second_open_is_refused_and_the_rig_keeps_working",
-      test_second_open_is_refused_and_the_rig_keeps_working },
+    { "second_open_closes_the_rig_and_its_morse_thread",
+      test_second_open_closes_the_rig_and_its_morse_thread },
     { "open_that_fails_late_closes_what_it_opened",
       test_open_that_fails_late_closes_what_it_opened },
     { NULL, NULL }

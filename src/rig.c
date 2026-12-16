@@ -1501,15 +1501,6 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
 
-    /* Refuse without touching anything: the rig's port and its handler
-     * threads belong to the earlier open until rig_close() stops them. */
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: rig is already open; call rig_close() first\n",
-                  __func__);
-        RETURNFUNC2(-RIG_EINVAL);
-    }
-
     rp->rig = rig;
 
     if (strcmp(rp->pathname, "USB") == 0)
@@ -1648,6 +1639,22 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
 #endif
         }
+    }
+
+    if (rs->comm_state)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
+                  __LINE__, &rs->comm_state,
+                  rs->comm_state);
+        /* The reader and the Morse thread use this port, so they stop
+         * first, as in rig_close().  A Morse thread left running would be
+         * joined by nothing: the next rig_open() starts another over it,
+         * and rig_close() finds this rig closed. */
+        morse_data_handler_stop(rig);
+        async_data_handler_stop(rig);
+        rig_close_ports(rig);
+        rs->comm_state = 0;
+        RETURNFUNC2(-RIG_EINVAL);
     }
 
     rs->comm_status = RIG_COMM_STATUS_CONNECTING;
@@ -2156,11 +2163,11 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
  *
  * Opens communication to a radio which \a RIG handle has been passed
  * by argument.  On a rig that is already open it stops the asynchronous
- * reader, closes the port and returns -RIG_EINVAL, so that the next
- * rig_open() starts over.  It waits for that reader to stop, also while the
- * reader runs a callback, so the caller must not hold a lock that the
- * callback needs to finish (on Android, where Hamlib cannot cancel a thread,
- * the callback has to return).
+ * reader and the Morse thread, closes the ports and returns -RIG_EINVAL, so
+ * that the next rig_open() starts over.  It waits for that reader to stop,
+ * also while the reader runs a callback, so the caller must not hold a lock
+ * that the callback needs to finish (on Android, where Hamlib cannot cancel
+ * a thread, the callback has to return).
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
