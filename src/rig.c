@@ -1148,9 +1148,9 @@ static void rig_open_check_powerstat(RIG *rig, int skip_init)
  * \param rig   The #RIG handle of the radio to be opened
  *
  * Opens communication to a radio which \a RIG handle has been passed
- * by argument.  On a rig that is already open it stops the asynchronous
- * reader, closes the port and returns -RIG_EINVAL, so that the next
- * rig_open() starts over.  It waits for that reader to stop, also while the
+ * by argument.  On a rig that is already open it closes the rig without
+ * automatic power-off and returns -RIG_EINVAL, so that the next
+ * rig_open() starts over.  It waits for the async reader to stop, even while the
  * reader runs a callback, so the caller must not hold a lock that the
  * callback needs to finish (on Android, where Hamlib cannot cancel a thread,
  * the callback has to return).
@@ -1181,20 +1181,26 @@ int HAMLIB_API rig_open(RIG *rig)
 
     /* Before any logging: the application's debug callback runs under the
      * debug lock and can call this from the reader too */
-    if (called_by_own_reader(rig))
+    if (!rig || !rig->caps || called_by_own_reader(rig))
     {
+        return -RIG_EINVAL;
+    }
+
+    rs = STATE(rig);
+
+    if (rs->comm_state)
+    {
+        int auto_power_off = rs->auto_power_off;
+
+        rs->auto_power_off = 0;
+        rig_close(rig);
+        rs->auto_power_off = auto_power_off;
         return -RIG_EINVAL;
     }
 
     ENTERFUNC2;
 
-    if (!rig || !rig->caps)
-    {
-        RETURNFUNC2(-RIG_EINVAL);
-    }
-
     caps = rig->caps;
-    rs = STATE(rig);
     rp = RIGPORT(rig);
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
@@ -1336,18 +1342,6 @@ int HAMLIB_API rig_open(RIG *rig)
 
 #endif
         }
-    }
-
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
-                  __LINE__, &rs->comm_state,
-                  rs->comm_state);
-        /* The reader reads this port, so it stops first, as in rig_close(). */
-        async_data_handler_stop(rig);
-        port_close(rp, rp->type.rig);
-        rs->comm_state = 0;
-        RETURNFUNC2(-RIG_EINVAL);
     }
 
     rs->comm_status = RIG_COMM_STATUS_CONNECTING;

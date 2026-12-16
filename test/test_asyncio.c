@@ -54,6 +54,7 @@
 
 static int backend_opened_in_direct_mode;
 static int backend_closed_in_direct_mode;
+static int backend_power_off;
 static int frame_sent;
 /* Set by a test once rig_open() has returned; read by the reader thread. */
 static int reader_logs_error;
@@ -79,6 +80,7 @@ static int stub_rig_close(RIG *rig)
 {
     hamlib_port_t *port = RIGPORT(rig);
 
+    backend_power_off = STATE(rig)->auto_power_off;
     backend_closed_in_direct_mode = !port->asyncio
                                     && !port_async_is_prepared(port);
     return RIG_OK;
@@ -865,7 +867,11 @@ static void test_second_rig_open_stops_the_reader(void)
 
     frame_sent = 0;
     TEST_ASSERT(rig != NULL);
+    backend_closed_in_direct_mode = 0;
+    STATE(rig)->poll_interval = 1000;
     TEST_ASSERT(rig_open(rig) == RIG_OK);
+    STATE(rig)->auto_power_off = 1;
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data != NULL);
     TEST_ASSERT(port_async_is_prepared(RIGPORT(rig)));
 #ifndef _WIN32
     pipe_fd[0] = RIGPORT(rig)->fd_sync_read;
@@ -875,6 +881,11 @@ static void test_second_rig_open_stops_the_reader(void)
 #endif
 
     TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
+    TEST_CHECK(backend_closed_in_direct_mode);
+    TEST_CHECK(!backend_power_off);
+    TEST_CHECK(STATE(rig)->auto_power_off);
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data == NULL);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
     TEST_ASSERT_(!async_handler_is_running(STATE(rig))
                  && STATE(rig)->async_data_handler_priv_data == NULL,
                  "the reader still runs on the closed port");
@@ -893,6 +904,7 @@ static void test_second_rig_open_stops_the_reader(void)
     TEST_CHECK(rig_open(rig) == RIG_OK);
     TEST_CHECK(async_handler_is_running(STATE(rig)));
     TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(backend_power_off);
     TEST_CHECK(!port_async_is_prepared(RIGPORT(rig)));
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
@@ -912,6 +924,29 @@ static int bind_to_loopback(int type, int *fd)
     TEST_ASSERT(bind(*fd, (struct sockaddr *) &addr, sizeof(addr)) == 0);
     TEST_ASSERT(getsockname(*fd, (struct sockaddr *) &addr, &len) == 0);
     return ntohs(addr.sin_port);
+}
+
+static void test_cleanup_after_second_open_with_publisher(void)
+{
+    RIG *rig = new_test_rig(0);
+    char port[16];
+    int listener;
+
+    TEST_ASSERT(rig != NULL);
+    snprintf(port, sizeof(port), "%d", bind_to_loopback(SOCK_DGRAM, &listener));
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_addr"),
+                             "127.0.0.1") == RIG_OK);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_port"),
+                             port) == RIG_OK);
+    STATE(rig)->poll_interval = 1000;
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data != NULL);
+    TEST_ASSERT(STATE(rig)->multicast_publisher_priv_data != NULL);
+    TEST_CHECK(rig_open(rig) == -RIG_EINVAL);
+    TEST_ASSERT(STATE(rig)->poll_routine_priv_data == NULL);
+    TEST_ASSERT(STATE(rig)->multicast_publisher_priv_data == NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
 }
 
 #ifndef __ANDROID__
@@ -1348,6 +1383,8 @@ TEST_LIST =
     { "second_rig_open_stops_the_reader",
       test_second_rig_open_stops_the_reader },
 #ifndef _WIN32
+    { "cleanup_after_second_open_with_publisher",
+      test_cleanup_after_second_open_with_publisher },
 #ifndef __ANDROID__
     { "reader_stopped_while_publishing_keeps_no_lock",
       test_reader_stopped_while_publishing_keeps_no_lock },
