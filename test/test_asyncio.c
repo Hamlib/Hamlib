@@ -51,7 +51,6 @@
 #define TEST_ASYNC_MODEL RIG_MAKE_MODEL(RIG_DUMMY, 999)
 #define TEST_FRAME_BYTE 0x5a
 #define TEST_ASYNC_FRAME_BYTE 0xa5
-#define TEST_SPECTRUM_LINE_LENGTH 1024
 
 static int backend_opened_in_direct_mode;
 static int backend_closed_in_direct_mode;
@@ -65,13 +64,6 @@ static vfo_t reader_event_vfo = RIG_VFO_A;
 /* Set by a test: a stop reaches the reader while it handles that frame. */
 static int reader_stopped_in_frame;
 static int reader_left_frame;
-/* Set by a test: the reader publishes spectrum lines until it is stopped. */
-static int reader_floods_spectrum;
-static int spectrum_lines_fired;
-/* Set by the reader when it starts to handle a frame that is not a reply. */
-static int reader_in_frame;
-/* Set by the reader when it waits for a frame; it logs nothing there. */
-static int reader_waits_for_frame;
 
 /* The backend's open and close hooks run while no reader owns the port. */
 static int stub_rig_open(RIG *rig)
@@ -102,8 +94,6 @@ static int stub_read_frame_direct(RIG *rig, size_t buffer_length,
         frame_sent = 1;
         return 1;
     }
-
-    __atomic_store_n(&reader_waits_for_frame, 1, __ATOMIC_RELEASE);
 
     /* Keep the reader alive until the normal stop path asks it to exit. */
     while (async_handler_is_running(STATE(rig)))
@@ -142,32 +132,6 @@ static void note_reader_left_frame(void *arg)
     __atomic_store_n(&reader_left_frame, 1, __ATOMIC_RELEASE);
 }
 
-/* One spectrum line of the given level, as a rig with a scope reports it. */
-static int fire_spectrum_line(RIG *rig, unsigned char level)
-{
-    unsigned char data[TEST_SPECTRUM_LINE_LENGTH];
-    struct rig_spectrum_line line =
-    {
-        /* What Hamlib divides by when it draws the line into the log. */
-        .data_level_max = 160,
-        .spectrum_data_length = sizeof(data),
-        .spectrum_data = data,
-    };
-
-    memset(data, level, sizeof(data));
-    return rig_fire_spectrum_event(rig, &line);
-}
-
-/* Publishes spectrum lines for as long as the flag is set. */
-static void publish_spectrum_lines(RIG *rig, const int *wanted)
-{
-    while (__atomic_load_n(wanted, __ATOMIC_ACQUIRE))
-    {
-        fire_spectrum_line(rig, 0x11);
-        __atomic_add_fetch(&spectrum_lines_fired, 1, __ATOMIC_ACQ_REL);
-    }
-}
-
 static int stub_process_async_frame(RIG *rig, size_t frame_length,
                                     const unsigned char *frame)
 {
@@ -175,7 +139,6 @@ static int stub_process_async_frame(RIG *rig, size_t frame_length,
 
     (void) frame_length;
     (void) frame;
-    __atomic_store_n(&reader_in_frame, 1, __ATOMIC_RELEASE);
 
     if (__atomic_exchange_n(&reader_stopped_in_frame, 0, __ATOMIC_ACQ_REL))
     {
@@ -193,7 +156,6 @@ static int stub_process_async_frame(RIG *rig, size_t frame_length,
         status = rig_fire_mode_event(rig, RIG_VFO_A, RIG_MODE_USB, 2400);
     }
 
-    publish_spectrum_lines(rig, &reader_floods_spectrum);
     pthread_cleanup_pop(1);
     return status;
 }
@@ -1099,248 +1061,6 @@ static void test_publisher_without_a_queue_is_not_in_rig_state(void)
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
-static int hold_publisher;
-static int publisher_held;
-static int marker_line_published;
-static int damaged_record_seen;
-static int second_open_status;
-static int second_open_returned;
-static int marker_line_fired;
-static int thread_floods_spectrum;
-static int flood_returned;
-/* A spectrum line of the reader and one of the test, as a snapshot has them. */
-static char reader_line[2 * TEST_SPECTRUM_LINE_LENGTH + 1];
-static char marker_line[2 * TEST_SPECTRUM_LINE_LENGTH + 1];
-
-/* Follows the publisher thread in what it logs.  Holds it in a snapshot it is
- * about to send, as a log callback that waits for its output would, and then
- * tells a whole spectrum line from a damaged one. */
-static int watch_publisher(enum rig_debug_level_e level, rig_ptr_t arg,
-                           const char *fmt, va_list ap)
-{
-    const char *snapshot;
-
-    (void) level;
-    (void) arg;
-
-    if (strstr(fmt, "multicast publisher data") != NULL)
-    {
-        /* Every message with these words reports a record that went wrong. */
-        __atomic_store_n(&damaged_record_seen, 1, __ATOMIC_RELEASE);
-        return 0;
-    }
-
-    if (strstr(fmt, "sending rig snapshot data") == NULL)
-    {
-        return 0;
-    }
-
-    if (__atomic_load_n(&hold_publisher, __ATOMIC_ACQUIRE)
-            && !__atomic_exchange_n(&publisher_held, 1, __ATOMIC_ACQ_REL))
-    {
-        while (__atomic_load_n(&hold_publisher, __ATOMIC_ACQUIRE))
-        {
-            hl_usleep(1000);
-        }
-
-        return 0;
-    }
-
-    /* The function name, then the snapshot. */
-    (void) va_arg(ap, const char *);
-    snapshot = va_arg(ap, const char *);
-
-    if (strstr(snapshot, "\"spectra\"") == NULL)
-    {
-        return 0;
-    }
-
-    if (strstr(snapshot, marker_line) != NULL)
-    {
-        __atomic_store_n(&marker_line_published, 1, __ATOMIC_RELEASE);
-    }
-    else if (strstr(snapshot, reader_line) == NULL)
-    {
-        __atomic_store_n(&damaged_record_seen, 1, __ATOMIC_RELEASE);
-    }
-
-    return 0;
-}
-
-static void *open_rig_again(void *arg)
-{
-    second_open_status = rig_open((RIG *) arg);
-    __atomic_store_n(&second_open_returned, 1, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-static void *fire_marker_line(void *arg)
-{
-    fire_spectrum_line((RIG *) arg, 0x22);
-    __atomic_store_n(&marker_line_fired, 1, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-static void *flood_spectrum(void *arg)
-{
-    publish_spectrum_lines((RIG *) arg, &thread_floods_spectrum);
-    __atomic_store_n(&flood_returned, 1, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-/* Waits until no spectrum line has been published for a while: the queue to
- * the publisher is full.  Returns 0 if lines still go out after 5 s. */
-static int spectrum_lines_stop(void)
-{
-    int fired = -1;
-    int still = 0;
-    int i;
-
-    for (i = 0; i < 100 && still < 4; i++)
-    {
-        int now = __atomic_load_n(&spectrum_lines_fired, __ATOMIC_ACQUIRE);
-
-        still = now > 0 && now == fired ? still + 1 : 0;
-        fired = now;
-        hl_usleep(50 * 1000);
-    }
-
-    return still == 4;
-}
-
-/* A publisher that does not take its records makes the reader wait with the
- * next one, on its own or behind another thread that waits there already.  A
- * second rig_open() stops the reader there too, and what the publisher gets
- * afterwards is whole records. */
-static void check_reader_waiting_to_publish_is_stopped(int behind_a_thread)
-{
-    RIG *rig = new_test_rig(1);
-    pthread_t opener;
-    pthread_t flooder;
-    pthread_t other;
-    char port[16];
-    int listener;
-    int reader_waits;
-    int opened;
-
-    TEST_ASSERT(rig != NULL);
-    frame_sent = 1;
-    memset(reader_line, '1', sizeof(reader_line) - 1);
-    memset(marker_line, '2', sizeof(marker_line) - 1);
-    __atomic_store_n(&publisher_held, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&marker_line_published, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&damaged_record_seen, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&second_open_returned, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&marker_line_fired, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&flood_returned, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&spectrum_lines_fired, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&reader_in_frame, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&reader_left_frame, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&reader_waits_for_frame, 0, __ATOMIC_RELEASE);
-    snprintf(port, sizeof(port), "%d", bind_to_loopback(SOCK_DGRAM, &listener));
-    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_addr"),
-                             "127.0.0.1") == RIG_OK);
-    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "multicast_data_port"),
-                             port) == RIG_OK);
-    /* The publisher logs the snapshots it sends only at this level. */
-    rig_set_debug(RIG_DEBUG_CACHE);
-    rig_set_debug_callback(watch_publisher, NULL);
-    TEST_ASSERT(rig_open(rig) == RIG_OK);
-    TEST_ASSERT(STATE(rig)->multicast_publisher_priv_data != NULL);
-    /* A reader that still logged its start would wait for the debug lock,
-     * which the publisher is about to hold. */
-    if (!wait_for(&reader_waits_for_frame))
-    {
-        /* The reader and the publisher keep running. */
-        fail_and_end_process("the reader did not start to read");
-    }
-
-    /* This call logs nothing.  The publisher holds the debug lock from its
-     * first snapshot on, so nothing else may log until it is let go. */
-    __atomic_store_n(&hold_publisher, 1, __ATOMIC_RELEASE);
-    TEST_CHECK(network_publish_rig_transceive_data(rig) == RIG_OK);
-
-    if (!wait_for(&publisher_held))
-    {
-        fail_and_end_process("the publisher sent no snapshot");
-    }
-
-    rig_set_debug(RIG_DEBUG_NONE);
-
-    if (behind_a_thread)
-    {
-        /* Another thread fills the queue to the publisher and waits there. */
-        __atomic_store_n(&thread_floods_spectrum, 1, __ATOMIC_RELEASE);
-
-        if (pthread_create(&flooder, NULL, flood_spectrum, rig) != 0)
-        {
-            fail_and_end_process("no thread to fill the queue from");
-        }
-
-        TEST_CHECK_(spectrum_lines_stop(),
-                    "the other thread did not have to wait");
-    }
-
-    /* The reader publishes until the queue to the publisher is full. */
-    __atomic_store_n(&reader_floods_spectrum, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&reader_gets_async_frame, 1, __ATOMIC_RELEASE);
-    reader_waits = wait_for(&reader_in_frame) && spectrum_lines_stop();
-
-    if (pthread_create(&opener, NULL, open_rig_again, rig) != 0)
-    {
-        fail_and_end_process("no thread for the second rig_open()");
-    }
-
-    opened = wait_for(&second_open_returned);
-
-    /* From here on the publisher sends, and logs, what is in its queue. */
-    __atomic_store_n(&reader_floods_spectrum, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&thread_floods_spectrum, 0, __ATOMIC_RELEASE);
-    rig_set_debug(RIG_DEBUG_CACHE);
-    __atomic_store_n(&hold_publisher, 0, __ATOMIC_RELEASE);
-
-    TEST_CHECK_(reader_waits, "the reader did not have to wait");
-    TEST_CHECK_(opened, "the second rig_open() waits for the publisher");
-    TEST_ASSERT(pthread_join(opener, NULL) == 0);
-    TEST_CHECK(second_open_status == -RIG_EINVAL);
-    TEST_CHECK_(__atomic_load_n(&reader_left_frame, __ATOMIC_ACQUIRE),
-                "the reader was not stopped");
-
-    if (behind_a_thread)
-    {
-        TEST_ASSERT_(wait_for(&flood_returned),
-                     "the other thread still waits to publish");
-        TEST_CHECK(pthread_join(flooder, NULL) == 0);
-    }
-
-    TEST_ASSERT(pthread_create(&other, NULL, fire_marker_line, rig) == 0);
-    TEST_ASSERT_(wait_for(&marker_line_fired),
-                 "the next spectrum line was not handed to the publisher");
-    TEST_CHECK(pthread_join(other, NULL) == 0);
-    TEST_CHECK_(wait_for(&marker_line_published),
-                "the next spectrum line did not reach the publisher");
-    TEST_CHECK_(!__atomic_load_n(&damaged_record_seen, __ATOMIC_ACQUIRE),
-                "the publisher got a damaged record");
-
-    rig_set_debug_callback(NULL, NULL);
-    /* The third rig_open() reports the publisher that still runs. */
-    rig_set_debug(RIG_DEBUG_NONE);
-    TEST_CHECK(rig_open(rig) == RIG_OK);
-    check_rig_close_waits_for_no_writer(rig);
-    test_debug_init();
-    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
-    close(listener);
-}
-
-static void test_second_rig_open_stops_a_reader_waiting_to_publish(void)
-{
-    check_reader_waiting_to_publish_is_stopped(0);
-}
-
-static void test_second_rig_open_stops_a_reader_waiting_behind_a_thread(void)
-{
-    check_reader_waiting_to_publish_is_stopped(1);
-}
 #endif
 
 /* Leaves descriptor 0 open on /dev/null.  Returns a copy of what was there,
@@ -1633,10 +1353,6 @@ TEST_LIST =
       test_reader_stopped_while_publishing_keeps_no_lock },
     { "publisher_without_a_queue_is_not_in_rig_state",
       test_publisher_without_a_queue_is_not_in_rig_state },
-    { "second_rig_open_stops_a_reader_waiting_to_publish",
-      test_second_rig_open_stops_a_reader_waiting_to_publish },
-    { "second_rig_open_stops_a_reader_waiting_behind_a_thread",
-      test_second_rig_open_stops_a_reader_waiting_behind_a_thread },
 #endif
     { "port_close_closes_a_socket_on_descriptor_0",
       test_port_close_closes_a_socket_on_descriptor_0 },

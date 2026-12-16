@@ -39,10 +39,17 @@
 #ifndef _WIN32
 #include "multicast_test_hooks.h"
 
-/* How many calls of send() fail with ENOBUFS from now on; -1 for all. */
-static int sends_refused;
-/* Set when a call of send() has failed so. */
-static int writer_waits;
+struct spectrum_writer
+{
+    RIG *rig;
+    unsigned char level;
+    int refused;
+    int waiting;
+    int status;
+};
+
+static _Thread_local struct spectrum_writer *current_writer;
+
 /* The longest socket buffer the "system" grants; 0 for any. */
 static int largest_buffer;
 /* The clock of the code under test stands still unless that code sleeps. */
@@ -71,8 +78,6 @@ static void *held_arg;
 
 static void reset_hooks(void)
 {
-    __atomic_store_n(&sends_refused, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&writer_waits, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&queue_is_closed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&sends_to_closed_queue, 0, __ATOMIC_RELEASE);
     largest_buffer = 0;
@@ -134,28 +139,27 @@ int multicast_test_pthread_join(pthread_t thread, void **result)
 
 ssize_t multicast_test_send(int fd, const void *data, size_t length, int flags)
 {
-    int refused = __atomic_load_n(&sends_refused, __ATOMIC_ACQUIRE);
-
     if (__atomic_load_n(&queue_is_closed, __ATOMIC_ACQUIRE))
     {
         __atomic_fetch_add(&sends_to_closed_queue, 1, __ATOMIC_ACQ_REL);
     }
 
+    if (current_writer && !__atomic_load_n(&writer_let_go, __ATOMIC_ACQUIRE))
+    {
+        current_writer->refused = 1;
+        errno = EAGAIN;
+        return -1;
+    }
+
     if (clock_is_controlled)
     {
         last_send_at_ms = clock_ms;
-        refused = clock_ms < room_comes_at_ms;
-    }
-    else if (refused > 0)
-    {
-        __atomic_fetch_sub(&sends_refused, 1, __ATOMIC_ACQ_REL);
-    }
 
-    if (refused != 0)
-    {
-        __atomic_store_n(&writer_waits, 1, __ATOMIC_RELEASE);
-        errno = ENOBUFS;
-        return -1;
+        if (clock_ms < room_comes_at_ms)
+        {
+            errno = ENOBUFS;
+            return -1;
+        }
     }
 
     return send(fd, data, length, flags);
@@ -177,6 +181,12 @@ int multicast_test_setsockopt(int fd, int level, int name, const void *value,
 
 int64_t multicast_test_monotonic_ms(void)
 {
+    /* Holding a writer at its retry must not consume its one-second budget. */
+    if (current_writer)
+    {
+        return 0;
+    }
+
     return clock_is_controlled ? clock_ms : rig_monotonic_ms();
 }
 
@@ -188,11 +198,14 @@ int multicast_test_usleep(rig_useconds_t usec)
         return hl_usleep(usec);
     }
 
-    if (writer_is_held
-            && __atomic_load_n(&writer_thread_known, __ATOMIC_ACQUIRE)
-            && pthread_equal(pthread_self(), writer_thread))
+    if ((current_writer && current_writer->refused)
+            || (writer_is_held
+                && __atomic_load_n(&writer_thread_known, __ATOMIC_ACQUIRE)
+                && pthread_equal(pthread_self(), writer_thread)))
     {
-        __atomic_store_n(&writer_sleeps, 1, __ATOMIC_RELEASE);
+        int *waiting = current_writer ? &current_writer->waiting : &writer_sleeps;
+
+        __atomic_store_n(waiting, 1, __ATOMIC_RELEASE);
 
         while (!__atomic_load_n(&writer_let_go, __ATOMIC_ACQUIRE))
         {
@@ -291,6 +304,106 @@ static void *publish_one_record(void *arg)
     writer_status = network_publish_rig_transceive_data((RIG *) arg);
     return NULL;
 }
+
+#ifndef __ANDROID__
+#define SPECTRUM_LINE_LENGTH 1024
+
+static int publish_spectrum(RIG *rig, unsigned char level)
+{
+    unsigned char data[SPECTRUM_LINE_LENGTH];
+    struct rig_spectrum_line line =
+    {
+        .data_level_max = 160,
+        .spectrum_data_length = sizeof(data),
+        .spectrum_data = data,
+    };
+
+    memset(data, level, sizeof(data));
+    return network_publish_rig_spectrum_data(rig, &line);
+}
+
+static void *publish_while_full(void *arg)
+{
+    struct spectrum_writer *writer = arg;
+
+    current_writer = writer;
+    writer->status = publish_spectrum(writer->rig, writer->level);
+    return NULL;
+}
+
+/* Each writer reaches its own retry after EAGAIN. Cancelling one must not
+ * strand a writer reference or corrupt the next complete spectrum line. */
+static void check_cancel_waiting_writer(int behind_writer)
+{
+    int listener;
+    RIG *rig;
+    struct spectrum_writer first = { .level = 0x22, .status = -RIG_EIO };
+    struct spectrum_writer target = { .level = 0x11 };
+    pthread_t peer;
+    pthread_t thread;
+    void *result;
+    char packet[HAMLIB_MAX_SNAPSHOT_PACKET_SIZE];
+    char marker[2 * SPECTRUM_LINE_LENGTH + 3];
+    ssize_t length;
+
+    reset_hooks();
+    rig = rig_with_publisher(&listener);
+    first.rig = target.rig = rig;
+
+    alarm(20);
+
+    if (behind_writer)
+    {
+        TEST_ASSERT(pthread_create(&peer, NULL, publish_while_full, &first) == 0);
+        TEST_CHECK_(wait_for(&first.waiting), "first writer missed its retry");
+    }
+
+    TEST_ASSERT(pthread_create(&thread, NULL, publish_while_full, &target) == 0);
+    TEST_CHECK_(wait_for(&target.waiting), "target writer missed its retry");
+    TEST_CHECK(pthread_cancel(thread) == 0);
+    TEST_ASSERT(pthread_join(thread, &result) == 0);
+    TEST_CHECK(result == PTHREAD_CANCELED);
+
+    __atomic_store_n(&writer_let_go, 1, __ATOMIC_RELEASE);
+
+    if (behind_writer)
+    {
+        TEST_ASSERT(pthread_join(peer, NULL) == 0);
+        TEST_CHECK(first.status == RIG_OK);
+    }
+    else
+    {
+        TEST_CHECK(publish_spectrum(rig, first.level) == RIG_OK);
+    }
+
+    length = recv(listener, packet, sizeof(packet) - 1, 0);
+
+    if (TEST_CHECK(length > 0))
+    {
+        packet[length] = '\0';
+        marker[0] = '"';
+        memset(marker + 1, '2', 2 * SPECTRUM_LINE_LENGTH);
+        marker[sizeof(marker) - 2] = '"';
+        marker[sizeof(marker) - 1] = '\0';
+        TEST_CHECK_(strstr(packet, marker) != NULL, "damaged spectrum line");
+    }
+
+    TEST_CHECK(network_multicast_publisher_stop(rig) == RIG_OK);
+    alarm(0);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
+
+static void test_cancel_writer_waiting_for_room(void)
+{
+    check_cancel_waiting_writer(0);
+}
+
+static void test_cancel_writer_waiting_behind_another(void)
+{
+    check_cancel_waiting_writer(1);
+}
+#endif
 
 /* A stop closes the queue, and what the application opens next can get the
  * same descriptor numbers.  A thread that waits for room in the queue must
@@ -463,6 +576,11 @@ TEST_LIST =
 #else
     { "writer_gives_up_a_record_the_queue_does_not_take",
       test_writer_gives_up_a_record_the_queue_does_not_take },
+#ifndef __ANDROID__
+    { "cancel_writer_waiting_for_room", test_cancel_writer_waiting_for_room },
+    { "cancel_writer_waiting_behind_another",
+      test_cancel_writer_waiting_behind_another },
+#endif
     { "stop_waits_for_a_writer_before_it_closes_the_queue",
       test_stop_waits_for_a_writer_before_it_closes_the_queue },
     { "stop_does_not_wait_for_a_writer_that_logs",
