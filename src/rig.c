@@ -284,6 +284,7 @@ static int morse_send_lock(RIG *rig, int seq)
         }
 
         rig_lock(rig, 0);
+        morse_checkpoint(rig, MORSE_SEND_WAITING_FOR_STOP);
         hl_usleep(10 * 1000);
         rig_lock(rig, 1);
     }
@@ -8415,6 +8416,7 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     // A rig without a backend stop (TS-480, TS-2000) still gets this, and
     // waits for the lock only so the send it stopped has let go of it.
     morse_stop_begin(rig);
+    morse_checkpoint(rig, MORSE_STOP_PENDING);
     morse_stop_and_empty_queue(rig);
 
     LOCK(1);

@@ -67,7 +67,9 @@ HL_PRIVATE extern HAMLIB_EXPORT(int) rig_morse_abort_requested(RIG *rig);
 
 enum morse_checkpoint
 {
+    MORSE_STOP_PENDING,
     MORSE_BEFORE_SEND_LOCK,
+    MORSE_SEND_WAITING_FOR_STOP,
 };
 
 typedef void (*morse_checkpoint_fn)(enum morse_checkpoint checkpoint,

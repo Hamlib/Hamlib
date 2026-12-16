@@ -1071,65 +1071,78 @@ static void cache_cw_mode(RIG *rig)
     rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
 }
 
-/* rig_send_morse() sends to VFO A directly because A is current, but the
- * rig is on VFO B by the time the send holds the rig lock.  A rig without
- * set_vfo cannot switch, and must not have a NULL set_vfo called.  The
- * test holds the rig lock while the send gets past rig_send_morse()'s own
- * check, and moves the VFO before it lets go. */
-static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(void)
+struct morse_checkpoints
 {
-    struct direct_send run = { 0 };
-    pthread_t thread;
-    RIG *rig;
-
-    skip_init = 1;
-    rig = open_test_rig();
-    skip_init = 0;
-    TEST_ASSERT(rig != NULL);
-    cache_cw_mode(rig);
-    morse_caps.set_vfo = NULL;
-    rig_set_current_vfo_state(rig, RIG_VFO_A);
-
-    pthread_mutex_lock(&STATE(rig)->api_mutex);
-    run.rig = rig;
-    run.vfo = RIG_VFO_A;
-    run.text = "E";
-    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
-    /* From the check to blocking on the lock is a few instructions. */
-    hl_usleep(200 * 1000);
-    rig_set_current_vfo_state(rig, RIG_VFO_B);
-    pthread_mutex_unlock(&STATE(rig)->api_mutex);
-
-    TEST_ASSERT_(finished(&run.done), "the send returns within 5 s");
-    pthread_join(thread, NULL);
-    morse_caps.set_vfo = stub_set_vfo;
-    TEST_CHECK_(run.send_rc == -RIG_ENAVAIL, "the send returned %d", run.send_rc);
-    TEST_CHECK(sent_equals(""));
-    TEST_CHECK(rig_close(rig) == RIG_OK);
-    rig_cleanup(rig);
-}
-
-struct send_checkpoint
-{
-    int reached;
-    int release;
+    int stop_pending;
+    int send_waiting;
+    int before_send_lock;
+    int release_send;
+    int hold_send;
     int timed_out;
 };
 
-static void hold_before_send_lock(enum morse_checkpoint checkpoint, void *arg)
+static void record_morse_checkpoint(enum morse_checkpoint checkpoint, void *arg)
 {
-    struct send_checkpoint *state = arg;
+    struct morse_checkpoints *state = arg;
 
-    if (checkpoint == MORSE_BEFORE_SEND_LOCK)
+    switch (checkpoint)
     {
-        __atomic_store_n(&state->reached, 1, __ATOMIC_RELEASE);
-        state->timed_out = !finished(&state->release);
+    case MORSE_STOP_PENDING:
+        __atomic_store_n(&state->stop_pending, 1, __ATOMIC_RELEASE);
+        break;
+
+    case MORSE_BEFORE_SEND_LOCK:
+        if (state->hold_send)
+        {
+            __atomic_store_n(&state->before_send_lock, 1, __ATOMIC_RELEASE);
+            state->timed_out = !finished(&state->release_send);
+        }
+
+        break;
+
+    case MORSE_SEND_WAITING_FOR_STOP:
+        __atomic_store_n(&state->send_waiting, 1, __ATOMIC_RELEASE);
+        break;
     }
+}
+
+/* A send to a named VFO must decide whether to queue while holding the
+ * rig lock. A was current during the mode query, but after the rig moves
+ * to B the backend cannot switch back to A. */
+static void test_direct_send_after_the_vfo_changed_on_a_rig_without_set_vfo(
+    void)
+{
+    struct morse_checkpoints checkpoint = { .hold_send = 1 };
+    struct direct_send run = { .vfo = RIG_VFO_A, .text = "E" };
+    pthread_t thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    morse_caps.set_vfo = NULL;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
+    run.rig = rig;
+
+    TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &run) == 0);
+    TEST_CHECK_(finished(&checkpoint.before_send_lock),
+                "the send passed its mode query");
+    rig_set_current_vfo_state(rig, RIG_VFO_B);
+    __atomic_store_n(&checkpoint.release_send, 1, __ATOMIC_RELEASE);
+
+    TEST_ASSERT_(finished(&run.done), "the send returns within 5 s");
+    pthread_join(thread, NULL);
+    rig_set_morse_checkpoint(rig, NULL, NULL);
+    TEST_CHECK(!checkpoint.timed_out);
+    TEST_CHECK_(run.send_rc == -RIG_ENAVAIL, "the send returned %d", run.send_rc);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(stub_entered == 0);
+    morse_caps.set_vfo = stub_set_vfo;
+    rig_cleanup(rig);
 }
 
 static void test_direct_send_waiting_for_the_lock_after_close(void)
 {
-    struct send_checkpoint checkpoint = { 0 };
+    struct morse_checkpoints checkpoint = { .hold_send = 1 };
     struct direct_send send = { .text = "E" };
     pthread_t thread;
     RIG *rig;
@@ -1139,12 +1152,13 @@ static void test_direct_send_waiting_for_the_lock_after_close(void)
     skip_init = 0;
     TEST_ASSERT(rig != NULL);
     send.rig = rig;
-    rig_set_morse_checkpoint(rig, hold_before_send_lock, &checkpoint);
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
 
     TEST_ASSERT(pthread_create(&thread, NULL, send_direct, &send) == 0);
-    TEST_ASSERT_(finished(&checkpoint.reached), "the send passed its mode query");
+    TEST_ASSERT_(finished(&checkpoint.before_send_lock),
+                 "the send passed its mode query");
     TEST_CHECK(rig_close(rig) == RIG_OK);
-    __atomic_store_n(&checkpoint.release, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&checkpoint.release_send, 1, __ATOMIC_RELEASE);
     TEST_ASSERT_(finished(&send.done), "the send returns after close");
     pthread_join(thread, NULL);
 
@@ -1569,6 +1583,7 @@ static void test_stop_reaches_a_send_on_a_rig_without_a_backend_stop(void)
  * Once the stop has run, the send, issued before it, is dropped. */
 static void test_a_later_send_does_not_get_ahead_of_a_stop(void)
 {
+    struct morse_checkpoints checkpoint = { 0 };
     struct direct_send send = { 0 };
     struct stop_run stop = { 0 };
     pthread_t send_thread, stop_thread;
@@ -1579,31 +1594,31 @@ static void test_a_later_send_does_not_get_ahead_of_a_stop(void)
     fifo = STATE(rig)->fifo_morse;
     rig_set_current_vfo_state(rig, RIG_VFO_A);
 
+    rig_set_morse_checkpoint(rig, record_morse_checkpoint, &checkpoint);
     pthread_mutex_lock(&fifo->mutex);
     stop.rig = rig;
     TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
-    /* The stop counts itself pending and blocks on the queue's mutex. */
-    hl_usleep(200 * 1000);
+    TEST_CHECK_(finished(&checkpoint.stop_pending), "the stop is pending");
     send.rig = rig;
     send.vfo = RIG_VFO_B;
     send.text = "T";
     TEST_ASSERT(pthread_create(&send_thread, NULL, send_direct, &send) == 0);
 
-    hl_usleep(300 * 1000);
-    TEST_CHECK_(!__atomic_load_n(&send.done, __ATOMIC_ACQUIRE) && sent_equals(""),
+    TEST_CHECK_(finished(&checkpoint.send_waiting), "the send yielded to the stop");
+    TEST_CHECK_(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 0,
                 "the send stays out of the backend while the stop is pending");
-    TEST_CHECK_(vfo_call_count == 0, "no VFO switch before the stop (%d)",
-                vfo_call_count);
     pthread_mutex_unlock(&fifo->mutex);
 
     TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
     TEST_ASSERT_(finished(&send.done), "the send returns within 5 s");
     pthread_join(stop_thread, NULL);
     pthread_join(send_thread, NULL);
+    rig_set_morse_checkpoint(rig, NULL, NULL);
     TEST_CHECK(stop.stop_rc == RIG_OK);
     TEST_CHECK(send.send_rc == RIG_OK);
     TEST_CHECK_(stop_calls == 1, "the backend stop ran %d times", stop_calls);
     TEST_CHECK_(sent_equals(""), "the send issued before the stop was dropped");
+    TEST_CHECK_(vfo_call_count == 0, "the cancelled send did not switch VFO");
     TEST_MSG("sent: \"%s\"", sent);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     rig_cleanup(rig);
