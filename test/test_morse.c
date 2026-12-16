@@ -120,6 +120,7 @@ static int stub_next_send_rc;
 /* How the text arrived: number of send_morse() calls and the longest and
  * shortest one. */
 static int send_calls;
+static int stub_entered;    /* send_morse() calls, abandoned ones too; atomic */
 static int longest_send;
 static int shortest_send;
 
@@ -212,6 +213,7 @@ static int hold_if_asked(RIG *rig)
 static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     (void) vfo;
+    __atomic_add_fetch(&stub_entered, 1, __ATOMIC_ACQ_REL);
 
     if (stub_drops_when_aborted && rig_morse_abort_requested(rig))
     {
@@ -325,6 +327,7 @@ static void reset_test_state(void)
     __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_waiting, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_leaves, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_entered, 0, __ATOMIC_RELEASE);
     stub_waits_for_abort = 0;
     stub_holds_until_released = 0;
     stub_drops_when_aborted = 0;
@@ -832,6 +835,8 @@ static void test_text_taken_before_close_gives_up_is_not_sent(void)
     TEST_CHECK(run.close_rc == RIG_OK);
     TEST_CHECK_(sent_equals(""), "the text taken before the stop was dropped");
     TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK_(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 0,
+                "the backend was asked to send the dropped text");
     rig_cleanup(rig);
 }
 
