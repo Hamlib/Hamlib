@@ -73,6 +73,17 @@ static int stub_set_vfo_skips_hold;
 static int stub_get_mode_waits_for_stop;
 static int stub_get_mode_waiting;
 
+/* Controlled PTT and VFO state for rig_wait_morse() tests. */
+static vfo_t stub_active_vfo;
+static int stub_ptt_on;
+static int stub_ptt_polls;
+static int stub_ptt_after_close;
+static int stub_stop_clears_ptt;
+static int stub_closed;
+static vfo_t stub_ptt_seen_vfo;
+static vfo_t stub_ptt_arg_vfo;
+static vfo_t stub_mode_seen_vfo;
+
 static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
     (void) vfo;
@@ -90,6 +101,9 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         }
     }
 
+    __atomic_store_n(&stub_mode_seen_vfo,
+                     __atomic_load_n(&stub_active_vfo, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
     *mode = RIG_MODE_CW;
     *width = 500;
     return RIG_OK;
@@ -263,6 +277,12 @@ static int stub_stop_morse(RIG *rig, vfo_t vfo)
 {
     (void) rig;
     (void) vfo;
+
+    if (__atomic_load_n(&stub_stop_clears_ptt, __ATOMIC_ACQUIRE))
+    {
+        __atomic_store_n(&stub_ptt_on, 0, __ATOMIC_RELEASE);
+    }
+
     __atomic_add_fetch(&stop_calls, 1, __ATOMIC_RELEASE);
     return RIG_OK;
 }
@@ -270,8 +290,32 @@ static int stub_stop_morse(RIG *rig, vfo_t vfo)
 /* What stub_set_vfo() returns; a radio may refuse a VFO switch. */
 static int stub_set_vfo_rc;
 
+static int stub_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
+{
+    (void) rig;
+
+    if (__atomic_load_n(&stub_closed, __ATOMIC_ACQUIRE))
+    {
+        __atomic_add_fetch(&stub_ptt_after_close, 1, __ATOMIC_RELEASE);
+    }
+
+    __atomic_store_n(&stub_ptt_arg_vfo, vfo, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_seen_vfo,
+                     __atomic_load_n(&stub_active_vfo, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    *ptt = __atomic_load_n(&stub_ptt_on, __ATOMIC_ACQUIRE)
+           ? RIG_PTT_ON : RIG_PTT_OFF;
+    __atomic_add_fetch(&stub_ptt_polls, 1, __ATOMIC_RELEASE);
+    return RIG_OK;
+}
+
 static int stub_set_vfo(RIG *rig, vfo_t vfo)
 {
+    if (stub_set_vfo_rc == RIG_OK)
+    {
+        __atomic_store_n(&stub_active_vfo, vfo, __ATOMIC_RELEASE);
+    }
+
     if (stub_set_vfo_moves_current && stub_set_vfo_rc == RIG_OK)
     {
         rig_set_current_vfo_state(rig, vfo);
@@ -299,6 +343,7 @@ static int close_saw_send_leave;
 static int stub_rig_close(RIG *rig)
 {
     (void) rig;
+    __atomic_store_n(&stub_closed, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&close_saw_send_leave,
                      __atomic_load_n(&stub_leaves, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
@@ -355,7 +400,19 @@ static void reset_test_state(void)
     stub_set_vfo_rc = RIG_OK;
     stub_set_vfo_moves_current = 0;
     stub_set_vfo_skips_hold = 0;
+    __atomic_store_n(&stub_active_vfo, RIG_VFO_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_polls, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_after_close, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_stop_clears_ptt, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_closed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_seen_vfo, RIG_VFO_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_ptt_arg_vfo, RIG_VFO_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_mode_seen_vfo, RIG_VFO_NONE, __ATOMIC_RELEASE);
     morse_caps.morse_qsize = 0;
+    morse_caps.ptt_type = RIG_PTT_NONE;
+    morse_caps.targetable_vfo = 0;
+    morse_caps.get_ptt = NULL;
     morse_caps.set_vfo = stub_set_vfo;
     morse_caps.stop_morse = stub_stop_morse;
     skip_init = 0;
@@ -1314,6 +1371,178 @@ static void test_stop_morse_racing_close_skips_freed_fifo_and_closed_backend(
     rig_cleanup(rig);
 }
 
+struct wait_run
+{
+    RIG *rig;
+    vfo_t vfo;
+    int wait_rc;
+    int done;
+};
+
+static void *wait_morse_worker(void *arg)
+{
+    struct wait_run *run = arg;
+
+    run->wait_rc = rig_wait_morse(run->rig, run->vfo);
+    __atomic_store_n(&run->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int wait_for_ptt_polls(int min_polls)
+{
+    int64_t deadline = rig_monotonic_ms() + 5000;
+
+    while (__atomic_load_n(&stub_ptt_polls, __ATOMIC_ACQUIRE) < min_polls
+            && rig_monotonic_ms() < deadline)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    return __atomic_load_n(&stub_ptt_polls, __ATOMIC_ACQUIRE) >= min_polls;
+}
+
+static void test_wait_morse_allows_competing_api_and_stop(void)
+{
+    struct wait_run wait = { .vfo = RIG_VFO_CURR };
+    pthread_t thread;
+    rmode_t mode = RIG_MODE_NONE;
+    pbwidth_t width = 0;
+    RIG *rig;
+
+    morse_caps.ptt_type = RIG_PTT_RIG;
+    morse_caps.get_ptt = stub_get_ptt;
+    rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    __atomic_store_n(&stub_ptt_on, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&stub_stop_clears_ptt, 1, __ATOMIC_RELEASE);
+    wait.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, wait_morse_worker, &wait) == 0);
+    TEST_ASSERT_(wait_for_ptt_polls(1),
+                 "rig_wait_morse() started polling PTT");
+    TEST_CHECK_(!__atomic_load_n(&wait.done, __ATOMIC_ACQUIRE),
+                "rig_wait_morse() is still waiting while PTT is on");
+
+    /* Competing locked API calls and rig_stop_morse() must not stall behind
+     * the PTT wait loop. */
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) == RIG_OK);
+    TEST_CHECK(mode == RIG_MODE_CW);
+    TEST_CHECK(rig_stop_morse(rig, RIG_VFO_CURR) == RIG_OK);
+
+    TEST_ASSERT_(finished(&wait.done),
+                 "rig_wait_morse() returns once stop drops PTT");
+    pthread_join(thread, NULL);
+    TEST_CHECK(wait.wait_rc == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_wait_morse_alternate_vfo_restores_and_allows_competing_api(
+    void)
+{
+    struct wait_run wait = { .vfo = RIG_VFO_B };
+    pthread_t thread;
+    rmode_t mode = RIG_MODE_NONE;
+    pbwidth_t width = 0;
+    RIG *rig;
+
+    morse_caps.ptt_type = RIG_PTT_RIG;
+    morse_caps.targetable_vfo = 0;
+    morse_caps.get_ptt = stub_get_ptt;
+    rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+    __atomic_store_n(&stub_active_vfo, RIG_VFO_A, __ATOMIC_RELEASE);
+
+    __atomic_store_n(&stub_ptt_on, 1, __ATOMIC_RELEASE);
+    wait.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, wait_morse_worker, &wait) == 0);
+    TEST_ASSERT_(wait_for_ptt_polls(2),
+                 "alternate-VFO wait polled PTT on VFO B");
+    TEST_CHECK_(__atomic_load_n(&stub_ptt_seen_vfo, __ATOMIC_ACQUIRE)
+                == RIG_VFO_B,
+                "PTT was polled while switched to VFO B");
+
+    /* A competing locked command runs between polls and must see VFO A
+     * restored rather than left on VFO B. */
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) == RIG_OK);
+    TEST_CHECK_(__atomic_load_n(&stub_mode_seen_vfo, __ATOMIC_ACQUIRE)
+                == RIG_VFO_A,
+                "competing API observed restored VFO A");
+
+    __atomic_store_n(&stub_ptt_on, 0, __ATOMIC_RELEASE);
+    TEST_ASSERT_(finished(&wait.done), "alternate-VFO wait finishes");
+    pthread_join(thread, NULL);
+    TEST_CHECK(wait.wait_rc == RIG_OK);
+    TEST_CHECK_(__atomic_load_n(&stub_active_vfo, __ATOMIC_ACQUIRE)
+                == RIG_VFO_A,
+                "VFO A is restored after rig_wait_morse()");
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_wait_morse_targetable_ptt_skips_vfo_switch(void)
+{
+    RIG *rig;
+
+    morse_caps.ptt_type = RIG_PTT_RIG;
+    morse_caps.targetable_vfo = RIG_TARGETABLE_PTT;
+    morse_caps.get_ptt = stub_get_ptt;
+    morse_caps.set_vfo = NULL;
+    rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    __atomic_store_n(&stub_ptt_on, 0, __ATOMIC_RELEASE);
+    TEST_CHECK(rig_wait_morse(rig, RIG_VFO_B) == RIG_OK);
+    TEST_CHECK_(__atomic_load_n(&stub_ptt_arg_vfo, __ATOMIC_ACQUIRE)
+                == RIG_VFO_B,
+                "targetable PTT passed VFO B directly to get_ptt");
+    TEST_CHECK(vfo_call_count == 0);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_wait_morse_aborts_when_rig_closes(void)
+{
+    struct wait_run wait = { .vfo = RIG_VFO_CURR };
+    struct close_run close_op = { 0 };
+    pthread_t wait_thread;
+    pthread_t close_thread;
+    RIG *rig;
+
+    morse_caps.ptt_type = RIG_PTT_RIG;
+    morse_caps.get_ptt = stub_get_ptt;
+    rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+
+    __atomic_store_n(&stub_ptt_on, 1, __ATOMIC_RELEASE);
+    wait.rig = rig;
+    TEST_ASSERT(pthread_create(&wait_thread, NULL, wait_morse_worker, &wait)
+                == 0);
+    TEST_ASSERT_(wait_for_ptt_polls(1),
+                 "rig_wait_morse() is actively polling PTT");
+
+    close_op.rig = rig;
+    TEST_ASSERT(pthread_create(&close_thread, NULL, close_rig, &close_op)
+                == 0);
+    TEST_ASSERT_(finished(&close_op.done),
+                 "rig_close() completes without blocking on rig_wait_morse()");
+    TEST_ASSERT_(finished(&wait.done),
+                 "rig_wait_morse() aborts promptly on rig_close()");
+    pthread_join(close_thread, NULL);
+    pthread_join(wait_thread, NULL);
+
+    TEST_CHECK(close_op.close_rc == RIG_OK);
+    TEST_CHECK_(wait.wait_rc == -RIG_EINVAL,
+                "rig_wait_morse() returned %d after close", wait.wait_rc);
+    TEST_CHECK_(__atomic_load_n(&stub_ptt_after_close, __ATOMIC_ACQUIRE) == 0,
+                "rig_wait_morse() did not poll PTT after backend close");
+    rig_cleanup(rig);
+}
+
 static void test_direct_send_waiting_for_the_lock_after_close(void)
 {
     struct morse_checkpoints checkpoint = { .hold_send = 1 };
@@ -2149,6 +2378,14 @@ TEST_LIST =
       test_named_same_vfo_send_racing_close_is_rejected },
     { "stop_morse_racing_close_skips_freed_fifo_and_closed_backend",
       test_stop_morse_racing_close_skips_freed_fifo_and_closed_backend },
+    { "wait_morse_allows_competing_api_and_stop",
+      test_wait_morse_allows_competing_api_and_stop },
+    { "wait_morse_alternate_vfo_restores_and_allows_competing_api",
+      test_wait_morse_alternate_vfo_restores_and_allows_competing_api },
+    { "wait_morse_targetable_ptt_skips_vfo_switch",
+      test_wait_morse_targetable_ptt_skips_vfo_switch },
+    { "wait_morse_aborts_when_rig_closes",
+      test_wait_morse_aborts_when_rig_closes },
     { "close_sends_text_queued_just_before_it",
       test_close_sends_text_queued_just_before_it },
     { "close_returns_when_the_radio_takes_no_more_text",
