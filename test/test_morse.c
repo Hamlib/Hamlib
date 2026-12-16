@@ -112,6 +112,11 @@ static int stub_leaves;     /* times a call has left the checkpoint */
  * send that arrives with a stop outstanding returns without sending. */
 static int stub_drops_when_aborted;
 
+/* What the next send_morse() call returns instead of sending, once it has
+ * left the checkpoint: a backend whose write failed (newcat returns
+ * -RIG_EINVAL when its KM write fails). */
+static int stub_next_send_rc;
+
 /* How the text arrived: number of send_morse() calls and the longest and
  * shortest one. */
 static int send_calls;
@@ -218,6 +223,13 @@ static int stub_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         return RIG_OK;  /* abandoned, as the backends do */
     }
 
+    int rc = __atomic_exchange_n(&stub_next_send_rc, RIG_OK, __ATOMIC_ACQ_REL);
+
+    if (rc != RIG_OK)
+    {
+        return rc;
+    }
+
     pthread_mutex_lock(&sent_lock);
     strncat(sent, msg, sizeof(sent) - strlen(sent) - 1);
 
@@ -316,6 +328,7 @@ static void reset_test_state(void)
     stub_waits_for_abort = 0;
     stub_holds_until_released = 0;
     stub_drops_when_aborted = 0;
+    __atomic_store_n(&stub_next_send_rc, RIG_OK, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_get_mode_waits_for_stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_get_mode_waiting, 0, __ATOMIC_RELEASE);
     stub_set_vfo_rc = RIG_OK;
@@ -1230,6 +1243,41 @@ static void test_queued_send_stopped_during_the_mode_query_is_dropped(void)
     rig_cleanup(rig);
 }
 
+/* The Morse thread's send fails hard (-RIG_EINVAL), which makes it empty
+ * the queue.  A stop came first, though: it already emptied the queue,
+ * and the text queued since belongs to a send issued after the stop.
+ * The failure must leave that text alone. */
+static void test_failed_send_keeps_text_queued_after_a_stop(void)
+{
+    struct stop_run stop = { 0 };
+    pthread_t stop_thread;
+    RIG *rig = open_test_rig();
+
+    TEST_ASSERT(rig != NULL);
+    cache_cw_mode(rig);
+    stub_holds = 1;
+    stub_holds_until_released = 1;
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    TEST_ASSERT_(stub_is_waiting(), "the Morse thread is sending");
+
+    stop.rig = rig;
+    TEST_ASSERT(pthread_create(&stop_thread, NULL, stop_direct, &stop) == 0);
+    TEST_ASSERT_(stop_requested(rig), "the stop is waiting for the rig lock");
+    TEST_ASSERT(rig_send_morse(rig, RIG_VFO_CURR, "T") == RIG_OK);
+
+    __atomic_store_n(&stub_next_send_rc, -RIG_EINVAL, __ATOMIC_RELEASE);
+    release_stub();
+    TEST_ASSERT_(finished(&stop.done), "the stop returns within 5 s");
+    pthread_join(stop_thread, NULL);
+    TEST_CHECK(stop.stop_rc == RIG_OK);
+
+    wait_until_sent("T");
+    TEST_CHECK_(sent_equals("T"), "the text queued after the stop went out");
+    TEST_MSG("sent: \"%s\"", sent);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
 struct locked_send
 {
     RIG *rig;
@@ -1755,6 +1803,8 @@ TEST_LIST =
       test_send_to_a_vfo_another_send_switched_to_goes_there },
     { "send_under_an_outer_rig_lock_does_not_wait_for_a_stop",
       test_send_under_an_outer_rig_lock_does_not_wait_for_a_stop },
+    { "failed_send_keeps_text_queued_after_a_stop",
+      test_failed_send_keeps_text_queued_after_a_stop },
     { "stop_reaches_a_direct_send_without_a_queue",
       test_stop_reaches_a_direct_send_without_a_queue },
     { "stop_reaches_a_send_on_a_rig_without_a_backend_stop",

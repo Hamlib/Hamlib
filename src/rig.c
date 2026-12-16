@@ -297,6 +297,26 @@ static void morse_stop_and_empty_queue(RIG *rig)
 }
 
 /*
+ * Empties the Morse queue after a hard send failure of text taken under
+ * stop count seq, unless a stop has come since: that stop already emptied
+ * the queue, and what is queued now was issued after it.  Checked and
+ * emptied in one step under the queue's mutex, as a stop does.
+ */
+static void morse_empty_queue_unless_stopped(RIG *rig, int seq)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+
+    pthread_mutex_lock(&fifo->mutex);
+
+    if (morse_send_issued(rig) == seq)
+    {
+        fifo->head = fifo->tail;
+    }
+
+    pthread_mutex_unlock(&fifo->mutex);
+}
+
+/*
  * Queues text issued under stop count seq, in one step under the queue's
  * mutex, the one morse_stop_and_empty_queue() counts up a stop under: text
  * issued before a stop that has already emptied the queue is dropped, not
@@ -9674,7 +9694,7 @@ static void *morse_data_handler(void *arg)
                         if (result == -RIG_EINVAL)
                         {
                             // severe error -- so flush it and stop
-                            resetFIFO(rs->fifo_morse);
+                            morse_empty_queue_unless_stopped(rig, seq);
                             nloops = 0;
                         }
 
