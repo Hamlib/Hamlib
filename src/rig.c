@@ -230,9 +230,19 @@ struct rig_private
     /* How many times the thread that holds the rig lock has taken it:
      * rig_lock() is recursive.  Changed and read only by that thread. */
     int api_lock_depth;
+    /* Guards publication, admission, and destruction of STATE(rig)->fifo_morse.
+     * Lock order: api_mutex (rig_lock) -> morse_fifo_mutex -> fifo->mutex. */
+    pthread_mutex_t morse_fifo_mutex;
+    int morse_fifo_accepting;
+    int morse_closing;
     morse_checkpoint_fn morse_checkpoint;
     void *morse_checkpoint_arg;
 };
+
+static int morse_is_closing(const RIG *rig)
+{
+    return __atomic_load_n(&rig->private_addr->morse_closing, __ATOMIC_ACQUIRE);
+}
 
 void rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg)
 {
@@ -307,11 +317,16 @@ static int morse_send_lock(RIG *rig, int seq)
  */
 static void morse_stop_and_empty_queue(RIG *rig)
 {
-    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    struct rig_private *priv = rig->private_addr;
+    FIFO_RIG *fifo;
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = STATE(rig)->fifo_morse;
 
     if (fifo == NULL)
     {
         morse_stop_request(rig);
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
         return;
     }
 
@@ -319,6 +334,7 @@ static void morse_stop_and_empty_queue(RIG *rig)
     morse_stop_request(rig);
     fifo->head = fifo->tail;
     pthread_mutex_unlock(&fifo->mutex);
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
     rig_debug(RIG_DEBUG_TRACE, "%s: Morse queue emptied\n", __func__);
 }
 
@@ -342,31 +358,59 @@ static void morse_empty_queue_unless_stopped(RIG *rig, int seq)
     pthread_mutex_unlock(&fifo->mutex);
 }
 
+enum morse_queue_result
+{
+    MORSE_QUEUE_HANDLED,
+    MORSE_QUEUE_CLOSING,
+    MORSE_QUEUE_NONE,
+};
+
 /*
  * Queues text issued under stop count seq, in one step under the queue's
  * mutex, the one morse_stop_and_empty_queue() counts up a stop under: text
  * issued before a stop that has already emptied the queue is dropped, not
- * queued after it.
+ * queued after it.  Serialized with FIFO publication and teardown under
+ * morse_fifo_mutex so external callers cannot race close.
  */
-static int morse_queue_issued(RIG *rig, const char *msg, int seq)
+static enum morse_queue_result morse_try_queue_issued(RIG *rig,
+        const char *msg,
+        int seq,
+        int *retcode)
 {
-    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
-    int retcode = RIG_OK;
+    struct rig_private *priv = rig->private_addr;
+    FIFO_RIG *fifo;
 
-    pthread_mutex_lock(&fifo->mutex);
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = STATE(rig)->fifo_morse;
 
-    if (morse_send_issued(rig) == seq)
+    if (priv->morse_fifo_accepting && fifo != NULL)
     {
-        retcode = hl_push_locked(fifo, msg);
-    }
-    else
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: text issued before a stop dropped\n",
-                  __func__);
+        *retcode = RIG_OK;
+        pthread_mutex_lock(&fifo->mutex);
+
+        if (morse_send_issued(rig) == seq)
+        {
+            *retcode = hl_push_locked(fifo, msg);
+        }
+        else
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: text issued before a stop dropped\n",
+                      __func__);
+        }
+
+        pthread_mutex_unlock(&fifo->mutex);
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+        return MORSE_QUEUE_HANDLED;
     }
 
-    pthread_mutex_unlock(&fifo->mutex);
-    return retcode;
+    if (morse_is_closing(rig))
+    {
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+        return MORSE_QUEUE_CLOSING;
+    }
+
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+    return MORSE_QUEUE_NONE;
 }
 
 /*
@@ -585,7 +629,7 @@ typedef struct morse_data_handler_priv_data_s
     morse_data_handler_args args;
     int keyspd;
     int give_up;    /* close has stopped waiting for the queue to drain */
-    int exited;     /* the thread has freed the queue and is leaving */
+    int exited;     /* the thread is leaving */
 } morse_data_handler_priv_data;
 
 /* The default for rig_private.morse_close_drain_ms.  An explicit
@@ -875,24 +919,39 @@ static void vaporize(RIG *rig)
         free(RIGPORT(rig));
         RIGPORT(rig) = NULL;
     }
+
     if (PTTPORT(rig))
     {
         free(PTTPORT(rig));
         PTTPORT(rig) = NULL;
     }
+
     if (DCDPORT(rig))
     {
         free(DCDPORT(rig));
         DCDPORT(rig) = NULL;
     }
+
     if (STATE(rig))
     {
+        if (STATE(rig)->fifo_morse)
+        {
+            destroyFIFO(STATE(rig)->fifo_morse);
+            free(STATE(rig)->fifo_morse);
+            STATE(rig)->fifo_morse = NULL;
+        }
+
         free(STATE(rig));
         STATE(rig) = NULL;
     }
 
-    free(rig->private_addr);
-    rig->private_addr = NULL;
+    if (rig->private_addr)
+    {
+        pthread_mutex_destroy(&rig->private_addr->morse_fifo_mutex);
+        free(rig->private_addr);
+        rig->private_addr = NULL;
+    }
+
     /* Other buffers go here, as they are converted
      *  to pointers/calloc - WIP
      */
@@ -1035,6 +1094,7 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
         return NULL;
     }
 
+    pthread_mutex_init(&rig->private_addr->morse_fifo_mutex, NULL);
     rig->private_addr->morse_close_drain_ms = MORSE_CLOSE_DRAIN_MS;
     rs->rig_model = caps->rig_model;
     rs->priv = NULL;
@@ -1546,7 +1606,7 @@ static void rig_open_unwind(RIG *rig, int status, int retry_save,
         }
 
         rig_close_ports(rig);
-        rs->comm_state = 0;
+        __atomic_store_n(&rs->comm_state, 0, __ATOMIC_RELEASE);
     }
 
     rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
@@ -2005,10 +2065,14 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         RETURNFUNC2(status);
     }
 
-    rs->comm_state = 1;
+    pthread_mutex_lock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rig->private_addr->morse_closing, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rs->comm_state, 1, __ATOMIC_RELEASE);
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %p rs->comm_state==1?=%d\n", __func__,
               &rs->comm_state,
               rs->comm_state);
+
     // The wait is for the rig port, which port_open() does not open for RIG_PORT_NONE
     if (rp->type.rig != RIG_PORT_NONE)
     {
@@ -2316,6 +2380,11 @@ int HAMLIB_API rig_close(RIG *rig)
      * waiting for any other worker that might log. */
     async_data_handler_stop(rig);
     ENTERFUNC;
+
+    pthread_mutex_lock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rig->private_addr->morse_closing, 1, __ATOMIC_RELEASE);
+    rig->private_addr->morse_fifo_accepting = 0;
+    pthread_mutex_unlock(&rig->private_addr->morse_fifo_mutex);
 
     if (rs->morse_data_handler_priv_data)
     {
@@ -6638,14 +6707,18 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
     if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
 
     lock_k4 = rig->caps->rig_model == RIG_MODEL_K4;
+
     if (lock_k4) { rig_lock(rig, 1); }
+
     retcode = rig_get_split_vfo_unlocked(rig, vfo, split, tx_vfo);
+
     if (lock_k4) { rig_lock(rig, 0); }
+
     return retcode;
 }
 
 static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
-                                       vfo_t *tx_vfo)
+                                      vfo_t *tx_vfo)
 {
     const struct rig_caps *caps;
     struct rig_state *rs;
@@ -8204,17 +8277,36 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
         return RIG_OK;
     }
 
+    if (morse_is_closing(rig))
+    {
+        LOCK(0);
+        free(text);
+        return -RIG_EINVAL;
+    }
+
     curr_vfo = rig_get_current_vfo_state(rig);
     switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
 
     // The rig is on that VFO and no other send can move it now: the Morse
     // thread sends there, after the text already queued.
-    if (!switch_vfo && STATE(rig)->fifo_morse != NULL)
+    if (!switch_vfo)
     {
-        retcode = morse_queue_issued(rig, text, seq);
-        LOCK(0);
-        free(text);
-        return retcode;
+        enum morse_queue_result queue_res =
+            morse_try_queue_issued(rig, text, seq, &retcode);
+
+        if (queue_res == MORSE_QUEUE_HANDLED)
+        {
+            LOCK(0);
+            free(text);
+            return retcode;
+        }
+
+        if (queue_res == MORSE_QUEUE_CLOSING)
+        {
+            LOCK(0);
+            free(text);
+            return -RIG_EINVAL;
+        }
     }
 
     if (switch_vfo && caps->set_vfo == NULL)
@@ -8278,7 +8370,6 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
 int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     const struct rig_caps *caps;
-    struct rig_state *rs;
     int retcode = -RIG_EINTERNAL;
 
     if (CHECK_RIG_ARG(rig))
@@ -8288,7 +8379,6 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     }
 
     ENTERFUNC;
-    rs = STATE(rig);
 
     if (!msg)
     {
@@ -8327,14 +8417,25 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     // text for a named VFO, which morse_send_direct() queues only if that
     // VFO is current once it holds the rig lock: before, another send may
     // have switched the rig to it for a moment.
-    if (vfo == RIG_VFO_CURR && rs->fifo_morse != NULL)
+    if (vfo == RIG_VFO_CURR)
     {
-        retcode = morse_queue_issued(rig, msg, seq);
+        enum morse_queue_result queue_res;
+
+        morse_checkpoint(rig, MORSE_BEFORE_QUEUE_PUSH);
+        queue_res = morse_try_queue_issued(rig, msg, seq, &retcode);
+
+        if (queue_res == MORSE_QUEUE_HANDLED)
+        {
+            RETURNFUNC(retcode);
+        }
+
+        if (queue_res == MORSE_QUEUE_CLOSING)
+        {
+            RETURNFUNC(-RIG_EINVAL);
+        }
     }
-    else
-    {
-        retcode = morse_send_direct(rig, vfo, msg, seq);
-    }
+
+    retcode = morse_send_direct(rig, vfo, msg, seq);
 
     RETURNFUNC(retcode);
 }
@@ -8420,7 +8521,16 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
     morse_stop_and_empty_queue(rig);
 
     LOCK(1);
-    retcode = caps->stop_morse ? morse_stop_backend(rig, vfo) : -RIG_ENAVAIL;
+
+    if (!STATE(rig)->comm_state)
+    {
+        retcode = -RIG_EINVAL;
+    }
+    else
+    {
+        retcode = caps->stop_morse ? morse_stop_backend(rig, vfo) : -RIG_ENAVAIL;
+    }
+
     morse_stop_end(rig);
     LOCK(0);
     RETURNFUNC(retcode);
@@ -9346,7 +9456,9 @@ int rig_morse_data_handler_start(RIG *rig,
                                  hamlib_thread_start_t thread_start)
 {
     struct rig_state *rs = STATE(rig);
+    struct rig_private *priv = rig->private_addr;
     morse_data_handler_priv_data *morse_data_handler_priv;
+    FIFO_RIG *fifo;
 
     ENTERFUNC;
 
@@ -9359,19 +9471,16 @@ int rig_morse_data_handler_start(RIG *rig,
     }
 
     // Created here, not in the thread, as rig_open() may return before the thread runs
-    if (rs->fifo_morse == NULL)
-    {
-        rs->fifo_morse = calloc(1, sizeof(FIFO_RIG));
+    fifo = calloc(1, sizeof(FIFO_RIG));
 
-        if (rs->fifo_morse == NULL)
-        {
-            free(rs->morse_data_handler_priv_data);
-            rs->morse_data_handler_priv_data = NULL;
-            RETURNFUNC(-RIG_ENOMEM);
-        }
+    if (fifo == NULL)
+    {
+        free(rs->morse_data_handler_priv_data);
+        rs->morse_data_handler_priv_data = NULL;
+        RETURNFUNC(-RIG_ENOMEM);
     }
 
-    initFIFO(rs->fifo_morse);
+    initFIFO(fifo);
 
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
@@ -9382,17 +9491,51 @@ int rig_morse_data_handler_start(RIG *rig,
     morse_data_handler_priv->keyspd = keyspd.i;
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
               keyspd.i);
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+
+    if (rs->fifo_morse == NULL)
+    {
+        rs->fifo_morse = fifo;
+        fifo = NULL;
+    }
+    else
+    {
+        resetFIFO(rs->fifo_morse);
+    }
+
+    priv->morse_fifo_accepting = 1;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+    if (fifo != NULL)
+    {
+        destroyFIFO(fifo);
+        free(fifo);
+    }
+
     morse_handler_set_running(rs, 1);
     int err = thread_start(&morse_data_handler_priv->thread_id,
                            morse_data_handler, &morse_data_handler_priv->args);
 
     if (err)
     {
+        FIFO_RIG *old_fifo;
+
         morse_handler_set_running(rs, 0);
+        pthread_mutex_lock(&priv->morse_fifo_mutex);
+        priv->morse_fifo_accepting = 0;
+        old_fifo = rs->fifo_morse;
+        rs->fifo_morse = NULL;
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+        if (old_fifo != NULL)
+        {
+            destroyFIFO(old_fifo);
+            free(old_fifo);
+        }
+
         free(rs->morse_data_handler_priv_data);
         rs->morse_data_handler_priv_data = NULL;
-        free(rs->fifo_morse);
-        rs->fifo_morse = NULL;
         rig_debug(RIG_DEBUG_ERR, "%s: pthread_create error: %s\n", __func__,
                   strerror(err));
         RETURNFUNC(-RIG_EINTERNAL);
@@ -9445,9 +9588,16 @@ static int async_data_handler_stop(RIG *rig)
 static int morse_data_handler_stop(RIG *rig)
 {
     struct rig_state *rs = STATE(rig);
+    struct rig_private *priv = rig->private_addr;
     morse_data_handler_priv_data *morse_data_handler_priv;
+    FIFO_RIG *fifo;
 
     ENTERFUNC;
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    __atomic_store_n(&priv->morse_closing, 1, __ATOMIC_RELEASE);
+    priv->morse_fifo_accepting = 0;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
 
     morse_handler_set_running(rs, 0);
 
@@ -9461,8 +9611,9 @@ static int morse_data_handler_stop(RIG *rig)
             int drain_ms = rig->private_addr->morse_close_drain_ms;
             int waited;
 
-            // The thread sends what the radio still accepts, frees the queue
-            // and exits.  It must not be cancelled: it may be inside
+            // The thread sends what the radio still accepts and exits;
+            // the closer frees the queue only after join and under
+            // morse_fifo_mutex.  It must not be cancelled: it may be inside
             // send_morse() holding the rig lock, which would then never be
             // released.  Text queued just before the close gets a bounded
             // time to reach the radio; after that the stop request makes a
@@ -9506,13 +9657,24 @@ static int morse_data_handler_stop(RIG *rig)
         rs->morse_data_handler_priv_data = NULL;
     }
 
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = rs->fifo_morse;
+    rs->fifo_morse = NULL;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+    if (fifo != NULL)
+    {
+        destroyFIFO(fifo);
+        free(fifo);
+    }
+
     RETURNFUNC(RIG_OK);
 }
 
 static void *async_data_handler(void *arg)
 {
     struct async_data_handler_args_s *args = (struct async_data_handler_args_s *)
-            arg;
+        arg;
     RIG *rig = args->rig;
     unsigned char frame[MAX_FRAME_LENGTH];
     struct rig_state *rs = STATE(rig);
