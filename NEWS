@@ -20,6 +20,19 @@ Version 5.x -- future
 
 Version 4.7.3
         * 2026-??-??
+        * Yaesu NewCAT: Send negative UTC offsets with a single minus sign
+          when setting the clock.  GitHub PR #2415.
+        * FTX-1: Apply filter width to the selected receiver, parse 30-byte
+          IF replies correctly and preserve front-panel clarifier changes
+          when setting RIT or XIT.  GitHub issues #2241 and #2219.
+        * FTX-1: Round RF power to the radio's step and refresh power limits
+          when the head is detected again.  The Field head retains its 6 W
+          battery scale.  GitHub PR #2386.
+        * FTX-1: Correct the MY POSITION and MY PACKET menu addresses, DCS
+          code and auto power-off command widths, repeater shift units and
+          Field head MAX POWER ranges.  Numeric menu values must be whole
+          numbers within range.  Text must fit the field and contain only
+          printable ASCII characters other than semicolons.  GitHub PR #2395.
         * TS-790: Fix split operation and correct cache invalidation.
           GitHub issue #2084 and GitHub PR #2086.  (TNX George Baltz)
         * README.developer: Update section on LLMs and other updates.
