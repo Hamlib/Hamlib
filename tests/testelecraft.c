@@ -11,6 +11,7 @@
 #undef rig_monotonic_ms
 #undef read_string_direct
 #undef elapsed_ms
+#include <locale.h>
 #include <math.h>
 #include <pthread.h>
 #include <time.h>
@@ -4142,6 +4143,289 @@ cleanup:
     return failed;
 }
 
+struct smeter_open_case
+{
+    rig_model_t model;
+    const char *om;
+    const char *mcu;        /* RVM reply */
+    const char *others;     /* digits answered to RVD, RVA, RVR and RVF */
+    const char *smh;        /* SMH reply */
+    int expected;           /* dB relative to S9 */
+};
+
+enum { SMETER_UNREAD = -999 };
+
+struct smeter_open_peer
+{
+    int fd;
+    const struct smeter_open_case *test;
+    unsigned int sm_reads;
+    unsigned int smh_reads;
+    int status;
+};
+
+/* Answer every query elecraft_open() and the S-meter read can send. */
+static void *run_smeter_open_peer(void *arg)
+{
+    struct smeter_open_peer *peer = arg;
+    const struct smeter_open_case *test = peer->test;
+    char command[32];
+    int result;
+
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
+    {
+        static const char *const fixed[][2] =
+        {
+            { "ID;", "ID017;" }, { "K2;", "K20;" }, { "K3;", "K30;" },
+            { "AI;", "AI0;" }, { "FR;", "FR0;" }, { "FT;", "FT0;" },
+            { "TQ;", "TQ0;" }, { "SM;", "SM0003;" }
+        };
+        char reply[32] = "";
+        size_t i;
+
+        peer->sm_reads += strcmp(command, "SM;") == 0;
+        peer->smh_reads += strcmp(command, "SMH;") == 0;
+
+        for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+        {
+            if (strcmp(command, fixed[i][0]) == 0)
+            {
+                snprintf(reply, sizeof(reply), "%s", fixed[i][1]);
+            }
+        }
+
+        if (strcmp(command, "OM;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->om);
+        }
+        else if (strcmp(command, "RVM;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->mcu);
+        }
+        else if (strncmp(command, "RV", 2) == 0)
+        {
+            snprintf(reply, sizeof(reply), "%.3s%s;", command, test->others);
+        }
+        else if (strcmp(command, "SMH;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->smh);
+        }
+
+        if (*reply && write_all(peer->fd, reply, strlen(reply)) != 0)
+        {
+            return NULL;
+        }
+    }
+
+    peer->status = result == 1 ? 0 : -1;
+    return NULL;
+}
+
+struct smeter_rig
+{
+    RIG *rig;
+    int sockets[2];
+    pthread_t thread;
+    struct smeter_open_peer peer;
+};
+
+static int open_smeter_rig(struct smeter_rig *handle,
+                           const struct smeter_open_case *test)
+{
+    memset(handle, 0, sizeof(*handle));
+    handle->peer.test = test;
+    handle->peer.status = -1;
+    handle->rig = rig_init(test->model);
+
+    if (!handle->rig) { return -1; }
+
+    if (open_k4_connection(handle->sockets) != 0)
+    {
+        rig_cleanup(handle->rig);
+        return -1;
+    }
+
+    handle->peer.fd = handle->sockets[1];
+
+    if (pthread_create(&handle->thread, NULL, run_smeter_open_peer,
+                       &handle->peer) != 0)
+    {
+        close_test_socket(handle->sockets[0]);
+        close_test_socket(handle->sockets[1]);
+        rig_cleanup(handle->rig);
+        return -1;
+    }
+
+    STATE(handle->rig)->comm_state = 1;
+    STATE(handle->rig)->auto_power_on = 0;
+    RIGPORT(handle->rig)->fd = handle->sockets[0];
+    RIGPORT(handle->rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(handle->rig)->timeout = 500;
+    RIGPORT(handle->rig)->retry = 0;
+    rig_set_cache_timeout_ms(handle->rig, HAMLIB_CACHE_ALL, 0);
+
+    return 0;
+}
+
+static int close_smeter_rig(struct smeter_rig *handle)
+{
+    STATE(handle->rig)->comm_state = 0;
+    close_scripted_peer(handle->sockets, handle->thread);
+    RIGPORT(handle->rig)->fd = -1;
+    rig_cleanup(handle->rig);
+    return handle->peer.status;
+}
+
+/* The S-meter command follows the MCU revision, not that of another module. */
+static int check_smeter(const char *name, struct smeter_rig *handle)
+{
+    const struct smeter_open_case *test = handle->peer.test;
+    value_t value = { .i = SMETER_UNREAD };
+    int retval = rig_get_level(handle->rig, RIG_VFO_CURR, RIG_LEVEL_STRENGTH,
+                               &value);
+
+    if (retval == RIG_OK && value.i == test->expected) { return 0; }
+
+    fprintf(stderr, "%s: %s %s others %s: level %d, expected %d dB, got %d dB\n",
+            name, handle->rig->caps->model_name, test->mcu, test->others, retval,
+            test->expected, value.i);
+    return 1;
+}
+
+static int run_smeter_open_case(const char *name,
+                                const struct smeter_open_case *test)
+{
+    struct smeter_rig handle;
+    int failed;
+
+    if (open_smeter_rig(&handle, test) != 0) { return 1; }
+
+    failed = handle.rig->caps->rig_open(handle.rig) != RIG_OK
+             || check_smeter(name, &handle);
+
+    if (close_smeter_rig(&handle) != 0) { failed = 1; }
+
+    if (failed) { fprintf(stderr, "%s: S-meter after open failed\n", name); }
+
+    return failed;
+}
+
+static const struct smeter_open_case k3_mcu_436 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM04.36;", "05.00", "?;", -24
+};
+static const struct smeter_open_case k3_mcu_437 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM04.37;", "01.26", "SMH042;", 0
+};
+static const struct smeter_open_case k3_mcu_567 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM05.67;", "01.26", "SMH042;", 0
+};
+
+/* Opening a newer K3 must not change the command an open older one gets. */
+static int test_smeter_two_rigs(void)
+{
+    struct smeter_rig older;
+    struct smeter_rig newer;
+    int failed;
+
+    if (open_smeter_rig(&older, &k3_mcu_436) != 0) { return 1; }
+
+    if (open_smeter_rig(&newer, &k3_mcu_567) != 0)
+    {
+        close_smeter_rig(&older);
+        return 1;
+    }
+
+    failed = older.rig->caps->rig_open(older.rig) != RIG_OK
+             || check_smeter("two rigs, older alone", &older)
+             || newer.rig->caps->rig_open(newer.rig) != RIG_OK
+             || check_smeter("two rigs, older", &older)
+             || check_smeter("two rigs, newer", &newer);
+
+    if (close_smeter_rig(&newer) != 0) { failed = 1; }
+
+    if (!failed) { failed = check_smeter("two rigs, newer closed", &older); }
+
+    if (close_smeter_rig(&older) != 0) { failed = 1; }
+
+    /* The peers are joined, so their counters are final. */
+    if (older.peer.sm_reads != 3 || older.peer.smh_reads != 0
+            || newer.peer.sm_reads != 0 || newer.peer.smh_reads != 1)
+    {
+        fprintf(stderr, "two rigs: older SM %u SMH %u, newer SM %u SMH %u\n",
+                older.peer.sm_reads, older.peer.smh_reads,
+                newer.peer.sm_reads, newer.peer.smh_reads);
+        failed = 1;
+    }
+
+    return failed;
+}
+
+/* A decimal-comma locale must not move the 4.37 cutoff. */
+static int test_smeter_comma_locale(void)
+{
+    static const char *const locales[] =
+    {
+        "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+        "German_Germany.1252", "French_France.1252"
+    };
+    char saved[128];
+    const char *current = setlocale(LC_NUMERIC, NULL);
+    int failed = 0;
+    size_t i;
+
+    snprintf(saved, sizeof(saved), "%s", current ? current : "C");
+
+    for (i = 0; i < sizeof(locales) / sizeof(locales[0]); i++)
+    {
+        if (setlocale(LC_NUMERIC, locales[i]) != NULL
+                && strcmp(localeconv()->decimal_point, ",") == 0)
+        {
+            break;
+        }
+    }
+
+    if (i == sizeof(locales) / sizeof(locales[0]))
+    {
+        fprintf(stderr, "S-meter: no decimal-comma locale installed, not tested\n");
+    }
+    else
+    {
+        failed = run_smeter_open_case("comma locale", &k3_mcu_436)
+                 | run_smeter_open_case("comma locale", &k3_mcu_437);
+    }
+
+    setlocale(LC_NUMERIC, saved);
+    return failed;
+}
+
+static int test_smeter_after_open(void)
+{
+    /* SM0003 is -24 dB and SMH042 is 0 dB in the calibration tables. */
+    static const struct smeter_open_case cases[] =
+    {
+        { RIG_MODEL_K3S, "OM AP--------R-;", "RVM05.67;", "02.88", "SMH042;", 0 },
+        { RIG_MODEL_K4, "OM AP-S----4---;", "RVM01.00;", "01.00", "SMH-073;", -24 },
+        { RIG_MODEL_K4, "OM AP-S----4---;", "RVM05.00;", "05.00", "SMH-073;", -24 }
+    };
+    int failed = run_smeter_open_case("K3 4.36", &k3_mcu_436)
+                 | run_smeter_open_case("K3 4.37", &k3_mcu_437)
+                 | run_smeter_open_case("K3 5.67", &k3_mcu_567);
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        failed |= run_smeter_open_case("K3S/K4", &cases[i]);
+    }
+
+    failed |= test_smeter_two_rigs();
+    failed |= test_smeter_comma_locale();
+
+    return failed;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -4357,6 +4641,7 @@ int main(void)
              || test_k4_vox();
 
     if (!failed) { failed = test_meters(); }
+    if (!failed) { failed = test_smeter_after_open(); }
 
     if (!failed) { failed = test_k4_power_control(); }
     if (!failed) { failed = run_setter_cases(); }

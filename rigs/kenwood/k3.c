@@ -2690,21 +2690,14 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
     switch (level)
     {
-        float firmware_have;
-        float firmware_need;
-
     case RIG_LEVEL_STRENGTH:
         /* As of FW rev 4.37 the K3 supports an 'SMH' command that
          * offers a higher resolution, 0-100 (mine went to 106),
          * rawstr value for more precise S-meter reporting.
+         * The K4 answers RVM with its FP revision and SMH in dBm, so it is
+         * read with SM in the K3 compatible format.
          */
-        firmware_have = 0;
-
-        if (priv->fw_rev != NULL) { sscanf(priv->fw_rev, "%f", &firmware_have); }
-
-        sscanf("4.37", "%f", &firmware_need);
-
-        if (firmware_have < firmware_need)
+        if (RIG_IS_K4 || priv->fw_rev_uint < 437)
         {
             cal_table_t str_cal = K3_SM_CAL;
 
