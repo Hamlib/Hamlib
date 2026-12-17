@@ -163,24 +163,27 @@ int stream_has_tx_target_locked(const struct rig_stream *stream)
 }
 
 
-int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
-                                struct rig_stream_tx_target *target)
+const struct rig_stream_tx_target *stream_peek_tx_target_locked(
+    const struct rig_stream *stream)
 {
-    if (!stream || !target
-            || stream->tx_target_count == stream->unbound_tx_targets)
-    {
-        return 0;
-    }
+    if (!stream_has_tx_target_locked(stream)) { return NULL; }
 
     int oldest = (stream->tx_target_head + RIG_STREAM_TX_TARGET_DEPTH
                   - stream->tx_target_count) % RIG_STREAM_TX_TARGET_DEPTH;
+    return &stream->tx_targets[oldest];
+}
 
-    if (stream->tx_targets[oldest].sample_index > up_to_index)
+int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
+                                struct rig_stream_tx_target *target)
+{
+    const struct rig_stream_tx_target *first = stream_peek_tx_target_locked(stream);
+
+    if (!target || !first || first->sample_index > up_to_index)
     {
         return 0;
     }
 
-    *target = stream->tx_targets[oldest];
+    *target = *first;
     stream->tx_target_count--;
 
     return 1;

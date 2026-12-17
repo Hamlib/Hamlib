@@ -79,6 +79,10 @@ void stream_push_tx_target_locked(struct rig_stream *stream,
  * Caller holds stream->ringbuf.lock. */
 int stream_has_tx_target_locked(const struct rig_stream *stream);
 
+/* The returned pointer is valid while the caller holds ringbuf.lock. */
+const struct rig_stream_tx_target *stream_peek_tx_target_locked(
+    const struct rig_stream *stream);
+
 /* Same as rig_stream_pop_tx_target(), caller already holds ringbuf.lock. */
 int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
                                 struct rig_stream_tx_target *target);

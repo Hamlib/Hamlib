@@ -111,6 +111,14 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Optional backend pre-write gate for ring-buffered TX streams.
+     * Called by rig_stream_write() under the stream lifetime guard before
+     * acquiring conversion ownership or ring locks. Returning a non-zero
+     * Hamlib error rejects the write without mutating conversion state. */
+    int (*tx_write_prepare)(struct rig_stream *stream, int timeout_ms,
+                            const struct rig_stream_write_info *info);
+    /* Wait for a daemon's TX backlog without ending the UDP producer's burst. */
+    int (*tx_drain_passive)(RIG *rig, struct rig_stream *stream, int timeout_ms);
     HAMLIB_ATOMIC int
     gap_count;        /* Radio-side packet gaps detected by backend */
 

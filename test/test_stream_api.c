@@ -5349,6 +5349,118 @@ static void test_passive_drain_does_not_block_resampled_eob(void)
 }
 #endif
 
+struct test_tx_prepare_state
+{
+    int allow;
+    int calls;
+};
+
+static int test_tx_prepare_cb(struct rig_stream *stream, int timeout_ms,
+                              const struct rig_stream_write_info *info)
+{
+    (void)timeout_ms;
+    (void)info;
+    struct test_tx_prepare_state *st = stream->backend_priv;
+    st->calls++;
+    return st->allow ? RIG_OK : -RIG_ERJCTED;
+}
+
+static void test_tx_write_prepare_hook(void)
+{
+    static const struct rig_stream_caps tx_prepare_caps[] =
+    {
+        {
+            .type = RIG_STREAM_TYPE_AUDIO_TX,
+            .formats = RIG_STREAM_FORMAT_PCM_S16,
+            .sample_rates = { 48000, 0 },
+            .channels = { 1, 0 },
+            .max_streams = 1,
+        },
+        { 0 }
+    };
+    struct rig_caps caps = stub_caps_with_stream;
+    caps.model_name = "Stub TX Prepare";
+    caps.stream_caps = tx_prepare_caps;
+    RIG *rig = setup_rig(&caps);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->channels = 1;
+#ifdef HAVE_SAMPLERATE
+    cfg->sample_rate = 12000;
+#else
+    cfg->sample_rate = 48000;
+#endif
+    cfg->buffer_bytes = 16384;
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    struct test_tx_prepare_state st = { 0, 0 };
+    tx->backend_priv = &st;
+    tx->tx_write_prepare = test_tx_prepare_cb;
+
+    int16_t input[1200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = 1000;
+    }
+
+    size_t written = 99;
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                0, NULL) == -RIG_ERJCTED);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(st.calls == 1);
+    TEST_CHECK(tx->ringbuf.write_total == 0);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+
+    st.allow = 1;
+#ifdef HAVE_SAMPLERATE
+    size_t offset = 0;
+
+    while (offset < sizeof(input))
+    {
+        TEST_ASSERT(rig_stream_write(rig, tx, (const uint8_t *)input + offset,
+                                     sizeof(input) - offset, &written, 0, NULL) == RIG_OK);
+        TEST_ASSERT(written > 0);
+        offset += written;
+    }
+
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 4800 * sizeof(int16_t));
+    int16_t out[4800];
+    size_t got = 0;
+
+    while (got < sizeof(out))
+    {
+        size_t n = stream_ringbuf_read(&tx->ringbuf, (uint8_t *)out + got,
+                                       sizeof(out) - got, 0);
+
+        if (n == 0) { break; }
+
+        got += n;
+    }
+
+    TEST_CHECK(got == sizeof(out));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+#else
+    TEST_ASSERT(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                 0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(input));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == sizeof(input));
+    uint8_t sink[sizeof(input)];
+    TEST_CHECK(stream_ringbuf_read(&tx->ringbuf, sink, sizeof(sink), 0) == sizeof(input));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+#endif
+
+    rig_stream_close(rig, tx);
+    teardown_rig(rig);
+}
+
 
 TEST_LIST =
 {
@@ -5443,5 +5555,6 @@ TEST_LIST =
     { "tx_conv_muted_write_keeps_pacing", test_tx_conv_muted_write_keeps_pacing },
     { "passive_drain_does_not_block_resampled_eob", test_passive_drain_does_not_block_resampled_eob },
 #endif
+    { "tx_write_prepare_hook",    test_tx_write_prepare_hook },
     { NULL, NULL }
 };
