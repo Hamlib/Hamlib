@@ -465,8 +465,9 @@ static int run_case(const char *name, rig_model_t model,
     return 0;
 }
 
-static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
-                         size_t count, int (*exercise)(RIG *))
+static int run_cat_case(const char *name, rig_model_t model,
+                        const struct cat_exchange *exchanges, size_t count,
+                        int (*exercise)(RIG *))
 {
     int sockets[2];
     pthread_t thread;
@@ -480,7 +481,7 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
         return 1;
     }
 
-    rig = rig_init(RIG_MODEL_FTX1);
+    rig = rig_init(model);
 
     if (rig != NULL)
     {
@@ -518,6 +519,33 @@ static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
     }
 
     return 0;
+}
+
+static int run_ftx1_case(const char *name, const struct cat_exchange *exchanges,
+                         size_t count, int (*exercise)(RIG *))
+{
+    return run_cat_case(name, RIG_MODEL_FTX1, exchanges, count, exercise);
+}
+
+static int set_ft991_clock(RIG *rig)
+{
+    return rig_set_clock(rig, 2026, 12, 17, 12, 34, 56, 0.0, -330);
+}
+
+static int test_ft991_clock(void)
+{
+    static const struct cat_exchange exchanges[] =
+    {
+        { "AI;", "AI0;" }, { "ID;", "ID0670;" },
+        { "EX0321;", NULL }, { "EX032;", "EX0321;" },
+        { "DT020261217;", NULL }, { "ID;", "ID0670;" },
+        { "DT1123456;", NULL }, { "ID;", "ID0670;" },
+        { "DT2-0330;", NULL }, { "ID;", "ID0670;" },
+    };
+
+    return run_cat_case("FT-991A negative clock offset", RIG_MODEL_FT991,
+                        exchanges, sizeof(exchanges) / sizeof(exchanges[0]),
+                        set_ft991_clock);
 }
 
 static int expect_ftx1_meter(RIG *rig, setting_t setting, float expected)
@@ -706,6 +734,7 @@ int main(void)
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
              || run_case("FT-991 tune", RIG_MODEL_FT991, ACTION_TUNE,
                          "AC002;", PEER_SUCCESS, RIG_OK, 0, 0) != 0
+             || test_ft991_clock() != 0
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0;
 
