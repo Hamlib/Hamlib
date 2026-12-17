@@ -544,7 +544,7 @@ static int observed_split_off_setter(RIG *rig, vfo_t rx_vfo, split_t split,
     return RIG_OK;
 }
 
-static int check_split_setter_cache(RIG *rig)
+static int check_split_setter_cache(RIG *rig, rig_model_t model)
 {
     struct rig_caps *saved_caps = rig->caps;
     struct rig_caps caps = *saved_caps;
@@ -553,7 +553,7 @@ static int check_split_setter_cache(RIG *rig)
     int failed = 1;
     int targetable;
 
-    caps.rig_model = RIG_MODEL_K4;
+    caps.rig_model = model;
     caps.set_split_vfo = rejected_split_setter;
     caps.get_vfo = fixture_get_vfo;
     caps.targetable_vfo = RIG_TARGETABLE_FREQ;
@@ -1079,7 +1079,8 @@ int main(void)
     if (run_workers(rig, "cache tuple", write_cache_tuple, read_cache_tuple)
             || check_snapshot_values(rig)
             || check_current_frequency_invalidation(rig)
-            || check_split_setter_cache(rig)
+            || check_split_setter_cache(rig, RIG_MODEL_K4)
+            || check_split_setter_cache(rig, RIG_MODEL_K4NET)
             || check_independent_main_sub_vfos()
             || check_status("rig_load_backend", rig_load_backend("icom"))
             || check_receiver_model(RIG_MODEL_DUMMY, 0)
