@@ -1710,6 +1710,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
     caps = rig->caps;
     rp = RIGPORT(rig);
+    const int backend_negotiates = caps->rig_model == RIG_MODEL_K4NET;
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
 
@@ -2157,7 +2158,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         int probe_after_open = rp->type.rig == RIG_PORT_CUSTOM
                                || caps->rig_model == RIG_MODEL_K4;
 
-        if (!probe_after_open)
+        if (!probe_after_open && !backend_negotiates)
         {
             rig_open_check_powerstat(rig, skip_init);
         }
@@ -2170,7 +2171,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
             RETURNFUNC2(status);
         }
 
-        if (probe_after_open)
+        if (probe_after_open && !backend_negotiates)
         {
             rig_open_check_powerstat(rig, skip_init);
         }
@@ -2178,7 +2179,14 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
     /* Trigger the initial current VFO retrieval. */
 
-    if (caps->get_vfo && rig_get_vfo(rig, &current_vfo) == RIG_OK)
+    if (backend_negotiates)
+    {
+        rig_set_current_vfo_state(rig, RIG_VFO_CURR);
+        rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_NONE, RIG_VFO_NONE);
+        rig_set_cache_ptt(rig, RIG_PTT_OFF);
+        rig_invalidate_cache(rig);
+    }
+    else if (caps->get_vfo && rig_get_vfo(rig, &current_vfo) == RIG_OK)
     {
         rig_set_vfo_state(rig, current_vfo, current_vfo);
     }
@@ -2213,8 +2221,11 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         }
     }
 
-    rig_get_cache_routing_snapshot(rig, &routing);
-    rig_observe_current_vfo(rig, routing.current_vfo);
+    if (!backend_negotiates)
+    {
+        rig_get_cache_routing_snapshot(rig, &routing);
+        rig_observe_current_vfo(rig, routing.current_vfo);
+    }
 
     if (skip_init)
     {
@@ -2255,7 +2266,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     // don't care about the command return values here -- if they don't succeed, so be it
     freq_t freq;
 
-    if (rig->caps->get_freq)
+    if (!backend_negotiates && rig->caps->get_freq)
     {
         vfo_t myvfo = RIG_VFO_A;
 
@@ -2343,7 +2354,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         // we will consider this non-fatal for now
     }
 
-    rig_comm_status_store(rs, RIG_COMM_STATUS_OK);
+    if (!backend_negotiates) { rig_comm_status_store(rs, RIG_COMM_STATUS_OK); }
 
     /* Initialize streaming subsystem state — unless the backend already
      * created it from its rig_open hook by publishing session caps
@@ -5952,7 +5963,8 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
+    if ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
+            && caps->set_split_mode)
     {
         retcode = routing.ptt ? RIG_OK
                   : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
@@ -6380,8 +6392,15 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4
-            || caps->rig_model == RIG_MODEL_K4NET) && caps->set_split_freq_mode)
+    if (caps->rig_model == RIG_MODEL_K4NET && caps->set_split_freq_mode)
+    {
+        retcode = caps->set_split_freq_mode(rig, vfo, tx_freq, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4)
+            && caps->set_split_freq_mode)
     {
         /* These rigs can address B directly before split is possible. */
         if (routing.ptt == RIG_PTT_OFF)
@@ -7964,10 +7983,12 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S)
+    if ((caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S
+            || caps->rig_model == RIG_MODEL_K4
+            || caps->rig_model == RIG_MODEL_K4NET)
             && (op == RIG_OP_UP || op == RIG_OP_DOWN))
     {
-        // K3 steps address A or B directly, without changing the active VFO.
+        // K3 and K4 steps address A or B directly, without changing the active VFO.
         retcode = caps->vfo_op(rig, vfo_fixup_current(rig, vfo), op);
         ELAPSED2;
         RETURNFUNC(retcode);

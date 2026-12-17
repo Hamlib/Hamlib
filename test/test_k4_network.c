@@ -193,9 +193,15 @@ struct radio
     long long rollback_frequency;
     int stale_frequency, reject_routing, reject_split_enable;
     int query_rejection, stale_rejection, silent_query, hold_pong, held_pongs;
+    int identity_queries, drop_identity, power_queries, drop_power_query, fr_queries;
     char power_reply[32], power_set[32];
+    int no_pa;
     int power_offs, offset, linked, gain_sets;
     char expected_gain_set[16], gain_reply[16];
+    int receiver_gain[2][3], remembered_gain[2], mute_changes[2], lose_restore_reply;
+    int noise_blanker[2];
+    int mode[2], data_mode[2], passband[2], mode_sets[2], data_sets[2], width_sets[2];
+    const char *vox_reply;
     int hold_ptt_reply, waiting_ptt_reply;
     int refuse_tx, invalid_ptt, refuse_rx, invalid_recovery_ptt, audio_after_unkey;
     int off_after_confirmation;
@@ -509,7 +515,11 @@ static void command(struct radio *m, const char *text)
 
     if (m->silent_query == 2 && !strcmp(text, "SNredactionmarker")) { return; }
 
-    if (!strcmp(text, "K4")) { strcpy(reply, "K40;"); }
+    if (!strcmp(text, "K4"))
+    {
+        ++m->identity_queries;
+        if (!m->drop_identity) { strcpy(reply, "K40;"); }
+    }
     else if (!strcmp(text, "EM"))
     {
         if (++m->em_queries == m->drop_em_query) { return; }
@@ -554,7 +564,7 @@ static void command(struct radio *m, const char *text)
     }
     else if (!strcmp(text, "ID")) { strcpy(reply, "ID017;"); }
     else if (!strcmp(text, "SN")) { snprintf(reply, sizeof(reply), "SN%05d;", m->serial); }
-    else if (!strcmp(text, "OM")) { strcpy(reply, "OM APXS4;"); }
+    else if (!strcmp(text, "OM")) { strcpy(reply, m->no_pa ? "OM AXS4;" : "OM APXS4;"); }
     else if (!strcmp(text, "PCX")) { snprintf(reply, sizeof(reply), "%s;", m->power_reply); }
     else if (!strncmp(text, "PC", 2) && strlen(text) == 6)
     { strcpy(m->power_set, text); strcpy(m->power_reply, text); }
@@ -600,13 +610,43 @@ static void command(struct radio *m, const char *text)
     }
     else if (!strcmp(text, "FB"))
     { ++m->fb_queries; snprintf(reply, sizeof(reply), "FB%011lld;", m->freq_b); }
-    else if (!strcmp(text, "MD")) { strcpy(reply, "MD6;"); }
+    else if (!strncmp(text, "MD", 2) || !strncmp(text, "DT", 2)
+             || !strncmp(text, "BW", 2))
+    {
+        int rx = text[2] == '$';
+        int width = *text == 'B';
+        int *field = width ? m->passband : text[1] == 'D' ? m->mode : m->data_mode;
+        int *sets = width ? m->width_sets : text[1] == 'D' ? m->mode_sets : m->data_sets;
+        int prefix = 2 + rx;
+        if (text[prefix])
+        {
+            field[rx] = atoi(text + prefix);
+            ++sets[rx];
+        }
+        else
+        { snprintf(reply, sizeof(reply), width ? "%s%04d;" : "%s%d;", text, field[rx]); }
+    }
     else if (!strcmp(text, "KS")) { strcpy(reply, "KS020;"); }
     else if (!strcmp(text, "TM")) { strcpy(reply, "TM003000000015;"); }
-    else if (!strcmp(text, "BY")) { strcpy(reply, "BY1;"); }
     else if (!strcmp(text, "UP")) { ++m->freq_a; }
     else if (!strcmp(text, "DN")) { --m->freq_a; }
-    else if (!strcmp(text, "PS")) { strcpy(reply, "PS1;"); }
+    else if (!strcmp(text, "UPB")) { ++m->freq_b; }
+    else if (!strcmp(text, "DNB")) { --m->freq_b; }
+    else if (!strcmp(text, "DV1")) { m->sub = 1; }
+    else if (!strcmp(text, "DV0")) {}
+    else if (!strcmp(text, "PS"))
+    {
+        ++m->power_queries;
+        if (!m->drop_power_query) { strcpy(reply, "PS1;"); }
+    }
+    else if (!strcmp(text, "PO")) { strcpy(reply, "PO1100;"); }
+    else if (!strcmp(text, "VX")) { snprintf(reply, sizeof(reply), "%s;", m->vox_reply); }
+    else if (!strcmp(text, "NB")) { snprintf(reply, sizeof(reply), "NB07%d;", m->noise_blanker[0]); }
+    else if (!strcmp(text, "NB$")) { snprintf(reply, sizeof(reply), "NB$14%d2;", m->noise_blanker[1]); }
+    else if (!strcmp(text, "NB0") || !strcmp(text, "NB1"))
+    { m->noise_blanker[0] = text[2] - '0'; }
+    else if (!strcmp(text, "NB$0") || !strcmp(text, "NB$1"))
+    { m->noise_blanker[1] = text[3] - '0'; }
     else if (!strcmp(text, "PS0")) { ++m->power_offs; }
     else if (!strcmp(text, "RC")) { m->offset = 0; }
     else if (!strncmp(text, "RO", 2) && strlen(text) == 7
@@ -618,7 +658,35 @@ static void command(struct radio *m, const char *text)
     else if (!strcmp(text, m->expected_gain_set)) { ++m->gain_sets; }
     else if (strlen(text) == 2 && !strncmp(text, m->gain_reply, 2))
     { snprintf(reply, sizeof(reply), "%s;", m->gain_reply); }
-    else if (!strcmp(text, "FR")) { strcpy(reply, "FR0;"); }
+    else if (!strncmp(text, "AG", 2) || !strncmp(text, "RG", 2) || !strncmp(text, "SQ", 2))
+    {
+        int control = *text == 'A' ? 0 : *text == 'R' ? 1 : 2;
+        int rx = text[2] == '$';
+        const char *arg = text + 2 + rx;
+        int *gain = &m->receiver_gain[rx][control];
+
+        if (!*arg)
+        {
+            if (control == 0 && m->lose_restore_reply == 2) { return; }
+            snprintf(reply, sizeof(reply), control == 1 ? "%s-%02d;" : "%s%03d;",
+                     text, *gain);
+        }
+        else if (control == 0 && !strcmp(arg, "/"))
+        {
+            if (*gain) { m->remembered_gain[rx] = *gain; *gain = 0; }
+            else { *gain = m->remembered_gain[rx]; }
+            ++m->mute_changes[rx];
+            if (m->lose_restore_reply) { m->lose_restore_reply = 2; }
+        }
+        else
+        {
+            if (control == 0 && *gain)
+            { m->remembered_gain[rx] = *gain; ++m->mute_changes[rx]; }
+            *gain = atoi(arg + (control == 1));
+        }
+    }
+    else if (!strcmp(text, "BL")) { strcpy(reply, "BL0+00;"); }
+    else if (!strcmp(text, "FR")) { ++m->fr_queries; strcpy(reply, "FR0;"); }
     else if (!strcmp(text, "FT"))
     {
         ++m->ft_queries;
@@ -1185,6 +1253,9 @@ static int start_mode(struct radio *m, int udp, int port)
     m->udp = udp;
     m->serial = 12345;
     m->freq_a = m->freq_b = 10136000;
+    m->mode[0] = m->mode[1] = 6;
+    m->passband[0] = m->passband[1] = 240;
+    m->vox_reply = "VXD0";
     strcpy(m->power_reply, "PC030L");
     strcpy(m->mix, "A.B");
     pthread_mutex_init(&m->lock, NULL);
@@ -1537,10 +1608,23 @@ static void test_cat_capabilities_and_power_states(void)
     }
     TEST_CHECK(!rig_has_get_level(rig, RIG_LEVEL_NR));
     TEST_CHECK(!rig_has_set_level(rig, RIG_LEVEL_NR));
+    TEST_CHECK(rig->caps->attenuator[0] == 0);
     TEST_CHECK(!rig_has_get_func(rig, RIG_FUNC_SEND_MORSE));
+    TEST_CHECK(rig_has_get_func(rig, RIG_FUNC_NB));
+    TEST_CHECK(rig->caps->set_trn == NULL);
+    TEST_CHECK(rig->caps->get_trn == NULL);
+    TEST_CHECK(rig->caps->transceive == RIG_TRN_OFF);
     TEST_CHECK(RIG_IS_CHAN_END(rig->caps->chan_list[0]));
     TEST_CHECK(rig->caps->morse_qsize == 0);
     value_t value = {0};
+    int enabled = -1;
+    TEST_CHECK(rig_get_level(rig, RIG_VFO_A, RIG_LEVEL_ATT, &value) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_level(rig, RIG_VFO_B, RIG_LEVEL_ATT, value) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &enabled) == RIG_OK && enabled == 0);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) == RIG_OK);
+    TEST_CHECK(rig_get_func(rig, RIG_VFO_B, RIG_FUNC_NB, &enabled) == RIG_OK && enabled == 1);
+    TEST_CHECK(rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &enabled) == RIG_OK && enabled == 0);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_A, RIG_FUNC_VOX, 1) == -RIG_ENAVAIL);
     TEST_CHECK(rig_get_ext_level(rig, RIG_VFO_CURR, TOK_TX_METER, &value) == -RIG_ENAVAIL);
     TEST_CHECK(rig_set_ext_parm(rig, TOK_NO_ID, value) == -RIG_ENAVAIL);
     TEST_CHECK(!(rig->caps->tx_range_list1[0].ant & RIG_ANT_4));
@@ -1574,6 +1658,7 @@ static void test_cat_capabilities_and_power_states(void)
     rig_cleanup(rig);
     stop(&m);
     TEST_CHECK(m.power_offs == 1 && m.keys == 0);
+    TEST_CHECK(m.noise_blanker[0] == 0 && m.noise_blanker[1] == 1);
 }
 
 static void test_native_gain_controls(void)
@@ -1627,6 +1712,57 @@ static void test_native_gain_controls(void)
     rig_cleanup(rig);
     stop(&m);
     TEST_CHECK(m.gain_sets == 5);
+}
+
+static void test_receiver_gains_and_mute(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.receiver_gain[0][0] = 42;
+    m.receiver_gain[1][0] = 18;
+    m.receiver_gain[0][1] = 12;
+    m.receiver_gain[1][1] = 24;
+    m.receiver_gain[0][2] = 8;
+    m.receiver_gain[1][2] = 12;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    const setting_t levels[] = {RIG_LEVEL_AF, RIG_LEVEL_RF, RIG_LEVEL_SQL};
+    const float main[] = {0.7f, 0.8f, 0.2f}, sub[] = {0.3f, 0.6f, 0.3f};
+
+    for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i)
+    {
+        value_t value;
+        TEST_CHECK(rig_get_level(rig, RIG_VFO_MAIN, levels[i], &value) == RIG_OK
+                   && value.f == main[i]);
+        TEST_CHECK(rig_get_level(rig, RIG_VFO_SUB, levels[i], &value) == RIG_OK
+                   && value.f == sub[i]);
+        value.f = 0.5f;
+        TEST_CHECK(rig_set_level(rig, RIG_VFO_B, levels[i], value) == RIG_OK);
+        TEST_CHECK(rig_get_level(rig, RIG_VFO_B, levels[i], &value) == RIG_OK
+                   && value.f == 0.5f);
+        TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, levels[i], &value) == RIG_OK
+                   && value.f == main[i]);
+    }
+
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 1) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 1) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.mute_changes[1] == 3); /* Includes the initial gain set. */
+    TEST_CHECK(m.receiver_gain[0][0] == 42 && m.receiver_gain[1][0] == 30);
+    m.lose_restore_reply = 1;
+    pthread_mutex_unlock(&m.lock);
+
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 1) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) == -RIG_ETIMEOUT);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.mute_changes[0] == 0 && m.mute_changes[1] == 5);
+    TEST_CHECK(m.receiver_gain[1][0] == 30);
 }
 
 static void test_stream_configuration_bounds_and_opt_in(void)
@@ -2084,12 +2220,13 @@ static void test_fresh_query_fences_older_response(void)
     RIG *rig = configure(&m, "Main");
     TEST_ASSERT(rig != NULL);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 1000) == RIG_OK);
     pthread_mutex_lock(&m.lock);
     m.stale_power = 1;
     TEST_CHECK(cat(&m, "PC001;") == 0);
     pthread_mutex_unlock(&m.lock);
     char reply[32];
-    TEST_CHECK(k4_network_query_fresh(rig, "PCX", reply, sizeof(reply)) == RIG_OK);
+    TEST_CHECK(k4_network_transaction(rig, "PCX", reply, sizeof(reply)) == RIG_OK);
     TEST_CHECK(!strcmp(reply, "PC030L"));
     rig_close(rig);
     rig_cleanup(rig);
@@ -2206,6 +2343,7 @@ static void test_cat_rejection_correlation(void)
     RIG *rig = configure(&m, "Main");
     TEST_ASSERT(rig != NULL);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 1000) == RIG_OK);
     char reply[32];
 
     for (int kind = 1; kind <= 4; ++kind)
@@ -2216,7 +2354,7 @@ static void test_cat_rejection_correlation(void)
         char log[2048] = "";
         rig_set_debug(RIG_DEBUG_ERR);
         vprintf_cb_t previous = rig_set_debug_callback(capture_open_error, log);
-        TEST_CHECK(k4_network_query_fresh(rig, "FA", reply,
+        TEST_CHECK(k4_network_transaction(rig, "FA;", reply,
                                           sizeof(reply)) == (kind < 3 ? -RIG_ERJCTED : RIG_OK));
         rig_set_debug_callback(previous, NULL);
         test_debug_init();
@@ -2315,6 +2453,50 @@ static void test_cat_timeouts_preserve_reply_correlation(void)
         stop(&m);
         TEST_CHECK(m.keys == 0 && m.audio_frames == 0);
     }
+}
+
+static void test_missing_pong_with_live_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+
+    pthread_mutex_lock(&m.lock);
+    m.hold_pong = 1;
+    pthread_mutex_unlock(&m.lock);
+    int rc = RIG_OK, held = 0;
+    uint64_t received = 0;
+    int64_t deadline = test_now_ms() + 9000;
+
+    do
+    {
+        pthread_mutex_lock(&m.lock);
+        int sent = audio_samples(&m, m.rx_sequence++, 240, 321);
+        held = m.held_pongs;
+        pthread_mutex_unlock(&m.lock);
+        int16_t samples[240];
+        size_t count = 0;
+        rc = rig_stream_read(rig, rx, samples, sizeof(samples), &count, 40, NULL);
+        if (rc == RIG_OK)
+        {
+            TEST_CHECK(sent == 0 && count == sizeof(samples) && samples[0] == 321);
+            received += count;
+        }
+        usleep(20000);
+    }
+    while ((rc == RIG_OK || rc == -RIG_ETIMEOUT) && test_now_ms() < deadline);
+
+    TEST_CHECK(rc == -RIG_EIO && received >= 100 * 240 * sizeof(int16_t));
+    TEST_CHECK(held == 1);
+    freq_t freq = 0;
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &freq) == -RIG_ETIMEOUT);
+    rig_stream_close(rig, rx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
 }
 
 static void test_large_state_dump_preserves_routing(void)
@@ -2626,6 +2808,74 @@ static void test_k4_split_current_aliases(void)
     TEST_CHECK(m.ft_sets == 3 && m.fr_sets == 0 && m.fb_sets == 0);
 }
 
+static void test_split_mode_and_data_vfo_isolation(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.data_mode[0] = 0;
+    m.data_mode[1] = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+
+    rmode_t mode;
+    pbwidth_t width;
+    TEST_CHECK(rig_set_split_mode(rig, RIG_VFO_B, RIG_MODE_RTTYR,
+                                  RIG_PASSBAND_NOCHANGE) == RIG_OK);
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_B, &mode, &width) == RIG_OK
+               && mode == RIG_MODE_RTTYR && width == 2400);
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+               && mode == RIG_MODE_PKTUSB && width == 2400);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.split == 0 && m.ft_sets == 0);
+    TEST_CHECK(m.mode[0] == 6 && m.data_mode[0] == 0 && m.mode[1] == 9 && m.data_mode[1] == 2);
+    TEST_CHECK(m.mode_sets[0] == 0 && m.data_sets[0] == 0 && m.width_sets[1] == 0);
+    m.mode[1] = 6;
+    m.data_mode[1] = 1;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_split_freq_mode(rig, RIG_VFO_B, 14074000, RIG_MODE_RTTYR,
+                                       600) == RIG_OK);
+    freq_t freq;
+    TEST_CHECK(rig_get_split_freq_mode(rig, RIG_VFO_B, &freq, &mode, &width) == RIG_OK
+               && freq == 14074000 && mode == RIG_MODE_RTTYR && width == 600);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.mode_sets[0] == 0 && m.data_sets[0] == 0 && m.width_sets[0] == 0);
+    TEST_CHECK(m.data_mode[1] == 2 && m.ft_sets == 1 && m.split == 1);
+}
+
+static void test_network_vox_report_group(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    const struct { int mode, data; const char *reply; int result, enabled; } cases[] =
+    {
+        {6, 0, "VXD0", RIG_OK, 0}, {6, 0, "VXD1", RIG_OK, 1},
+        {6, 2, "VXC1", RIG_OK, 1}, {2, 0, "VXV1", RIG_OK, 1},
+        {6, 0, "VXV1", -RIG_EPROTO, 0}, {6, 0, "VX1", -RIG_EPROTO, 0},
+        {6, 0, "VXD2", -RIG_EPROTO, 0}, {6, 0, "VXD10", -RIG_EPROTO, 0}
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        pthread_mutex_lock(&m.lock);
+        m.mode[0] = cases[i].mode;
+        m.data_mode[0] = cases[i].data;
+        m.vox_reply = cases[i].reply;
+        pthread_mutex_unlock(&m.lock);
+        int enabled = -1;
+        TEST_CHECK(rig_get_func(rig, RIG_VFO_A, RIG_FUNC_VOX, &enabled) == cases[i].result);
+        if (cases[i].result == RIG_OK) { TEST_CHECK(enabled == cases[i].enabled); }
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
 static void test_native_power_units(void)
 {
     struct radio m;
@@ -2637,7 +2887,7 @@ static void test_native_power_units(void)
     {
         {"PC001L", 100}, {"PC010L", 1000}, {"PC020L", 2000},
         {"PC050L", 5000}, {"PC100L", 10000}, {"PC001H", 1000},
-        {"PC011H", 11000}, {"PC110H", 110000}
+        {"PC011H", 11000}, {"PC050H", 50000}, {"PC110H", 110000}
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
@@ -2652,7 +2902,8 @@ static void test_native_power_units(void)
         TEST_CHECK(rig_power2mW(rig, &mw, value.f, 10136000,
                                 RIG_MODE_PKTUSB) == RIG_OK);
         TEST_CHECK(mw == cases[i].mw);
-        value.f = cases[i].mw / 110000.0f;
+        TEST_CHECK(rig_mW2power(rig, &value.f, cases[i].mw, 10136000,
+                                RIG_MODE_PKTUSB) == RIG_OK);
         TEST_CHECK(rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER,
                                  value) == RIG_OK);
         char reply[32];
@@ -2704,10 +2955,34 @@ static void test_native_power_units(void)
                              value) == -RIG_EINVAL);
     TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_STRENGTH,
                              &value) == RIG_OK);
+    TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER_METER_WATTS,
+                             &value) == RIG_OK && value.f == 110.0f);
+    TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_RFPOWER_METER,
+                             &value) == RIG_OK && value.f == 1.0f);
     rig_close(rig);
     rig_cleanup(rig);
     stop(&m);
     TEST_CHECK(m.keys == 0 && m.audio_frames == 0);
+
+    TEST_ASSERT(start(&m) == 0);
+    m.no_pa = 1;
+    rig = configure(&m, "Main");
+    TEST_ASSERT(rig && rig_open(rig) == RIG_OK);
+    for (unsigned mw = 5000; mw <= 10000; mw += 5000)
+    {
+        unsigned actual = 0;
+        TEST_CHECK(rig_mW2power(rig, &value.f, mw, 10136000, RIG_MODE_PKTUSB) == RIG_OK);
+        TEST_CHECK(rig_set_level(rig, RIG_VFO_A, RIG_LEVEL_RFPOWER, value) == RIG_OK);
+        TEST_CHECK(rig_get_level(rig, RIG_VFO_A, RIG_LEVEL_RFPOWER, &value) == RIG_OK);
+        TEST_CHECK(rig_power2mW(rig, &actual, value.f, 10136000, RIG_MODE_PKTUSB) == RIG_OK);
+        TEST_CHECK(actual == mw);
+        pthread_mutex_lock(&m.lock);
+        TEST_CHECK(!strcmp(m.power_set, mw == 5000 ? "PC050L" : "PC100L"));
+        pthread_mutex_unlock(&m.lock);
+    }
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
 }
 
 static void test_meter_carrier_and_vfo_operations(void)
@@ -2719,21 +2994,28 @@ static void test_meter_carrier_and_vfo_operations(void)
     TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
 
     value_t level = {0};
-    TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_ALC, &level) == RIG_OK
-               && level.f == 3.0f);
+    TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_ALC, &level) == -RIG_ENAVAIL);
     TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_SWR, &level) == RIG_OK
                && level.f == 1.5f);
     dcd_t dcd = RIG_DCD_OFF;
-    TEST_CHECK(rig_get_dcd(rig, RIG_VFO_CURR, &dcd) == RIG_OK && dcd == RIG_DCD_ON);
+    TEST_CHECK(rig->caps->dcd_type == RIG_DCD_NONE && rig->caps->get_dcd == NULL);
+    TEST_CHECK(rig_get_dcd(rig, RIG_VFO_CURR, &dcd) == -RIG_ENAVAIL);
 
-    freq_t initial, frequency;
+    freq_t initial, initial_b, frequency;
     TEST_ASSERT(rig_get_freq(rig, RIG_VFO_A, &initial) == RIG_OK);
+    TEST_ASSERT(rig_get_freq(rig, RIG_VFO_B, &initial_b) == RIG_OK);
     TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_UP) == RIG_OK);
     TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &frequency) == RIG_OK
                && frequency == initial + 1);
     TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_DOWN) == RIG_OK);
     TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &frequency) == RIG_OK
                && frequency == initial);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_B, RIG_OP_UP) == RIG_OK);
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_B, &frequency) == RIG_OK
+               && frequency == initial_b + 1);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_DOWN) == RIG_OK);
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_B, &frequency) == RIG_OK
+               && frequency == initial_b);
 
     rig_close(rig);
     rig_cleanup(rig);
@@ -3854,6 +4136,13 @@ static void test_clocked_tx_preserves_sample_timeline(void)
 static void test_tx_lead_send_deadline_matches_admission(void)
 {
     const uint32_t rate = 12000;
+
+    struct stream_tx_lead guard = { .lead_ms = 100, .started = 1, .epoch_ms = 1000 };
+    TEST_CHECK(stream_tx_lead_deadline(&guard, 0, 240) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, 0, 240) == 0);
+    guard.lead_ms = -100;
+    TEST_CHECK(stream_tx_lead_deadline(&guard, rate, 240) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, rate, 240) == 0);
 
     for (int lead = 100; lead <= 200; lead += 100)
     {
@@ -5498,10 +5787,19 @@ static void test_opus_tcp_backlog(void)
     TEST_CHECK(k4_opus_backlog_ms(&backlog, sent, 400) == 40);
     TEST_CHECK(k4_opus_backlog_ms(&backlog, sent, 376) == 20);
 
-    backlog.packet_ends[backlog.count++] = 1600;
+    k4_opus_backlog_push(&backlog, 1600);
     TEST_CHECK(k4_opus_backlog_ms(&backlog, 1600, 131) == 40);
     TEST_CHECK(k4_opus_backlog_ms(&backlog, 1600, 130) == 20);
     TEST_CHECK(k4_opus_backlog_ms(&backlog, 1650, 50) == 0);
+
+    for (size_t i = 0; i < K4_OPUS_BACKLOG_CAP + 5; ++i)
+    {
+        k4_opus_backlog_push(&backlog, 2000 + i * 100);
+    }
+
+    TEST_CHECK(backlog.count == K4_OPUS_BACKLOG_CAP);
+    TEST_CHECK(backlog.packet_ends[0] == 2500);
+    TEST_CHECK(backlog.packet_ends[K4_OPUS_BACKLOG_CAP - 1] == 2000 + (K4_OPUS_BACKLOG_CAP + 4) * 100);
 }
 #else
 static void test_opus_rejected_when_unbuilt(void)
@@ -5616,6 +5914,20 @@ static void test_cat_and_audio_transport_selection(void)
             }
 
             TEST_ASSERT(rig_open(rig) == RIG_OK);
+            TEST_CHECK(rig_stream_caps_count(rig) == (mixed || cat_udp ? 1 : 2));
+            const struct rig_stream_caps *rx_caps = rig_stream_caps_at(rig, 0);
+            TEST_ASSERT(rx_caps != NULL);
+            TEST_CHECK(rx_caps->type == RIG_STREAM_TYPE_AUDIO_RX
+                       && rx_caps->native_channels[0] == 1
+                       && rx_caps->native_channels[1] == 0);
+            if (!mixed && !cat_udp)
+            {
+                const struct rig_stream_caps *tx_caps = rig_stream_caps_at(rig, 1);
+                TEST_ASSERT(tx_caps != NULL);
+                TEST_CHECK(tx_caps->type == RIG_STREAM_TYPE_AUDIO_TX
+                           && tx_caps->native_channels[0] == 2
+                           && tx_caps->native_channels[1] == 0);
+            }
             freq_t freq = 0;
             TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &freq) == RIG_OK && freq == 14074000);
             rig_stream_t *rx = NULL;
@@ -5748,6 +6060,49 @@ static void test_cat_and_audio_transport_selection(void)
     }
 }
 
+static void test_split_setter_checks_cat_transport(void)
+{
+    for (int cat_udp = 0; cat_udp <= 1; ++cat_udp)
+    {
+        struct radio tcp, udp;
+        TEST_ASSERT(start_pair(&tcp, &udp) == 0);
+        tcp.tls = udp.tls = 1;
+        struct radio *control = cat_udp ? &udp : &tcp;
+        control->freq_b = 14074000;
+        RIG *rig = configure(control, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_transport"),
+                                 cat_udp ? "tcp" : "udp") == RIG_OK);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        TEST_CHECK(rig_set_split_freq_mode(rig, RIG_VFO_B, 14074000, RIG_MODE_RTTY,
+                                           600) == (cat_udp ? -RIG_ENAVAIL : RIG_OK));
+
+        if (cat_udp)
+        {
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FA00014074000;", NULL, 0) == -RIG_ENAVAIL);
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FB00014074000", NULL, 0) == -RIG_ENAVAIL);
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FT1;", NULL, 0) == -RIG_ENAVAIL);
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FR0;", NULL, 0) == -RIG_ENAVAIL);
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FT2;", NULL, 0) == -RIG_EINVAL);
+            TEST_CHECK(k4_network_transaction(rig, "AG015;FA123;", NULL, 0) == -RIG_EINVAL);
+            TEST_CHECK(rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) == -RIG_ENAVAIL);
+        }
+
+        char reply[32];
+        TEST_CHECK(k4_network_transaction(rig, "FB;", reply, sizeof(reply)) == RIG_OK
+                   && !strcmp(reply, "FB00014074000"));
+        rig_close(rig);
+        rig_cleanup(rig);
+        stop(&tcp);
+        stop(&udp);
+        TEST_CHECK(control->fa_sets == 0 && control->fb_sets == 0 && control->fr_sets == 0);
+        TEST_CHECK(control->mode_sets[0] == 0 && control->data_sets[0] == 0 && control->width_sets[0] == 0);
+        TEST_CHECK(control->mode_sets[1] == !cat_udp && control->data_sets[1] == !cat_udp);
+        TEST_CHECK(control->width_sets[1] == !cat_udp && control->ft_sets == !cat_udp);
+        TEST_CHECK(control->split == !cat_udp && control->receiver_gain[0][0] == 0);
+    }
+}
+
 static void test_audio_transport_auth_failure_allows_reopen(void)
 {
     struct radio control, audio_peer;
@@ -5851,6 +6206,51 @@ static void test_dtls_udp_cat_after_lost_reports(void)
     TEST_CHECK(strcmp(m.power_set, "PC055H") == 0);
 }
 
+static void test_udp_open_skips_advisory_cat_and_allows_reopen(void)
+{
+    for (int mixed = 0; mixed <= 1; ++mixed)
+    {
+        struct radio tcp, udp;
+        TEST_ASSERT(start_pair(&tcp, &udp) == 0);
+        tcp.tls = udp.tls = 1;
+        udp.drop_identity = 1;
+        RIG *rig = configure(&udp, "Main");
+        TEST_ASSERT(rig != NULL);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_audio_transport"),
+                                 mixed ? "tcp" : "same") == RIG_OK);
+        TEST_CHECK(rig_open(rig) == -RIG_ETIMEOUT);
+        TEST_CHECK(STATE(rig)->comm_state == 0);
+        stop(&tcp);
+        stop(&udp);
+        TEST_CHECK(udp.authenticated && udp.identity_queries == 1 && udp.settings == 0);
+        TEST_CHECK(tcp.connections == 0);
+
+        TEST_ASSERT(start_pair(&tcp, &udp) == 0);
+        tcp.tls = udp.tls = 1;
+        udp.drop_power_query = 1;
+        char address[64];
+        snprintf(address, sizeof(address), "127.0.0.1:%d", udp.port);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), address) == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "k4_password_file"),
+                                 udp.password_path) == RIG_OK);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        pthread_mutex_lock(&udp.lock);
+        TEST_CHECK(udp.identity_queries == 1 && udp.power_queries == 0 && udp.fr_queries == 0);
+        TEST_CHECK(udp.fa_queries == 0 && udp.fb_queries == 0 && udp.ft_queries == 0);
+        udp.freq_a = 14081230;
+        pthread_mutex_unlock(&udp.lock);
+        freq_t freq = 0;
+        TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &freq) == RIG_OK && freq == 14081230);
+        rig_close(rig);
+        rig_cleanup(rig);
+        stop(&tcp);
+        stop(&udp);
+        TEST_CHECK(udp.fa_queries == 1 && udp.power_queries == 0);
+        TEST_CHECK(udp.em_queries == (mixed ? 0 : 2));
+        TEST_CHECK(tcp.authenticated == mixed && tcp.em_queries == mixed);
+    }
+}
+
 static void test_dtls_udp_drops_duplicate_and_late_audio(void)
 {
     struct radio m;
@@ -5863,11 +6263,15 @@ static void test_dtls_udp_drops_duplicate_and_late_audio(void)
     TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
 
     pthread_mutex_lock(&m.lock);
-    TEST_CHECK(audio_samples(&m, 10, 4, 1010) == 0);
-    TEST_CHECK(audio_samples(&m, 11, 4, 1011) == 0);
-    TEST_CHECK(audio_samples(&m, 11, 4, 2222) == 0); /* duplicate */
-    TEST_CHECK(audio_samples(&m, 9,  4, 3333) == 0); /* late/out-of-order */
-    TEST_CHECK(audio_samples(&m, 12, 4, 1012) == 0);
+    const int32_t old_pcm[4] = {123, 456, 789, 0};
+    m.rx_sequence = 120;
+    TEST_CHECK(send_em0_samples(&m, 1, old_pcm, old_pcm, 4) == 0);
+    TEST_CHECK(audio_samples(&m, 254, 4, 1010) == 0);
+    TEST_CHECK(audio_samples(&m, 255, 4, 1011) == 0);
+    TEST_CHECK(audio_samples(&m, 255, 4, 2222) == 0); /* duplicate */
+    m.rx_sequence = 253;
+    TEST_CHECK(send_em0_samples(&m, 1, old_pcm, old_pcm, 4) == 0);
+    TEST_CHECK(audio_samples(&m, 0, 4, 1012) == 0);
     pthread_mutex_unlock(&m.lock);
 
     int16_t rx_pcm[12] = {0};
@@ -5889,6 +6293,40 @@ static void test_dtls_udp_drops_duplicate_and_late_audio(void)
     }
 
     TEST_CHECK(rx->dropped_samples_gap == 0 && rx->gaps_unknown == 0);
+    rig_stream_close(rig, rx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
+static void test_dtls_udp_initial_encoding_deadline(void)
+{
+    struct radio m;
+    TEST_ASSERT(start_udp(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+
+    const int32_t old_pcm[4] = {123, 456, 789, 0};
+    const int64_t watchdog = test_now_ms() + 4500;
+    int rc;
+    do
+    {
+        pthread_mutex_lock(&m.lock);
+        send_em0_samples(&m, 1, old_pcm, old_pcm, 4);
+        pthread_mutex_unlock(&m.lock);
+        int16_t pcm[4];
+        size_t got = 0;
+        rc = rig_stream_read(rig, rx, pcm, sizeof(pcm), &got, 25, NULL);
+        TEST_CHECK(got == 0);
+    }
+    while (rc == -RIG_ETIMEOUT && test_now_ms() < watchdog);
+
+    TEST_CHECK(rc == -RIG_EIO && rig_stream_get_samples_written(rx) == 0);
+    char reply[16];
+    TEST_CHECK(k4_network_transaction(rig, "FA", reply, sizeof(reply)) == -RIG_EPROTO);
     rig_stream_close(rig, rx);
     rig_close(rig);
     rig_cleanup(rig);
@@ -6011,6 +6449,57 @@ static void test_dtls_udp_close_with_default_sigpipe(void)
     stop(&m);
 }
 
+static void test_oversized_cat_and_dv1_rx_invalidation(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.sub = 0;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+
+    char long_token[420];
+    memcpy(long_token, "MN", 2);
+    memset(long_token + 2, 'A', 400);
+    strcpy(long_token + 402, ";FA00014074000;");
+    pthread_mutex_lock(&m.lock);
+    m.freq_a = 14074000;
+    TEST_CHECK(cat(&m, long_token) == 0);
+    pthread_mutex_unlock(&m.lock);
+
+    freq_t freq = 0;
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &freq) == RIG_OK && freq == 14074000);
+
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_DIVERSITY, 1) == RIG_OK);
+    int16_t pcm[4];
+    size_t got = 0;
+    TEST_CHECK(rig_stream_read(rig, rx, pcm, sizeof(pcm), &got, 500, NULL) != RIG_OK);
+    rig_stream_close(rig, rx);
+
+    /* Unsolicited DV1; while sub RX was disabled also invalidates Main RX. */
+    pthread_mutex_lock(&m.lock);
+    m.sub = 0;
+    pthread_mutex_unlock(&m.lock);
+    rx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(cat(&m, "DV1;") == 0);
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_stream_read(rig, rx, pcm, sizeof(pcm), &got, 500, NULL) != RIG_OK);
+    rig_stream_close(rig, rx);
+
+    /* Fire-and-forget setter right before close with unread RX audio must survive graceful TCP shutdown. */
+    inject_audio(&m, 1);
+    TEST_CHECK(rig_set_func(rig, RIG_VFO_A, RIG_FUNC_NB, 1) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    TEST_CHECK(m.noise_blanker[0] == 1);
+    TEST_CHECK(m.bad == 0 && m.keys == 0);
+}
+
 TEST_LIST =
 {
     {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
@@ -6023,6 +6512,7 @@ TEST_LIST =
     {"tls_psk_session", test_tls_psk_session},
     {"cat_capabilities_and_power_states", test_cat_capabilities_and_power_states},
     {"native_gain_controls", test_native_gain_controls},
+    {"receiver_gains_and_mute", test_receiver_gains_and_mute},
     {"netrigctl_cat_and_audio", test_netrigctl_cat_and_audio},
     {"stream_configuration_bounds_and_opt_in", test_stream_configuration_bounds_and_opt_in},
     {"receiver_selection_fragmented_cat", test_receiver_selection_and_fragmented_cat},
@@ -6036,12 +6526,16 @@ TEST_LIST =
     {"network_setters_verify_retained_state", test_network_setters_verify_retained_state},
     {"cat_rejection_correlation", test_cat_rejection_correlation},
     {"cat_timeouts_preserve_reply_correlation", test_cat_timeouts_preserve_reply_correlation},
+    {"missing_pong_with_live_rx", test_missing_pong_with_live_rx},
     {"public_getters_bypass_network_cache", test_public_getters_bypass_network_cache},
     {"k4_if_cache_and_split_verification", test_k4_if_cache_and_split_verification},
     {"k4_split_preserves_other_vfo", test_k4_split_preserves_other_vfo},
     {"k4_split_current_aliases", test_k4_split_current_aliases},
+    {"split_mode_and_data_vfo_isolation", test_split_mode_and_data_vfo_isolation},
+    {"network_vox_report_group", test_network_vox_report_group},
     {"native_power_units", test_native_power_units},
     {"meter_carrier_and_vfo_operations", test_meter_carrier_and_vfo_operations},
+    {"oversized_cat_and_dv1_rx_invalidation", test_oversized_cat_and_dv1_rx_invalidation},
     {"large_state_dump_preserves_routing", test_large_state_dump_preserves_routing},
     {"explicit_route_query_supersedes_startup_report", test_explicit_route_query_supersedes_startup_report},
     {"tls_reader_stalls", test_tls_reader_stalls},
@@ -6083,10 +6577,13 @@ TEST_LIST =
     {"dtls_udp_session_cat_and_em1_rx", test_dtls_udp_session_cat_and_em1_rx},
     {"dtls_udp_rejects_plaintext", test_dtls_udp_rejects_plaintext},
     {"cat_and_audio_transport_selection", test_cat_and_audio_transport_selection},
+    {"split_setter_checks_cat_transport", test_split_setter_checks_cat_transport},
     {"audio_transport_auth_failure_allows_reopen", test_audio_transport_auth_failure_allows_reopen},
     {"mixed_transport_requires_matching_serials", test_mixed_transport_requires_matching_serials},
     {"dtls_udp_cat_after_lost_reports", test_dtls_udp_cat_after_lost_reports},
+    {"udp_open_skips_advisory_cat_and_allows_reopen", test_udp_open_skips_advisory_cat_and_allows_reopen},
     {"dtls_udp_drops_duplicate_and_late_audio", test_dtls_udp_drops_duplicate_and_late_audio},
+    {"dtls_udp_initial_encoding_deadline", test_dtls_udp_initial_encoding_deadline},
     {"dtls_udp_em0_rx", test_dtls_udp_em0_rx},
     {"dtls_udp_close_with_default_sigpipe", test_dtls_udp_close_with_default_sigpipe},
 #ifdef HAVE_K4_OPUS
