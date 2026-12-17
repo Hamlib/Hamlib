@@ -93,6 +93,8 @@ extern struct confparams kenwood_cfg_params[];
 #define RIG_IS_KX2       (rig->caps->rig_model == RIG_MODEL_KX2)
 #define RIG_IS_KX3       (rig->caps->rig_model == RIG_MODEL_KX3)
 #define RIG_IS_K4        (rig->caps->rig_model == RIG_MODEL_K4)
+#define RIG_IS_K4NET     (rig->caps->rig_model == RIG_MODEL_K4NET)
+#define RIG_IS_K4_FAMILY (RIG_IS_K4 || RIG_IS_K4NET)
 #define RIG_IS_THD7A     (rig->caps->rig_model == RIG_MODEL_THD7A)
 #define RIG_IS_THD74     (rig->caps->rig_model == RIG_MODEL_THD74)
 #define RIG_IS_THD75     (rig->caps->rig_model == RIG_MODEL_THD75)

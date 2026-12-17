@@ -562,6 +562,45 @@ dnl Configure the tests/Makefile.am conditional
 AM_CONDITIONAL([TESTS_HAVE_LIBUSB], [test x"${cf_with_libusb}" = "xyes"])
 
 
+AC_SUBST([HAMLIB_PC_K4_OPENSSL])
+dnl The experimental K4 remote transport requires TLS-PSK and SHA-384.
+AC_ARG_WITH([k4-network],
+    [AS_HELP_STRING([--without-k4-network], [disable experimental K4 network backend])],
+    [], [with_k4_network=yes])
+have_k4_openssl=no
+AS_IF([test "x$with_k4_network" != xno], [
+    PKG_CHECK_MODULES([K4_OPENSSL], [openssl >= 1.1.1], [
+        k4_saved_CPPFLAGS=$CPPFLAGS
+        k4_saved_LIBS=$LIBS
+        CPPFLAGS="$CPPFLAGS $K4_OPENSSL_CFLAGS"
+        LIBS="$K4_OPENSSL_LIBS $LIBS"
+        AC_MSG_CHECKING([for K4 OpenSSL transport support])
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+            #include <openssl/ssl.h>
+            #include <openssl/sha.h>
+            #if defined(OPENSSL_NO_TLS1_2) || defined(OPENSSL_NO_PSK)
+            #error TLS 1.2 with PSK is required
+            #endif
+        ]], [[
+            SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_psk_client_callback(ctx, NULL);
+            SSL_CTX_free(ctx);
+            return SHA384(NULL, 0, NULL) == NULL;
+        ]])], [have_k4_openssl=yes])
+        AC_MSG_RESULT([$have_k4_openssl])
+        CPPFLAGS=$k4_saved_CPPFLAGS
+        LIBS=$k4_saved_LIBS
+    ], [:])
+    AS_IF([test "x$have_k4_openssl" = xyes], [
+        AC_DEFINE([HAVE_K4_OPENSSL], [1], [Build the K4 TLS-PSK transport])
+        HAMLIB_PC_K4_OPENSSL="openssl >= 1.1.1"
+    ], [
+        K4_OPENSSL_CFLAGS=""
+        K4_OPENSSL_LIBS=""
+        AC_MSG_WARN([OpenSSL with the required K4 transport APIs unavailable])
+    ])
+])
+
 dnl Check for libsamplerate, used for stream resampling.
 dnl Require >= 0.1.9: that is the first BSD-2-Clause release; earlier
 dnl versions were GPL and would conflict with the LGPL frontend.
