@@ -52,9 +52,11 @@
 #endif
 
 #include "hamlib/port.h"
+#include "cache.h"
 #include "elecraft.h"
 #include "kenwood.h"
 #include "misc.h"
+#include "rig_internal.h"
 #include "stream.h"
 #include "stream_time.h"
 #include "stream_tx_lead.h"
@@ -64,6 +66,7 @@
 #define K4_TX_SAMPLES (12 * K4_TX_FRAME_MS)
 #define K4_TLS_RECORD_OVERHEAD 128
 #define K4_TIMEOUT_MS 2000
+#define K4_LIVENESS_MS 5000
 #define K4_PASSWORD TOKEN_BACKEND(901)
 #define K4_TLS TOKEN_BACKEND(902)
 #define K4_RECEIVER TOKEN_BACKEND(904)
@@ -104,6 +107,10 @@ static void k4_close_socket(k4_socket_t fd)
 static void k4_shutdown_socket(k4_socket_t fd)
 {
     shutdown(fd, SD_BOTH);
+}
+static void k4_shutdown_write(k4_socket_t fd)
+{
+    shutdown(fd, SD_SEND);
 }
 static int k4_set_nonblock(k4_socket_t fd)
 {
@@ -149,6 +156,10 @@ static void k4_close_socket(k4_socket_t fd)
 static void k4_shutdown_socket(k4_socket_t fd)
 {
     shutdown(fd, SHUT_RDWR);
+}
+static void k4_shutdown_write(k4_socket_t fd)
+{
+    shutdown(fd, SHUT_WR);
 }
 static int k4_set_nonblock(k4_socket_t fd)
 {
@@ -247,7 +258,7 @@ struct k4_session
     struct rig_stream *rx, *tx;
     int rx_route_valid, rx_sub_enabled;
     uint64_t last_drain_target, audio_start_index;
-    int64_t next_audio, last_receive, last_ping;
+    int64_t next_audio, last_receive, last_ping, pong_deadline;
     int tx_lead_ms;
     struct stream_tx_lead tx_lead;
     int64_t audio_lead_deadline_ms, audio_attempt_ms;
@@ -260,6 +271,7 @@ struct k4_session
     unsigned rx_count;
     unsigned char rx_sequence;
     int rx_sequence_valid;
+    int64_t rx_encoding_deadline;
     unsigned char audio_wire[16384];
     size_t audio_wire_size, audio_wire_offset, audio_pcm_samples;
     uint64_t plain_bytes_sent;
@@ -270,6 +282,7 @@ struct k4_session
     size_t input_len;
     char cat[K4_CAT_MAX];
     size_t cat_len;
+    int cat_overflow;
     struct k4_cache cache[128];
     size_t cache_count;
     char command[K4_CAT_MAX];
@@ -279,7 +292,7 @@ struct k4_session
     int awaiting_udp_em;
     int observing_setter, setter_error;
     char setter_expected[4];
-    int barrier, pings_outstanding;
+    int barrier;
 };
 
 struct k4_backend
@@ -289,6 +302,7 @@ struct k4_backend
 };
 
 static struct rig_caps k4net_caps;
+static int k4_resolve_current(RIG *rig, vfo_t *vfo);
 
 static const struct confparams k4_net_ext_levels[] =
 {
@@ -497,7 +511,7 @@ static void key_of(const char *command, char key[4])
 static int traceable_cat(const char *text)
 {
     static const char *numeric[] = {"PC", "FT", "FA", "FB", "TQ", "K4",
-                                    "SN", "MD", "DT", "AN", "PP", "SB", "FX", "FR", "ER", NULL
+                                    "SN", "MD", "DT", "AN", "PP", "SB", "FX", "FR", "DV", "ER", NULL
                                    };
     size_t n = strlen(text);
 
@@ -542,7 +556,7 @@ static void trace_cat(struct k4_session *s, const char *direction,
                 rig_debug(RIG_DEBUG_VERBOSE,
                           "K4 CAT t_ms=%lld %s %s; result=%d pending=%d sent=%d barrier=%d pings=%d matched=%d\n",
                           (long long)now_ms(), direction, text, result,
-                          s->pending, s->sent, s->barrier, s->pings_outstanding, matched);
+                          s->pending, s->sent, s->barrier, s->pong_deadline != 0, matched);
             }
         }
 
@@ -584,9 +598,10 @@ static void trace_routing_locked(struct k4_session *s, const char *stage,
               (long long)(now_ms() - s->last_receive));
 }
 
-static int permitted_cat(const char *command)
+static int validate_cat(const char *command, int udp, int *verified_setter)
 {
     const char *p = command;
+    int error = RIG_OK;
 
     while (*p)
     {
@@ -597,11 +612,11 @@ static int permitted_cat(const char *command)
                                         "SB", "MX", "FX", "BL", "TQ", "BN", "AP", "NB", "NR",
                                         "NT", "NA", "IS", "SH", "SL", "SM", "RM", "PO", "CP", "PR",
                                         "MG", "ML", "LI", "LO", "RA", "PA", "SQ", "KS", "PT",
-                                        "AI", "PI", "RV", NULL
+                                        "AI", "PI", NULL
                                        };
         static const char *const exact[] =
         {
-            "TS", "TM", "BY", "UP", "DN", "VX", "PS", "PS0", "LN", "LN0", "LN1",
+            "TS", "TM", "UP", "DN", "UPB", "DNB", "VX", "PS", "PS0", "LN", "LN0", "LN1",
             "AN", "AN1", "AN2", "AN3", "DV", "DV0", "DV1", "LK", "LK0", "LK1", NULL
         };
         size_t length = strcspn(p, ";");
@@ -622,13 +637,32 @@ static int permitted_cat(const char *command)
         if (!strncmp(p, "AI", 2) && p[2] && p[2] != ';'
                 && (p[2] != '4' || (p[3] && p[3] != ';'))) { allowed_token = 0; }
 
-        if (!allowed_token) { return 0; }
+        if (!allowed_token) { return -RIG_ECONF; }
 
-        if (p[0] < 'A' || p[0] > 'Z' || p[1] < '0' || p[1] > 'Z') { return 0; }
+        if (length > 2)
+        {
+            int frequency = !memcmp(p, "FA", 2) || !memcmp(p, "FB", 2);
+            int split = !memcmp(p, "FT", 2);
+            int receive = !memcmp(p, "FR", 2);
+
+            if (frequency
+                    && (length != 13 || strspn(p + 2, "0123456789") != 11))
+            { return -RIG_EINVAL; }
+
+            if ((split || receive) && (length != 3 || (p[2] != '0' && p[2] != '1')))
+            { return -RIG_EINVAL; }
+
+            if (udp && (frequency || split || receive)) { error = -RIG_ENAVAIL; }
+
+            if (p == command && (!p[length] || !p[length + 1])
+                    && (frequency || split))
+            { *verified_setter = 1; }
+        }
 
         while (*p && *p != ';')
         {
-            if ((unsigned char) * p < 32 || (unsigned char) * p > 126) { return 0; }
+            if ((unsigned char) * p < 32 || (unsigned char) * p > 126)
+            { return -RIG_ECONF; }
 
             ++p;
         }
@@ -636,7 +670,7 @@ static int permitted_cat(const char *command)
         if (*p) { ++p; }
     }
 
-    return 1;
+    return error;
 }
 
 /* The worker owns the socket. Callers hold lock when changing stream lifetime. */
@@ -673,7 +707,7 @@ static void fail_locked(struct k4_session *s, int error)
                       "K4 backend session failed: error=%d authority=%d rx_required=%d pending=%d "
                       "command=%s phase=%s sent=%d barrier=%d pings=%d receive_age_ms=%lld\n",
                       error, s->authority, s->need_rx, s->pending, command, phase,
-                      s->sent, s->barrier, s->pings_outstanding,
+                      s->sent, s->barrier, s->pong_deadline != 0,
                       (long long)(now_ms() - s->last_receive));
         }
 
@@ -682,7 +716,7 @@ static void fail_locked(struct k4_session *s, int error)
 
     if (s == session(s->rig))
     {
-        STATE(s->rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+        rig_comm_status_store(STATE(s->rig), RIG_COMM_STATUS_DISCONNECTED);
         STATE(s->rig)->comm_reason = error == -RIG_ETIMEOUT
                                      ? RIG_COMM_REASON_LINK_TIMEOUT : RIG_COMM_REASON_SOCKET_ERROR;
     }
@@ -870,6 +904,20 @@ static int send_cat(struct k4_session *s, const char *command)
     return rc;
 }
 
+static int send_ping_locked(struct k4_session *s)
+{
+    int rc = send_cat(s, "PING");
+
+    if (rc == RIG_OK)
+    {
+        s->last_ping = now_ms();
+
+        if (!s->udp) { s->pong_deadline = s->last_ping + K4_LIVENESS_MS; }
+    }
+
+    return rc;
+}
+
 static void tx_drop_locked(struct k4_session *s, size_t samples,
                            uint64_t sample_index);
 
@@ -959,7 +1007,8 @@ static void check_route_report(struct k4_session *s, const char *key,
     if (s->rx && ((!strcmp(key, "MX") && s->rx_sub_enabled
                    && strcmp(value, "MXA.B"))
                   || (!strcmp(key, "SB") && sub_receiver_enabled(value) != s->rx_sub_enabled)
-                  || (!strcmp(key, "FX") && !s->rx_sub_enabled && strcmp(value, "FX0"))))
+                  || (!strcmp(key, "FX") && !s->rx_sub_enabled && strcmp(value, "FX0"))
+                  || (!strcmp(key, "DV") && !strcmp(value, "DV1") && !s->rx_sub_enabled)))
     {
         s->rx_route_valid = 0;
         stream_mark_failed(s->rx, RIG_COMM_REASON_NONE);
@@ -1045,11 +1094,19 @@ static void ingest_cat(struct k4_session *s)
 
     if (!strcmp(s->cat, "PONG"))
     {
-        if (s->pings_outstanding) { --s->pings_outstanding; }
+        if (!s->pong_deadline) { return; }
 
-        if (s->barrier == 2 && !s->pings_outstanding) { s->barrier = 3; }
+        if (now_ms() >= s->pong_deadline)
+        {
+            fail_locked(s, -RIG_ETIMEOUT);
+            return;
+        }
 
-        if (s->pending && s->retained == 3 && !s->pings_outstanding)
+        s->pong_deadline = 0;
+
+        if (s->barrier == 2) { s->barrier = 3; }
+
+        if (s->pending && s->retained == 3)
         {
             s->pending = 0;
             s->result = RIG_OK;
@@ -1129,6 +1186,18 @@ static void ingest_cat(struct k4_session *s)
 
         if (audio != s) { pthread_mutex_unlock(&audio->lock); }
     }
+    else if (!strcmp(s->cat, "DV1"))
+    {
+        struct k4_session *control = session(s->rig);
+        struct k4_session *audio = audio_session(control);
+
+        if (audio != s) { pthread_mutex_lock(&audio->lock); }
+
+        cache_report(audio, "SB", "SB1", 1);
+        check_route_report(audio, "DV", s->cat);
+
+        if (audio != s) { pthread_mutex_unlock(&audio->lock); }
+    }
 }
 
 static int payload_error(struct k4_session *s, const char *reason,
@@ -1171,15 +1240,37 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
         {
             if (p[i] == ';')
             {
-                ingest_cat(s);
+                if (s->cat_overflow)
+                {
+                    rig_debug(RIG_DEBUG_WARN,
+                              "K4 backend: skipped oversized CAT token (%zu bytes)\n",
+                              s->cat_len);
+                    s->cat_overflow = 0;
+                }
+                else
+                {
+                    ingest_cat(s);
+                }
+
                 s->cat_len = 0;
             }
             else
             {
-                if (p[i] < 32 || p[i] > 126 || s->cat_len + 1 >= sizeof(s->cat))
-                { return payload_error(s, "CAT character or length", p, n); }
+                if (p[i] < 32 || p[i] > 126)
+                { return payload_error(s, "CAT character", p, n); }
 
-                s->cat[s->cat_len++] = (char)p[i];
+                if (s->cat_len + 1 < sizeof(s->cat))
+                {
+                    s->cat[s->cat_len++] = (char)p[i];
+                }
+                else
+                {
+                    s->cat_overflow = 1;
+                    ++s->cat_len;
+
+                    if (s->cat_len > K4_FRAME_MAX)
+                    { return payload_error(s, "CAT length", p, n); }
+                }
             }
         }
 
@@ -1210,10 +1301,14 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
         if (!count || count > 12000) { return payload_error(s, "audio sample count", p, n); }
 
-        if (p[3] != (unsigned char)s->config->encode_mode)
+        unsigned char diff = (unsigned char)(p[2] - s->rx_sequence);
+
+        if (s->udp && s->rx_sequence_valid && (diff == 0 || diff >= 128))
         {
-            /* Startup may carry another server default encoding before EM takes effect. */
-            return s->rx ? payload_error(s, "active RX encoding", p, n) : RIG_OK;
+            rig_debug(RIG_DEBUG_VERBOSE,
+                      "K4 backend UDP RX duplicate/late audio packet dropped: seq=%u expected_after=%u\n",
+                      (unsigned)p[2], (unsigned)s->rx_sequence);
+            return RIG_OK;
         }
 
         if (p[3] == 0 || p[3] == 1)
@@ -1224,18 +1319,34 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
         }
         else if (p[3] == 2 || p[3] == 3)
         {
-#ifdef HAVE_K4_OPUS
-
             if (n <= h || n - h > 4096) { return payload_error(s, "Opus payload length", p, n); }
-
-#else
-            return payload_error(s, "Opus support disabled", p, n);
-#endif
         }
         else
         {
             return payload_error(s, "unknown RX encoding", p, n);
         }
+
+        if (p[3] != (unsigned char)s->config->encode_mode)
+        {
+            if (!s->rx) { return RIG_OK; }
+
+            if (!s->udp || s->rx_sequence_valid)
+            { return payload_error(s, "active RX encoding", p, n); }
+
+            if (!s->rx_encoding_deadline)
+            { s->rx_encoding_deadline = now_ms() + K4_TIMEOUT_MS; }
+
+            return RIG_OK;
+        }
+
+        if (s->rx_encoding_deadline && now_ms() >= s->rx_encoding_deadline)
+        { return payload_error(s, "negotiated RX encoding did not arrive", p, n); }
+
+        s->rx_encoding_deadline = 0;
+
+#ifndef HAVE_K4_OPUS
+        if (p[3] >= 2) { return payload_error(s, "Opus support disabled", p, n); }
+#endif
 
         if (s->rx && s->rx_route_valid && !s->rx->paused)
         {
@@ -1243,16 +1354,6 @@ static int payload_locked(struct k4_session *s, const unsigned char *p,
 
             if (s->rx_sequence_valid)
             {
-                unsigned char diff = (unsigned char)(p[2] - s->rx_sequence);
-
-                if (s->udp && (diff == 0 || diff >= 128))
-                {
-                    rig_debug(RIG_DEBUG_VERBOSE,
-                              "K4 backend UDP RX duplicate/late audio packet dropped: seq=%u expected_after=%u\n",
-                              (unsigned)p[2], (unsigned)s->rx_sequence);
-                    return RIG_OK;
-                }
-
                 unsigned missing = (unsigned char)(diff - 1);
                 /* A full counter cycle, a reverse jump, or changing geometry
                  * cannot establish the number of missing samples. */
@@ -1403,8 +1504,10 @@ static int parse_locked(struct k4_session *s)
     return RIG_OK;
 }
 
-static int receive_locked(struct k4_session *s)
+static int receive_locked(struct k4_session *s, int *more)
 {
+    if (more) { *more = 0; }
+
     if (s->udp)
     {
         for (int pkt = 0; pkt < 16; ++pkt)
@@ -1425,36 +1528,53 @@ static int receive_locked(struct k4_session *s)
             s->last_receive = now_ms();
         }
 
+        if (more) { *more = 1; }
+
+        return RIG_OK;
+    }
+
+    if (s->ssl)
+    {
+        for (int reads = 0; reads < 16; ++reads)
+        {
+            size_t available = sizeof(s->input) - s->input_len;
+
+            if (!available) { return -RIG_EPROTO; }
+
+            int n = tls_io(s, K4_TLS_READ, s->input + s->input_len, (int)available);
+
+            if (n <= 0)
+            {
+                int e = SSL_get_error(s->ssl, n);
+                return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE
+                       ? RIG_OK : -RIG_EIO;
+            }
+
+            s->input_len += (size_t)n;
+            int rc = parse_locked(s);
+
+            if (rc != RIG_OK || s->error || s->stop) { return rc; }
+
+            if (!SSL_pending(s->ssl) && !SSL_has_pending(s->ssl)) { return RIG_OK; }
+        }
+
+        if (more && SSL_pending(s->ssl) > 0) { *more = 1; }
+
         return RIG_OK;
     }
 
     size_t available = sizeof(s->input) - s->input_len;
-    int n;
 
     if (!available) { return -RIG_EPROTO; }
 
-    if (s->ssl)
+    int n = k4_recv(s->fd, s->input + s->input_len, available);
+
+    if (n == 0) { return -RIG_EIO; }
+
+    if (n < 0)
     {
-        n = tls_io(s, K4_TLS_READ, s->input + s->input_len, (int)available);
-
-        if (n <= 0)
-        {
-            int e = SSL_get_error(s->ssl, n);
-            return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE
-                   ? RIG_OK : -RIG_EIO;
-        }
-    }
-    else
-    {
-        n = k4_recv(s->fd, s->input + s->input_len, available);
-
-        if (n == 0) { return -RIG_EIO; }
-
-        if (n < 0)
-        {
-            return k4_sock_wouldblock(k4_sock_errno())
-                   ? RIG_OK : -RIG_EIO;
-        }
+        return k4_sock_wouldblock(k4_sock_errno())
+               ? RIG_OK : -RIG_EIO;
     }
 
     s->input_len += (size_t)n;
@@ -1624,7 +1744,7 @@ static int audio_write_locked(struct k4_session *s)
     {
         if (s->config->encode_mode >= 2)
         {
-            s->opus_backlog.packet_ends[s->opus_backlog.count++] = socket_bytes_sent(s);
+            k4_opus_backlog_push(&s->opus_backlog, socket_bytes_sent(s));
         }
 
         s->tx_sent_samples += s->audio_pcm_samples;
@@ -1931,13 +2051,13 @@ static int recover_tx_locked(struct k4_session *s)
         { s->tx_recovery = K4_RECOVERY_QUIET; s->recovery_deadline = now_ms() + K4_TIMEOUT_MS; }
     }
     else if (s->tx_recovery == K4_RECOVERY_QUIET && !s->pending
-             && !s->pings_outstanding && now_ms() >= s->recovery_next_query)
+             && !s->pong_deadline && now_ms() >= s->recovery_next_query)
     {
-        rc = send_cat(s, "PING");
+        rc = send_ping_locked(s);
 
-        if (rc == RIG_OK) { ++s->pings_outstanding; s->tx_recovery = K4_RECOVERY_PONG; }
+        if (rc == RIG_OK) { s->tx_recovery = K4_RECOVERY_PONG; }
     }
-    else if (s->tx_recovery == K4_RECOVERY_PONG && !s->pings_outstanding)
+    else if (s->tx_recovery == K4_RECOVERY_PONG && !s->pong_deadline)
     {
         rc = send_cat(s, "TQX");
 
@@ -1945,6 +2065,33 @@ static int recover_tx_locked(struct k4_session *s)
     }
 
     return rc;
+}
+
+static void graceful_tcp_shutdown(struct k4_session *s)
+{
+    k4_shutdown_write(s->fd);
+    int64_t deadline = now_ms() + 50;
+    unsigned char discard[4096];
+
+    for (;;)
+    {
+        int n = k4_recv(s->fd, discard, sizeof(discard));
+
+        if (n == 0) { break; }
+
+        if (n < 0)
+        {
+            if (!k4_sock_wouldblock(k4_sock_errno())) { break; }
+
+            int64_t left = deadline - now_ms();
+
+            if (left <= 0) { break; }
+
+            k4_pollfd_t p = {s->fd, POLLIN, 0};
+
+            if (k4_poll(&p, 1, (int)left) <= 0) { break; }
+        }
+    }
 }
 
 static void *worker(void *opaque)
@@ -1966,19 +2113,37 @@ static void *worker(void *opaque)
                 s->need_rx = 0;
             }
 
-            if (s->udp && s->ssl && (!s->error || s->error == -RIG_ENAVAIL))
+            int clean_close = s->stop && !s->audio_wire_size
+                              && (!s->error || s->error == -RIG_ENAVAIL);
+
+            if (s->ssl && clean_close)
             {
                 (void)tls_io(s, K4_TLS_SHUTDOWN, NULL, 0);
             }
 
-            k4_shutdown_socket(s->fd);
+            if (!s->udp && clean_close)
+            {
+                graceful_tcp_shutdown(s);
+            }
+            else
+            {
+                k4_shutdown_socket(s->fd);
+            }
+
             pthread_mutex_unlock(&s->lock);
             break;
         }
 
-        int rc = receive_locked(s);
+        int rc = receive_locked(s, NULL);
 
         if (rc == RIG_OK && s->error) { rc = s->error; }
+
+        if (rc == RIG_OK && s->pong_deadline && now_ms() >= s->pong_deadline)
+        { rc = -RIG_ETIMEOUT; }
+
+        if (rc == RIG_OK && s->rx_encoding_deadline
+                && now_ms() >= s->rx_encoding_deadline)
+        { rc = -RIG_EPROTO; }
 
         if (rc == RIG_OK) { rc = audio_write_locked(s); }
 
@@ -2015,11 +2180,11 @@ static void *worker(void *opaque)
         }
 
         if (rc == RIG_OK && control_ready && s->pending && !s->sent && s->barrier == 1
-                && !s->pings_outstanding)
+                && !s->pong_deadline)
         {
-            rc = send_cat(s, "PING");
+            rc = send_ping_locked(s);
 
-            if (rc == RIG_OK) { ++s->pings_outstanding; s->barrier = 2; }
+            if (rc == RIG_OK) { s->barrier = 2; }
         }
 
         if (rc == RIG_OK && control_ready && s->pending && !s->sent && (s->barrier == 0
@@ -2037,36 +2202,42 @@ static void *worker(void *opaque)
         }
 
         if (rc == RIG_OK && control_ready && s->pending && s->sent
-                && s->retained == 2 && !s->pings_outstanding)
+                && s->retained == 2 && !s->pong_deadline)
         {
-            rc = send_cat(s, "PING");
+            rc = send_ping_locked(s);
 
-            if (rc == RIG_OK) { ++s->pings_outstanding; s->retained = 3; }
+            if (rc == RIG_OK) { s->retained = 3; }
         }
 
         if (rc == RIG_OK && control_ready && !s->tx_recovery && !s->pending
+                && !s->pong_deadline
                 && now_ms() - s->last_ping >= 1000)
         {
-            rc = send_cat(s, "PING");
-
-            if (rc == RIG_OK && !s->udp) { ++s->pings_outstanding; }
-
-            s->last_ping = now_ms();
+            rc = send_ping_locked(s);
         }
 
         if (rc == RIG_OK && s->rx && now_ms() - s->rx_last_anchor >= 1000) { rx_anchor_locked(s, 0); }
 
         if (rc == RIG_OK) { rc = tx_locked(s); }
 
-        if (rc == RIG_OK) { rc = receive_locked(s); }
+        int more = 0;
 
-        if (rc == RIG_OK && now_ms() - s->last_receive > 5000) { rc = -RIG_ETIMEOUT; }
+        if (rc == RIG_OK) { rc = receive_locked(s, &more); }
+
+        if (rc == RIG_OK && now_ms() - s->last_receive > K4_LIVENESS_MS)
+        { rc = -RIG_ETIMEOUT; }
 
         if (rc != RIG_OK) { fail_locked(s, rc); }
 
+        int poll_skip = !s->stop && !s->error
+                        && (more || (s->ssl && SSL_pending(s->ssl) > 0));
         pthread_mutex_unlock(&s->lock);
-        k4_pollfd_t p = {s->fd, POLLIN, 0};
-        k4_poll(&p, 1, 2);
+
+        if (!poll_skip)
+        {
+            k4_pollfd_t p = {s->fd, POLLIN, 0};
+            k4_poll(&p, 1, 2);
+        }
     }
 
     return NULL;
@@ -2093,23 +2264,19 @@ static int transaction_locked(struct k4_session *s, const char *command,
 
     if (size && rig_get_cache_timeout_ms(s->rig, HAMLIB_CACHE_ALL) == 0) { fresh = 1; }
 
+    int verified_setter = 0;
+    /* TX authority belongs exclusively to set_ptt. */
+    int validation = recovery_rx && !strcmp(command, "RX") ? RIG_OK
+                     : validate_cat(command, s->udp, &verified_setter);
+
+    if (validation != RIG_OK) { return validation; }
+
     key_of(command, key);
     pthread_mutex_lock(&s->lock);
     int rc = s->error ? s->error : !s->started || s->stop ? -RIG_ENAVAIL : RIG_OK;
 
     if (rc == RIG_OK && s->tx_recovery && s->tx_recovery != K4_RECOVERY_BLOCKED)
     { rc = wait_recovery_locked(s); }
-
-    /* TX authority belongs exclusively to set_ptt; raw CAT cannot bypass it. */
-    if (!permitted_cat(command) && !(recovery_rx && !strcmp(command, "RX"))) { rc = -RIG_ECONF; }
-
-    int verified_setter = !size
-                          && (((!strncmp(command, "FA", 2) || !strncmp(command, "FB", 2))
-                               && strlen(command) == 13 && strspn(command + 2, "0123456789") == 11)
-                              || !strcmp(command, "FT0") || !strcmp(command, "FT1"));
-
-    /* Reordered CAT reports cannot establish retained setter state. */
-    if (rc == RIG_OK && s->udp && verified_setter) { rc = -RIG_ENAVAIL; }
 
     if (rc == RIG_OK && !s->udp && size && !fresh && cached_query(command))
     {
@@ -2138,7 +2305,7 @@ static int transaction_locked(struct k4_session *s, const char *command,
 
     if (rc == RIG_OK)
     {
-        if (verified_setter)
+        if (verified_setter && !size)
         {
             s->observing_setter = 1;
             s->setter_error = 0;
@@ -2168,7 +2335,8 @@ static int transaction_locked(struct k4_session *s, const char *command,
             size_t length = strcspn(part, ";");
 
             if (length > 2 && (!strncmp(part, "SB", 2) || !strncmp(part, "MX", 2)
-                               || !strncmp(part, "FX", 2)))
+                               || !strncmp(part, "FX", 2)
+                               || (length == 3 && !strncmp(part, "DV1", 3))))
             {
                 struct k4_session *audio = audio_session(s);
 
@@ -2193,7 +2361,7 @@ static int transaction_locked(struct k4_session *s, const char *command,
         s->pending = 1;
         s->sent = 0;
         /* PONG fences CAT reports only on an ordered transport. */
-        s->barrier = fresh && !s->udp;
+        s->barrier = size && !s->udp;
 
         while (s->pending && !s->error)
         {
@@ -2752,7 +2920,10 @@ static int open_session(struct k4_session *s, char *serial)
     s->need_rx = 0;
     s->tx_confirmation = K4_TX_UNCONFIRMED;
     s->input_len = s->cat_len = s->cache_count = 0;
-    s->pings_outstanding = s->barrier = 0;
+    s->cat_overflow = 0;
+    s->pong_deadline = s->barrier = 0;
+    s->rx_encoding_deadline = 0;
+    s->rx_sequence_valid = 0;
     s->tx_recovery = K4_RECOVERY_NONE;
     s->observing_setter = s->setter_error = s->retained = 0;
     s->audio_wire_size = s->audio_wire_offset = 0;
@@ -2933,6 +3104,9 @@ static int k4_open(RIG *rig)
 
     if (control->started || control->separate_audio) { return -RIG_ECONF; }
 
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->split = RIG_SPLIT_OFF;
+
     if (audio_udp != control->udp)
     {
         control->separate_audio = calloc(1, sizeof(*control->separate_audio));
@@ -2963,7 +3137,7 @@ static int k4_open(RIG *rig)
 
         if (rc == RIG_OK)
         {
-            STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
+            rig_comm_status_store(STATE(rig), RIG_COMM_STATUS_OK);
             STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
         }
 
@@ -3475,6 +3649,7 @@ static int open_audio_stream(RIG *rig, struct rig_stream *stream,
 
             s->rx = stream; s->rx_route_valid = 1; s->rx_sub_enabled = sub_enabled;
             s->rx_sequence_valid = 0; s->rx_position = 0; s->rx_last_anchor = 0;
+            s->rx_encoding_deadline = 0;
         }
         else
         {
@@ -3735,6 +3910,13 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 
 static int k4_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
 {
+    if (func == RIG_FUNC_VOX || func == RIG_FUNC_NB)
+    {
+        int rc = k4_resolve_current(rig, &vfo);
+
+        if (rc != RIG_OK) { return rc; }
+    }
+
     if (func != RIG_FUNC_DUAL_WATCH) { return k4_caps.get_func(rig, vfo, func, status); }
     if (!status) { return -RIG_EINVAL; }
 
@@ -3751,6 +3933,27 @@ static int k4_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     return RIG_OK;
 }
 
+static int k4_net_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
+                                     rmode_t mode, pbwidth_t width)
+{
+    if (session(rig)->udp) { return -RIG_ENAVAIL; }
+
+    struct rig_cache_routing_snapshot routing;
+    rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (routing.ptt != RIG_PTT_OFF) { return rig_set_split_freq(rig, vfo, freq); }
+
+    return k4_caps.set_split_freq_mode(rig, RIG_VFO_B, freq, mode, width);
+}
+
+static int k4_net_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                                 pbwidth_t width)
+{
+    if (session(rig)->udp) { return -RIG_ENAVAIL; }
+
+    return k4_caps.set_split_mode(rig, vfo, mode, width);
+}
+
 static int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 {
     char state[16];
@@ -3761,33 +3964,6 @@ static int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 
     if (!strcmp(state, "TQ0")) { *ptt = RIG_PTT_OFF; }
     else if (!strcmp(state, "TQ1")) { *ptt = RIG_PTT_ON; }
-    else { return -RIG_EPROTO; }
-
-    return RIG_OK;
-}
-
-/* PCX retains explicit units even when K22 changes ordinary PC replies. */
-static int k4_power_read(RIG *rig, double *watts)
-{
-    char reply[32];
-    int rc = k4_network_query_fresh(rig, "PCX", reply, sizeof(reply));
-
-    if (rc != RIG_OK) { return rc; }
-
-    if (strlen(reply) != 6 || strncmp(reply, "PC", 2)
-            || strspn(reply + 2, "0123456789") != 3) { return -RIG_EPROTO; }
-
-    unsigned value = (reply[2] - '0') * 100 + (reply[3] - '0') * 10 + reply[4] -
-                     '0';
-
-    if (reply[5] == 'X')
-    {
-        /* Transverter milliwatts have no mapping in the inherited power2mW. */
-        return value >= 1 && value <= 100 ? -RIG_ENAVAIL : -RIG_EPROTO;
-    }
-
-    if (reply[5] == 'L' && value >= 1 && value <= 100) { *watts = value / 10.0; }
-    else if (reply[5] == 'H' && value >= 1 && value <= 110) { *watts = value; }
     else { return -RIG_EPROTO; }
 
     return RIG_OK;
@@ -3823,49 +3999,180 @@ static const struct k4_gain_control *gain_control(setting_t level)
     return NULL;
 }
 
+static int k4_resolve_current(RIG *rig, vfo_t *vfo)
+{
+    if (*vfo == RIG_VFO_CURR || *vfo == RIG_VFO_VFO)
+    {
+        *vfo = rig_get_current_vfo_state(rig);
+
+        if (*vfo == RIG_VFO_CURR || *vfo == RIG_VFO_VFO || *vfo == RIG_VFO_NONE)
+        {
+            return rig_get_vfo(rig, vfo);
+        }
+    }
+
+    return RIG_OK;
+}
+
+static int k4_net_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
+{
+    int rc = k4_resolve_current(rig, &vfo);
+    return rc == RIG_OK ? k4_caps.set_freq(rig, vfo, freq) : rc;
+}
+
+static int k4_net_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    int rc = k4_resolve_current(rig, &vfo);
+    return rc == RIG_OK ? k4_caps.set_mode(rig, vfo, mode, width) : rc;
+}
+
+static int k4_net_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
+{
+    int rc = k4_resolve_current(rig, &vfo);
+    return rc == RIG_OK ? k4_caps.get_mode(rig, vfo, mode, width) : rc;
+}
+
+static int k4_receiver(RIG *rig, vfo_t vfo, const char **suffix)
+{
+    int rc = k4_resolve_current(rig, &vfo);
+
+    if (rc != RIG_OK) { return rc; }
+
+    switch (k4_receiver_vfo(rig, vfo))
+    {
+    case RIG_VFO_A:
+        *suffix = "";
+        return RIG_OK;
+
+    case RIG_VFO_B:
+        *suffix = "$";
+        return RIG_OK;
+
+    default:
+        return -RIG_ENTARGET;
+    }
+}
+
+static int k4_gain_command(RIG *rig, vfo_t vfo, const struct k4_gain_control *gain,
+                           char command[4])
+{
+    const char *suffix = "";
+
+    if (gain->level != RIG_LEVEL_MICGAIN && gain->level != RIG_LEVEL_COMP)
+    {
+        int rc = k4_receiver(rig, vfo, &suffix);
+
+        if (rc != RIG_OK) { return rc; }
+    }
+
+    snprintf(command, 4, "%s%s", gain->command, suffix);
+    return RIG_OK;
+}
+
+static int k4_parse_gain(const char *command, const char *reply,
+                          unsigned maximum, int rf, unsigned *magnitude)
+{
+    size_t prefix = strlen(command);
+
+    if (strlen(reply) != prefix + 3 || strncmp(reply, command, prefix)
+            || (rf && reply[prefix] != '-')) { return -RIG_EPROTO; }
+
+    const char *digits = reply + prefix + rf;
+
+    if (strspn(digits, "0123456789") != 3u - rf) { return -RIG_EPROTO; }
+
+    *magnitude = (unsigned)atoi(digits);
+    return *magnitude <= maximum ? RIG_OK : -RIG_EPROTO;
+}
+
+static int k4_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
+{
+    if (func == RIG_FUNC_NB)
+    {
+        int rc = k4_resolve_current(rig, &vfo);
+
+        if (rc != RIG_OK) { return rc; }
+    }
+
+    if (func != RIG_FUNC_MUTE) { return k4_caps.set_func(rig, vfo, func, status); }
+
+    struct k4_session *s = session(rig);
+
+    if (s->udp) { return -RIG_ENAVAIL; }
+
+    rig_lock(rig, 1);
+    char command[4];
+    int rc = k4_gain_command(rig, vfo, gain_control(RIG_LEVEL_AF), command);
+
+    if (rc == RIG_OK)
+    {
+        char reply[16];
+        unsigned gain = 0;
+        pthread_mutex_lock(&s->transaction);
+
+        if (command[2] == '$')
+        {
+            rc = transaction_locked(s, "BL", reply, sizeof(reply), 1, 0, K4_FIRST_REPLY, 0);
+
+            if (rc == RIG_OK)
+            {
+                if (strlen(reply) != 6 || (reply[2] != '0' && reply[2] != '1')
+                        || (reply[3] != '+' && reply[3] != '-')
+                        || strspn(reply + 4, "0123456789") != 2) { rc = -RIG_EPROTO; }
+                else if (reply[2] == '1') { rc = -RIG_ENAVAIL; }
+            }
+        }
+
+        if (rc == RIG_OK)
+        { rc = transaction_locked(s, command, reply, sizeof(reply), 1, 0, K4_FIRST_REPLY, 0); }
+
+        if (rc == RIG_OK) { rc = k4_parse_gain(command, reply, 60, 0, &gain); }
+
+        if (rc == RIG_OK && (gain == 0) != (status != 0))
+        {
+            char setter[8];
+            snprintf(setter, sizeof(setter), "%s%s", command, status ? "000" : "/");
+            rc = transaction_locked(s, setter, NULL, 0, 0, 0, K4_FIRST_REPLY, 0);
+
+            if (rc == RIG_OK)
+            { rc = transaction_locked(s, command, reply, sizeof(reply), 1, 0, K4_RETAINED_REPLY, 0); }
+
+            if (rc == RIG_OK) { rc = k4_parse_gain(command, reply, 60, 0, &gain); }
+
+            if (rc == RIG_OK && (gain == 0) != (status != 0)) { rc = -RIG_ERJCTED; }
+        }
+
+        pthread_mutex_unlock(&s->transaction);
+    }
+
+    rig_lock(rig, 0);
+    return rc;
+}
+
 static int k4_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *value)
 {
     const struct k4_gain_control *gain = gain_control(level);
 
     if (gain)
     {
-        char reply[16];
-        int rc = k4_network_query_fresh(rig, gain->command, reply, sizeof(reply));
+        char command[4], reply[16];
+        int rc = k4_gain_command(rig, vfo, gain, command);
+        if (rc != RIG_OK) { return rc; }
+
+        rc = k4_network_query_fresh(rig, command, reply, sizeof(reply));
         if (rc != RIG_OK) { return rc; }
 
         int rf = level == RIG_LEVEL_RF;
-        const char *digits = reply + (rf ? 3 : 2);
-        if (strlen(reply) != 5 || strncmp(reply, gain->command, 2)
-                || (rf && reply[2] != '-')
-                || strspn(digits, "0123456789") != (rf ? 2u : 3u))
-        {
-            return -RIG_EPROTO;
-        }
-
-        unsigned magnitude = (unsigned)atoi(digits);
-        if (magnitude > gain->maximum) { return -RIG_EPROTO; }
+        unsigned magnitude;
+        rc = k4_parse_gain(command, reply, gain->maximum, rf, &magnitude);
+        if (rc != RIG_OK) { return rc; }
 
         /* RG specifies attenuation below maximum RF gain. */
         value->f = (float)(rf ? gain->maximum - magnitude : magnitude) / gain->maximum;
         return RIG_OK;
     }
 
-    if (level != RIG_LEVEL_RFPOWER) { return k4_caps.get_level(rig, vfo, level, value); }
-
-    double watts;
-    int rc = k4_power_read(rig, &watts);
-
-    if (rc != RIG_OK) { return rc; }
-
-    unsigned maximum;
-    rc = k4_caps.power2mW(rig, &maximum, 1.0f, 0, RIG_MODE_NONE);
-
-    if (rc != RIG_OK) { return rc; }
-
-    if (!maximum || watts * 1000 > maximum) { return -RIG_EPROTO; }
-
-    value->f = watts * 1000 / maximum;
-    return RIG_OK;
+    return k4_caps.get_level(rig, vfo, level, value);
 }
 
 static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t value)
@@ -3878,34 +4185,15 @@ static int k4_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t value)
 
         int rf = level == RIG_LEVEL_RF;
         unsigned units = (unsigned)((rf ? 1.0 - value.f : value.f) * gain->maximum + 0.5);
-        char command[16];
-        snprintf(command, sizeof(command), rf ? "%s-%02u" : "%s%03u", gain->command, units);
+        char prefix[4], command[16];
+        int rc = k4_gain_command(rig, vfo, gain, prefix);
+        if (rc != RIG_OK) { return rc; }
+
+        snprintf(command, sizeof(command), rf ? "%s-%02u" : "%s%03u", prefix, units);
         return k4_network_transaction(rig, command, NULL, 0);
     }
 
-    if (level != RIG_LEVEL_RFPOWER) { return k4_caps.set_level(rig, vfo, level, value); }
-
-    if (!isfinite(value.f) || value.f < 0 || value.f > 1) { return -RIG_EINVAL; }
-
-    double current;
-    int rc = k4_power_read(rig, &current);
-
-    if (rc != RIG_OK) { return rc; }
-
-    unsigned maximum;
-    rc = k4_caps.power2mW(rig, &maximum, 1.0f, 0, RIG_MODE_NONE);
-
-    if (rc != RIG_OK) { return rc; }
-
-    double watts = value.f * maximum / 1000.0;
-    int low = watts <= 10.000001;
-    unsigned units = (unsigned)(watts * (low ? 10 : 1) + 0.5);
-
-    if (!units || units > (low ? 100u : 110u)) { return -RIG_EINVAL; }
-
-    char command[16];
-    snprintf(command, sizeof(command), "PC%03u%c", units, low ? 'L' : 'H');
-    return k4_network_transaction(rig, command, NULL, 0);
+    return k4_caps.set_level(rig, vfo, level, value);
 }
 
 static int k4_stream_close(RIG *rig, struct rig_stream *stream)
@@ -3945,6 +4233,8 @@ static int k4_stream_close(RIG *rig, struct rig_stream *stream)
     if (s->rx == stream)
     {
         s->rx = NULL;
+        s->rx_encoding_deadline = 0;
+        s->rx_sequence_valid = 0;
 #ifdef HAVE_K4_OPUS
 
         if (s->rx_opus) { opus_decoder_destroy(s->rx_opus); s->rx_opus = NULL; }
@@ -4049,6 +4339,14 @@ void k4_network_register(void)
     k4net_caps.get_conf2 = k4_get_conf2;
     k4net_caps.set_ptt = k4_set_ptt;
     k4net_caps.get_ptt = k4_get_ptt;
+    k4net_caps.dcd_type = RIG_DCD_NONE;
+    k4net_caps.get_dcd = NULL;
+    k4net_caps.set_freq = k4_net_set_freq;
+    k4net_caps.set_mode = k4_net_set_mode;
+    k4net_caps.get_mode = k4_net_get_mode;
+    k4net_caps.set_split_mode = k4_net_set_split_mode;
+    k4net_caps.set_split_freq_mode = k4_net_set_split_freq_mode;
+    k4net_caps.set_func = k4_set_func;
     k4net_caps.get_func = k4_get_func;
     k4net_caps.set_level = k4_set_level;
     k4net_caps.get_level = k4_get_level;
@@ -4063,8 +4361,9 @@ void k4_network_register(void)
             r->ant &= ~RIG_ANT_4;
         }
     }
-    k4net_caps.has_set_level &= ~RIG_LEVEL_NR;
-    k4net_caps.has_get_level &= ~RIG_LEVEL_NR;
+    k4net_caps.has_set_level &= ~(RIG_LEVEL_NR | RIG_LEVEL_ATT);
+    k4net_caps.has_get_level &= ~(RIG_LEVEL_NR | RIG_LEVEL_ATT | RIG_LEVEL_ALC);
+    memset(k4net_caps.attenuator, 0, sizeof(k4net_caps.attenuator));
     for (const struct k4_gain_control *gain = gain_controls; gain->command; ++gain)
     {
         int index = rig_setting2idx(gain->level);
@@ -4081,6 +4380,8 @@ void k4_network_register(void)
     k4net_caps.has_set_func &= ~(RIG_FUNC_TUNER | RIG_FUNC_VOX |
                                  RIG_FUNC_SEND_MORSE | RIG_FUNC_APF);
     k4net_caps.set_trn = NULL;
+    k4net_caps.get_trn = NULL;
+    k4net_caps.transceive = RIG_TRN_OFF;
     k4net_caps.vfo_ops &= ~RIG_OP_TUNE;
     k4net_caps.stream_caps = k4_stream_caps;
     k4net_caps.stream_open = k4_stream_open;
