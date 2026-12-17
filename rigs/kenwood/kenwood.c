@@ -40,6 +40,7 @@
 #include "rig_internal.h"
 
 #include "kenwood.h"
+#include "k4_network.h"
 #include "ts990s.h"
 
 #ifndef max
@@ -796,6 +797,11 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
 {
     int retval;
 
+    if (RIG_IS_K4NET)
+    {
+        return k4_network_transaction(rig, cmdstr, data, datasize);
+    }
+
     if (!RIG_IS_K4)
     {
         return kenwood_transaction_retry(rig, cmdstr, data, datasize);
@@ -1191,6 +1197,7 @@ static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
     command[length] = '\0';
 
     if (strcmp(command, "IF") == 0 && priv->cache_start.tv_sec != 0
+            && rig_get_cache_timeout_ms(rig, HAMLIB_CACHE_ALL) != 0
             && elapsed_ms(&priv->cache_start, HAMLIB_ELAPSED_GET) < 500)
     {
         snprintf(data, datasize, "%s", priv->last_if_response);
@@ -1243,6 +1250,11 @@ int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr)
 {
     int retval;
 
+    if (RIG_IS_K4NET)
+    {
+        return k4_network_transaction(rig, cmdstr, NULL, 0);
+    }
+
     rig_lock(rig, 1);
     retval = k4_prepare_stream(rig);
     if (retval == RIG_OK) { retval = k4_set_once(rig, cmdstr); }
@@ -1260,6 +1272,13 @@ int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
                                       size_t datasize, int64_t deadline)
 {
     int retval;
+
+    if (RIG_IS_K4NET)
+    {
+        return k4_network_query_retained_until(rig, cmdstr, data, datasize,
+                                               deadline);
+    }
+
     rig_lock(rig, 1);
     retval = k4_prepare_stream_until(rig, deadline);
     if (retval == RIG_OK)
@@ -1817,7 +1836,7 @@ int kenwood_get_id(RIG *rig, char *buf)
 {
     ENTERFUNC;
 
-    if (rig->caps->rig_model == RIG_MODEL_K4)
+    if (RIG_IS_K4_FAMILY)
     {
         kenwood_transaction(rig, "K40", NULL, 0);
     }
@@ -2259,7 +2278,7 @@ int kenwood_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t txvfo)
     /* set TX VFO */
     // if turning on split need to do some VFOB setup on Elecraft rigs to avoid SPLIT N/A and ER59 messages
     if (split == RIG_SPLIT_ON
-            && (rig->caps->rig_model == RIG_MODEL_K4
+            && (RIG_IS_K4_FAMILY
                 || rig->caps->rig_model == RIG_MODEL_K3
                 || rig->caps->rig_model == RIG_MODEL_KX2
                 || rig->caps->rig_model == RIG_MODEL_KX3))
@@ -5674,6 +5693,10 @@ int kenwood_set_ant_no_ack(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
         break;
 
     case RIG_ANT_4:
+        if (RIG_IS_K4NET)
+        {
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
         cmd = "AN4";
         break;
 
@@ -6062,6 +6085,17 @@ static int kenwood_set_powerstat_unlocked(RIG *rig, powerstat_t status)
 int kenwood_set_powerstat(RIG *rig, powerstat_t status)
 {
     int retval;
+
+    if (RIG_IS_K4NET)
+    {
+        if (status != RIG_POWER_OFF)
+        {
+            return -RIG_ENAVAIL;
+        }
+
+        return kenwood_transaction(rig, "PS0", NULL, 0);
+    }
+
     if (RIG_IS_K4) { rig_lock(rig, 1); }
     retval = RIG_IS_K4 ? k4_prepare_stream(rig) : RIG_OK;
     if (retval == RIG_OK) { retval = kenwood_set_powerstat_unlocked(rig, status); }
@@ -6144,7 +6178,7 @@ static int kenwood_get_powerstat_unlocked(RIG *rig, powerstat_t *status)
     hl_usleep(500000);
     /* K4 retries must drain their outstanding marker instead of flushing it. */
     if (RIG_IS_K4 && priv->k4_stream_unusable) { RETURNFUNC(-RIG_EIO); }
-    if (!RIG_IS_K4) { rig_flush(rp); }
+    if (!RIG_IS_K4_FAMILY) { rig_flush(rp); }
 
     result = kenwood_safe_transaction(rig, "PS", pwrbuf, 6, 3);
 
@@ -6791,6 +6825,11 @@ int kenwood_set_ext_parm(RIG *rig, hamlib_token_t token, value_t val)
 
     ENTERFUNC;
 
+    if (RIG_IS_K4NET && !rig_ext_lookup_tok(rig, token))
+    {
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+
     switch (token)
     {
     case TOK_VOICE:
@@ -6938,6 +6977,11 @@ int kenwood_get_ext_parm(RIG *rig, hamlib_token_t token, value_t *val)
     if (!val)
     {
         RETURNFUNC(-RIG_EINVAL);
+    }
+
+    if (RIG_IS_K4NET && !rig_ext_lookup_tok(rig, token))
+    {
+        RETURNFUNC(-RIG_ENAVAIL);
     }
 
     switch (token)
@@ -7200,6 +7244,7 @@ DECLARE_INITRIG_BACKEND(kenwood)
     rig_register(&kx2_caps);
     rig_register(&kx3_caps);
     rig_register(&k4_caps);
+    k4_network_register();
     rig_register(&xg3_caps);
     rig_register(&sdrconsole_caps);
 

@@ -25,7 +25,8 @@ rigs_kenwood_sources = \
 	rigs/kenwood/elecraft.h rigs/kenwood/transfox.c rigs/kenwood/flex.c \
 	rigs/kenwood/flex.h rigs/kenwood/level_gran_kenwood.h \
 	rigs/kenwood/level_gran_elecraft.h rigs/kenwood/hamgeek.c \
-	rigs/kenwood/hamgeek.h
+	rigs/kenwood/hamgeek.h rigs/kenwood/k4_network.c \
+	rigs/kenwood/k4_network.h
 
 noinst_LTLIBRARIES += rigs/kenwood/libhamlib-kenwood.la
 rigs_kenwood_libhamlib_kenwood_la_SOURCES = \
@@ -35,3 +36,7 @@ rigs_kenwood_libhamlib_kenwood_la_SOURCES = \
 rigs_kenwood_libhamlib_kenwood_la_CPPFLAGS = \
 	-I$(top_builddir)/rigs/kenwood -I$(top_srcdir)/rigs/kenwood \
 	$(AM_CPPFLAGS)
+
+rigs_kenwood_libhamlib_kenwood_la_CFLAGS = \
+	$(AM_CFLAGS) $(K4_OPENSSL_CFLAGS)
+rigs_kenwood_libhamlib_kenwood_la_LIBADD = $(K4_OPENSSL_LIBS)

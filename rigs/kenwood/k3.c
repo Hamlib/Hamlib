@@ -1814,6 +1814,11 @@ static int k3_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
+    if (RIG_IS_K4NET && !rig_ext_lookup_tok(rig, token))
+    {
+        return -RIG_ENAVAIL;
+    }
+
     switch (token)
     {
     case TOK_RIT_CLR:
@@ -1868,6 +1873,11 @@ static int k3_get_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token,
     if (!val)
     {
         return -RIG_EINVAL;
+    }
+
+    if (RIG_IS_K4NET && !rig_ext_lookup_tok(rig, token))
+    {
+        return -RIG_ENAVAIL;
     }
 
     switch (token)
@@ -2699,7 +2709,7 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         int tx_mode;
         float alc;
 
-        if (RIG_IS_K4)
+        if (RIG_IS_K4_FAMILY)
         {
             int bars;
             retval = k4_get_bar_graph_level(rig, NULL, &bars);
@@ -2737,7 +2747,7 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         int tx_mode;
         float pwr;
 
-        if (RIG_IS_K4)
+        if (RIG_IS_K4_FAMILY)
         {
             retval = kenwood_safe_transaction(rig, "PO", levelbuf,
                                               sizeof(levelbuf), 6);
@@ -2796,7 +2806,7 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     }
 
     case RIG_LEVEL_AGC:
-        if (RIG_IS_K3 || RIG_IS_K3S)
+        if (RIG_IS_K3 || RIG_IS_K3S || RIG_IS_K4NET)
         {
             retval = kenwood_transaction(rig, "GT", levelbuf, sizeof(levelbuf));
 
@@ -3008,7 +3018,7 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         break;
 
     case RIG_LEVEL_SWR:
-        if (RIG_IS_K4)
+        if (RIG_IS_K4_FAMILY)
         {
             return k4_get_bar_graph_level(rig, &val->f, NULL);
         }
@@ -3353,6 +3363,7 @@ static int k3_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
 
         case RIG_MODEL_KX3: SNPRINTF(buf, sizeof(buf), "SWT44"); break;
 
+        case RIG_MODEL_K4NET:
         case RIG_MODEL_K4:  SNPRINTF(buf, sizeof(buf), "SW40"); break;
 
         default:

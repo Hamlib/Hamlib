@@ -6196,7 +6196,8 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4) && caps->set_split_freq_mode)
+    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4
+            || caps->rig_model == RIG_MODEL_K4NET) && caps->set_split_freq_mode)
     {
         /* These rigs can address B directly before split is possible. */
         if (routing.ptt == RIG_PTT_OFF)
@@ -6484,7 +6485,8 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         RETURNFUNC(retcode);
     }
 
-    if (caps->rig_model == RIG_MODEL_K4)
+    if (caps->rig_model == RIG_MODEL_K4
+            || caps->rig_model == RIG_MODEL_K4NET)
     {
         /* K4 verifies fixed physical routing independently of its emulated VFO. */
         LOCK(1);
@@ -6707,7 +6709,8 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
 
     if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
 
-    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4;
+    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4
+              || rig->caps->rig_model == RIG_MODEL_K4NET;
 
     if (lock_k4) { rig_lock(rig, 1); }
 
