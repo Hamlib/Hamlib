@@ -2235,8 +2235,23 @@ static int k3_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
 }
 
 
-/* The K3 *always* uses VFOB for TX.
- */
+static int split_mode_query(RIG *rig, const char *command, char *reply,
+                            size_t expected)
+{
+    if (!RIG_IS_K4NET)
+    {
+        return kenwood_safe_transaction(rig, command, reply, KENWOOD_MAX_BUF_LEN,
+                                        expected);
+    }
+
+    int rc = kenwood_transaction_k4_read(rig, command, reply, KENWOOD_MAX_BUF_LEN);
+
+    if (rc == RIG_OK && strlen(reply) != expected) { return -RIG_EPROTO; }
+
+    return rc;
+}
+
+/* The K3 *always* uses VFOB for TX. */
 static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
                              pbwidth_t *tx_width)
 {
@@ -2260,7 +2275,7 @@ static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
         cmd_data = "DT$";
     }
 
-    err = kenwood_safe_transaction(rig, "MD$", buf, KENWOOD_MAX_BUF_LEN, 4);
+    err = split_mode_query(rig, "MD$", buf, 4);
 
     if (err != RIG_OK)
     {
@@ -2271,8 +2286,7 @@ static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
 
     if (temp_m == RIG_MODE_RTTY)
     {
-        err = kenwood_safe_transaction(rig, cmd_data, buf, KENWOOD_MAX_BUF_LEN,
-                                       strlen(cmd_data) + 1);
+        err = split_mode_query(rig, cmd_data, buf, strlen(cmd_data) + 1);
 
         if (err != RIG_OK)
         {
@@ -2299,8 +2313,7 @@ static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     }
     else if (temp_m == RIG_MODE_RTTYR)
     {
-        err = kenwood_safe_transaction(rig, cmd_data, buf, KENWOOD_MAX_BUF_LEN,
-                                       strlen(cmd_data) + 1);
+        err = split_mode_query(rig, cmd_data, buf, strlen(cmd_data) + 1);
 
         if (err != RIG_OK)
         {
@@ -2338,7 +2351,7 @@ static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     /* The K3 is not limited to specific filter widths so we can query
      * the actual bandwidth using the BW$ command
      */
-    err = kenwood_safe_transaction(rig, "BW$", buf, KENWOOD_MAX_BUF_LEN, 7);
+    err = split_mode_query(rig, "BW$", buf, 7);
 
     if (err != RIG_OK)
     {
@@ -3283,7 +3296,7 @@ static int k3_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         return RIG_IS_K4 ? k4_set_mute(rig, vfo, status) : -RIG_ENAVAIL;
 
     case RIG_FUNC_NB:
-        if (RIG_IS_K4)
+        if (RIG_IS_K4_FAMILY)
         {
             vfo = k4_receiver_vfo(rig, vfo);
 
@@ -3316,7 +3329,7 @@ static int k3_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     {
     case RIG_OP_UP:
     case RIG_OP_DOWN:
-        if (RIG_IS_K3 || RIG_IS_K3S)
+        if (RIG_IS_K3 || RIG_IS_K3S || RIG_IS_K4_FAMILY)
         {
             if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
             {
@@ -3521,7 +3534,7 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     switch (func)
     {
     case RIG_FUNC_NB:
-        if (RIG_IS_K4) { return k4_get_nb(rig, vfo, status); }
+        if (RIG_IS_K4_FAMILY) { return k4_get_nb(rig, vfo, status); }
 
         if (RIG_IS_K3 || RIG_IS_K3S)
         {
@@ -3548,7 +3561,7 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         return kenwood_get_func(rig, vfo, func, status);
 
     case RIG_FUNC_VOX:
-        return RIG_IS_K4 ? k4_get_vox(rig, vfo, status)
+        return RIG_IS_K4_FAMILY ? k4_get_vox(rig, vfo, status)
                : kenwood_get_func(rig, vfo, func, status);
 
     case RIG_FUNC_RIT:

@@ -2453,18 +2453,32 @@ delivers only the stream from the selected audio connection. It verifies
 receiver routing over TCP in both mixed configurations. A conflicting
 routing report from either connection invalidates the receive stream.
 
-On UDP, format negotiation retries during startup. If an ordinary CAT
-query times out after transmission, reopen the rig to establish a new
-session. Delayed replies carry no identifier that ties them to a query.
+TCP CAT queries that need a radio reply are fenced with PING and PONG
+to distinguish the query from older reports. A missing PONG can end
+the session even while audio is arriving. On UDP, format negotiation
+retries during startup. If an ordinary CAT query times out after
+transmission, reopen the rig to establish a new session. Delayed replies
+carry no identifier that ties them to a query. UDP receive streams can
+discard delayed audio from before format negotiation until the negotiated
+format arrives.
+
+K4NET exposes normalized RF power on the radio's nominal 10 W or 110 W
+scale. The absolute forward-power meter reports watts. The network
+backend omits attenuation, the NB getter, and normalized ALC while
+their compatibility-mode reply semantics are unverified. Mute changes
+require ordered CAT and a receiver with independently readable AF gain.
 
 ---
 
 ## 13. Building and tests
 
-libsamplerate is the subsystem's only optional dependency, used by
+libsamplerate is the core subsystem's only optional dependency, used by
 `rig_stream_resample()`. `configure` reports it as `With libsamplerate support`;
 building `--without-samplerate` omits it, after which resampling returns -1.
-Everything else in the subsystem is built unconditionally.
+Everything else in the core subsystem is built unconditionally. Individual
+network backends may have their own optional dependencies (for example,
+`RIG_MODEL_K4NET` uses OpenSSL for TLS-PSK/DTLS and optional `libopus` for
+wire EM2/EM3 Opus decoding/encoding).
 
 The unit and integration tests live in `test/` and use
 [acutest](https://github.com/mity/acutest), a single-header framework vendored
@@ -2494,9 +2508,11 @@ so the wire protocol is still subject to change.
 - I/Q gap zero-fill is deliberately avoided (mis-sized fills corrupt FFT
   phase) — I/Q gaps surface through `dropped_samples`, leaving
   the fill policy to the app.
-- Opus is defined as a stream format but has no codec implementation. The
-  device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are implemented in
-  both directions, but no backend selects one yet.
+- `RIG_STREAM_FORMAT_OPUS` is defined as an app-facing stream format but has
+  no generic codec-layer implementation yet (backends such as `RIG_MODEL_K4NET`
+  may still use `libopus` internally for radio-link Opus while presenting PCM
+  upward). The device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are
+  implemented in both directions, but no backend selects one yet.
 - Local rigctl (non-daemon) returns `-RIG_ENAVAIL` for stream commands.
 - Tier-1 timed TX is ~ms accurate (host/transport-bound) — right for
   FT8/WSPR-class alignment, not precise pulse timing. Sample-accurate

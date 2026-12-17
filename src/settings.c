@@ -54,6 +54,12 @@
 
 #endif /* !DOC_HIDDEN */
 
+static int k4_net_addressed_level(const struct rig_caps *caps, setting_t level)
+{
+    return caps->rig_model == RIG_MODEL_K4NET
+           && (level == RIG_LEVEL_AF || level == RIG_LEVEL_RF || level == RIG_LEVEL_SQL
+               || level == RIG_LEVEL_MICGAIN || level == RIG_LEVEL_COMP);
+}
 
 /**
  * \brief set a radio level setting
@@ -94,6 +100,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 
     rig_lock(rig, 1);
     if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
+            || k4_net_addressed_level(caps, level)
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -210,6 +217,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
+            || k4_net_addressed_level(caps, level)
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -553,7 +561,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
-            || (caps->rig_model == RIG_MODEL_K4
+            || ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
                 && (func == RIG_FUNC_MUTE || func == RIG_FUNC_NB))
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
@@ -629,7 +637,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
-            || (caps->rig_model == RIG_MODEL_K4
+            || ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
                 && (func == RIG_FUNC_NB || func == RIG_FUNC_VOX))
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
