@@ -111,6 +111,13 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Optional backend pre-write gate for ring-buffered TX streams.
+     * Runs outside the ring lock after admission checks, before any
+     * input is converted or queued. PCM ownership serializes writers. */
+    int (*tx_write_prepare)(struct rig_stream *stream, int timeout_ms,
+                            const struct rig_stream_write_info *info);
+    /* Wait for a daemon's TX backlog without ending the UDP producer's burst. */
+    int (*tx_drain_passive)(RIG *rig, struct rig_stream *stream, int timeout_ms);
     /* Optional cooperative cancellation callback invoked with
      * stream->ringbuf.lock held at most once on the first terminal transition
      * (closing in stream_teardown() or failed in stream_mark_failed()), before

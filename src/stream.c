@@ -2657,6 +2657,18 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         have_target = target.flags != 0;
     }
 
+    if (stream->tx_write_prepare)
+    {
+        ret = stream->tx_write_prepare(stream,
+                                       stream_remaining_ms(&start, timeout_ms),
+                                       info);
+
+        if (ret != RIG_OK)
+        {
+            goto out;
+        }
+    }
+
     if (rig->caps->stream_write)
     {
         ret = rig->caps->stream_write(rig, stream, buffer, buffer_size,
@@ -2961,7 +2973,11 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
         }
     }
 
-    if (rig->caps->stream_drain)
+    int (*drain)(RIG *, struct rig_stream *, int) =
+        !finish && stream->tx_drain_passive ? stream->tx_drain_passive
+        : rig->caps->stream_drain;
+
+    if (drain)
     {
         for (;;)
         {
@@ -2994,7 +3010,7 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
 
             /* Older backend hooks accept finite millisecond budgets. */
             int retry = owner && remaining < 0;
-            ret = rig->caps->stream_drain(rig, stream, retry ? 100 : remaining);
+            ret = drain(rig, stream, retry ? 100 : remaining);
 
             if (!retry || ret != -RIG_ETIMEOUT)
             {
