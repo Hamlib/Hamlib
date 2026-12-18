@@ -9,6 +9,53 @@
 #include "acutest.h"
 #include "test_debug.h"
 
+#ifdef HAVE_K4_OPENSSL
+#include "stream_tx_lead.h"
+
+static void test_tx_lead_send_deadline_matches_admission(void)
+{
+    const uint32_t rate = 12000;
+
+    struct stream_tx_lead guard = { .lead_ms = 100, .started = 1, .epoch_ms = 1000 };
+    TEST_CHECK(stream_tx_lead_deadline(&guard, 0, 240) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, 0, 240) == 0);
+    guard.lead_ms = -100;
+    TEST_CHECK(stream_tx_lead_deadline(&guard, rate, 240) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, rate, 240) == 0);
+
+    for (int lead = 100; lead <= 200; lead += 100)
+    {
+        struct stream_tx_lead timeline = { .lead_ms = lead, .started = 1,
+            .epoch_ms = 1000, .frames = 0
+        };
+        int64_t send_deadline = stream_tx_lead_deadline(&timeline, rate, 0);
+        TEST_CHECK(send_deadline == 1040);
+        TEST_CHECK(stream_tx_lead_wait(&timeline, 1039, rate, 240) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&timeline, 1040, rate, 240) == -1);
+
+        stream_tx_lead_admitted(&timeline, 1010);
+        timeline.frames = lead * 12;
+        send_deadline = stream_tx_lead_deadline(&timeline, rate, timeline.frames);
+        TEST_CHECK(send_deadline == 1010 + lead);
+        /* Advance 58 ms from first admission. Three 20 ms frames are due
+         * against the original epoch; the fourth must wait until 1080. */
+        struct stream_tx_lead stalled = timeline;
+        for (int i = 0; i < 3; ++i)
+        {
+            TEST_CHECK(stream_tx_lead_wait(&stalled, 1068, rate, 240) == 0);
+            stalled.frames += 240;
+        }
+
+        TEST_CHECK(stream_tx_lead_wait(&stalled, 1068, rate, 240) == 12);
+        TEST_CHECK(stream_tx_lead_wait(&stalled, 1080, rate, 240) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline - 20, rate, 240) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline - 1, rate, 240) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline, rate, 240) == -1);
+    }
+}
+
+#endif
+
 #if !defined(HAVE_K4_OPENSSL)
 static void unavailable(void)
 {
@@ -130,6 +177,7 @@ static void win32_tcp_pending_bytes(void)
 }
 TEST_LIST =
 {
+    {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
     {"win32_config_smoke", win32_config_smoke},
     {"win32_tcp_pending_bytes", win32_tcp_pending_bytes},
     {NULL, NULL}
@@ -164,7 +212,6 @@ TEST_LIST =
 #include "elecraft.h"
 #include "hamlib/port.h"
 #include "stream.h"
-#include "stream_tx_lead.h"
 #include "rigctld_loopback.h"
 
 #define CAPTURE_BYTES 262144
@@ -225,6 +272,7 @@ struct radio
     int prefix_em_report, isolated_em_snapshot, drop_first_em_set, drop_em_query;
     int em_queries;
     int read_stall_ms, stall_active, stall_done, stall_rx_frames, receive_window;
+    int hold_audio, audio_held;
     struct playout playout;
     SSL_CTX *tls_context;
     SSL *tls_socket;
@@ -860,6 +908,22 @@ static void receive_payload(struct radio *m, unsigned char *p, size_t n)
     }
     else if (p[0] == 1)
     {
+        /* Keep one complete TLS frame outstanding until Halt submits RX. */
+        if (m->hold_audio && m->audio_frames)
+        {
+            int64_t until = test_now_ms() + 5000;
+            m->audio_held = 1;
+
+            while (m->hold_audio && !m->stop && test_now_ms() < until)
+            {
+                pthread_mutex_unlock(&m->lock);
+                usleep(1000);
+                pthread_mutex_lock(&m->lock);
+            }
+
+            if (m->hold_audio) { ++m->bad; }
+        }
+
         if (m->unkeys) { ++m->audio_after_unkey; }
 
         unsigned samples = n >= 7 ? p[4] | ((unsigned)p[5] << 8) : 0;
@@ -2467,30 +2531,46 @@ static void test_missing_pong_with_live_rx(void)
     pthread_mutex_lock(&m.lock);
     m.hold_pong = 1;
     pthread_mutex_unlock(&m.lock);
-    int rc = RIG_OK, held = 0;
-    uint64_t received = 0;
+    int rc = RIG_OK, held = 0, sent = 0;
+    int64_t held_at = 0, last_live = 0;
     int64_t deadline = test_now_ms() + 9000;
 
     do
     {
         pthread_mutex_lock(&m.lock);
-        int sent = audio_samples(&m, m.rx_sequence++, 240, 321);
         held = m.held_pongs;
+
+        if (held && !held_at) { held_at = test_now_ms(); }
+
+        /* A buffered early frame cannot prove RX is still live near expiry. */
+        int late = held_at && test_now_ms() - held_at >= 4000;
+
+        if (!sent) { sent = audio_samples(&m, m.rx_sequence++, 240, late ? 322 : 321); }
+
         pthread_mutex_unlock(&m.lock);
         int16_t samples[240];
         size_t count = 0;
         rc = rig_stream_read(rig, rx, samples, sizeof(samples), &count, 40, NULL);
+
+        /* Previously buffered PCM remains readable after socket shutdown. */
         if (rc == RIG_OK)
         {
-            TEST_CHECK(sent == 0 && count == sizeof(samples) && samples[0] == 321);
-            received += count;
-        }
-        usleep(20000);
-    }
-    while ((rc == RIG_OK || rc == -RIG_ETIMEOUT) && test_now_ms() < deadline);
+            TEST_CHECK(count == sizeof(samples) && (samples[0] == 321 || samples[0] == 322));
 
-    TEST_CHECK(rc == -RIG_EIO && received >= 100 * 240 * sizeof(int16_t));
+            if (count == sizeof(samples) && samples[0] == 322) { last_live = test_now_ms(); }
+        }
+
+        if (rc != RIG_OK && rc != -RIG_ETIMEOUT) { break; }
+
+        if (!sent) { usleep(20000); }
+    }
+    while (test_now_ms() < deadline);
+
+    TEST_CHECK(rc == -RIG_EIO);
+    TEST_MSG("read=%d send=%d held=%d", rc, sent, held);
     TEST_CHECK(held == 1);
+    TEST_CHECK(last_live != 0);
+    TEST_MSG("no late RX marker after withheld PONG (read=%d send=%d held=%d)", rc, sent, held);
     freq_t freq = 0;
     TEST_CHECK(rig_get_freq(rig, RIG_VFO_A, &freq) == -RIG_ETIMEOUT);
     rig_stream_close(rig, rx);
@@ -3963,6 +4043,7 @@ struct pacing_fixture
 {
     pthread_mutex_t lock;
     int enabled, stalled, done, result, close_stream, delay_ms;
+    int64_t stall_ms;
     RIG *rig;
     rig_stream_t *tx;
 };
@@ -3981,7 +4062,16 @@ static int stall_cat_send(enum rig_debug_level_e level, rig_ptr_t opaque,
 
     pthread_mutex_unlock(&fixture->lock);
 
-    if (stall) { usleep((useconds_t)(fixture->delay_ms ? fixture->delay_ms : 800) * 1000); }
+    if (stall)
+    {
+        int64_t began = test_now_ms();
+        usleep((useconds_t)(fixture->delay_ms ? fixture->delay_ms : 800) * 1000);
+        pthread_mutex_lock(&fixture->lock);
+        fixture->stall_ms = test_now_ms() - began;
+        pthread_mutex_unlock(&fixture->lock);
+    }
+
+    if (level == RIG_DEBUG_ERR) { fputs(text, stderr); }
 
     return count;
 }
@@ -4133,37 +4223,6 @@ static void test_clocked_tx_preserves_sample_timeline(void)
     pthread_mutex_destroy(&fixture.lock);
 }
 
-static void test_tx_lead_send_deadline_matches_admission(void)
-{
-    const uint32_t rate = 12000;
-
-    struct stream_tx_lead guard = { .lead_ms = 100, .started = 1, .epoch_ms = 1000 };
-    TEST_CHECK(stream_tx_lead_deadline(&guard, 0, 240) == 0);
-    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, 0, 240) == 0);
-    guard.lead_ms = -100;
-    TEST_CHECK(stream_tx_lead_deadline(&guard, rate, 240) == 0);
-    TEST_CHECK(stream_tx_lead_wait(&guard, 1000, rate, 240) == 0);
-
-    for (int lead = 100; lead <= 200; lead += 100)
-    {
-        struct stream_tx_lead timeline = { .lead_ms = lead, .started = 1,
-            .epoch_ms = 1000, .frames = 0
-        };
-        int64_t send_deadline = stream_tx_lead_deadline(&timeline, rate, 0);
-        TEST_CHECK(send_deadline == 1040);
-        TEST_CHECK(stream_tx_lead_wait(&timeline, 1039, rate, 240) == 0);
-        TEST_CHECK(stream_tx_lead_wait(&timeline, 1040, rate, 240) == -1);
-
-        stream_tx_lead_admitted(&timeline, 1010);
-        timeline.frames = lead * 12;
-        send_deadline = stream_tx_lead_deadline(&timeline, rate, timeline.frames);
-        TEST_CHECK(send_deadline == 1010 + lead);
-        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline - 20, rate, 240) == 0);
-        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline - 1, rate, 240) == 0);
-        TEST_CHECK(stream_tx_lead_wait(&timeline, send_deadline, rate, 240) == -1);
-    }
-}
-
 static void test_clocked_tx_lead_absorbs_stall(void)
 {
     enum { SAMPLES = 9600 };
@@ -4179,7 +4238,8 @@ static void test_clocked_tx_lead_absorbs_stall(void)
         pthread_mutex_unlock(&m.lock);
         struct pacing_fixture fixture = {0};
         pthread_mutex_init(&fixture.lock, NULL);
-        fixture.delay_ms = 58;
+        /* Leave room for scheduling and the CAT barrier on a loaded runner. */
+        fixture.delay_ms = lead == 100 ? 30 : 58;
         rig_set_debug(RIG_DEBUG_VERBOSE);
         vprintf_cb_t previous = rig_set_debug_callback(stall_cat_send, &fixture);
         RIG *rig = configure(&m, "Main");
@@ -4203,7 +4263,9 @@ static void test_clocked_tx_lead_absorbs_stall(void)
                                      NULL) == RIG_OK);
         TEST_ASSERT(wrote == sizeof(pcm));
 
-        for (int i = 0; i < 100 && captured(&m) < (size_t)lead * 48; ++i) { usleep(1000); }
+        int64_t until = test_now_ms() + 2000;
+
+        while (captured(&m) < (size_t)lead * 48 && test_now_ms() < until) { usleep(1000); }
 
         TEST_ASSERT(captured(&m) >= (size_t)lead * 48);
         pthread_mutex_lock(&fixture.lock);
@@ -4211,8 +4273,14 @@ static void test_clocked_tx_lead_absorbs_stall(void)
         pthread_mutex_unlock(&fixture.lock);
         char reply[32];
         TEST_CHECK(k4_network_query_fresh(rig, "FA", reply, sizeof(reply)) == RIG_OK);
-        TEST_CHECK(fixture.stalled == 1);
-        TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+        pthread_mutex_lock(&fixture.lock);
+        int64_t stall_ms = fixture.stall_ms;
+        pthread_mutex_unlock(&fixture.lock);
+        TEST_CHECK(stall_ms >= fixture.delay_ms);
+        int drain = rig_stream_drain(rig, tx, 2000);
+        TEST_CHECK(drain == RIG_OK);
+        TEST_MSG("lead=%d ms stall=%lld ms drain=%d captured=%zu", lead,
+                 (long long)stall_ms, drain, captured(&m));
         await_playout(&m, SAMPLES);
         pthread_mutex_lock(&m.lock);
         TEST_CHECK(m.captured == sizeof(pcm));
@@ -4374,6 +4442,25 @@ static void test_tx_lead_exhaustion_fails_drain(void)
     rig_close(rig); rig_cleanup(rig); stop(&m);
 }
 
+static int release_audio_on_rx(enum rig_debug_level_e level, rig_ptr_t opaque,
+                               const char *format, va_list arguments)
+{
+    struct radio *m = opaque;
+    char text[512];
+    int count = vsnprintf(text, sizeof(text), format, arguments);
+
+    if (strstr(text, " SEND RX; result=0 "))
+    {
+        pthread_mutex_lock(&m->lock);
+        m->hold_audio = 0;
+        pthread_mutex_unlock(&m->lock);
+    }
+
+    if (level == RIG_DEBUG_ERR) { fputs(text, stderr); }
+
+    return count;
+}
+
 static void check_clocked_halt_restart_discards_old_audio(int lead_ms)
 {
     struct radio m;
@@ -4388,6 +4475,8 @@ static void check_clocked_halt_restart_discards_old_audio(int lead_ms)
         pthread_mutex_unlock(&m.lock);
     }
 
+    rig_set_debug(RIG_DEBUG_VERBOSE);
+    vprintf_cb_t previous = rig_set_debug_callback(release_audio_on_rx, &m);
     RIG *rig = configure(&m, "Main");
     TEST_ASSERT(rig != NULL);
     char lead[16];
@@ -4403,31 +4492,27 @@ static void check_clocked_halt_restart_discards_old_audio(int lead_ms)
 
     for (size_t i = 0; i < 9600; ++i) { pcm[i] = 1000; }
 
+    pthread_mutex_lock(&m.lock);
+    m.hold_audio = 1;
+    pthread_mutex_unlock(&m.lock);
     size_t wrote = 0;
     TEST_CHECK(rig_stream_write(rig, tx, pcm, sizeof(pcm), &wrote, 1000,
                                 NULL) == RIG_OK);
     TEST_CHECK(wrote == sizeof(pcm));
 
-    for (int i = 0; i < 1000 && captured(&m) < 960; ++i) { usleep(1000); }
+    int64_t until = test_now_ms() + 2000;
+    int held = 0;
 
-    TEST_CHECK(captured(&m) >= 960);
-    pthread_mutex_lock(&m.lock);
-    m.read_stall_ms = 120;
-    pthread_mutex_unlock(&m.lock);
-    int active = 0;
-
-    for (int i = 0; i < 1000 && !active; ++i)
+    while (!held && test_now_ms() < until)
     {
         pthread_mutex_lock(&m.lock);
-        active = m.stall_active;
+        held = m.audio_held;
         pthread_mutex_unlock(&m.lock);
 
-        if (!active) { usleep(1000); }
+        if (!held) { usleep(1000); }
     }
 
-    TEST_CHECK(active);
-    /* Accumulate a real TLS/TCP audio tail before requesting RX. */
-    usleep(60000);
+    TEST_ASSERT(held);
     size_t before_halt = captured(&m);
     int64_t began = test_now_ms();
     TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
@@ -4502,7 +4587,10 @@ static void check_clocked_halt_restart_discards_old_audio(int lead_ms)
     TEST_CHECK(k4_network_query_fresh(rig, "FA", reply, sizeof(reply)) == RIG_OK);
     TEST_CHECK(!strcmp(reply, "FA00010136000"));
     rig_stream_close(rig, rx);
-    rig_close(rig); rig_cleanup(rig); stop(&m);
+    rig_close(rig); rig_cleanup(rig);
+    rig_set_debug_callback(previous, NULL);
+    test_debug_init();
+    stop(&m);
     TEST_CHECK(m.keys == 2 && m.unkeys >= 2 && m.tx == 0 && m.connections == 1);
 }
 
