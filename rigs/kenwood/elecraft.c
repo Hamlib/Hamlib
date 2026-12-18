@@ -46,16 +46,6 @@ static const struct elec_ext_id_str elec_ext_id_str_lst[] =
     { EXT_LEVEL_NONE, NULL },   /* end marker */
 };
 
-
-/* K3 firmware revision level, will be assigned to the fw_rev pointer in
- * kenwood_priv_data structure at runtime in electraft_open().  The array is
- * declared here so that the sizeof operator can be used in the call to
- * elecraft_get_firmware_revision_level() to calculate the exact size of the
- * array for the call to strncpy().
- */
-static char k3_fw_rev[KENWOOD_MAX_BUF_LEN];
-
-
 /* Private Elecraft extra levels definitions
  *
  * Token definitions for .cfgparams in rig_caps
@@ -99,6 +89,7 @@ int elecraft_open(RIG *rig)
 {
     int err;
     char buf[KENWOOD_MAX_BUF_LEN];
+    char module_rev[KENWOOD_MAX_BUF_LEN] = "";
     char *model = "Unknown";
     struct rig_state *rs = STATE(rig);
     struct hamlib_port *rp = RIGPORT(rig);
@@ -127,12 +118,6 @@ int elecraft_open(RIG *rig)
      * elecraft_get_extension_level() private function during elecraft_open()
      * and thereafter shall be treated as READ ONLY!
      */
-    /* As k3_fw_rev is declared static, it is persistent so the structure
-     * can point to it.  This way was chosen to allow the compiler to
-     * calculate the size of the array to resolve a bug found by gcc 4.8.x
-     */
-    priv->fw_rev = k3_fw_rev;
-
     /* Use check for "ID017;" to verify rig is reachable */
     rig_debug(RIG_DEBUG_TRACE, "%s: rig_model=%u,%d\n", __func__,
               rig->caps->rig_model, RIG_MODEL_XG3);
@@ -323,8 +308,8 @@ int elecraft_open(RIG *rig)
         rig_debug(RIG_DEBUG_VERBOSE, "%s: K3 level is %d, %s\n", __func__,
                   priv->k3_ext_lvl, elec_ext_id_str_lst[priv->k3_ext_lvl].id);
 
-        err = elecraft_get_firmware_revision_level(rig, "RVM", priv->fw_rev,
-                (sizeof(k3_fw_rev) / sizeof(k3_fw_rev[0])));
+        err = elecraft_get_firmware_revision_level(rig, "RVM", module_rev,
+                sizeof(module_rev));
 
         if (err != RIG_OK)
         {
@@ -332,8 +317,20 @@ int elecraft_open(RIG *rig)
             return err;
         }
 
-        err = elecraft_get_firmware_revision_level(rig, "RVD", priv->fw_rev,
-                (sizeof(k3_fw_rev) / sizeof(k3_fw_rev[0])));
+        /* k3_get_level() compares the MCU revision. The other modules are only
+         * read for the debug log.
+         */
+        unsigned int major, minor;
+
+        priv->fw_rev_uint = 0;
+
+        if (sscanf(module_rev, "%u.%u", &major, &minor) == 2)
+        {
+            priv->fw_rev_uint = major * 100 + minor;
+        }
+
+        err = elecraft_get_firmware_revision_level(rig, "RVD", module_rev,
+                sizeof(module_rev));
 
         if (err != RIG_OK)
         {
@@ -342,24 +339,24 @@ int elecraft_open(RIG *rig)
 
         if (priv->is_k3)
         {
-            err = elecraft_get_firmware_revision_level(rig, "RVA", priv->fw_rev,
-                    (sizeof(k3_fw_rev) / sizeof(k3_fw_rev[0])));
+            err = elecraft_get_firmware_revision_level(rig, "RVA", module_rev,
+                    sizeof(module_rev));
 
             if (err != RIG_OK)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: Firmware RVA failed\n", __func__);
             }
 
-            err = elecraft_get_firmware_revision_level(rig, "RVR", priv->fw_rev,
-                    (sizeof(k3_fw_rev) / sizeof(k3_fw_rev[0])));
+            err = elecraft_get_firmware_revision_level(rig, "RVR", module_rev,
+                    sizeof(module_rev));
 
             if (err != RIG_OK)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: Firmware RVR failed\n", __func__);
             }
 
-            err = elecraft_get_firmware_revision_level(rig, "RVF", priv->fw_rev,
-                    (sizeof(k3_fw_rev) / sizeof(k3_fw_rev[0])));
+            err = elecraft_get_firmware_revision_level(rig, "RVF", module_rev,
+                    sizeof(module_rev));
 
             if (err != RIG_OK)
             {
