@@ -49,11 +49,14 @@
 #include "icom_defs.h"
 #include "icom_network.h"
 #include "network_session.h"
+#include "network_utils.h"
 
 #ifdef __MINGW32__
 #define TEST_HARD_SOCKET_ERROR WSAECONNRESET
+#define TEST_WOULD_BLOCK WSAEWOULDBLOCK
 #else
 #define TEST_HARD_SOCKET_ERROR ECONNREFUSED
+#define TEST_WOULD_BLOCK EAGAIN
 #endif
 
 /* Open the IC-7610 network model against the mock radio on loopback. Returns
@@ -353,6 +356,11 @@ done:
     pthread_mutex_destroy(&gate.release);
 }
 
+static void assert_replay_answers_idle(struct mock_server *mock,
+                                       uint16_t sequence);
+static int wait_for_tx_packets_and_bytes(struct mock_server *mock,
+        int want_packets, int want_bytes);
+
 /* Fail the first fragment at the local send boundary, then allow later sends. Drain
  * still has to account for the frame the backend could not deliver. */
 static void test_drain_remembers_failed_tx_frame(void)
@@ -363,7 +371,6 @@ static void test_drain_remembers_failed_tx_frame(void)
     uint8_t frame[1920] = { 0 };
     size_t partial = sizeof(frame) - 2;
     size_t written = 0;
-    int tries;
     struct tx_frame_gate gate = { PTHREAD_MUTEX_INITIALIZER, 0 };
     enum rig_debug_level_e saved_level;
     RIG *rig;
@@ -400,11 +407,13 @@ static void test_drain_remembers_failed_tx_frame(void)
 
     pthread_mutex_unlock(&gate.release);
 
-    for (tries = 0; tries < 5000 && (!mock.tx_audio_length[1]
-                                     || !mock.tx_audio_length[2]
-                                     || !mock.tx_audio_length[3]); tries++)
+    int expected = (int)(2 * sizeof(frame) - sizeof(mock.tx_audio[0]));
+
+    if (TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 3, expected)))
     {
-        usleep(1000);
+        /* The first arrival is the second fragment. */
+        uint16_t failed = (uint16_t)(mock.audio_tx_sequences[0] - 1);
+        assert_replay_answers_idle(&mock, failed);
     }
 
     TEST_CHECK(mock.tx_audio_length[0] == 0);
@@ -2189,6 +2198,358 @@ static int wait_for_tx_packets_and_bytes(struct mock_server *mock,
     return 0;
 }
 
+/* Stop at the unlocked retry checkpoint of a 1364 + 556 byte frame. The
+ * worker's clock only advances when the test releases the second fragment. */
+struct tx_retry_gate
+{
+    HAMLIB_ATOMIC int waiting;
+    HAMLIB_ATOMIC int release;
+    int timed_out;
+    int attempts;
+    int fail_first;
+    int64_t now;
+    int advance_ms;
+    uint16_t sequence;
+};
+
+static int64_t tx_retry_now(void *ctx)
+{
+    return ((struct tx_retry_gate *)ctx)->now;
+}
+
+static int block_second_fragment(void *ctx, const uint8_t *packet,
+                                 size_t length)
+{
+    struct tx_retry_gate *gate = ctx;
+    (void)length;
+
+    gate->attempts++;
+
+    if (gate->attempts == 1 && gate->fail_first) { return TEST_HARD_SOCKET_ERROR; }
+
+    if (gate->attempts != 2) { return 0; }
+
+    gate->sequence = icom_network_get_le16(packet + ICOM_NETWORK_OFF_SEQUENCE);
+    return TEST_WOULD_BLOCK;
+}
+
+static void hold_tx_retry(void *ctx)
+{
+    struct tx_retry_gate *gate = ctx;
+    int64_t watchdog = icom_network_now_ms() + 10000;
+
+    gate->waiting = 1;
+
+    while (!gate->release && icom_network_now_ms() < watchdog)
+    {
+        hl_usleep(1000);
+    }
+
+    if (!gate->release) { gate->timed_out = 1; }
+
+    gate->now += gate->advance_ms;
+}
+
+enum retry_outcome
+{
+    RETRY_RECOVER, RETRY_EXPIRE, RETRY_CLOSE, RETRY_FAIL, RETRY_REPLACE,
+    RETRY_AFTER_LOSS
+};
+
+static void check_tx_retry(enum retry_outcome outcome)
+{
+    struct mock_server mock;
+    struct tx_retry_gate gate =
+    {
+        .advance_ms = outcome == RETRY_EXPIRE ? 10 : 1,
+        .fail_first = outcome == RETRY_AFTER_LOSS
+    };
+    struct icom_network_tx_test_io io =
+    {
+        .ctx = &gate,
+        .now = tx_retry_now,
+        .error = block_second_fragment,
+        .wait = hold_tx_retry
+    };
+    uint8_t frame[1920] = { 0x53 };
+    const size_t first = ICOM_NETWORK_AUDIO_MAX_PAYLOAD;
+    rig_stream_t *tx = NULL, *rx = NULL, *replacement = NULL;
+    size_t written = 0;
+    pthread_t closer;
+    int pinned = 0, started = 0;
+
+    frame[sizeof(frame) - 1] = 0x27;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_state *state = STATE(rig)->stream_state;
+    struct icom_network_session *session =
+        ((struct icom_priv_data *)STATE(rig)->priv)->netsession;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &rx) == RIG_OK);
+    check_fresh_read(rig, rx, mock_audio);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    struct tx_close_context close_ctx = { rig, tx, -999 };
+    icom_network_session_test_tx_io(session, &io);
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+
+    for (int i = 0; i < 5000 && !gate.waiting; i++) { hl_usleep(1000); }
+
+    if (!TEST_CHECK(gate.waiting)
+            || (!gate.fail_first && !TEST_CHECK(wait_for_tx_packets_and_bytes(
+                        &mock, 1, first))))
+    {
+        goto finish;
+    }
+
+    int pending = gate.fail_first ? -RIG_EIO : -RIG_ETIMEOUT;
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == pending);
+    TEST_CHECK(rig_stream_drain(rig, tx, 20) == pending);
+
+    if (outcome == RETRY_FAIL)
+    {
+        stream_mark_failed(tx, RIG_COMM_REASON_SOCKET_ERROR);
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
+    }
+    else if (outcome == RETRY_CLOSE || outcome == RETRY_REPLACE)
+    {
+        /* Keep backend close from stopping the worker on our behalf. */
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use++;
+        pinned = 1;
+        pthread_mutex_unlock(&state->stream_mutex);
+        started = pthread_create(&closer, NULL, close_tx_stream, &close_ctx) == 0;
+
+        if (!TEST_CHECK(started) || !TEST_CHECK(wait_for_ring_closing(tx)))
+        {
+            goto finish;
+        }
+
+        TEST_CHECK(rig->caps->stream_drain(rig, tx, 0) == -RIG_ENAVAIL);
+    }
+
+    if (outcome == RETRY_REPLACE)
+    {
+        icom_network_session_test_tx_io(session, NULL);
+
+        if (!TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                    RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                    &replacement) == RIG_OK)) { goto finish; }
+
+        TEST_CHECK(rig_stream_write(rig, replacement, frame, sizeof(frame),
+                                    &written, 0, NULL) == RIG_OK);
+        TEST_CHECK(written == sizeof(frame));
+        TEST_CHECK(rig_stream_drain(rig, replacement, 2000) == RIG_OK);
+        TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 3,
+                first + sizeof(frame)));
+    }
+
+    gate.release = 1;
+
+    if (gate.fail_first)
+    {
+        TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, sizeof(frame) - first));
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
+    }
+    else if (outcome == RETRY_RECOVER || outcome == RETRY_EXPIRE)
+    {
+        int expected = outcome == RETRY_RECOVER ? RIG_OK : -RIG_EIO;
+        TEST_CHECK(rig_stream_drain(rig, tx, 2000) == expected);
+    }
+    else if (outcome != RETRY_REPLACE)
+    {
+        /* Until the worker retires this sequence, requests get no reply. */
+        int64_t deadline = icom_network_now_ms() + 3000;
+
+        int before = mock.audio_idle_count;
+
+        while (mock.audio_idle_count == before && icom_network_now_ms() < deadline)
+        {
+            if (!mock.ask_audio_retransmit)
+            {
+                mock_request_audio_replay(&mock, gate.sequence);
+            }
+
+            hl_usleep(1000);
+        }
+
+        TEST_CHECK(mock.audio_idle_count > before);
+        TEST_CHECK(mock.audio_idle_sequence == gate.sequence);
+    }
+
+finish:
+    gate.release = 1;
+
+    if (pinned)
+    {
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use--;
+        pthread_cond_broadcast(&state->stream_idle);
+        pthread_mutex_unlock(&state->stream_mutex);
+    }
+
+    if (started)
+    {
+        pthread_join(closer, NULL);
+        TEST_CHECK(close_ctx.result == RIG_OK);
+    }
+    else
+    {
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    }
+
+    TEST_CHECK(!gate.timed_out);
+    TEST_CHECK(gate.attempts == (outcome == RETRY_RECOVER
+                                 || gate.fail_first ? 3 : 2));
+
+    if (outcome == RETRY_RECOVER)
+    {
+        TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 2, sizeof(frame)));
+        TEST_CHECK(mock.audio_tx_packets == 2);
+
+        if (TEST_CHECK(mock.tx_audio_length[0] == first)
+                && TEST_CHECK(mock.tx_audio_length[1] == sizeof(frame) - first))
+        {
+            TEST_CHECK(memcmp(mock.tx_audio[0], frame, first) == 0);
+            TEST_CHECK(memcmp(mock.tx_audio[1], frame + first,
+                              sizeof(frame) - first) == 0);
+        }
+    }
+    else if (replacement)
+    {
+        TEST_CHECK(mock.audio_tx_packets == 3);
+        TEST_CHECK(mock.audio_tx_sequences[1] == (uint16_t)(gate.sequence + 1));
+        assert_replay_answers_idle(&mock, gate.sequence);
+        assert_replay_replays_audio(&mock, mock.audio_tx_sequences[1], first);
+        TEST_CHECK(rig_stream_close(rig, replacement) == RIG_OK);
+    }
+    else
+    {
+        TEST_CHECK(mock.audio_tx_packets == 1);
+    }
+
+    TEST_CHECK(icom_network_session_is_valid(session));
+    const uint16_t next[] = { 1 };
+    uint8_t expected[16] = { 0 };
+
+    for (size_t i = 0; i < sizeof(expected); i += 2) { expected[i] = 1; }
+
+    script_audio(&mock, next, 1);
+    check_fresh_read(rig, rx, expected);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_retry_drain(void)
+{
+    TEST_CASE("recover before deadline");
+    check_tx_retry(RETRY_RECOVER);
+    TEST_CASE("expire at deadline");
+    check_tx_retry(RETRY_EXPIRE);
+    TEST_CASE("prior fragment failed");
+    check_tx_retry(RETRY_AFTER_LOSS);
+}
+
+static void test_tx_retry_retirement(void)
+{
+    TEST_CASE("close");
+    check_tx_retry(RETRY_CLOSE);
+    TEST_CASE("failure");
+    check_tx_retry(RETRY_FAIL);
+    TEST_CASE("overlapping reopen");
+    check_tx_retry(RETRY_REPLACE);
+}
+
+/* Resume a pending datagram only after the replacement transport has
+ * completed its handshake. The old worker must observe the original loss. */
+static void test_tx_retry_reconnect(void)
+{
+    struct mock_server mock;
+    struct tx_retry_gate gate = { 0 };
+    struct icom_network_tx_test_io io = { &gate, tx_retry_now,
+        block_second_fragment, hold_tx_retry
+    };
+    struct rig_stream_stats stats;
+    uint8_t frame[1920] = { 0x12 };
+    rig_stream_t *tx = NULL;
+    size_t written;
+    int recovered = 0;
+
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_auto_reconnect=1");
+    TEST_ASSERT(rig != NULL);
+    struct icom_network_session *session =
+        ((struct icom_priv_data *)STATE(rig)->priv)->netsession;
+    unsigned generation = icom_network_session_generation(session);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    icom_network_session_test_tx_io(session, &io);
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+
+    for (int i = 0; i < 5000 && !gate.waiting; i++) { hl_usleep(1000); }
+
+    if (TEST_CHECK(gate.waiting)
+            && TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1,
+                    ICOM_NETWORK_AUDIO_MAX_PAYLOAD)))
+    {
+        mock.announce_disconnect = 1;
+        int64_t end = icom_network_now_ms() + 8000;
+
+        while (icom_network_now_ms() < end)
+        {
+            if (icom_network_session_generation(session) != generation
+                    && icom_network_session_is_valid(session)
+                    && rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_OK)
+            {
+                recovered = 1;
+                break;
+            }
+
+            hl_usleep(10000);
+        }
+    }
+
+    TEST_CHECK(recovered);
+    gate.release = 1;
+
+    for (int i = 0; i < 3000 && !stream_is_failed(tx); i++) { hl_usleep(1000); }
+
+    TEST_CHECK(stream_is_failed(tx));
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
+    TEST_CHECK(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_PEER_DISCONNECT);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!gate.timed_out && gate.attempts == 2);
+    icom_network_session_test_tx_io(session, NULL);
+
+    if (recovered && TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK))
+    {
+        frame[0]++;
+        TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                    0, NULL) == RIG_OK);
+        TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+        TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 3,
+                ICOM_NETWORK_AUDIO_MAX_PAYLOAD + sizeof(frame)));
+        TEST_CHECK(mock.audio_tx_packets == 3);
+        TEST_CHECK(mock.tx_datagram[1][0x18] == frame[0]);
+        assert_replay_replays_audio(&mock, mock.audio_tx_sequences[1],
+                                    ICOM_NETWORK_AUDIO_MAX_PAYLOAD);
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 struct tx_drain_wait_context
 {
     RIG *rig;
@@ -2951,6 +3312,9 @@ TEST_LIST =
     { "open_close_each_type",      test_stream_open_close_each_type },
     { "drain_waits_for_partial_tx_frame", test_drain_waits_for_partial_tx_frame },
     { "drain_remembers_failed_tx_frame", test_drain_remembers_failed_tx_frame },
+    { "tx_retry_drain", test_tx_retry_drain },
+    { "tx_retry_retirement", test_tx_retry_retirement },
+    { "tx_retry_reconnect", test_tx_retry_reconnect },
     { "reopen",                    test_stream_reopen },
     { "open_rejects_bad_config",   test_stream_open_rejects_bad_config },
     { "left_open_at_rig_close",    test_stream_left_open_at_rig_close },

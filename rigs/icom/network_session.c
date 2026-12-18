@@ -80,7 +80,6 @@ static void icom_network_session_close_fd(int fd)
 #include "network_seqbuf.h"
 #include "network_session.h"
 #include "network_utils.h"
-#include "sleep.h"
 
 #define ICOM_NETWORK_SESSION_PACKET_MAX         2048
 /* All a CI-V packet can carry: over the network a radio sends a whole scope
@@ -915,7 +914,9 @@ static void icom_network_session_answer_retransmit(
     int replayed = 0, dropped = 0;
 
     pthread_mutex_lock(&s->lock);
-    if (s->role == ICOM_NETWORK_ROLE_AUDIO && s->session->lost)
+
+    if (s->role == ICOM_NETWORK_ROLE_AUDIO
+            && (s->session->lost || s->session->stop_reconnect))
     {
         icom_network_audio_invalidate_locked(s->session);
     }
@@ -2291,11 +2292,7 @@ static int icom_network_session_stage_reconnect_data_socket(
         int ret = flags < 0 ? -1 : fcntl(sock->fd, F_SETFL, flags | O_NONBLOCK);
 #endif
 
-        if (ret != 0)
-        {
-            icom_network_session_socket_close(sock);
-            return -RIG_EIO;
-        }
+        if (ret != 0) { return -RIG_EIO; }
     }
 #endif
 
@@ -2547,6 +2544,8 @@ static int icom_network_session_handshake(struct icom_network_session *s)
         if (icom_network_session_stage_reconnect_data_socket(s, &s->audio,
                 s->audio_server_port) != RIG_OK)
         {
+            /* Never let audio_start use the provisional or blocking socket. */
+            icom_network_session_socket_close(&s->audio);
             rig_debug(RIG_DEBUG_WARN, "%s: audio socket not connected\n", __func__);
         }
     }
@@ -3225,7 +3224,7 @@ int icom_network_audio_tx_send(struct icom_network_session *s,
 
         pthread_rwlock_unlock(&s->transport_lock);
 
-        if (backoff) { hl_usleep(1000); }
+        if (backoff) { icom_network_session_sleep_ms(1); }
 
         if (!interrupted && io.wait) { io.wait(io.ctx); }
     }
@@ -3280,6 +3279,12 @@ static void icom_network_session_teardown(struct icom_network_session *s)
     {
         return;
     }
+
+    /* The transport writer excludes new sends. The audio receiver can
+     * still service replay requests during the close grace period. */
+    pthread_mutex_lock(&s->audio.lock);
+    icom_network_audio_invalidate_locked(s);
+    pthread_mutex_unlock(&s->audio.lock);
 
     /* Tear down in the order the radio expects, and crucially send every
      * close/token-remove while the per-socket threads are still running, so

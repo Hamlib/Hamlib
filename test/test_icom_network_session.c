@@ -845,6 +845,7 @@ struct retry_script
     uint8_t packet[64];
     size_t length;
     struct mock_server *mock;
+    struct icom_network_session *session;
 };
 
 static int64_t retry_now(void *ctx)
@@ -964,6 +965,43 @@ static void test_session_audio_retry(void)
     icom_network_session_test_tx_io(s, NULL);
     icom_network_session_free(s);
     mock_stop(&mock);
+}
+
+static void disconnect_during_retry(void *ctx)
+{
+    struct retry_script *script = ctx;
+    script->waits++;
+    icom_network_session_disconnect(script->session);
+}
+
+static void test_session_audio_retry_disconnect(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    unsigned generation;
+    uint8_t audio[16] = { 0x22 };
+    struct retry_script script = { .errors = { TEST_TRANSIENT_SOCKET_ERROR } };
+    struct icom_network_tx_test_io io = { &script, retry_now, retry_error,
+        disconnect_during_retry
+    };
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation)
+                == RIG_OK);
+    script.session = s;
+    icom_network_session_test_tx_io(s, &io);
+    TEST_CHECK(icom_network_audio_send(s, generation, audio, sizeof(audio))
+               == -RIG_EIO);
+    TEST_CHECK(script.waits == 1);
+    TEST_CHECK(script.attempts == 1);
+    TEST_CHECK(!icom_network_session_is_valid(s));
+    icom_network_session_free(s);
+    mock_stop(&mock);
+    TEST_CHECK(mock.audio_tx_packets == 0);
 }
 
 static void test_session_audio_retry_replay(void)
@@ -2929,5 +2967,6 @@ TEST_LIST =
     { "audio_send_succeeds_despite_receive_error", test_session_audio_send_succeeds_despite_receive_error },
     { "audio_retry", test_session_audio_retry },
     { "audio_retry_replay", test_session_audio_retry_replay },
+    { "audio_retry_disconnect", test_session_audio_retry_disconnect },
     { NULL, NULL }
 };
