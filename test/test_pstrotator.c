@@ -37,6 +37,7 @@ TEST_LIST =
 #include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -73,8 +74,7 @@ static ROT *open_pstrotator(void)
     return rot;
 }
 
-/* Sends msg from source to source's own address: the backend listens on
- * every address, so the report never has to cross interfaces. */
+/* Sends msg to the backend's loopback listener from source. */
 static int send_report(const char *source, const void *msg, size_t len)
 {
     struct sockaddr_in from = { 0 };
@@ -91,7 +91,7 @@ static int send_report(const char *source, const void *msg, size_t len)
     inet_pton(AF_INET, source, &from.sin_addr);
     to.sin_family = AF_INET;
     to.sin_port = htons(PSTROTATOR_REPLY_PORT);
-    to.sin_addr = from.sin_addr;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (bind(sock, (struct sockaddr *)&from, sizeof(from)) != 0)
     {
@@ -111,21 +111,61 @@ static int send_report(const char *source, const void *msg, size_t len)
     return rc;
 }
 
-static int can_bind(const char *source)
+static int can_send_to_loopback(const char *source)
 {
-    struct sockaddr_in addr = { 0 };
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    int ok;
+    struct sockaddr_in source_addr = { 0 };
+    struct sockaddr_in listener_addr = { 0 };
+    struct sockaddr_in from = { 0 };
+    struct in_addr source_ip;
+    socklen_t listener_len = sizeof(listener_addr);
+    socklen_t from_len = sizeof(from);
+    struct timeval timeout = { .tv_sec = 1 };
+    fd_set readable;
+    char received;
+    int listener = socket(AF_INET, SOCK_DGRAM, 0);
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    int ok = 0;
 
-    if (sock < 0)
+    if (listener < 0 || sender < 0)
     {
+        if (listener >= 0) { close(listener); }
+        if (sender >= 0) { close(sender); }
         return 0;
     }
 
-    addr.sin_family = AF_INET;
-    inet_pton(AF_INET, source, &addr.sin_addr);
-    ok = bind(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0;
-    close(sock);
+    source_addr.sin_family = AF_INET;
+    inet_pton(AF_INET, source, &source_addr.sin_addr);
+    source_ip = source_addr.sin_addr;
+    listener_addr.sin_family = AF_INET;
+
+    if (bind(listener, (struct sockaddr *)&listener_addr,
+             sizeof(listener_addr)) == 0
+            && getsockname(listener, (struct sockaddr *)&listener_addr,
+                           &listener_len) == 0
+            && bind(sender, (struct sockaddr *)&source_addr,
+                    sizeof(source_addr)) == 0)
+    {
+        source_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        source_addr.sin_port = listener_addr.sin_port;
+
+        if (sendto(sender, "x", 1, 0, (struct sockaddr *)&source_addr,
+                   sizeof(source_addr)) == 1)
+        {
+            FD_ZERO(&readable);
+            FD_SET(listener, &readable);
+
+            if (select(listener + 1, &readable, NULL, NULL, &timeout) == 1)
+            {
+                ok = recvfrom(listener, &received, 1, 0,
+                              (struct sockaddr *)&from, &from_len) == 1
+                     && received == 'x'
+                     && from.sin_addr.s_addr == source_ip.s_addr;
+            }
+        }
+    }
+
+    close(sender);
+    close(listener);
     return ok;
 }
 
@@ -139,7 +179,7 @@ static int find_other_source(char *source, size_t source_len)
     struct ifaddrs *ifa;
     int found = 0;
 
-    if (can_bind("127.0.0.2"))
+    if (can_send_to_loopback("127.0.0.2"))
     {
         snprintf(source, source_len, "127.0.0.2");
         return 1;
@@ -170,7 +210,8 @@ static int find_other_source(char *source, size_t source_len)
         }
 
         inet_ntop(AF_INET, &sin->sin_addr, source, (socklen_t) source_len);
-        found = strcmp(source, "127.0.0.1") != 0 && can_bind(source);
+        found = strcmp(source, "127.0.0.1") != 0
+                && can_send_to_loopback(source);
     }
 
     freeifaddrs(addrs);
@@ -260,9 +301,7 @@ static void test_report_from_another_host_is_dropped(void)
     rot_cleanup(rot);
 }
 
-/* The report is the longest the receiver takes whole, 256 bytes, and
- * carries the azimuth itself, so the position only changes if that report
- * was read. */
+/* The final byte completes the azimuth in a 256-byte report. */
 static void test_report_filling_the_buffer_is_applied(void)
 {
     char full[256];
@@ -270,7 +309,9 @@ static void test_report_filling_the_buffer_is_applied(void)
 
     TEST_ASSERT(rot != NULL);
     memset(full, ' ', sizeof(full));
-    memcpy(full, "AZ:30", 5);
+    memcpy(full, "AZ:", 3);
+    full[sizeof(full) - 2] = '3';
+    full[sizeof(full) - 1] = '0';
     TEST_ASSERT(send_report("127.0.0.1", full, sizeof(full)) == REPORT_SENT);
     TEST_CHECK(wait_for_azimuth(rot, 30));
     TEST_CHECK(dropped_reports(rot) == 0);
