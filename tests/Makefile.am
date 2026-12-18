@@ -36,6 +36,7 @@ DIRECT_TESTS = \
 	testicomts \
 	testnewcatset \
 	testnewcatwidth \
+	testpstrotator \
 	testsendraw \
 	testmodecompat \
 	testmorse \
@@ -134,6 +135,10 @@ testgeministatus_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testgs100_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testnewcatset_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testnewcatwidth_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testpstrotator_SOURCES = testpstrotator.c
+testpstrotator_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/dummy -I$(top_srcdir)/src
+testpstrotator_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testpstrotator_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 testft600cat_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testelecraft_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testts990s_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
