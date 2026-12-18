@@ -240,7 +240,7 @@ int elecraft_open(RIG *rig)
         priv->is_k3 = true;  // default to K3
         priv->is_k3s = false;
 
-        if (rig->caps->rig_model == RIG_MODEL_K4)
+        if (RIG_IS_K4_FAMILY)
         {
             priv->is_k3 = false;
             priv->is_k4 = true;
@@ -541,7 +541,7 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
     char rvp = cmd[2];
     char *rv = "UNK";
 
-    if (rig->caps->rig_model == RIG_MODEL_K4)
+    if (RIG_IS_K4_FAMILY)
     {
         switch (rvp)
         {
@@ -697,7 +697,7 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
 
 #if 0
 
-    if (rig->caps->rig_model == RIG_MODEL_K4)
+    if (RIG_IS_K4_FAMILY)
     {
         SNPRINTF(cmdbuf, sizeof(cmdbuf), "TQX;");
     }

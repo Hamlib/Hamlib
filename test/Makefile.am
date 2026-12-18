@@ -147,9 +147,15 @@ test_icom_network_reconnect_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 test_icom_network_reconnect_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_icom_network_reconnect_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
+check_PROGRAMS += test_k4_network
+test_k4_network_SOURCES = test_k4_network.c
+test_k4_network_CPPFLAGS = $(AM_CPPFLAGS) $(K4_OPENSSL_CFLAGS) $(K4_OPUS_CFLAGS) -I$(top_srcdir)/rigs/kenwood
+test_k4_network_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_k4_network_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS) $(K4_OPENSSL_LIBS) $(K4_OPUS_LIBS)
+
 TESTS = $(check_PROGRAMS)
 
-EXTRA_DIST = acutest.h test_debug.h
+EXTRA_DIST = acutest.h test_debug.h rigctld_loopback.h
 
 # Convenience target for CI cross builds: compile every suite without
 # running it (the .exe files are executed under Wine in a separate step).

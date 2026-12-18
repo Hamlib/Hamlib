@@ -305,10 +305,10 @@ Limits: `HAMLIB_MAX_STREAM_RATES = 32`,
   48000, 96000, 192000}, plus every exact integer division (factors
   2…10) of each native rate. Candidates outside libsamplerate's
   single-stage 1/256…256 conversion-ratio range are omitted. The result
-  is deduplicated, ascending, and bounded by the largest native rate:
-  audio up to and including it, I/Q strictly below it (an I/Q stream's
-  sample rate is its represented bandwidth, so upsampling past the
-  hardware cannot create information).
+  is deduplicated and ascending. Curated RX candidates are bounded by the
+  largest native rate, strictly below it for I/Q, because upsampling cannot
+  increase the captured bandwidth. TX may accept a higher application rate
+  and downsample to the native rate.
 - **Channels:** the declared list is exact — the effective list equals
   the native list, and unlisted counts are never invented (a device may
   genuinely support only very specific counts, which is exactly what the
@@ -541,6 +541,24 @@ Semantics:
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **PCM TX writes** require a whole-frame byte count, preserve unread samples,
+  and can report a partial whole-frame prefix. Count the accepted bytes even
+  on error, then retry only the suffix if the error permits. Acceptance
+  measures local admission or, over netrigctl, submission to the UDP socket.
+  Repeat the scheduled time and SOB only until the first sample is accepted.
+  Local writes retain EOB across successful partial writes. For netrigctl,
+  include EOB on each suffix retry so the final datagram carries it. To
+  discard a suffix (or a timed-out final codec frame), use a zero-length EOB
+  (with `codec_frame_samples == 0` for codec) to end the accepted part of the
+  burst before sending more samples.
+- **Converted TX** can retain one bounded slice of produced output while
+  the native ring is full. The consumer refills that ring as space becomes
+  available. Rate-filter priming may take more input before producing
+  anything, and EOB or a finishing local drain releases the filter tail.
+- **Muted TX writes** acknowledge the input bytes for pacing, discard the
+  samples and ignore their new burst flags. An outstanding local EOB
+  remains attached to the audible portion of its burst when a muted PCM
+  retry acknowledges the rest of that suffix.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -560,8 +578,23 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  A finishing local drain settles a pending EOB at the accepted boundary.
+  If Hamlib resamples TX locally, `RIG_STREAM_TIME_FLAG_EOB` on the final
+  write (or a zero-length PCM write) finishes the conversion segment in sample
+  order and binds `EOB` after the filter tail, refilling the ring as the
+  consumer makes room. For non-`EOB` callers, the first local drain call
+  ends the current segment, even with a zero timeout. Hamlib places the
+  resampler tail into the ring in order as space becomes available.
+  Unmuted writes return `-RIG_EINVAL` while that drain is unfinished, even
+  if the drain timed out before taking ownership of the converter. On
+  `-RIG_ETIMEOUT`, retry drain with the same handle or close it to discard
+  pending data. Once drain succeeds, the next write starts a fresh
+  resampler segment. Dummy waits for scheduled PCM and burst targets,
+  including PTT release on EOB. The daemon's netrigctl drain is passive
+  because UDP samples can arrive after the TCP drain command; complete a
+  remote burst with EOB on the data path. Backend completion need not
+  include radio playout.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -693,13 +726,14 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
-wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
-streams instead **drop the newest** incoming frame on the RX producer edge
-(overwriting would destroy frame alignment; see §4), and the blocking
-`rig_stream_write()` never drops at all.
+wins), which is the right trade-off for real-time audio/I/Q. Raw TX streams
+instead preserve unread samples and apply backpressure (`-RIG_ETIMEOUT` or a
+partial prefix write) when full. Codec-frame streams instead **drop the newest**
+incoming frame on the RX producer edge (overwriting would destroy frame
+alignment; see §4), and the blocking `rig_stream_write()` never drops at all.
 
 ---
 
@@ -997,9 +1031,16 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — the daemon calls the backend stream's drain
-  with a 1-second timeout. The backend determines what completion establishes
-  about radio playout.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives. To finish a server-side resampled
+  segment in sample order, tag the final UDP audio packet (or a
+  zero-length PCM packet) with `RIG_STREAM_TIME_FLAG_EOB`. Without EOB,
+  a successful TCP drain can leave a filter tail that is discarded on
+  close or carried into later audio. After a dropped burst start, the
+  feeder suppresses continuations until EOB or a new SOB or timed start.
+  If EOB is lost, plain packets remain indistinguishable from continuations.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):
@@ -1896,7 +1937,10 @@ declared via `caps_flags`:
   backend simulates it.
 
 PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT at the
-target and EOB unkeys ; otherwise the app drives PTT itself.
+target and EOB releases the burst claim. Otherwise the app drives PTT.
+On rate-converted streams a start marker alone does not flush earlier
+audio. End the previous segment with EOB or a successful local drain
+before starting a distinct burst.
 Targets beyond `tx_schedule_horizon_ms` are
 rejected at write time with `-RIG_EINVAL`; past targets transmit
 immediately and increment the `tx_late` counter. Apps schedule in
@@ -2353,12 +2397,88 @@ Two model-specific notes, both learned the hard way:
 
 ---
 
+### 12.4 Elecraft K4 network
+
+Model 2990 (`RIG_MODEL_K4NET`) connects to the radio's numeric IPv4
+address on port 9204. Set either `k4_password_file` or the write-only
+`net_password` before opening the rig.
+
+Set `k4_transport` to `tcp` (default) or `udp` for CAT.
+`k4_audio_transport=same` (default) uses that connection for audio.
+Select `tcp` or `udp` explicitly to choose the audio transport independently.
+
+| CAT transport | Audio transport | Connections | Verified frequency and split changes | CAT PTT on | Audio TX |
+|---|---|---:|---|---|---|
+| TCP | TCP | 1 | Yes | Yes | Yes |
+| TCP | UDP | 2 | Yes | Yes | No |
+| UDP | TCP | 2 | No | No | No |
+| UDP | UDP | 1 | No | No | No |
+
+All four configurations support CAT reads, PTT off and 12 kHz receive
+audio. On a shared TCP connection, applications can open an audio TX
+stream by default. The backend accepts TX samples after an explicit
+CAT PTT request is confirmed. Keying, audio delivery and unkeying use
+the same ordered connection. EM0 and EM1 provide raw audio. EM2 and EM3 require libopus.
+
+Network audio TX is experimental. Earlier EM1 hardware checks confirmed
+that a K4 entered and left logical TX during a finite stream. Independent
+RF capture is still needed to verify that the Ethernet audio modulates
+the transmitter, that the last samples play before unkey, and that all
+four encodings work across packet sizes and streaming latency settings.
+In particular, mono and stereo Opus TX have only been tested in loopback.
+
+TX drain waits for all earlier samples to leave the host pipeline. An
+overrun retires the affected samples and reports their index and count
+through write status and stream statistics. A lost connection or revoked
+PTT fails the stream. Check write status when every sample must be sent.
+
+A local drain or an EOB write ends a burst. EM2 and EM3 pad the final
+partial 20 ms Opus packet with silence. A zero-timeout drain starts that
+work and can be polled until completion. Through rigctld, put EOB on
+the final UDP write so a separate TCP drain cannot split an Opus packet.
+
+This receives audio over DTLS while keeping CAT on TCP with TLS-PSK.
+
+```sh
+rigstreamtest -m 2990 -r 192.0.2.4 -t audio_rx -s 12000 -c 1 -d 3 \
+    -C k4_password_file=/path/to/password,k4_transport=tcp,k4_audio_transport=udp
+```
+
+With different transports, Hamlib opens and authenticates both connections
+during `rig_open` and verifies that both report the same radio serial
+number. In the K4 server settings, **Max Clients** must leave two slots
+available. If either connection fails to open, Hamlib closes the pair and
+returns the error. The radio can send audio on both connections. Hamlib
+delivers only the stream from the selected audio connection. It verifies
+receiver routing over TCP in both mixed configurations. A conflicting
+routing report from either connection invalidates the receive stream.
+
+TCP CAT queries that need a radio reply are fenced with PING and PONG
+to distinguish the query from older reports. A missing PONG can end
+the session even while audio is arriving. On UDP, format negotiation
+retries during startup. If an ordinary CAT query times out after
+transmission, reopen the rig to establish a new session. Delayed replies
+carry no identifier that ties them to a query. UDP receive streams can
+discard delayed audio from before format negotiation until the negotiated
+format arrives.
+
+K4NET exposes normalized RF power on the radio's nominal 10 W or 110 W
+scale. The absolute forward-power meter reports watts. The network
+backend omits attenuation, the NB getter, and normalized ALC while
+their compatibility-mode reply semantics are unverified. Mute changes
+require ordered CAT and a receiver with independently readable AF gain.
+
+---
+
 ## 13. Building and tests
 
-libsamplerate is the subsystem's only optional dependency, used by
+libsamplerate is the core subsystem's only optional dependency, used by
 `rig_stream_resample()`. `configure` reports it as `With libsamplerate support`;
 building `--without-samplerate` omits it, after which resampling returns -1.
-Everything else in the subsystem is built unconditionally.
+Everything else in the core subsystem is built unconditionally. Individual
+network backends may have their own optional dependencies (for example,
+`RIG_MODEL_K4NET` uses OpenSSL for TLS-PSK/DTLS and optional `libopus` for
+wire EM2/EM3 Opus decoding/encoding).
 
 The unit and integration tests live in `test/` and use
 [acutest](https://github.com/mity/acutest), a single-header framework vendored
@@ -2388,9 +2508,11 @@ so the wire protocol is still subject to change.
 - I/Q gap zero-fill is deliberately avoided (mis-sized fills corrupt FFT
   phase) — I/Q gaps surface through `dropped_samples`, leaving
   the fill policy to the app.
-- Opus is defined as a stream format but has no codec implementation. The
-  device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are implemented in
-  both directions, but no backend selects one yet.
+- `RIG_STREAM_FORMAT_OPUS` is defined as an app-facing stream format but has
+  no generic codec-layer implementation yet (backends such as `RIG_MODEL_K4NET`
+  may still use `libopus` internally for radio-link Opus while presenting PCM
+  upward). The device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are
+  implemented in both directions, but no backend selects one yet.
 - Local rigctl (non-daemon) returns `-RIG_ENAVAIL` for stream commands.
 - Tier-1 timed TX is ~ms accurate (host/transport-bound) — right for
   FT8/WSPR-class alignment, not precise pulse timing. Sample-accurate
