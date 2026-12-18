@@ -838,6 +838,66 @@ void test_session_civ_pings_alone_are_link_timeout(void)
 }
 
 #ifndef __MINGW32__
+static void test_session_high_audio_descriptor(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s = NULL;
+    int fillers[FD_SETSIZE + 4];
+    int count = 0;
+    unsigned generation;
+    uint8_t audio[16] = { 0x31 };
+
+    /* The mock uses select(). Only raise the client's descriptors. */
+    mock_start(&mock);
+
+    while (count < FD_SETSIZE + 4)
+    {
+        int fd = dup(mock.ctrl_fd);
+
+        if (fd < 0)
+        {
+            if (errno == EMFILE)
+            {
+                fprintf(stderr, "Skipping high audio descriptor test: descriptor limit\n");
+            }
+            else
+            {
+                TEST_CHECK_(0, "dup failed: %s", strerror(errno));
+            }
+
+            goto cleanup;
+        }
+
+        fillers[count++] = fd;
+    }
+
+    /* Leave room for the three session sockets above FD_SETSIZE. */
+    for (int i = 0; i < 3; i++) { close(fillers[--count]); }
+
+    TEST_CHECK(fillers[count - 1] >= FD_SETSIZE);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    s = icom_network_session_alloc(&config);
+
+    if (TEST_CHECK(s != NULL)
+            && TEST_CHECK(icom_network_session_connect(s) == RIG_OK)
+            && TEST_CHECK(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX,
+                          &generation) == RIG_OK))
+    {
+        TEST_CHECK(icom_network_audio_send(s, generation, audio,
+                                           sizeof(audio)) == (int)sizeof(audio));
+        icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    }
+
+cleanup:
+    icom_network_session_free(s);
+
+    while (count) { close(fillers[--count]); }
+
+    mock_stop(&mock);
+}
+
 static void test_session_civ_send_after_shutdown(void)
 {
     struct mock_server mock;
@@ -2640,6 +2700,7 @@ TEST_LIST =
     { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
 #ifndef __MINGW32__
     { "civ_send_after_shutdown", test_session_civ_send_after_shutdown },
+    { "high_audio_descriptor", test_session_high_audio_descriptor },
 #endif
     { "civ_port_refusing_is_socket_error", test_session_civ_port_refusing_is_socket_error },
     { "injected_socket_error_is_socket_error", test_session_injected_socket_error_is_socket_error },

@@ -47,6 +47,7 @@
 #include <sys/time.h>
 #endif
 #ifndef __MINGW32__
+#include <fcntl.h>
 #include <poll.h>
 #endif
 
@@ -447,24 +448,34 @@ static void icom_network_session_note_error(
     }
 }
 
+static ssize_t icom_network_session_send_once(
+    const struct icom_network_session_socket *sock, const uint8_t *packet,
+    size_t length, int *error)
+{
+    int flags = 0;
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+    flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT) && !defined(__MINGW32__)
+    if (sock->role == ICOM_NETWORK_ROLE_AUDIO) { flags |= MSG_DONTWAIT; }
+#endif
+    ssize_t w = send(sock->fd, (const char *)packet, length, flags);
+    *error = w < 0 ? icom_network_session_socket_error() : 0;
+    return w;
+}
+
 /* Put one packet on the wire. Returns RIG_OK when all of it went out; a
  * failure is noted against the socket's health. */
 static int icom_network_session_send_raw(
     struct icom_network_session_socket *sock, const uint8_t *packet,
     size_t length)
 {
-#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
-    const int flags = MSG_NOSIGNAL;
-#else
-    const int flags = 0;
-#endif
-    /* Winsock takes a char buffer where POSIX takes void */
-    ssize_t w = send(sock->fd, (const char *)packet, length, flags);
+    int error;
+    ssize_t w = icom_network_session_send_once(sock, packet, length, &error);
 
     if (w == (ssize_t)length) { return RIG_OK; }
 
-    icom_network_session_note_error(sock, "send",
-                                    w < 0 ? icom_network_session_socket_error() : 0);
+    icom_network_session_note_error(sock, "send", error);
     return -RIG_EIO;
 }
 
@@ -2240,6 +2251,27 @@ static int icom_network_session_stage_reconnect_data_socket(
     {
         return -RIG_EIO;
     }
+
+    /* Winsock and systems without per-send nonblocking flags also change
+     * recv(). The receive loop already tolerates stale readability. */
+#if defined(__MINGW32__) || !defined(MSG_DONTWAIT)
+    if (sock->role == ICOM_NETWORK_ROLE_AUDIO)
+    {
+#ifdef __MINGW32__
+        u_long enabled = 1;
+        int ret = ioctlsocket(sock->fd, FIONBIO, &enabled);
+#else
+        int flags = fcntl(sock->fd, F_GETFL, 0);
+        int ret = flags < 0 ? -1 : fcntl(sock->fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+
+        if (ret != 0)
+        {
+            icom_network_session_socket_close(sock);
+            return -RIG_EIO;
+        }
+    }
+#endif
 
     sock->local_id = icom_network_session_local_id(sock->fd);
     sock->remote_id = 0;
