@@ -238,6 +238,7 @@ int elecraft_open(RIG *rig)
 
         // could also use K4; command
         priv->is_k3 = true;  // default to K3
+        priv->is_k3s = false;
 
         if (rig->caps->rig_model == RIG_MODEL_K4)
         {
@@ -573,6 +574,17 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
         rig_debug(RIG_DEBUG_VERBOSE, "%s: Cannot get firmware revision level\n",
                   __func__);
         return err;
+    }
+
+    if ((RIG_IS_K3 || RIG_IS_K3S) && rvp == 'M')
+    {
+        struct kenwood_priv_data *priv = STATE(rig)->priv;
+        const char *mcu = buf + 3;
+        /* The K3S RA01 alias arrived in MCU 5.35 (F4 change history). */
+        priv->has_k3s_ra01 = strncmp(buf, "RVM", 3) == 0 && strlen(mcu) == 5
+            && strspn(mcu, "0123456789") == 2 && mcu[2] == '.'
+            && strspn(mcu + 3, "0123456789") == 2
+            && strcmp(mcu, "05.35") >= 0 && strcmp(mcu, "99.99") != 0;
     }
 
     /* Now buf[] contains the string from the K3 which includes the command
