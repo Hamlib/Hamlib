@@ -77,6 +77,10 @@ struct dummy_priv_data
     char *magic_conf;
     int static_data;
 
+    /* Burst PTT claims are serialized by rig_lock(). */
+    unsigned int stream_ptt_users;
+    int stream_ptt_owned;
+
     /* Streaming parameters (set via conf tokens, read at stream open) */
     int stream_mode;            /* DUMMY_STREAM_TONE/SILENCE/LOOPBACK */
     float stream_tone_freq;     /* Audio tone frequency in Hz */

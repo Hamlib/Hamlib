@@ -27,6 +27,7 @@
 #endif
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <errno.h>
@@ -579,6 +580,287 @@ static struct rig_stream *find_loopback_peer_locked(struct dummy_priv_data
 /* TX scheduler thread                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Wait up to timeout_ms for at least min_bytes of TX audio or (when
+ * check_targets is set) a bound burst target, without consuming data.
+ * Returns bytes available in the ring; sets *timed_out on timeout. */
+static size_t dummy_tx_wait(struct rig_stream *stream, size_t min_bytes,
+                            int check_targets, int timeout_ms, int *timed_out)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    *timed_out = 0;
+
+    pthread_mutex_lock(&rb->lock);
+
+    if (rb->closing || rb->failed || stream->paused)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
+    }
+
+    if (rb->count >= min_bytes
+            || (check_targets && stream_has_tx_target_locked(stream)))
+    {
+        size_t avail = rb->count;
+        pthread_mutex_unlock(&rb->lock);
+        return avail;
+    }
+
+    struct timespec ts;
+    clockid_t clk = rb->use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    clock_gettime(clk, &ts);
+    ts.tv_sec  += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    while (rb->count < min_bytes
+            && !(check_targets && stream_has_tx_target_locked(stream)))
+    {
+        if (rb->closing || rb->failed || stream->paused)
+        {
+            pthread_mutex_unlock(&rb->lock);
+            return 0;
+        }
+
+        int ret = pthread_cond_timedwait(&rb->data_available, &rb->lock, &ts);
+
+        if (ret == ETIMEDOUT)
+        {
+            if (rb->count >= min_bytes
+                    || (check_targets && stream_has_tx_target_locked(stream)))
+            {
+                break;
+            }
+
+            if (!rb->closing && !rb->failed && !stream->paused)
+            {
+                if (rb->count == 0 && rb->write_total > 0)
+                {
+                    rb->underrun_count++;
+                }
+
+                *timed_out = 1;
+            }
+
+            size_t avail = stream->paused ? 0 : rb->count;
+            pthread_mutex_unlock(&rb->lock);
+            return avail;
+        }
+    }
+
+    size_t avail = stream->paused ? 0 : rb->count;
+    pthread_mutex_unlock(&rb->lock);
+    return avail;
+}
+
+
+static uint64_t dummy_tx_first_frame_locked(struct rig_stream *stream,
+        unsigned char *buf, size_t frame_size)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    size_t offset = (rb->write_total - rb->count) % frame_size;
+
+    if (offset && rb->count)
+    {
+        /* Byte overwrites can leave the suffix of a lost native frame. */
+        stream_ringbuf_consume_locked(rb, buf, frame_size - offset);
+    }
+
+    return stream_first_readable_index_locked(stream);
+}
+
+
+static int dummy_tx_stopped(struct dummy_stream_state *ds)
+{
+    struct rig_stream_ringbuf *rb = &ds->stream->ringbuf;
+    pthread_mutex_lock(&rb->lock);
+    int stopped = !ds->running || rb->closing || rb->failed;
+    pthread_mutex_unlock(&rb->lock);
+    return stopped;
+}
+
+
+static int dummy_tx_paused(struct rig_stream *stream)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    pthread_mutex_lock(&rb->lock);
+    int paused = stream->paused;
+    pthread_mutex_unlock(&rb->lock);
+    return paused;
+}
+
+
+static void dummy_tx_claim_ptt(struct dummy_stream_state *ds)
+{
+    RIG *rig = ds->rig;
+    struct dummy_priv_data *priv = STATE(rig)->priv;
+
+    rig_lock(rig, 1);
+
+    if (!ds->ptt_claimed && !dummy_tx_stopped(ds))
+    {
+        if (priv->stream_ptt_users == 0)
+        {
+            ptt_t ptt;
+
+            if (rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+                    || (ptt == RIG_PTT_OFF
+                        && rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK))
+            {
+                rig_lock(rig, 0);
+                return;
+            }
+
+            priv->stream_ptt_owned = ptt == RIG_PTT_OFF;
+        }
+
+        priv->stream_ptt_users++;
+        ds->ptt_claimed = 1;
+    }
+
+    rig_lock(rig, 0);
+}
+
+
+static void dummy_tx_release_ptt(struct dummy_stream_state *ds)
+{
+    if (!ds->ptt_claimed)
+    {
+        return;
+    }
+
+    RIG *rig = ds->rig;
+    struct dummy_priv_data *priv = STATE(rig)->priv;
+
+    rig_lock(rig, 1);
+    ds->ptt_claimed = 0;
+
+    if (--priv->stream_ptt_users == 0 && priv->stream_ptt_owned)
+    {
+        rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+        priv->stream_ptt_owned = 0;
+    }
+
+    rig_lock(rig, 0);
+}
+
+
+/* Apply the targets already reached and limit the next read to the next target. */
+static size_t dummy_tx_service_targets(struct dummy_stream_state *ds,
+                                       struct rig_stream *stream,
+                                       unsigned char *buf, size_t frame_size,
+                                       size_t max_samples,
+                                       struct rig_stream_tx_target *next,
+                                       int *have_next)
+{
+    for (;;)
+    {
+        pthread_mutex_lock(&stream->ringbuf.lock);
+
+        if (stream->ringbuf.closing || stream->ringbuf.failed)
+        {
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+            return 0;
+        }
+
+        uint64_t first = dummy_tx_first_frame_locked(stream, buf, frame_size);
+
+        if (first > ds->tx_consumed)
+        {
+            ds->tx_consumed = first;
+        }
+
+        if (!*have_next
+                && stream_pop_tx_target_locked(stream, UINT64_MAX, next))
+        {
+            *have_next = 1;
+            ds->tx_busy = 1;
+        }
+
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+
+        if (!*have_next)
+        {
+            return max_samples;
+        }
+
+        if (next->sample_index > ds->tx_consumed)
+        {
+            uint64_t dist = next->sample_index - ds->tx_consumed;
+            return dist < max_samples ? (size_t)dist : max_samples;
+        }
+
+        if (next->flags & RIG_STREAM_TIME_FLAG_TX_TIMED)
+        {
+            int64_t now_s;
+            uint64_t now_ps;
+            stream_time_now(&now_s, &now_ps);
+
+            int64_t wait_ms = stream_time_diff_ms(next->seconds,
+                                                  next->picoseconds,
+                                                  now_s, now_ps);
+
+            if (wait_ms < -DUMMY_TX_LATE_TOLERANCE_MS)
+            {
+                struct rig_stream_write_status ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.event = RIG_STREAM_WRITE_EVENT_LATE;
+                ev.sample_index = ds->tx_consumed;
+                ev.lateness = (int64_t)(-wait_ms)
+                              * (int64_t)stream->backend_config.sample_rate
+                              / 1000;
+                ev.time_valid = 1;
+                ev.seconds = next->seconds;
+                ev.picoseconds = next->picoseconds;
+                ev.time_source = RIG_STREAM_TIME_SRC_HOST;
+                ev.time_accuracy = RIG_STREAM_TIME_ACC_MS;
+                stream_record_write_status(stream, &ev, 0);
+            }
+
+            /* Timed gate: hold play-out until the target instant */
+            while (wait_ms > 0 && !dummy_tx_stopped(ds))
+            {
+                struct timespec gate;
+                gate.tv_sec = 0;
+                gate.tv_nsec = (wait_ms > 10 ? 10 : wait_ms) * 1000000L;
+                nanosleep(&gate, NULL);
+                stream_time_now(&now_s, &now_ps);
+                wait_ms = stream_time_diff_ms(next->seconds,
+                                              next->picoseconds,
+                                              now_s, now_ps);
+            }
+
+            /* Closed while waiting: the burst was cancelled before it
+             * started, so it must not key. */
+            if (dummy_tx_stopped(ds))
+            {
+                *have_next = 0;
+                return 0;
+            }
+        }
+
+        if (ds->burst_ptt && (next->flags & RIG_STREAM_TIME_FLAG_SOB))
+        {
+            dummy_tx_claim_ptt(ds);
+        }
+
+        if (ds->burst_ptt && (next->flags & RIG_STREAM_TIME_FLAG_EOB))
+        {
+            dummy_tx_release_ptt(ds);
+        }
+
+        *have_next = 0;
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        ds->tx_busy = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+    }
+}
+
+
 /* Consumes the TX ring buffer at the stream's real-time rate, honoring
  * queued burst targets: a timed SOB gates play-out until its UTC instant
  * (counting tx_late when past due), and with BURST_PTT declared, SOB keys
@@ -589,9 +871,8 @@ static void *dummy_stream_tx_scheduler(void *arg)
     struct rig_stream *stream = ds->stream;
     /* The TX ring holds the stream's native side; consume at that rate. */
     const struct rig_stream_config *cfg = &stream->backend_config;
-    int is_iq = stream_type_is_iq(cfg->type);
     int sample_size = rig_stream_format_sample_size(cfg->format);
-    int channels = (!is_iq && cfg->channels > 0) ? cfg->channels : 1;
+    int channels = cfg->channels > 0 ? cfg->channels : 1;
 
     if (sample_size <= 0)
     {
@@ -607,10 +888,22 @@ static void *dummy_stream_tx_scheduler(void *arg)
 
         while (ds->running)
         {
-            if (stream->paused)
+            if (dummy_tx_paused(stream))
             {
+                if (dummy_tx_stopped(ds))
+                {
+                    break;
+                }
+
                 struct timespec idle = { 0, 10000000L };  /* 10 ms */
                 nanosleep(&idle, NULL);
+                continue;
+            }
+
+            int timed_out = 0;
+
+            if (dummy_tx_wait(stream, 1, 0, 100, &timed_out) == 0)
+            {
                 continue;
             }
 
@@ -619,7 +912,7 @@ static void *dummy_stream_tx_scheduler(void *arg)
 
             if (stream_backend_read_frame(stream, cbuf,
                                           (size_t)stream->max_payload,
-                                          &flen, &fdur, NULL, 100) != RIG_OK)
+                                          &flen, &fdur, NULL, 0) != RIG_OK)
             {
                 continue;
             }
@@ -639,7 +932,10 @@ static void *dummy_stream_tx_scheduler(void *arg)
     }
 
     size_t frame_samples = DUMMY_FRAME_SAMPLES;
-    size_t frame_bytes = frame_samples * (size_t)sample_size * channels;
+    size_t frame_size = stream->frame_bytes > 0
+                        ? (size_t)stream->frame_bytes
+                        : (size_t)sample_size * (size_t)channels;
+    size_t frame_bytes = frame_samples * frame_size;
     unsigned char *buf = malloc(frame_bytes);
 
     if (!buf)
@@ -655,82 +951,142 @@ static void *dummy_stream_tx_scheduler(void *arg)
     sleep_ts.tv_nsec = sleep_ns % 1000000000L;
 
     int had_data = 0;   /* for underrun-episode edge detection */
+    struct rig_stream_tx_target next;
+    int have_next = 0;
 
     while (ds->running)
     {
-        if (stream->paused)
+        if (dummy_tx_paused(stream))
         {
+            if (dummy_tx_stopped(ds))
+            {
+                break;
+            }
+
             nanosleep(&sleep_ts, NULL);
             continue;
         }
 
-        /* Process burst targets reachable within the next frame */
-        struct rig_stream_tx_target tgt;
-
-        while (rig_stream_pop_tx_target(stream,
-                                        ds->tx_consumed + frame_samples,
-                                        &tgt))
+        /* Apply any target already reached (such as EOB after the final
+         * paced slice, or after an overwrite advanced the ring). */
+        if (dummy_tx_service_targets(ds, stream, buf, frame_size, frame_samples,
+                                     &next, &have_next) == 0)
         {
-            if (tgt.flags & RIG_STREAM_TIME_FLAG_TX_TIMED)
+            break;
+        }
+
+        /* Wait for at least one whole frame or a new target without consuming
+         * data so SOB keys before the burst's first sample is read. */
+        int timed_out = 0;
+        (void)dummy_tx_wait(stream, frame_size, !have_next, 100, &timed_out);
+
+        if (dummy_tx_paused(stream))
+        {
+            continue;
+        }
+
+        size_t send_samples = dummy_tx_service_targets(ds, stream, buf,
+            frame_size, frame_samples,
+            &next, &have_next);
+
+        if (send_samples == 0)
+        {
+            break;
+        }
+
+        /* Revalidate the cursor, next burst boundary, and readable bytes
+         * under the same lock hold as the consume so a concurrent overwrite
+         * cannot advance the ring past a target and leak the next burst. */
+        size_t got = 0;
+        uint64_t read_first = 0;
+        int retry_targets = 0;
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        read_first = dummy_tx_first_frame_locked(stream, buf, frame_size);
+
+        if (read_first > ds->tx_consumed)
+        {
+            ds->tx_consumed = read_first;
+            retry_targets = 1;
+        }
+        else
+        {
+            if (!have_next
+                    && stream_pop_tx_target_locked(stream, UINT64_MAX, &next))
             {
-                int64_t now_s;
-                uint64_t now_ps;
-                stream_time_now(&now_s, &now_ps);
-
-                int64_t wait_ms = stream_time_diff_ms(tgt.seconds,
-                                                      tgt.picoseconds,
-                                                      now_s, now_ps);
-
-                if (wait_ms < -DUMMY_TX_LATE_TOLERANCE_MS)
-                {
-                    struct rig_stream_write_status ev;
-                    memset(&ev, 0, sizeof(ev));
-                    ev.event = RIG_STREAM_WRITE_EVENT_LATE;
-                    ev.sample_index = ds->tx_consumed;
-                    ev.lateness = (int64_t)(-wait_ms)
-                                  * (int64_t)cfg->sample_rate / 1000;
-                    ev.time_valid = 1;
-                    ev.seconds = tgt.seconds;
-                    ev.picoseconds = tgt.picoseconds;
-                    ev.time_source = RIG_STREAM_TIME_SRC_HOST;
-                    ev.time_accuracy = RIG_STREAM_TIME_ACC_MS;
-                    stream_record_write_status(stream, &ev, 0);
-                }
-
-                /* Timed gate: hold play-out until the target instant */
-                while (wait_ms > 0 && ds->running)
-                {
-                    struct timespec gate = { 0, 10000000L };  /* 10 ms */
-                    nanosleep(&gate, NULL);
-                    stream_time_now(&now_s, &now_ps);
-                    wait_ms = stream_time_diff_ms(tgt.seconds,
-                                                  tgt.picoseconds,
-                                                  now_s, now_ps);
-                }
+                have_next = 1;
+                ds->tx_busy = 1;
             }
 
-            if (ds->burst_ptt && (tgt.flags & RIG_STREAM_TIME_FLAG_SOB))
+            if (have_next && next.sample_index <= read_first)
             {
-                rig_set_ptt(ds->rig, RIG_VFO_CURR, RIG_PTT_ON);
+                retry_targets = 1;
             }
-
-            if (ds->burst_ptt && (tgt.flags & RIG_STREAM_TIME_FLAG_EOB))
+            else
             {
-                rig_set_ptt(ds->rig, RIG_VFO_CURR, RIG_PTT_OFF);
+                size_t limit_samples = send_samples;
+
+                if (have_next)
+                {
+                    uint64_t dist = next.sample_index - read_first;
+
+                    if (dist < limit_samples)
+                    {
+                        limit_samples = (size_t)dist;
+                    }
+                }
+
+                size_t avail = stream->ringbuf.count;
+                size_t whole_avail = avail - (avail % frame_size);
+                size_t want = limit_samples * frame_size;
+
+                if (whole_avail < want)
+                {
+                    want = whole_avail;
+                }
+
+                if (want > 0)
+                {
+                    got = stream_ringbuf_consume_locked(&stream->ringbuf, buf,
+                                                        want);
+                    ds->tx_busy = 1;
+                }
+                else if (timed_out && avail > 0 && avail < frame_size)
+                {
+                    /* Discard a stranded partial frame after waiting so it
+                     * cannot spin the scheduler or wedge rig_stream_drain(). */
+                    (void)stream_ringbuf_consume_locked(&stream->ringbuf, buf,
+                                                        avail);
+                }
             }
         }
 
-        size_t got = stream_ringbuf_read(&stream->ringbuf, buf, frame_bytes, 100);
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+
+        if (retry_targets)
+        {
+            continue;
+        }
 
         if (got > 0)
         {
+            size_t got_samples = got / frame_size;
             had_data = 1;
-            ds->tx_consumed += got / ((size_t)sample_size * channels);
+            ds->tx_consumed = read_first + got_samples;
             rig_debug(RIG_DEBUG_TRACE, "%s: stream %d consumed %zu TX bytes\n",
                       __func__, stream->id, got);
-            nanosleep(&sleep_ts, NULL);   /* real-time pacing */
+
+            long pace_ns = (long)((double)got_samples
+                                  / (double)cfg->sample_rate * 1e9);
+            struct timespec pace_ts;
+            pace_ts.tv_sec = pace_ns / 1000000000L;
+            pace_ts.tv_nsec = pace_ns % 1000000000L;
+            nanosleep(&pace_ts, NULL);   /* real-time pacing */
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            ds->tx_busy = have_next;
+            pthread_mutex_unlock(&stream->ringbuf.lock);
         }
-        else if (had_data)
+        else if (timed_out && had_data)
         {
             /* Ring starved mid-transmission: one underrun event per episode. */
             had_data = 0;
@@ -743,6 +1099,12 @@ static void *dummy_stream_tx_scheduler(void *arg)
                       (unsigned long long)ds->tx_consumed);
             stream_record_write_status(stream, &ev, 0);
         }
+    }
+
+    /* A failed stream cannot consume EOB and may remain open. */
+    if (stream_is_failed(stream))
+    {
+        dummy_tx_release_ptt(ds);
     }
 
     free(buf);
@@ -836,6 +1198,53 @@ int dummy_stream_open(RIG *rig, struct rig_stream *stream)
     return RIG_OK;
 }
 
+int dummy_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+{
+    struct dummy_stream_state *ds = stream->backend_priv;
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    (void)rig;
+
+    if (!stream_type_is_tx(stream->type) || !ds || !ds->thread_started
+            || stream->is_codec)
+    {
+        return stream_drain_ring(stream, timeout_ms, NULL);
+    }
+
+    /* The scheduler can hold the last frame or a popped EOB even when
+     * the ring and target queue are empty. Poll all three under one lock. */
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    for (;;)
+    {
+        pthread_mutex_lock(&rb->lock);
+        int status = rb->closing ? -RIG_ENAVAIL : rb->failed ? -RIG_EIO : RIG_OK;
+        int pending = rb->count || stream->tx_target_count || ds->tx_busy;
+        pthread_mutex_unlock(&rb->lock);
+
+        if (status != RIG_OK || !pending)
+        {
+            return status;
+        }
+
+        if (timeout_ms >= 0)
+        {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000
+                              + now.tv_nsec - start.tv_nsec;
+
+            if (elapsed / 1000000 >= timeout_ms)
+            {
+                return -RIG_ETIMEOUT;
+            }
+        }
+
+        hl_usleep(1000);
+    }
+}
+
+
 int dummy_stream_close(RIG *rig, struct rig_stream *stream)
 {
     rig_debug(RIG_DEBUG_VERBOSE, "%s() entered: type=%s\n",
@@ -859,6 +1268,8 @@ int dummy_stream_close(RIG *rig, struct rig_stream *stream)
     {
         pthread_join(ds->thread, NULL);
     }
+
+    dummy_tx_release_ptt(ds);
 
     /* The loopback pipeline is owned by the (now joined) thread. */
     stream_conv_free(ds->loop_conv);

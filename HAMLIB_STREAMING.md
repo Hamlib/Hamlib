@@ -305,10 +305,10 @@ Limits: `HAMLIB_MAX_STREAM_RATES = 32`,
   48000, 96000, 192000}, plus every exact integer division (factors
   2…10) of each native rate. Candidates outside libsamplerate's
   single-stage 1/256…256 conversion-ratio range are omitted. The result
-  is deduplicated, ascending, and bounded by the largest native rate:
-  audio up to and including it, I/Q strictly below it (an I/Q stream's
-  sample rate is its represented bandwidth, so upsampling past the
-  hardware cannot create information).
+  is deduplicated and ascending. Curated RX candidates are bounded by the
+  largest native rate, strictly below it for I/Q, because upsampling cannot
+  increase the captured bandwidth. TX may accept a higher application rate
+  and downsample to the native rate.
 - **Channels:** the declared list is exact — the effective list equals
   the native list, and unlisted counts are never invented (a device may
   genuinely support only very specific counts, which is exactly what the
@@ -541,6 +541,24 @@ Semantics:
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **PCM TX writes** require a whole-frame byte count, preserve unread samples,
+  and can report a partial whole-frame prefix. Count the accepted bytes even
+  on error, then retry only the suffix if the error permits. Acceptance
+  measures local admission or, over netrigctl, submission to the UDP socket.
+  Repeat the scheduled time and SOB only until the first sample is accepted.
+  Local writes retain EOB across successful partial writes. For netrigctl,
+  include EOB on each suffix retry so the final datagram carries it. To
+  discard a suffix (or a timed-out final codec frame), use a zero-length EOB
+  (with `codec_frame_samples == 0` for codec) to end the accepted part of the
+  burst before sending more samples.
+- **Converted TX** can retain one bounded slice of produced output while
+  the native ring is full. The consumer refills that ring as space becomes
+  available. Rate-filter priming may take more input before producing
+  anything, and EOB or a finishing local drain releases the filter tail.
+- **Muted TX writes** acknowledge the input bytes for pacing, discard the
+  samples and ignore their new burst flags. An outstanding local EOB
+  remains attached to the audible portion of its burst when a muted PCM
+  retry acknowledges the rest of that suffix.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -560,8 +578,23 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  A finishing local drain settles a pending EOB at the accepted boundary.
+  If Hamlib resamples TX locally, `RIG_STREAM_TIME_FLAG_EOB` on the final
+  write (or a zero-length PCM write) finishes the conversion segment in sample
+  order and binds `EOB` after the filter tail, refilling the ring as the
+  consumer makes room. For non-`EOB` callers, the first local drain call
+  ends the current segment, even with a zero timeout. Hamlib places the
+  resampler tail into the ring in order as space becomes available.
+  Unmuted writes return `-RIG_EINVAL` while that drain is unfinished, even
+  if the drain timed out before taking ownership of the converter. On
+  `-RIG_ETIMEOUT`, retry drain with the same handle or close it to discard
+  pending data. Once drain succeeds, the next write starts a fresh
+  resampler segment. Dummy waits for scheduled PCM and burst targets,
+  including PTT release on EOB. The daemon's netrigctl drain is passive
+  because UDP samples can arrive after the TCP drain command; complete a
+  remote burst with EOB on the data path. Backend completion need not
+  include radio playout.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -693,13 +726,14 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
-wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
-streams instead **drop the newest** incoming frame on the RX producer edge
-(overwriting would destroy frame alignment; see §4), and the blocking
-`rig_stream_write()` never drops at all.
+wins), which is the right trade-off for real-time audio/I/Q. Raw TX streams
+instead preserve unread samples and apply backpressure (`-RIG_ETIMEOUT` or a
+partial prefix write) when full. Codec-frame streams instead **drop the newest**
+incoming frame on the RX producer edge (overwriting would destroy frame
+alignment; see §4), and the blocking `rig_stream_write()` never drops at all.
 
 ---
 
@@ -997,9 +1031,16 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — the daemon calls the backend stream's drain
-  with a 1-second timeout. The backend determines what completion establishes
-  about radio playout.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives. To finish a server-side resampled
+  segment in sample order, tag the final UDP audio packet (or a
+  zero-length PCM packet) with `RIG_STREAM_TIME_FLAG_EOB`. Without EOB,
+  a successful TCP drain can leave a filter tail that is discarded on
+  close or carried into later audio. After a dropped burst start, the
+  feeder suppresses continuations until EOB or a new SOB or timed start.
+  If EOB is lost, plain packets remain indistinguishable from continuations.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):
@@ -1896,7 +1937,10 @@ declared via `caps_flags`:
   backend simulates it.
 
 PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT at the
-target and EOB unkeys ; otherwise the app drives PTT itself.
+target and EOB releases the burst claim. Otherwise the app drives PTT.
+On rate-converted streams a start marker alone does not flush earlier
+audio. End the previous segment with EOB or a successful local drain
+before starting a distinct burst.
 Targets beyond `tx_schedule_horizon_ms` are
 rejected at write time with `-RIG_EINVAL`; past targets transmit
 immediately and increment the `tx_late` counter. Apps schedule in

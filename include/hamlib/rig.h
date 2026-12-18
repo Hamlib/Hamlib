@@ -3770,13 +3770,40 @@ rig_stream_read(RIG *rig,
  * \brief Write \a buffer_size bytes of TX stream data.
  *
  * \a timeout_ms follows the same < 0 / 0 / > 0 convention as
- * rig_stream_read(). \a *bytes_written is set to the accepted byte count. \a
- * info, when non-NULL, carries a timed-burst target (seconds/picoseconds) and
- * SOB/EOB flags. A muted stream accepts the write for pacing but discards the
- * samples (nothing is transmitted).
+ * rig_stream_read(). PCM writes require a whole-frame \a buffer_size,
+ * preserve unread samples, and may accept a whole-frame prefix. Account for
+ * \a *bytes_written even on error and retry only the unaccepted suffix when
+ * the error permits. Acceptance does not guarantee that a sample has reached
+ * the radio.
  *
- * \return RIG_OK, or a negative error (-RIG_EINVAL on bad args, -RIG_ENAVAIL
- *         if timed TX is requested but unsupported).
+ * A non-NULL \a info can carry a scheduled time and burst flags. The time and
+ * SOB belong to the first accepted sample and must be omitted on later
+ * retries. A local PCM write remembers its EOB across successful partial
+ * writes. When writing via netrigctl, keep EOB on each suffix retry so it
+ * travels with the last datagram. A zero-length write with EOB (with
+ * codec_frame_samples == 0 on codec streams) ends the accepted portion of a
+ * burst when discarding the rest of its input.
+ *
+ * Conversion may retain one bounded slice of accepted output while the TX
+ * ring is full. The consumer refills the ring from that slice as space
+ * becomes available. A rate converter can also need more input before it
+ * produces output. EOB seals the conversion segment and binds after its
+ * filter tail. For a distinct rate-converted burst, first end any previous
+ * segment with EOB or a successful local drain; a start marker alone does
+ * not flush the previous filter tail. A muted write acknowledges the input
+ * bytes for pacing, discards their samples and ignores their new burst
+ * flags. A muted retry of an outstanding local EOB suffix still completes
+ * the previous burst when it exhausts that suffix.
+ *
+ * A local resampler drain fences unmuted writes from the time drain is
+ * requested, even if it times out waiting for converter access. Retry
+ * drain to completion before writing again, or close the stream.
+ *
+ * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments
+ *         or a write during an unfinished local resampler drain,
+ *         -RIG_ETIMEOUT when converter admission or ring space times out
+ *         (zero bytes accepted), -RIG_ENAVAIL for unsupported timed TX or a
+ *         closing stream, -RIG_EIO for stream failure, or a backend error.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_write(RIG *rig,
@@ -3790,12 +3817,23 @@ rig_stream_write(RIG *rig,
 /*!
  * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 checks immediately. A backend
- * may provide its own drain operation. Completion need not include radio playout.
+ * For local PCM, calling drain settles an outstanding EOB at the accepted
+ * sample boundary and ends the current rate conversion segment, including
+ * when \a timeout_ms is zero. Hamlib submits any filter tail to the native
+ * TX ring before waiting for the ring or backend to drain.
+ * After a timeout, retry drain or close the stream. A write after a
+ * successful drain starts a fresh segment. For burst callers, setting
+ * RIG_STREAM_TIME_FLAG_EOB on the final write (or a zero-length PCM write)
+ * also finishes the segment in sample order, including over netrigctl UDP.
+ *
+ * For local resampler and default ring drains, a positive timeout bounds
+ * the wait in milliseconds, zero polls, and a negative value waits
+ * indefinitely. With netrigctl, the daemon applies its own timeout and
+ * drains the backend while keeping the segment open for incoming UDP audio.
+ * Completion need not include radio playout.
  *
  * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
- *         when TX is closing, -RIG_EIO on a reported TX delivery failure,
- *         or -RIG_EINVAL on bad arguments.
+ *         when closing, -RIG_EIO on a failed stream, or -RIG_EINVAL on bad args.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,
