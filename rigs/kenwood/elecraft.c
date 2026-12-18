@@ -379,15 +379,19 @@ int elecraft_open(RIG *rig)
         return -RIG_EINVAL;
     }
 
+    priv->elecraft_ai_mode = '\0';
+
     if (RIG_MODEL_XG3 != rig->caps->rig_model)
     {
-        /* get current AI state so it can be restored */
-        priv->trn_state = -1;
-        kenwood_get_trn(rig, &priv->trn_state);  /* ignore errors */
-        /* Currently we cannot cope with AI mode so turn it off in
-             case last client left it on */
-        kenwood_set_trn(rig,
-                        RIG_TRN_OFF); /* ignore status in case it's not supported */
+        char ai[4];
+
+        if (kenwood_safe_transaction(rig, "AI", ai, sizeof(ai), 3) == RIG_OK
+                && ai[2] >= '0' && ai[2] <= '9')
+        {
+            priv->elecraft_ai_mode = ai[2];
+        }
+
+        kenwood_set_trn(rig, RIG_TRN_OFF);
     }
 
     // For rigs like K3X vfo emulation need to set VFO_A to start
@@ -419,6 +423,13 @@ int elecraft_close(RIG *rig)
                       cmd,
                       rigerror(err));
         }
+    }
+
+    if (!no_restore_ai && priv->elecraft_ai_mode)
+    {
+        /* Hamlib's transceive enum does not distinguish the CAT AI modes. */
+        const char cmd[] = { 'A', 'I', priv->elecraft_ai_mode, '\0' };
+        kenwood_transaction(rig, cmd, NULL, 0);
     }
 
     return kenwood_close(rig);
