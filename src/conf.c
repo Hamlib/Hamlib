@@ -625,6 +625,13 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;//value format error
         }
 
+        if (val_i < 0 || val_i > 7)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: ptt_bitnum %ld is outside 0..7\n",
+                      __func__, val_i);
+            return -RIG_EINVAL;
+        }
+
         pttp->parm.cm108.ptt_bitnum = val_i;
         rp->parm.cm108.ptt_bitnum = val_i;
         rs->pttport_deprecated.parm.cm108.ptt_bitnum = val_i;
