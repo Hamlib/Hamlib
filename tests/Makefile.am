@@ -140,8 +140,13 @@ endif
 # Document linking testsecurity with MinGW
 ### testsecurity_LDFLAGS = $(WINEXELDFLAGS)
 
+# Explicit build only. This diagnostic sends silent audio to an IC-9700.
+EXTRA_PROGRAMS = icomtxsmoke
+icomtxsmoke_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
+icomtxsmoke_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
+
 if HTML_MATRIX
-EXTRA_PROGRAMS = rigmatrix
+EXTRA_PROGRAMS += rigmatrix
 # rigmatrix needs libgd
 rigmatrix_LDFLAGS = -lgd -lz
 rigmatrix.html: rigmatrix_head.html rigmatrix listrigs rigctl

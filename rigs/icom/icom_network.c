@@ -735,6 +735,11 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
 
         if (sent < 0)
         {
+            if (icom_network_tx_stopped(st) || icom_network_stream_ended(st))
+            {
+                return -RIG_ENAVAIL;
+            }
+
             /* Logged once: this runs per wire frame, so a persistent fault
              * would otherwise flood the log. The total is reported when the
              * stream closes. */
@@ -745,6 +750,10 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
 
             st->tx_send_errors++;
             status = -RIG_EIO;
+            /* A later fragment may itself have to wait for the socket. */
+            pthread_mutex_lock(&st->stream->ringbuf.lock);
+            st->tx_dispatch_status = -RIG_EIO;
+            pthread_mutex_unlock(&st->stream->ringbuf.lock);
         }
 
         off += chunk;
@@ -797,6 +806,11 @@ static void *icom_network_tx_thread(void *arg)
 
         if (send_ret == -RIG_ENAVAIL)
         {
+            if (!icom_network_tx_stopped(st) && !icom_network_stream_ended(st))
+            {
+                stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            }
+
             break;
         }
 
@@ -804,8 +818,7 @@ static void *icom_network_tx_thread(void *arg)
 
         if (st->tx_dispatch_status == -RIG_ETIMEOUT)
         {
-            st->tx_dispatch_status = send_ret == RIG_OK && !st->tx_send_errors
-                                     ? RIG_OK : -RIG_EIO;
+            st->tx_dispatch_status = send_ret;
         }
 
         pthread_mutex_unlock(&st->stream->ringbuf.lock);

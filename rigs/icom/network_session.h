@@ -161,6 +161,18 @@ void icom_network_session_test_fail_socket(struct icom_network_session *s,
 void icom_network_session_test_fail_next_audio_send(
     struct icom_network_session *s);
 
+/* Script original TX attempts. The clock and error hooks run under the audio
+ * lock. The wait checkpoint runs unlocked. Keep ctx alive through completion. */
+struct icom_network_tx_test_io
+{
+    void *ctx;
+    int64_t (*now)(void *ctx);
+    int (*error)(void *ctx, const uint8_t *packet, size_t length);
+    void (*wait)(void *ctx);
+};
+void icom_network_session_test_tx_io(struct icom_network_session *s,
+                                     const struct icom_network_tx_test_io *io);
+
 /* Move a socket's last-heard time into the past, so a test can say exactly
  * how close each socket is to its liveness timeout instead of waiting for
  * traffic to settle. */
@@ -256,9 +268,9 @@ int icom_network_audio_recv(struct icom_network_session *s,
 int icom_network_audio_send(struct icom_network_session *s,
                             unsigned generation, const unsigned char *buf,
                             size_t length);
-/* Send one TX audio fragment while verifying tx_epoch and optional allow_send()
- * under the audio socket lock, before assigning a sequence or caching replay
- * state. Returns -RIG_ENAVAIL when fenced or disallowed. */
+/* Submit one fragment, checking tx_epoch and allow_send under the audio lock
+ * on every attempt. Returns payload bytes, -RIG_ENAVAIL when fenced, or
+ * -RIG_ETIMEOUT when transient errors exhaust the local retry budget. */
 int icom_network_audio_tx_send(struct icom_network_session *s,
                                unsigned generation, uint64_t tx_epoch,
                                const unsigned char *buf, size_t length,
