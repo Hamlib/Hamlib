@@ -2559,6 +2559,7 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     char levelbuf[16];
     int kenwood_val;
     float pwr;
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -2599,6 +2600,19 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         break;
 
     case RIG_LEVEL_ATT:
+        if (priv->is_k3s)
+        {
+            if (val.i != 0 && val.i != 5 && val.i != 10 && val.i != 15)
+            {
+                return -RIG_EINVAL;
+            }
+
+            /* RA01 preserves the saved per-band ON level (Elecraft G5, RA). */
+            int setting = val.i == 10 && priv->has_k3s_ra01 ? 1 : val.i;
+            SNPRINTF(levelbuf, sizeof(levelbuf), "RA%02d", setting);
+            break;
+        }
+
         if (val.i == 0)
         {
             SNPRINTF(levelbuf, sizeof(levelbuf), "RA00");
@@ -2909,6 +2923,24 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         if (retval != RIG_OK)
         {
             return retval;
+        }
+
+        if (priv->is_k3s)
+        {
+            if (strspn(levelbuf + 2, "0123456789") != 2)
+            {
+                return -RIG_EPROTO;
+            }
+
+            lvl = atoi(levelbuf + 2);
+
+            if (lvl != 0 && lvl != 1 && lvl != 5 && lvl != 10 && lvl != 15)
+            {
+                return -RIG_EPROTO;
+            }
+
+            val->i = lvl == 1 ? 10 : lvl;
+            return RIG_OK;
         }
 
         sscanf(levelbuf + 2, "%d", &lvl);

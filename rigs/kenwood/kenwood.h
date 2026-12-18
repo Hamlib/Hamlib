@@ -173,6 +173,7 @@ struct kenwood_priv_data
     bool is_k2;
     bool is_k3;
     bool is_k3s;
+    bool has_k3s_ra01;
     bool is_kx3;
     bool is_kx2;
     bool is_k4;
