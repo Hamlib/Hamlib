@@ -584,6 +584,16 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
     /* Skip the command string */
     bufptr += strlen(cmd);
 
+    if ((RIG_IS_K3 || RIG_IS_K3S) && rvp == 'M')
+    {
+        /* Before MCU 3.76, IC cannot report squelch (K3 firmware notes). */
+        struct kenwood_priv_data *priv = STATE(rig)->priv;
+        priv->has_k3_squelch_status = buf[2] == 'M' && strlen(bufptr) == 5
+            && strspn(bufptr, "0123456789") == 2 && bufptr[2] == '.'
+            && strspn(bufptr + 3, "0123456789") == 2
+            && strcmp(bufptr, "03.76") >= 0 && strcmp(bufptr, "99.99") != 0;
+    }
+
     /* Skip leading zero(s) as the revision number has the format of: "04.67" */
     while (*bufptr == '0') { bufptr++; }
 

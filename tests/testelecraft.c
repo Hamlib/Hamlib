@@ -240,6 +240,94 @@ static void *run_peer(void *arg)
     return NULL;
 }
 
+static int test_k3_dcd(void)
+{
+    static const char *commands[] = { "IC;", "IC;", "IC;", "IC;", "IC;", "IC;" };
+    static const char *responses[] =
+    {
+        "IC\x80\x88\x84\xc0\x80;", "IC\x80\x88\x84\xc0\x90;",
+        "IC\x80\x89\x84\xc0\x88;", "IC\x80\x88\x84\xc0\x80;",
+        "IC\xc0\x88\x84\xc0\x80;", "IC\x80x\x84\xc0\x80;"
+    };
+    static const vfo_t vfos[] =
+    {
+        RIG_VFO_CURR, RIG_VFO_CURR, RIG_VFO_B, RIG_VFO_SUB, RIG_VFO_A, RIG_VFO_A
+    };
+    static const int expected[] =
+    {
+        RIG_DCD_ON, RIG_DCD_OFF, RIG_DCD_OFF,
+        -RIG_ENAVAIL, -RIG_ENAVAIL, -RIG_EPROTO
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    dcd_t state = RIG_DCD_OFF;
+
+    if (rig->caps->get_dcd(rig, RIG_VFO_CURR, &state) != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "K3 DCD should be unavailable on older firmware\n");
+        failed = 1;
+    }
+
+    priv->has_k3_squelch_status = true;
+
+    for (size_t i = 0; i < peer.count; i++)
+    {
+        state = RIG_DCD_OFF;
+        int retval = rig->caps->get_dcd(rig, vfos[i], &state);
+
+        if (retval != (expected[i] < 0 ? expected[i] : RIG_OK)
+                || (expected[i] >= 0 && state != expected[i]))
+        {
+            fprintf(stderr, "K3 DCD case %zu: expected %d, got result %d, state %d\n",
+                    i, expected[i], retval, state);
+            failed = 1;
+        }
+    }
+
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
+}
+
 static int test_k3_agc_and_nb(void)
 {
     static const char *commands[] =
@@ -4035,6 +4123,12 @@ int main(void)
 
     if (run_case("transmit-split-on", "FR0;", "FT1;", "TQ1;", RIG_OK,
                  RIG_VFO_B, RIG_VFO_MAIN, RIG_VFO_B) != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3_dcd() != 0)
     {
         failed = 1;
         goto cleanup;
