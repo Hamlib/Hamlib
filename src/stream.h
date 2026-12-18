@@ -88,6 +88,11 @@ struct rig_stream
                                      * and the ring, NULL on a native stream.
                                      * The ring always holds the CONSUMER's
                                      * format: requested for RX, native for TX. */
+    /* Protected by ringbuf.lock. A conversion owner works outside the mutex;
+     * a timed-out drain keeps the segment fenced until a retry succeeds. */
+    int conv_busy;
+    int tx_draining;
+    uint64_t drained_segments;      /* Identifies the segment joined by a drain */
     struct rig_stream_ringbuf ringbuf;
     HAMLIB_ATOMIC int active;          /* 1 = running, 0 = closed */
     HAMLIB_ATOMIC int paused;          /* 1 = backend I/O stopped */
@@ -159,6 +164,7 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
      * Bounded, drop-oldest; consumers block on write_event_available. */
@@ -230,11 +236,31 @@ void rig_stream_state_cleanup(struct rig_stream_state *state);
 int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
                             int count);
 
+enum stream_tx_wait_result
+{
+    STREAM_TX_DATA,
+    STREAM_TX_TARGET,
+    STREAM_TX_PAUSED,
+    STREAM_TX_STOPPED,
+    STREAM_TX_TIMEOUT
+};
+
+/* Caller holds ringbuf.lock and requests min_bytes > 0. Nothing is consumed.
+ * With check_targets set, any bound target takes priority over data, even
+ * before its sample index is reached. Pop the next target and clear
+ * check_targets while holding it. Negative timeouts wait indefinitely,
+ * zero polls without counting underruns, and positive values are in ms. */
+enum stream_tx_wait_result stream_tx_wait_locked(struct rig_stream *stream,
+        size_t min_bytes, int check_targets, int timeout_ms);
+
 /* Wait for the ring and optional worker status under ringbuf.lock.
  * The worker sets -RIG_ETIMEOUT while it owns a dequeued frame, then RIG_OK
  * on completion or a delivery error. NULL waits for the ring alone. */
 int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
                       const int *dispatch_status);
+
+/* rigctld's TCP drain request has no ordered end marker for its UDP samples. */
+int stream_drain_passive(RIG *rig, rig_stream_t *stream, int timeout_ms);
 
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring

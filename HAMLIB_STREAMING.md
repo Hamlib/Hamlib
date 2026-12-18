@@ -560,8 +560,21 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  If Hamlib resamples TX locally, `RIG_STREAM_TIME_FLAG_EOB` on the final
+  write (or a zero-length PCM write) finishes the conversion segment in sample
+  order and binds `EOB` after the filter tail, refilling the ring as the
+  consumer makes room. For non-`EOB` callers, the first local drain call
+  ends the current segment, even with a zero timeout. Hamlib places the
+  resampler tail into the ring in order as space becomes available.
+  Unmuted writes return `-RIG_EINVAL` while that drain is unfinished, even
+  if the drain timed out before taking ownership of the converter. On
+  `-RIG_ETIMEOUT`, retry drain with the same handle or close it to discard
+  pending data. Once drain succeeds, the next write starts a fresh
+  resampler segment. Native PCM and format- or channel-only conversion use
+  the ordinary ring or backend drain. Dummy waits for scheduled PCM
+  and burst targets, including PTT release on EOB. Backend completion
+  need not include radio playout.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -997,9 +1010,16 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — the daemon calls the backend stream's drain
-  with a 1-second timeout. The backend determines what completion establishes
-  about radio playout.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives. To finish a server-side resampled
+  segment in sample order, tag the final UDP audio packet (or a
+  zero-length PCM packet) with `RIG_STREAM_TIME_FLAG_EOB`. Without EOB,
+  a successful TCP drain can leave a filter tail that is discarded on
+  close or carried into later audio. After a dropped burst start, the
+  feeder suppresses continuations until EOB or a new SOB or timed start.
+  If EOB is lost, plain packets remain indistinguishable from continuations.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):
@@ -1896,7 +1916,10 @@ declared via `caps_flags`:
   backend simulates it.
 
 PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT at the
-target and EOB unkeys ; otherwise the app drives PTT itself.
+target and EOB releases the burst claim. Otherwise the app drives PTT.
+On rate-converted streams a start marker alone does not flush earlier
+audio. End the previous segment with EOB or a successful local drain
+before starting a distinct burst.
 Targets beyond `tx_schedule_horizon_ms` are
 rejected at write time with `-RIG_EINVAL`; past targets transmit
 immediately and increment the `tx_late` counter. Apps schedule in

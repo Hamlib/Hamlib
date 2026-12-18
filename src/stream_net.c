@@ -486,7 +486,10 @@ int rig_stream_net_send_data(struct rig_stream_net_session *sess,
         stream_time_block_pack(&blk, pkt + RIG_STREAM_HEADER_SIZE);
     }
 
-    memcpy(pkt + RIG_STREAM_HEADER_SIZE + block, data, len);
+    if (len > 0)
+    {
+        memcpy(pkt + RIG_STREAM_HEADER_SIZE + block, data, len);
+    }
 
     size_t total = RIG_STREAM_HEADER_SIZE + block + len;
     ssize_t sent = sendto(sess->udp_sock, (const char *)pkt, total, 0,
