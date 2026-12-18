@@ -69,6 +69,7 @@ extern struct rig_caps nrd545_caps;
 extern struct rig_caps nrd525_caps;
 extern struct rig_caps jst145_caps;
 extern struct rig_caps jst245_caps;
+extern struct rig_caps ray152_caps;
 
 
 #endif /* _JRC_H */
