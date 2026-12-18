@@ -165,6 +165,7 @@ EXTRA_DIST = \
 	testctlptt.sh \
 	testroutingaccess.sh \
 	testrotctld.pl \
+	testrotctlsendcmd.py \
 	testrotctlsendcmd.sh \
 	make/README.md
 
