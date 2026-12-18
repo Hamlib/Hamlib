@@ -1470,7 +1470,17 @@ int rotctl_parse(ROT *my_rot, FILE *fin, FILE *fout, const char *argv[],
 
     pthread_mutex_unlock(&rot_mutex);
 
-    if (retcode == -RIG_EIO) { return retcode; }
+    if (retcode == -RIG_EIO)
+    {
+        /* rotctld drops the connection, rotctl reports it and stops */
+        if (!(interactive && !prompt))
+        {
+            fprintf(fout, "error = %s\n", rigerror(retcode));
+            fflush(fout);
+        }
+
+        return retcode;
+    }
 
     if (retcode != RIG_OK)
     {
