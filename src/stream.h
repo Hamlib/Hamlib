@@ -104,6 +104,13 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Optional cooperative cancellation callback invoked with
+     * stream->ringbuf.lock held at most once on the first terminal transition
+     * (closing in stream_teardown() or failed in stream_mark_failed()), before
+     * waiters are woken and before backend stream_close() runs. Must be
+     * non-blocking and must not wait on backend I/O, join threads, or acquire
+     * any lock that can nest around ringbuf.lock. */
+    void (*cancel)(struct rig_stream *stream);
     HAMLIB_ATOMIC int
     gap_count;        /* Radio-side packet gaps detected by backend */
 

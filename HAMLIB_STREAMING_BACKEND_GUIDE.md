@@ -292,6 +292,7 @@ buffer is already allocated and active.
 | `stream->conversions` | `int`                     | Active `RIG_STREAM_CONV_*` stages (informational; 0 = native) |
 | `stream->ringbuf`   | `struct rig_stream_ringbuf` | Ring buffer for sample data          |
 | `stream->backend_priv` | `void *`                 | Your per-stream state (you set this) |
+| `stream->cancel`    | `void (*)(struct rig_stream *)` | Optional non-blocking cancel hook invoked at most once under `ringbuf.lock` on close or failure, before waiters wake and before `stream_close()` |
 | `stream->id`        | `int`                       | Unique ID within the stream type     |
 | `stream->active`    | `HAMLIB_ATOMIC int`         | 1 while stream is open               |
 | `stream->paused`    | `HAMLIB_ATOMIC int`         | 1 when paused by app/frontend        |

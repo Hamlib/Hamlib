@@ -66,11 +66,26 @@ int rig_stream_state_init(struct rig_stream_state **state)
 }
 
 
+/* Caller holds stream->ringbuf.lock. Invoke the backend's cooperative
+ * cancellation hook at most once on the first terminal transition so late
+ * failures cannot touch backend_priv while stream_close() tears it down. */
+static void stream_cancel_locked(struct rig_stream *stream)
+{
+    void (*cancel)(struct rig_stream *) = stream->cancel;
+    stream->cancel = NULL;
+
+    if (cancel)
+    {
+        cancel(stream);
+    }
+}
+
 /* Quiescent teardown of a single stream that the caller has already removed
- * from the registry. Marks it closing, wakes and waits out any blocked
- * rig_stream_read()/rig_stream_wait_write_status() caller, runs the backend
- * close hook (which joins the backend I/O thread), then destroys the ring and
- * condvars and frees the stream. The backend hook runs with no lock held. */
+ * from the registry. Marks it closing, runs any backend cancel hook, wakes
+ * and waits out any blocked rig_stream_read()/rig_stream_wait_write_status()
+ * caller, runs the backend close hook (which joins the backend I/O thread),
+ * then destroys the ring and condvars and frees the stream. The backend close
+ * hook runs with no lock held. */
 static int stream_teardown(struct rig_stream_state *ss,
                            struct rig_stream *stream)
 {
@@ -82,6 +97,7 @@ static int stream_teardown(struct rig_stream_state *ss,
     pthread_mutex_lock(&stream->ringbuf.lock);
     stream->active = 0;
     stream->ringbuf.closing = 1;
+    stream_cancel_locked(stream);
     stream->write_event_closing = 1;
     pthread_cond_broadcast(&stream->ringbuf.data_available);
     pthread_cond_broadcast(&stream->write_event_available);
@@ -2610,6 +2626,7 @@ void stream_mark_failed(struct rig_stream *stream, unsigned int reason)
     {
         stream->ringbuf.failed = 1;
         stream->fail_reason = reason;
+        stream_cancel_locked(stream);
     }
 
     pthread_cond_broadcast(&stream->ringbuf.data_available);
