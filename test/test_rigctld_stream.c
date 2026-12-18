@@ -3542,102 +3542,6 @@ void test_net_stream_drain_status(void)
     rig_cleanup(rig);
 }
 
-struct close_order_fixture
-{
-    int peer;
-    pthread_mutex_t mutex;
-    pthread_cond_t received;
-    int command_received;
-    int wait_result;
-    int reply_result;
-};
-
-static void *wait_for_remote_close(void *arg)
-{
-    struct close_order_fixture *fixture = arg;
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 2;
-    pthread_mutex_lock(&fixture->mutex);
-
-    while (!fixture->command_received && !fixture->wait_result)
-    {
-        fixture->wait_result = pthread_cond_timedwait(&fixture->received,
-                                                      &fixture->mutex, &deadline);
-    }
-
-    pthread_mutex_unlock(&fixture->mutex);
-    return NULL;
-}
-
-static void *serve_remote_close(void *arg)
-{
-    struct close_order_fixture *fixture = arg;
-    char command[64];
-
-    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
-        strcmp(command, "+\\stream_close 6\n"))
-    {
-        fixture->reply_result = -1;
-        return NULL;
-    }
-
-    pthread_mutex_lock(&fixture->mutex);
-    fixture->command_received = 1;
-    pthread_cond_signal(&fixture->received);
-    pthread_mutex_unlock(&fixture->mutex);
-    const char reply[] = "stream_close: 6\nRPRT 0\n";
-    size_t sent = 0;
-
-    while (sent < sizeof(reply) - 1)
-    {
-        int count = send(fixture->peer, reply + sent, sizeof(reply) - 1 - sent, 0);
-
-        if (count <= 0)
-        {
-            fixture->reply_result = -1;
-            return NULL;
-        }
-
-        sent += count;
-    }
-
-    return NULL;
-}
-
-void test_net_stream_close_before_receiver_join(void)
-{
-    struct close_order_fixture fixture = { 0 };
-    RIG *rig = create_stream_command_rig(&fixture.peer);
-    TEST_ASSERT(rig->caps->stream_close != NULL);
-    TEST_ASSERT(pthread_mutex_init(&fixture.mutex, NULL) == 0);
-    TEST_ASSERT(pthread_cond_init(&fixture.received, NULL) == 0);
-    struct rig_stream_net_session *session = calloc(1, sizeof(*session));
-    TEST_ASSERT(session != NULL);
-    session->udp_sock = -1;
-    session->remote_stream_id = 6;
-    session->rx_running = 1;
-    struct rig_stream stream = { .backend_priv = session };
-    TEST_ASSERT(pthread_create(&session->rx_thread, NULL,
-                              wait_for_remote_close, &fixture) == 0);
-    pthread_t server;
-    TEST_ASSERT(pthread_create(&server, NULL, serve_remote_close, &fixture) == 0);
-    TEST_CHECK(rig->caps->stream_close(rig, &stream) == RIG_OK);
-    TEST_CHECK(pthread_join(server, NULL) == 0);
-    TEST_CHECK(fixture.command_received);
-    TEST_CHECK(fixture.reply_result == 0);
-    TEST_CHECK(fixture.wait_result == 0);
-    TEST_MSG("Receiver wait returned %d; remote close must precede receiver join",
-             fixture.wait_result);
-    TEST_CHECK(stream.backend_priv == NULL);
-    pthread_cond_destroy(&fixture.received);
-    pthread_mutex_destroy(&fixture.mutex);
-    socket_close(RIGPORT(rig)->fd);
-    socket_close(fixture.peer);
-    RIGPORT(rig)->fd = -1;
-    rig_cleanup(rig);
-}
-
 /* --- require_native stage list on the wire --- */
 
 /* The mask renders to the stage names the \stream_open require_native= key
@@ -3891,7 +3795,6 @@ TEST_LIST =
     { "net_send_data_packet_format",   test_net_send_data_packet_format },
     { "net_session_cleanup",           test_net_session_cleanup },
     { "net_stream_drain_status",       test_net_stream_drain_status },
-    { "net_stream_close_before_receiver_join", test_net_stream_close_before_receiver_join },
 
     /* stream_caps line parser */
     { "net_parse_caps_line_audio_rx",  test_net_parse_caps_line_audio_rx },

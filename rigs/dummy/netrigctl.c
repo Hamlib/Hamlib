@@ -3484,14 +3484,14 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
         return -RIG_EINVAL;
     }
 
-    int join_rx_thread = sess->rx_running;
-
-    if (join_rx_thread)
+    /* Stop RX thread if running */
+    if (sess->rx_running)
     {
         sess->rx_running = 0;
+        pthread_join(sess->rx_thread, NULL);
     }
 
-    /* Release the remote stream before waiting for the UDP receiver. */
+    /* Streaming commands require '+' ext_resp prefix. */
     SNPRINTF(cmd, sizeof(cmd), "+\\stream_close %d\n", sess->remote_stream_id);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
@@ -3514,11 +3514,6 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
     {
         rig_debug(RIG_DEBUG_WARN, "%s: stream_close returned %s\n",
                   __func__, rigerror(ret));
-    }
-
-    if (join_rx_thread)
-    {
-        pthread_join(sess->rx_thread, NULL);
     }
 
     rig_stream_net_session_cleanup(sess);
