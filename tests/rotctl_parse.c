@@ -751,6 +751,31 @@ int rotctl_parse(ROT *my_rot, FILE *fin, FILE *fout, const char *argv[],
                 {
                     *nl = '\0';    /* chomp */
                 }
+                else if (strlen(arg1) == MAXARGSZ - 1)
+                {
+                    int c = fgetc(fin);
+
+                    /* too long for arg1: drop the line, don't run a prefix */
+                    if (c != 0xa && c != EOF)
+                    {
+                        while (c != 0xa && c != EOF)
+                        {
+                            c = fgetc(fin);
+                        }
+
+                        if (prompt)
+                        {
+                            fprintf(fout, "error = %s\n", rigerror(-RIG_EINVAL));
+                        }
+                        else
+                        {
+                            fprintf(fout, NETROTCTL_RET "%d\n", -RIG_EINVAL);
+                        }
+
+                        fflush(fout);
+                        return 2;
+                    }
+                }
 
                 p1 = arg1[0] == ' ' ? arg1 + 1 : arg1;
             }
