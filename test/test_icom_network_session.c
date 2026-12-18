@@ -837,6 +837,198 @@ void test_session_civ_pings_alone_are_link_timeout(void)
     mock_stop(&mock);
 }
 
+struct retry_script
+{
+    int errors[3], attempts, waits;
+    int64_t now;
+    int step;
+    uint8_t packet[64];
+    size_t length;
+    struct mock_server *mock;
+};
+
+static int64_t retry_now(void *ctx)
+{
+    return ((struct retry_script *)ctx)->now;
+}
+
+static int retry_error(void *ctx, const uint8_t *packet, size_t length)
+{
+    struct retry_script *script = ctx;
+
+    if (script->attempts == 0)
+    {
+        TEST_ASSERT(length <= sizeof(script->packet));
+        memcpy(script->packet, packet, length);
+        script->length = length;
+    }
+    else if (TEST_CHECK(length == script->length))
+    {
+        TEST_CHECK(memcmp(script->packet, packet, length) == 0);
+    }
+
+    int attempt = script->attempts++;
+    return attempt < 3 ? script->errors[attempt] : 0;
+}
+
+static int wait_for_audio_packets(struct mock_server *mock, int count)
+{
+    for (int i = 0; i < 3000 && mock->audio_tx_packets < count; i++)
+    {
+        hl_usleep(1000);
+    }
+
+    return mock->audio_tx_packets == count;
+}
+
+static void retry_wait(void *ctx)
+{
+    struct retry_script *script = ctx;
+    struct mock_server *mock = script->mock;
+
+    if (mock && !script->waits)
+    {
+        uint16_t seq = icom_network_get_le16(script->packet +
+                                             ICOM_NETWORK_OFF_SEQUENCE);
+        int idles = mock->audio_idle_count;
+        /* The second request in this datagram proves the pending one was
+         * processed before the retry is released. */
+        mock->audio_retransmit_sequence = seq;
+        mock->audio_retransmit_last = seq - 1;
+        mock->ask_audio_retransmit = 1;
+        TEST_CHECK(wait_for_audio_packets(mock, 2));
+        TEST_CHECK(mock->audio_tx_sequences[1] == seq - 1);
+        TEST_CHECK(mock->audio_idle_count == idles);
+    }
+
+    script->waits++;
+    script->now += script->step;
+}
+
+static void test_session_audio_retry(void)
+{
+#ifdef __MINGW32__
+    const int full = WSAENOBUFS;
+#else
+    const int full = ENOBUFS;
+#endif
+    const int busy = TEST_TRANSIENT_SOCKET_ERROR;
+    const struct
+    {
+        const char *name;
+        int errors[3], step, result, attempts, waits;
+    } cases[] =
+    {
+        { "before deadline", { busy }, 9, 16, 2, 1 },
+        { "still busy after readiness", { busy, busy }, 1, 16, 3, 2 },
+        { "no buffers", { full }, 1, 16, 2, 1 },
+        { "original deadline", { busy, busy }, 5, -RIG_ETIMEOUT, 2, 2 },
+        { "late wake", { full }, 11, -RIG_ETIMEOUT, 1, 1 },
+        { "hard error", { TEST_HARD_SOCKET_ERROR }, 1, -RIG_EIO, 1, 0 },
+#ifdef __MINGW32__
+        { "interrupted", { WSAEINTR }, 1, -RIG_EIO, 1, 0 },
+#else
+        { "interrupted", { EINTR }, 1, 16, 2, 0 },
+#endif
+    };
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    unsigned generation;
+    uint8_t audio[16] = { 0x46 };
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation)
+                == RIG_OK);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        TEST_CASE(cases[i].name);
+        struct retry_script script = { .step = cases[i].step };
+        struct icom_network_tx_test_io io = { &script, retry_now, retry_error, retry_wait };
+        memcpy(script.errors, cases[i].errors, sizeof(script.errors));
+        icom_network_session_test_tx_io(s, &io);
+        TEST_CHECK(icom_network_audio_send(s, generation, audio, sizeof(audio))
+                   == cases[i].result);
+        TEST_CHECK(script.attempts == cases[i].attempts);
+        TEST_CHECK(script.waits == cases[i].waits);
+        TEST_CHECK(icom_network_get_le16(script.packet + ICOM_NETWORK_OFF_SEQUENCE) == i
+                   + 1);
+        TEST_CHECK(icom_network_get_be16(script.packet +
+                                         ICOM_NETWORK_AUDIO_OFF_SEND_SEQ) == i);
+    }
+
+    icom_network_session_test_tx_io(s, NULL);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+static void test_session_audio_retry_replay(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    unsigned generation;
+    uint8_t audio[16] = { 0x22 };
+    struct retry_script script = { .errors = { TEST_TRANSIENT_SOCKET_ERROR },
+               .mock = &mock, .step = 1
+    };
+    struct icom_network_tx_test_io io = { &script, retry_now, retry_error, retry_wait };
+
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation)
+                == RIG_OK);
+    TEST_ASSERT(icom_network_audio_send(s, generation, audio, sizeof(audio)) == 16);
+    TEST_ASSERT(wait_for_audio_packets(&mock, 1));
+    icom_network_session_test_tx_io(s, &io);
+    audio[0]++;
+    TEST_CHECK(icom_network_audio_send(s, generation, audio, sizeof(audio)) == 16);
+    TEST_CHECK(script.attempts == 2);
+    TEST_ASSERT(wait_for_audio_packets(&mock, 3));
+
+    /* The expired packet leaves a hole between two replayable packets. */
+    struct retry_script expired = { .errors = { TEST_TRANSIENT_SOCKET_ERROR },
+               .step = 10
+    };
+    io.ctx = &expired;
+    icom_network_session_test_tx_io(s, &io);
+    TEST_CHECK(icom_network_audio_send(s, generation, audio, sizeof(audio))
+               == -RIG_ETIMEOUT);
+    icom_network_session_test_tx_io(s, NULL);
+    audio[0]++;
+    TEST_CHECK(icom_network_audio_send(s, generation, audio, sizeof(audio)) == 16);
+    TEST_ASSERT(wait_for_audio_packets(&mock, 4));
+    int idles = mock.audio_idle_count;
+    mock.audio_retransmit_sequence = 2;
+    mock.audio_retransmit_last = 4;
+    mock.ask_audio_retransmit = 1;
+    TEST_ASSERT(wait_for_audio_packets(&mock, 6));
+
+    for (int i = 0; i < 3000 && mock.audio_idle_count == idles; i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(mock.audio_idle_count == idles + 1);
+    TEST_CHECK(mock.audio_idle_sequence == 3);
+
+    for (int i = 2; i <= 4; i += 2)
+    {
+        TEST_CHECK(mock.tx_datagram_length[i] == script.length);
+        TEST_CHECK(memcmp(mock.tx_datagram[i], script.packet, script.length) == 0);
+    }
+
+    TEST_CHECK(mock.audio_tx_sequences[5] == 4);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 #ifndef __MINGW32__
 static void test_session_high_audio_descriptor(void)
 {
@@ -885,8 +1077,14 @@ static void test_session_high_audio_descriptor(void)
             && TEST_CHECK(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX,
                           &generation) == RIG_OK))
     {
+        struct retry_script script = { .errors = { EAGAIN } };
+        struct icom_network_tx_test_io io = { &script, retry_now, retry_error, NULL };
+        icom_network_session_test_tx_io(s, &io);
         TEST_CHECK(icom_network_audio_send(s, generation, audio,
                                            sizeof(audio)) == (int)sizeof(audio));
+        TEST_CHECK(script.attempts == 2);
+        TEST_CHECK(wait_for_audio_packets(&mock, 1));
+        icom_network_session_test_tx_io(s, NULL);
         icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
     }
 
@@ -2729,5 +2927,7 @@ TEST_LIST =
     { "reconnect_refuses_old_audio_users", test_session_reconnect_refuses_old_audio_users },
     { "audio_users",                 test_session_audio_users },
     { "audio_send_succeeds_despite_receive_error", test_session_audio_send_succeeds_despite_receive_error },
+    { "audio_retry", test_session_audio_retry },
+    { "audio_retry_replay", test_session_audio_retry_replay },
     { NULL, NULL }
 };

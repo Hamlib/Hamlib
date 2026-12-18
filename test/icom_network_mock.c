@@ -263,9 +263,29 @@ static void mock_send_unsolicited(struct mock_server *m)
     if (m->audio_peer_length > 0 && m->ask_audio_retransmit)
     {
         uint16_t want = (uint16_t)m->audio_retransmit_sequence;
+        uint16_t last = (uint16_t)m->audio_retransmit_last;
 
-        pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
-            &want, 1, MOCK_SERVER_ID, m->audio_client_id);
+        if (last > want)
+        {
+            pl = ICOM_NETWORK_HEADER_LEN + 4;
+            icom_network_packet_build_header(packet, sizeof(packet), pl,
+                                             ICOM_NETWORK_PACKET_TYPE_RETRANSMIT, 0, MOCK_SERVER_ID,
+                                             m->audio_client_id);
+            icom_network_put_le16(packet + ICOM_NETWORK_HEADER_LEN, want);
+            icom_network_put_le16(packet + ICOM_NETWORK_HEADER_LEN + 2, last);
+        }
+        else if (last)
+        {
+            uint16_t requests[2] = { want, last };
+            pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
+                requests, 2, MOCK_SERVER_ID, m->audio_client_id);
+        }
+        else
+        {
+            pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
+                &want, 1, MOCK_SERVER_ID, m->audio_client_id);
+        }
+
         m->ask_audio_retransmit = 0;
 
         if (pl > 0)
@@ -880,6 +900,12 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
         {
             int idx = m->audio_tx_packets;
 
+            if (idx >= 0 && idx < 8 && (size_t)n <= sizeof(m->tx_datagram[0]))
+            {
+                memcpy(m->tx_datagram[idx], buf, (size_t)n);
+                m->tx_datagram_length[idx] = (size_t)n;
+            }
+
             if (packet.send_sequence < 4
                     && packet.payload_length <= sizeof(m->tx_audio[0])
                     && !m->tx_audio_length[packet.send_sequence])
@@ -1071,5 +1097,6 @@ void mock_request_audio_replay(struct mock_server *m, uint16_t sequence)
     for (int i = 0; i < 200 && m->ask_audio_retransmit; i++) { usleep(1000); }
 
     m->audio_retransmit_sequence = (int)sequence;
+    m->audio_retransmit_last = 0;
     m->ask_audio_retransmit = 1;
 }
