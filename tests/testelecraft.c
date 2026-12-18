@@ -240,6 +240,94 @@ static void *run_peer(void *arg)
     return NULL;
 }
 
+static int test_k3_dcd(void)
+{
+    static const char *commands[] = { "IC;", "IC;", "IC;", "IC;", "IC;", "IC;" };
+    static const char *responses[] =
+    {
+        "IC\x80\x88\x84\xc0\x80;", "IC\x80\x88\x84\xc0\x90;",
+        "IC\x80\x89\x84\xc0\x88;", "IC\x80\x88\x84\xc0\x80;",
+        "IC\xc0\x88\x84\xc0\x80;", "IC\x80x\x84\xc0\x80;"
+    };
+    static const vfo_t vfos[] =
+    {
+        RIG_VFO_CURR, RIG_VFO_CURR, RIG_VFO_B, RIG_VFO_SUB, RIG_VFO_A, RIG_VFO_A
+    };
+    static const int expected[] =
+    {
+        RIG_DCD_ON, RIG_DCD_OFF, RIG_DCD_OFF,
+        -RIG_ENAVAIL, -RIG_ENAVAIL, -RIG_EPROTO
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    dcd_t state = RIG_DCD_OFF;
+
+    if (rig->caps->get_dcd(rig, RIG_VFO_CURR, &state) != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "K3 DCD should be unavailable on older firmware\n");
+        failed = 1;
+    }
+
+    priv->has_k3_squelch_status = true;
+
+    for (size_t i = 0; i < peer.count; i++)
+    {
+        state = RIG_DCD_OFF;
+        int retval = rig->caps->get_dcd(rig, vfos[i], &state);
+
+        if (retval != (expected[i] < 0 ? expected[i] : RIG_OK)
+                || (expected[i] >= 0 && state != expected[i]))
+        {
+            fprintf(stderr, "K3 DCD case %zu: expected %d, got result %d, state %d\n",
+                    i, expected[i], retval, state);
+            failed = 1;
+        }
+    }
+
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
+}
+
 static int test_k3_agc_and_nb(void)
 {
     static const char *commands[] =
@@ -417,6 +505,106 @@ static int run_case(const char *name, const char *fr, const char *ft,
     }
 
     return 0;
+}
+
+static int test_k3s_attenuator(void)
+{
+    static const char *commands[] =
+    {
+        "RA;", "RA;", "RA;", "RA;", "RA;", "RA;", "RA;",
+        "RA00;", "ID;", "RA05;", "ID;", "RA10;", "ID;", "RA15;", "ID;",
+        "RA01;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "RA00;", "RA01;", "RA05;", "RA10;", "RA15;", "RA02;", "RA0x;",
+        NULL, "ID017;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;",
+        NULL, "ID017;"
+    };
+    static const int readbacks[] = { 0, 10, 5, 10, 15, -RIG_EPROTO, -RIG_EPROTO };
+    static const int settings[] = { 0, 5, 10, 15 };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3S);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->is_k3s = true;
+
+    for (size_t i = 0; i < sizeof(readbacks) / sizeof(readbacks[0]); i++)
+    {
+        value_t level = { .i = -1 };
+        int retval = rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, &level);
+        int expected = readbacks[i];
+
+        if (retval != (expected < 0 ? expected : RIG_OK)
+                || level.i != (expected < 0 ? -1 : expected))
+        {
+            fprintf(stderr, "K3S ATT reply %s: result %d, level %d\n",
+                    responses[i], retval, level.i);
+            failed = 1;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++)
+    {
+        value_t level = { .i = settings[i] };
+
+        if (rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, level) != RIG_OK)
+        {
+            fprintf(stderr, "K3S ATT set %d dB failed\n", level.i);
+            failed = 1;
+        }
+    }
+
+    priv->has_k3s_ra01 = true;
+    value_t ten_db = { .i = 10 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, ten_db) != RIG_OK;
+
+    value_t invalid = { .i = 7 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, invalid)
+              != -RIG_EINVAL;
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
 }
 
 static int test_k3_vfo_steps(void)
@@ -1241,6 +1429,83 @@ static int test_k4_power_control(void)
            || run_k4_power_control_case(1, 11000, "PC011H;")
            || run_k4_power_control_case(1, 50000, "PC050H;")
            || run_k4_power_control_case(1, 110000, "PC110H;");
+}
+
+static int run_k3_ai_restore_case(bool restore)
+{
+    static const char *commands[] =
+    {
+        "ID;", "K2;", "K22;", "OM;", "K2;", "K3;", "RVM;", "RVD;", "RVA;",
+        "RVR;", "RVF;", "AI;", "AI0;", "ID;", "K20;", "ID;", "AI2;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "ID017;", "K20;", NULL, "OM AP----------;", "K22;", "K30;",
+        "RVM05.67;", "RVD02.88;", "RVA99.99;", "RVR99.99;", "RVF01.26;",
+        "AI2;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]) - (restore ? 0 : 2),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->auto_power_on = 0;
+    STATE(rig)->auto_power_off = 0;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    const int saved_no_restore_ai = no_restore_ai;
+    no_restore_ai = !restore;
+    const int opened = rig->caps->rig_open(rig);
+    const int closed = opened == RIG_OK ? rig->caps->rig_close(rig) : opened;
+    no_restore_ai = saved_no_restore_ai;
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    if (opened != RIG_OK || closed != RIG_OK || peer.status != 0)
+    {
+        fprintf(stderr, "K3 AI restore %d: open %d, close %d, peer %d\n",
+                restore, opened, closed, peer.status);
+        return 1;
+    }
+
+    return 0;
 }
 
 static int run_k3_passband_readback(void)
@@ -3998,6 +4263,12 @@ int main(void)
     rig_register(&kx3_caps);
     rig_register(&kx2_caps);
 
+    if (run_k3_ai_restore_case(true) || run_k3_ai_restore_case(false))
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
     if (run_case("receive-vfo-a", "FR0;", "FT0;", "TQ0;", RIG_OK,
                  RIG_VFO_A, RIG_VFO_MAIN, RIG_VFO_A) != 0)
     {
@@ -4035,6 +4306,12 @@ int main(void)
 
     if (run_case("transmit-split-on", "FR0;", "FT1;", "TQ1;", RIG_OK,
                  RIG_VFO_B, RIG_VFO_MAIN, RIG_VFO_B) != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3_dcd() != 0)
     {
         failed = 1;
         goto cleanup;
@@ -4179,6 +4456,7 @@ int main(void)
              || test_k4_noise_blanker()
              || test_k4_vox();
 
+    if (!failed) { failed = test_k3s_attenuator(); }
     if (!failed) { failed = test_meters(); }
 
     if (!failed) { failed = test_k4_power_control(); }

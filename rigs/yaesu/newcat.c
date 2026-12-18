@@ -12044,8 +12044,8 @@ int newcat_set_clock(RIG *rig, int year, int month, int day, int hour, int min,
         RETURNFUNC2(err);
     }
 
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "DT2%c%04d%c",
-             utc_offset >= 0 ? '+' : '-', utc_offset, cat_term);
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "DT2%+05d%c", utc_offset,
+             cat_term);
 
     if (RIG_OK != (err = newcat_set_cmd(rig)))
     {

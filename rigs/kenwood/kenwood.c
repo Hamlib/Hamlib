@@ -330,7 +330,7 @@ static int kenwood_transaction_retry(RIG *rig, const char *cmdstr, char *data,
 
     if (RIG_IS_K4 && priv->k4_stream_unusable) { return -RIG_EIO; }
 
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
     /* Emulators don't need any post_write_delay */
     if (priv->is_emulation) { rp->post_write_delay = 0; }
@@ -450,7 +450,7 @@ transaction_write:
 
     if (!datasize && strncmp(cmdstr, "KY", 2) != 0)
     {
-        rs->transaction_active = 0;
+        rig_set_transaction_flag(rs, 0);
 
         // there are some commands that have problems with immediate follow-up
         // so we'll just ignore them
@@ -523,11 +523,12 @@ transaction_read:
         goto transaction_quit;
     }
 
-    // This fixes the case when some corrupt data is returned; it lets us be a
-    // little more robust about funky serial data. If the terminator is
-    // printable(usually ';'), then there should be no nonprintables in the
-    // message; if it isn't (usually '\r') then don't touch the message.
-    if (isprint(caps->cmdtrm))
+    /* Printable delimiters normally frame text. On the K3/K3S, IC embeds
+     * five high-bit status bytes (Elecraft G5, Table 4). */
+    const bool binary_status = (RIG_IS_K3 || RIG_IS_K3S)
+        && cmdstr && strcmp(cmdstr, "IC") == 0;
+
+    if (isprint(caps->cmdtrm) && !binary_status)
     {
         resp_len = remove_nonprint(buffer);
     }
@@ -786,7 +787,7 @@ transaction_quit:
         strncpy(priv->last_if_response, buffer, caps->if_len);
     }
 
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
     RETURNFUNC2(retval);
 }
 
@@ -1197,12 +1198,12 @@ static int k4_query(RIG *rig, const char *cmdstr, char *data, size_t datasize)
         return RIG_OK;
     }
 
-    STATE(rig)->transaction_active = 1;
+    rig_set_transaction_flag(STATE(rig), 1);
     if (priv->is_emulation) { RIGPORT(rig)->post_write_delay = 0; }
 
     deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
     retval = k4_query_reply(rig, command, reply, sizeof(reply), deadline);
-    STATE(rig)->transaction_active = 0;
+    rig_set_transaction_flag(STATE(rig), 0);
 
     if (retval == RIG_OK)
     {
@@ -6254,6 +6255,18 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
                 RETURNFUNC(retval);
             }
 
+            // A radio that never makes room (not keying) would hold the rig
+            // lock here for good; a stop or close asks us to give up.  A
+            // stop that came during the sleep or the query is waiting for
+            // the rig lock, so no more text may go out ahead of it.
+            if (rig_morse_abort_requested(rig))
+            {
+                rig_debug(RIG_DEBUG_VERBOSE,
+                          "%s: send abandoned, %d characters not sent\n",
+                          __func__, msg_len);
+                RETURNFUNC(RIG_OK);
+            }
+
             // If answer is "KY0;", there is space in buffer and we can proceed.
             // If answer is "KY1;", we have to wait a while
             // If answer is "KY2;", there is space in buffer and we aren't sending so we can proceed.
@@ -6263,8 +6276,9 @@ int kenwood_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 
             if (!strncmp(m2, "KY2", 3)) { break; }
 
-            if (!strncmp(m2, "KY1", 3)) { hl_usleep(50 * 1000); }
-            else { RETURNFUNC(-RIG_EINVAL); }
+            if (strncmp(m2, "KY1", 3) != 0) { RETURNFUNC(-RIG_EINVAL); }
+
+            hl_usleep(50 * 1000);
         }
 
         buff_len = msg_len > 24 ? 24 : msg_len;

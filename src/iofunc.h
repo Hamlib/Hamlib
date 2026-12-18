@@ -23,9 +23,20 @@
 #define _IOFUNC_H 1
  
 #include "hamlib/rig.h"
+#include "hamlib/port.h"
 
 extern HAMLIB_EXPORT(int) port_open(hamlib_port_t *p);
 extern HAMLIB_EXPORT(int) port_close(hamlib_port_t *p, rig_port_t port_type);
+static inline int port_uses_async_io(const hamlib_port_t *port)
+{
+    return __atomic_load_n(&port->asyncio, __ATOMIC_ACQUIRE);
+}
+
+static inline void port_set_async_io(hamlib_port_t *port, int enabled)
+{
+    __atomic_store_n(&port->asyncio, enabled, __ATOMIC_RELEASE);
+}
+
 /* Whoever calls port_prepare_async() closes the pipes with
  * port_cleanup_async(); port_close() leaves them open. */
 extern HAMLIB_EXPORT(int) port_prepare_async(hamlib_port_t *p);

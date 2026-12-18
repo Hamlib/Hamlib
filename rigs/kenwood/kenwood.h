@@ -173,11 +173,13 @@ struct kenwood_priv_data
     bool is_k2;
     bool is_k3;
     bool is_k3s;
+    bool has_k3s_ra01;
     bool is_kx3;
     bool is_kx2;
     bool is_k4;
     bool is_k4d;
     bool is_k4hd;
+    bool has_k3_squelch_status;
     bool k4_stream_unusable;
     bool k4_marker_pending;
     const char *k4_raw_fence;
@@ -193,6 +195,7 @@ struct kenwood_priv_data
     int datamodeA; // datamode status from get_mode or set_mode
     int datamodeB; // datamode status from get_mode or set_mode
     int question_mark_response_means_rejected; /* the question mark response has multiple meanings */
+    char elecraft_ai_mode;
     int save_k2_ext_lvl; // so we can restore to original
     int save_k3_ext_lvl; // so we can restore to original -- for future use if needed
     int voice_bank; /* last voice bank send for use by stop_voice_mem */

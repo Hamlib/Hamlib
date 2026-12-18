@@ -26,12 +26,35 @@
 #include "hamlib/config.h"
 #include "hamlib/rig.h"
 
-
-/*
- */
 #include <pthread.h>
-#define set_transaction_active(rig) {pthread_mutex_lock(&STATE(rig)->mutex_set_transaction);STATE(rig)->transaction_active = 1;}
-#define set_transaction_inactive(rig) {STATE(rig)->transaction_active = 0;pthread_mutex_unlock(&STATE(rig)->mutex_set_transaction);}
+
+#ifdef IN_HAMLIB
+#include "hamlib/rig_state.h"
+
+/* The caller holds mutex_set_transaction while waiting for its reply.
+ * The async reader must be able to report errors without taking that lock. */
+static inline int rig_transaction_active(const struct rig_state *rs)
+{
+    return __atomic_load_n(&rs->transaction_active, __ATOMIC_ACQUIRE);
+}
+
+static inline void rig_set_transaction_flag(struct rig_state *rs, int active)
+{
+    __atomic_store_n(&rs->transaction_active, active, __ATOMIC_RELEASE);
+}
+
+static inline void set_transaction_active(RIG *rig)
+{
+    pthread_mutex_lock(&STATE(rig)->mutex_set_transaction);
+    rig_set_transaction_flag(STATE(rig), 1);
+}
+
+static inline void set_transaction_inactive(RIG *rig)
+{
+    rig_set_transaction_flag(STATE(rig), 0);
+    pthread_mutex_unlock(&STATE(rig)->mutex_set_transaction);
+}
+#endif
 
 #if defined(IN_HAMLIB) && defined(__ANDROID__)
 #define pthread_cancel(x) ((void)0)
@@ -183,24 +206,33 @@ extern HAMLIB_EXPORT(char *)date_strget(char *buf, int buflen, int localtime);
 #define __FILENAME__ (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
 void errmsg(int err, char *s, const char *func, const char *file, int line);
 #define ERRMSG(err, s) errmsg(err,  s, __func__, __FILENAME__, __LINE__)
-#define ENTERFUNC {     ++STATE(rig)->depth;				\
-    rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s(%d):%s entered\n", hl_stars(STATE(rig)->depth), STATE(rig)->depth, __FILENAME__, __LINE__, __func__); \
-                  }
-#define ENTERFUNC2 {    rig_debug(RIG_DEBUG_VERBOSE, "%s(%d):%s entered\n", __FILENAME__, __LINE__, __func__); \
-                   }
-// we need to refer to rc just once as it 
-// could be a function call 
+#if defined(__GNUC__) || defined(__clang__)
+#define HAMLIB_DEPTH_INC(r) __atomic_add_fetch(&STATE(r)->depth, 1, __ATOMIC_RELAXED)
+#define HAMLIB_DEPTH_DEC(r) __atomic_fetch_sub(&STATE(r)->depth, 1, __ATOMIC_RELAXED)
+#else
+#define HAMLIB_DEPTH_INC(r) (++STATE(r)->depth)
+#define HAMLIB_DEPTH_DEC(r) (STATE(r)->depth--)
+#endif
+#define ENTERFUNC { \
+            int __hl_depth = HAMLIB_DEPTH_INC(rig); \
+            rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s(%d):%s entered\n", hl_stars(__hl_depth), __hl_depth, __FILENAME__, __LINE__, __func__); \
+        }
+#define ENTERFUNC2 { \
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d):%s entered\n", __FILENAME__, __LINE__, __func__); \
+        }
+// we need to refer to rc just once as it
+// could be a function call
 #define RETURNFUNC(rc) {do { \
-            int rctmp = rc; \
-            rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s(%d):%s returning(%ld) %s\n", hl_stars(STATE(rig)->depth), STATE(rig)->depth, __FILENAME__, __LINE__, __func__, (long int) (rctmp), rctmp<0?rigerror2(rctmp):""); \
-            --STATE(rig)->depth;					\
+            int rctmp = (rc); \
+            int __hl_depth = HAMLIB_DEPTH_DEC(rig); \
+            rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s(%d):%s returning(%ld) %s\n", hl_stars(__hl_depth), __hl_depth, __FILENAME__, __LINE__, __func__, (long int) (rctmp), rctmp < 0 ? rigerror2(rctmp) : ""); \
             return (rctmp); \
-            } while(0);}
+        } while (0);}
 #define RETURNFUNC2(rc) {do { \
-            int rctmp = rc; \
-            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d):%s returning2(%ld) %s\n",  __FILENAME__, __LINE__, __func__, (long int) (rctmp), rctmp<0?rigerror2(rctmp):""); \
+            int rctmp = (rc); \
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d):%s returning2(%ld) %s\n", __FILENAME__, __LINE__, __func__, (long int) (rctmp), rctmp < 0 ? rigerror2(rctmp) : ""); \
             return (rctmp); \
-            } while(0);}
+        } while (0);}
 
 #define CACHE_RESET rig_invalidate_cache(rig)
 

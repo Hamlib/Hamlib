@@ -36,14 +36,16 @@ typedef struct FIFO_RIG_s
     char data[HAMLIB_FIFO_SIZE];
     int head;
     int tail;
-    volatile int flush;  // flush flag for stop_morse
     pthread_mutex_t mutex;
 } FIFO_RIG;
 
 /* Function prototypes */
 void initFIFO(FIFO_RIG *fifo);
+void destroyFIFO(FIFO_RIG *fifo);
 void resetFIFO(FIFO_RIG *fifo);
+int hl_morse_char(char c);
 int hl_push(FIFO_RIG *fifo, const char *msg);
+int hl_push_locked(FIFO_RIG *fifo, const char *msg);
 int hl_pop(FIFO_RIG *fifo);
 int hl_peek(FIFO_RIG *fifo);
 

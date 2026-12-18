@@ -238,6 +238,7 @@ int elecraft_open(RIG *rig)
 
         // could also use K4; command
         priv->is_k3 = true;  // default to K3
+        priv->is_k3s = false;
 
         if (rig->caps->rig_model == RIG_MODEL_K4)
         {
@@ -379,15 +380,19 @@ int elecraft_open(RIG *rig)
         return -RIG_EINVAL;
     }
 
+    priv->elecraft_ai_mode = '\0';
+
     if (RIG_MODEL_XG3 != rig->caps->rig_model)
     {
-        /* get current AI state so it can be restored */
-        priv->trn_state = -1;
-        kenwood_get_trn(rig, &priv->trn_state);  /* ignore errors */
-        /* Currently we cannot cope with AI mode so turn it off in
-             case last client left it on */
-        kenwood_set_trn(rig,
-                        RIG_TRN_OFF); /* ignore status in case it's not supported */
+        char ai[4];
+
+        if (kenwood_safe_transaction(rig, "AI", ai, sizeof(ai), 3) == RIG_OK
+                && ai[2] >= '0' && ai[2] <= '9')
+        {
+            priv->elecraft_ai_mode = ai[2];
+        }
+
+        kenwood_set_trn(rig, RIG_TRN_OFF);
     }
 
     // For rigs like K3X vfo emulation need to set VFO_A to start
@@ -419,6 +424,13 @@ int elecraft_close(RIG *rig)
                       cmd,
                       rigerror(err));
         }
+    }
+
+    if (!no_restore_ai && priv->elecraft_ai_mode)
+    {
+        /* Hamlib's transceive enum does not distinguish the CAT AI modes. */
+        const char cmd[] = { 'A', 'I', priv->elecraft_ai_mode, '\0' };
+        kenwood_transaction(rig, cmd, NULL, 0);
     }
 
     return kenwood_close(rig);
@@ -575,6 +587,17 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
         return err;
     }
 
+    if ((RIG_IS_K3 || RIG_IS_K3S) && rvp == 'M')
+    {
+        struct kenwood_priv_data *priv = STATE(rig)->priv;
+        const char *mcu = buf + 3;
+        /* The K3S RA01 alias arrived in MCU 5.35 (F4 change history). */
+        priv->has_k3s_ra01 = strncmp(buf, "RVM", 3) == 0 && strlen(mcu) == 5
+            && strspn(mcu, "0123456789") == 2 && mcu[2] == '.'
+            && strspn(mcu + 3, "0123456789") == 2
+            && strcmp(mcu, "05.35") >= 0 && strcmp(mcu, "99.99") != 0;
+    }
+
     /* Now buf[] contains the string from the K3 which includes the command
      * and the firmware revision number as:  "RVM04.67".
      */
@@ -583,6 +606,16 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
 
     /* Skip the command string */
     bufptr += strlen(cmd);
+
+    if ((RIG_IS_K3 || RIG_IS_K3S) && rvp == 'M')
+    {
+        /* Before MCU 3.76, IC cannot report squelch (K3 firmware notes). */
+        struct kenwood_priv_data *priv = STATE(rig)->priv;
+        priv->has_k3_squelch_status = buf[2] == 'M' && strlen(bufptr) == 5
+            && strspn(bufptr, "0123456789") == 2 && bufptr[2] == '.'
+            && strspn(bufptr + 3, "0123456789") == 2
+            && strcmp(bufptr, "03.76") >= 0 && strcmp(bufptr, "99.99") != 0;
+    }
 
     /* Skip leading zero(s) as the revision number has the format of: "04.67" */
     while (*bufptr == '0') { bufptr++; }

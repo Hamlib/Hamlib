@@ -52,6 +52,7 @@
 #include "hamlib/amplifier.h"
 
 #include "misc.h"
+#include "iofunc.h"
 #include "cache.h"
 #include "serial.h"
 #include "network.h"
@@ -2451,7 +2452,7 @@ int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
     }
 
     // Flush also the async I/O pipes
-    if (port->asyncio && flush_async_data)
+    if (port_uses_async_io(port) && flush_async_data)
     {
         port_flush_sync_pipes(port);
     }
@@ -2482,7 +2483,7 @@ int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
 int HAMLIB_API rig_flush(hamlib_port_t *port)
 {
     // Data should never be flushed when using async I/O
-    if (port->asyncio)
+    if (port_uses_async_io(port))
     {
         return RIG_OK;
     }

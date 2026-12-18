@@ -62,6 +62,11 @@ test_pstrotator_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/dummy
 test_pstrotator_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_pstrotator_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
+check_PROGRAMS += test_morse_cat
+test_morse_cat_SOURCES = test_morse_cat.c
+test_morse_cat_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_morse_cat_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
 test_stream_codec_SOURCES = test_stream_codec.c
 test_stream_codec_LDADD = $(LDADD)
 
