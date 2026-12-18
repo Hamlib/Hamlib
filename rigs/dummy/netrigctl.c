@@ -357,6 +357,7 @@ static int netrigctl_open(RIG *rig)
     }
 
     priv->caps = *priv->model_caps;
+    rs->vfo_ops = priv->caps.vfo_ops;
     rs->ctcss_list = priv->caps.ctcss_list;
     rs->dcs_list = priv->caps.dcs_list;
 

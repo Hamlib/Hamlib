@@ -4763,6 +4763,7 @@ struct tone_front
     const char *ctcss;      /* as dump_state prints them: "100.0 123.0" */
     const char *dcs;        /* "23 25 26" */
     int hide_get_freq;      /* report has_get_freq=0; atomic */
+    int vfo_ops_override;   /* positive: advertise mask, negative: omit; atomic */
     int stop;
 };
 
@@ -4791,6 +4792,21 @@ static int tone_front_send_line(struct tone_front *front, int sock,
              && __atomic_load_n(&front->hide_get_freq, __ATOMIC_ACQUIRE))
     {
         n = snprintf(rewritten, sizeof(rewritten), "has_get_freq=0\n");
+    }
+    else if (len > 8 && memcmp(line, "vfo_ops=", 8) == 0)
+    {
+        int override = __atomic_load_n(&front->vfo_ops_override,
+                                       __ATOMIC_ACQUIRE);
+
+        if (override < 0)
+        {
+            return 0;
+        }
+
+        if (override > 0)
+        {
+            n = snprintf(rewritten, sizeof(rewritten), "vfo_ops=%d\n", override);
+        }
     }
 
     if (n < 0)
@@ -5181,6 +5197,42 @@ void test_a_reopen_restores_what_an_earlier_server_lacked(void)
     stop_rigctld(&proc);
 }
 
+void test_reopen_discards_omitted_vfo_operations(void)
+{
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    RIG *rig;
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    __atomic_store_n(&front.vfo_ops_override, RIG_OP_CPY, __ATOMIC_RELEASE);
+    rig = open_model(RIG_MODEL_NETRIGCTL, front.port);
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_has_vfo_op(rig, RIG_OP_CPY) == RIG_OP_CPY);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+
+    __atomic_store_n(&front.vfo_ops_override, -1, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK_(rig->caps->vfo_ops == STATE(rig)->vfo_ops,
+                "reopen left state with operations the server did not advertise");
+    TEST_CHECK(rig_has_vfo_op(rig, RIG_OP_CPY) == 0);
+    rig_close(rig);
+    rig_cleanup(rig);
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     {
@@ -5189,6 +5241,7 @@ TEST_LIST =
     },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
     { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
+    { "reopen_discards_omitted_vfo_operations", test_reopen_discards_omitted_vfo_operations },
     {
         "a_reopen_restores_what_an_earlier_server_lacked",
         test_a_reopen_restores_what_an_earlier_server_lacked
