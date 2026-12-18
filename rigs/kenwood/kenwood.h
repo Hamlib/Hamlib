@@ -193,6 +193,7 @@ struct kenwood_priv_data
     int datamodeA; // datamode status from get_mode or set_mode
     int datamodeB; // datamode status from get_mode or set_mode
     int question_mark_response_means_rejected; /* the question mark response has multiple meanings */
+    char elecraft_ai_mode;
     int save_k2_ext_lvl; // so we can restore to original
     int save_k3_ext_lvl; // so we can restore to original -- for future use if needed
     int voice_bank; /* last voice bank send for use by stop_voice_mem */
