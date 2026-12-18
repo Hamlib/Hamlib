@@ -2755,40 +2755,67 @@ static void test_public_getters_bypass_network_cache(void)
                && m.if_queries == 0);
 }
 
-struct if_peer { int fd, queries, split, ft_queries, ft_sets, unexpected; };
+struct if_peer_state
+{
+    int queries, split, ft_queries, ft_sets, readbacks, unexpected;
+};
+
+struct if_peer
+{
+    int fd;
+    pthread_mutex_t lock;
+    struct if_peer_state state;
+};
+
+static struct if_peer_state if_peer_snapshot(struct if_peer *peer)
+{
+    pthread_mutex_lock(&peer->lock);
+    struct if_peer_state state = peer->state;
+    pthread_mutex_unlock(&peer->lock);
+    return state;
+}
 
 static void *serve_if(void *opaque)
 {
     struct if_peer *peer = opaque;
-    char command[8], reply[64];
+    struct if_peer_state *state = &peer->state;
+    char command[8];
     size_t used = 0;
 
     while (recv(peer->fd, command + used, 1, 0) == 1)
     {
         if (command[used++] != ';') { if (used == sizeof(command)) { break; } continue; }
 
+        char reply[64] = "";
+        pthread_mutex_lock(&peer->lock);
+
         if (used == 3 && !memcmp(command, "IF;", 3))
         {
-            ++peer->queries;
+            ++state->queries;
 
-            if (peer->queries > 2) { strcpy(reply, "?;"); }
-            else { if_reply(reply, peer->queries == 2); }
-
-            if (send_all(peer->fd, reply, strlen(reply))) { break; }
+            if (state->queries > 2) { strcpy(reply, "?;"); }
+            else { if_reply(reply, state->queries == 2); }
         }
         else if (used == 3 && !memcmp(command, "FT;", 3))
         {
-            ++peer->ft_queries;
-            snprintf(reply, sizeof(reply), "FT%d;", peer->split);
-
-            if (send_all(peer->fd, reply, strlen(reply))) { break; }
+            ++state->ft_queries;
+            ++state->readbacks;
+            snprintf(reply, sizeof(reply), "FT%d;", state->split);
         }
         else if (used == 4 && (!memcmp(command, "FT0;", 4)
                                || !memcmp(command, "FT1;", 4)))
-        { ++peer->ft_sets; peer->split = command[2] == '1'; }
+        {
+            ++state->ft_sets;
+            state->split = command[2] == '1';
+            state->readbacks = 0;
+        }
         else if (used == 3 && !memcmp(command, "ID;", 3))
-        { if (send_all(peer->fd, "ID017;", 6)) { break; } }
-        else { ++peer->unexpected; }
+        { strcpy(reply, "ID017;"); }
+        else { ++state->unexpected; }
+
+        pthread_mutex_unlock(&peer->lock);
+
+        if (reply[0] && send_all(peer->fd, reply, strlen(reply))) { break; }
 
         used = 0;
     }
@@ -2801,6 +2828,7 @@ static void test_k4_if_cache_and_split_verification(void)
     int sockets[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     struct if_peer peer = {.fd = sockets[1]};
+    TEST_ASSERT(pthread_mutex_init(&peer.lock, NULL) == 0);
     pthread_t thread;
     TEST_ASSERT(pthread_create(&thread, NULL, serve_if, &peer) == 0);
     RIG *rig = rig_init(RIG_MODEL_K4);
@@ -2808,33 +2836,71 @@ static void test_k4_if_cache_and_split_verification(void)
     /* Exercise the ordinary CAT path without hardware startup commands. */
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 200;
+    RIGPORT(rig)->timeout = 1500;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     TEST_CHECK(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    const split_t reports[] = {RIG_SPLIT_OFF, RIG_SPLIT_ON};
+
+    for (size_t i = 0; i < sizeof(reports) / sizeof(reports[0]); ++i)
+    {
+        split_t split;
+        vfo_t tx;
+        int rc = kenwood_get_split_vfo_if(rig, RIG_VFO_A, &split, &tx);
+        TEST_CHECK(rc == RIG_OK && split == reports[i]);
+        TEST_MSG("IF report %zu returned %d", i + 1, rc);
+    }
+
     split_t split;
     vfo_t tx;
-    TEST_CHECK(kenwood_get_split_vfo_if(rig, RIG_VFO_A, &split, &tx) == RIG_OK
-               && split == RIG_SPLIT_OFF);
-    TEST_CHECK(kenwood_get_split_vfo_if(rig, RIG_VFO_A, &split, &tx) == RIG_OK
-               && split == RIG_SPLIT_ON);
-    TEST_CHECK(kenwood_get_split_vfo_if(rig, RIG_VFO_A, &split, &tx) < 0);
-    TEST_CHECK(rig->caps->set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON,
-                                        RIG_VFO_B) == RIG_OK);
-    TEST_CHECK(rig->caps->set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON,
-                                        RIG_VFO_B) == RIG_OK);
-    TEST_CHECK(rig->caps->set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_OFF,
-                                        RIG_VFO_A) == RIG_OK);
-    TEST_CHECK(rig->caps->set_split_vfo(rig, RIG_VFO_B, RIG_SPLIT_OFF,
-                                        RIG_VFO_B) == RIG_OK);
+    int rc = kenwood_get_split_vfo_if(rig, RIG_VFO_A, &split, &tx);
+    TEST_CHECK(rc == -RIG_ERJCTED);
+    TEST_MSG("IF rejection returned %d", rc);
+
+    const struct
+    {
+        vfo_t rx_vfo, tx_vfo;
+        split_t split;
+        int change;
+    } cases[] =
+    {
+        {RIG_VFO_A, RIG_VFO_B, RIG_SPLIT_ON, 1},
+        {RIG_VFO_A, RIG_VFO_B, RIG_SPLIT_ON, 0},
+        {RIG_VFO_A, RIG_VFO_A, RIG_SPLIT_OFF, 1},
+        {RIG_VFO_B, RIG_VFO_B, RIG_SPLIT_OFF, 0}
+    };
+
+    struct if_peer_state before = if_peer_snapshot(&peer);
+    TEST_CHECK(before.queries == 3 && !before.split && before.ft_sets == 0);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        rc = rig->caps->set_split_vfo(rig, cases[i].rx_vfo, cases[i].split,
+                                      cases[i].tx_vfo);
+        struct if_peer_state after = if_peer_snapshot(&peer);
+        TEST_CHECK(rc == RIG_OK);
+        TEST_MSG("split case %zu returned %d", i + 1, rc);
+        TEST_CHECK(after.split == cases[i].split);
+        TEST_CHECK(after.ft_sets - before.ft_sets == cases[i].change);
+        TEST_CHECK(after.ft_queries - before.ft_queries >= 2 + cases[i].change);
+        TEST_MSG("split case %zu: FT queries=%d setters=%d readbacks after setter=%d",
+                 i + 1, after.ft_queries - before.ft_queries,
+                 after.ft_sets - before.ft_sets, after.readbacks);
+
+        if (cases[i].change) { TEST_CHECK(after.readbacks >= 2); }
+
+        before = after;
+    }
+
     shutdown(sockets[0], SHUT_RDWR);
     pthread_join(thread, NULL);
     close(sockets[0]); close(sockets[1]);
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    TEST_CHECK(peer.queries == 3 && peer.ft_queries >= 8 && peer.ft_sets == 2
-               && peer.split == 0 && peer.unexpected == 0);
+    TEST_CHECK(peer.state.queries == 3 && peer.state.ft_sets == 2
+               && peer.state.split == 0 && peer.state.unexpected == 0);
+    pthread_mutex_destroy(&peer.lock);
 }
 
 static void test_k4_split_preserves_other_vfo(void)
