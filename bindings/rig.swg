@@ -37,6 +37,21 @@
 %include <hamlib/rig.h>
 %include <hamlib/rig_state.h>
 
+#ifdef SWIGPYTHON
+%extend rig_caps {
+%pythoncode %{
+    def __getattribute__(self, name):
+        value = object.__getattribute__(self, name)
+        if (name != "_rig" and hasattr(value, "this")
+                and hasattr(value, "__dict__")):
+            owner = object.__getattribute__(self, "__dict__").get("_rig")
+            if owner is not None:
+                value._rig = owner
+        return value
+%}
+}
+#endif
+
 %apply int *OUTPUT { int *};
 
 %apply unsigned int *OUTPUT { ant_t * };

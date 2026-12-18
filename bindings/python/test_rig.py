@@ -375,7 +375,12 @@ class TestClass:
         gc.collect()
         assert rig_ref() is not None, "the Rig was freed under its caps"
         assert caps.model_name == model_name
+        calibration = caps.str_cal
         del caps
+        gc.collect()
+        assert rig_ref() is not None, "the Rig was freed under a caps member"
+        assert calibration.size >= 0
+        del calibration
         gc.collect()
         assert rig_ref() is None, "the caps kept the Rig alive for good"
 
