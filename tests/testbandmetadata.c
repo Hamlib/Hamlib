@@ -53,5 +53,24 @@ int main(void)
         return 1;
     }
 
+    caps.parm_gran[PARM_BANDSELECT].step.s =
+        "BANDMW,BAND33CM,BAND23CM";
+
+    if (rig_get_band_rig(&rig, 0, "BAND23CM") != 2
+            || rig_get_band_rig(&rig, 1000000, NULL) != 0
+            || rig_get_band_rig(&rig, 915000000, NULL) != 1
+            || rig_get_band_rig(&rig, 1296000000, NULL) != 2)
+    {
+        fprintf(stderr, "band selection did not match the rig's band list\n");
+        return 1;
+    }
+
+    if (rig_get_band_rig(&rig, 0, "BAND70CM") != -RIG_EINVAL
+            || rig_get_band_rig(&rig, 2e12, NULL) != -RIG_EINVAL)
+    {
+        fprintf(stderr, "unknown bands were not rejected\n");
+        return 1;
+    }
+
     return 0;
 }

@@ -26,6 +26,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "misc.h"
 
 extern struct rig_caps ft710_caps;
 extern struct rig_caps ft9000_caps;
@@ -1060,6 +1061,23 @@ static int test_ftx1_head_change_on_reopen(void)
                          reopen_ftx1_as_spa1);
 }
 
+static int test_ft991_band_slots(void)
+{
+    RIG rig = {0};
+
+    rig.caps = &ft991_caps;
+
+    if (rig_get_band_rig(&rig, 0, "BAND2M") != 15
+            || rig_get_band_rig(&rig, 0, "BAND70CM") != 16
+            || rig_get_band_rig(&rig, 0, "BAND33CM") != -RIG_EINVAL)
+    {
+        fprintf(stderr, "FT-991 band slots do not match the CAT table\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 int main(void)
 {
     int result;
@@ -1115,7 +1133,8 @@ int main(void)
              || test_ftx1_field_power_recovery() != 0
              || test_ftx1_spa1_power_meter() != 0
              || test_ftx1_power_rounding() != 0
-             || test_ftx1_head_change_on_reopen() != 0;
+             || test_ftx1_head_change_on_reopen() != 0
+             || test_ft991_band_slots() != 0;
 
 #ifdef _WIN32
     WSACleanup();
