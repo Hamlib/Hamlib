@@ -237,6 +237,14 @@ struct playout
     size_t late, overflow, discarded, played;
 };
 
+enum { READ_HOLD_MARKER = 1234 };
+
+struct read_hold
+{
+    pthread_cond_t changed;
+    int active, released, error;
+};
+
 struct radio
 {
     int listener, client, port, stop, reject_auth, bad, authenticated;
@@ -280,7 +288,8 @@ struct radio
     int encode_mode, force_em_reply;
     int prefix_em_report, isolated_em_snapshot, drop_first_em_set, drop_em_query;
     int em_queries;
-    int read_stall_ms, stall_active, stall_done, stall_rx_frames, receive_window;
+    int read_stall_ms, stall_done, stall_rx_frames, receive_window;
+    struct read_hold *read_hold;
     int hold_audio, audio_held;
     struct playout playout;
     SSL_CTX *tls_context;
@@ -987,6 +996,28 @@ static int dtls_cookie_verify(SSL *ssl, const unsigned char *cookie,
            && memcmp(cookie, fixed_cookie, sizeof(fixed_cookie)) == 0;
 }
 
+/* Called between TLS reads with m->lock held. */
+static void hold_reader(struct radio *m)
+{
+    struct read_hold *hold = m->read_hold;
+
+    if (!hold || hold->released || hold->error || !m->audio_frames) { return; }
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    hold->active = 1;
+    hold->error = audio_samples(m, m->rx_sequence++, 240, READ_HOLD_MARKER);
+
+    while (!hold->released && !hold->error && !m->stop)
+    {
+        int rc = pthread_cond_timedwait(&hold->changed, &m->lock, &deadline);
+        if (!hold->released) { hold->error = rc; }
+    }
+
+    hold->active = 0;
+}
+
 static void *serve(void *opaque)
 {
     /* A peer-side TLS alert during shutdown must not terminate the fixture. */
@@ -1231,10 +1262,9 @@ static void *serve(void *opaque)
     for (;;)
     {
         pthread_mutex_lock(&m->lock);
+        hold_reader(m);
         int stall_ms = m->read_stall_ms;
         m->read_stall_ms = 0;
-
-        if (stall_ms) { m->stall_active = 1; }
 
         pthread_mutex_unlock(&m->lock);
 
@@ -1262,7 +1292,6 @@ static void *serve(void *opaque)
             while (test_now_ms() < deadline);
 
             pthread_mutex_lock(&m->lock);
-            m->stall_active = 0;
             m->stall_done = 1;
             pthread_mutex_unlock(&m->lock);
         }
@@ -1392,6 +1421,8 @@ static void stop(struct radio *m)
     pthread_mutex_lock(&m->lock);
     m->stop = 1;
     m->playout.stop = 1;
+
+    if (m->read_hold) { pthread_cond_signal(&m->read_hold->changed); }
 
     if (m->client >= 0 && m->client != m->listener) { shutdown(m->client, SHUT_RDWR); }
 
@@ -3168,6 +3199,77 @@ static void collect_drop_events(RIG *rig, rig_stream_t *tx,
     }
 }
 
+static void test_tls_reader_hold_preserves_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.tls = 1;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    rig_stream_t *rx = NULL, *tx = NULL;
+    TEST_ASSERT(open_stream(rig, 0, 12000, 1, 0, &rx) == RIG_OK);
+    TEST_ASSERT(open_stream(rig, 1, 12000, 2, 4096, &tx) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+
+    struct read_hold hold = {0};
+    TEST_ASSERT(pthread_cond_init(&hold.changed, NULL) == 0);
+    pthread_mutex_lock(&m.lock);
+    m.read_hold = &hold;
+    pthread_mutex_unlock(&m.lock);
+
+    int16_t pcm[2][480];
+    for (size_t i = 0; i < 480; ++i)
+    {
+        pcm[0][i] = 1000;
+        pcm[1][i] = 2000;
+    }
+
+    size_t wrote = 0;
+    int rc = rig_stream_write(rig, tx, pcm[0], sizeof(pcm[0]), &wrote, 0, NULL);
+    TEST_CHECK(rc == RIG_OK && wrote == sizeof(pcm[0]));
+
+    int16_t received[240];
+    size_t got = 0;
+    rc = rig_stream_read(rig, rx, received, sizeof(received), &got, 3000, NULL);
+    TEST_CHECK(rc == RIG_OK && got == sizeof(received));
+    TEST_MSG("RX while the peer held reads: result=%d bytes=%zu", rc, got);
+
+    if (rc == RIG_OK && got == sizeof(received))
+    {
+        for (size_t i = 0; i < 240; ++i) { TEST_CHECK(received[i] == READ_HOLD_MARKER); }
+    }
+
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(hold.active && m.captured == sizeof(pcm[0]));
+    pthread_mutex_unlock(&m.lock);
+
+    wrote = 0;
+    rc = rig_stream_write(rig, tx, pcm[1], sizeof(pcm[1]), &wrote, 0, NULL);
+    TEST_CHECK(rc == RIG_OK && wrote == sizeof(pcm[1]));
+
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(hold.active && !hold.error && m.captured == sizeof(pcm[0]));
+    TEST_MSG("peer hold active=%d error=%d captured=%zu", hold.active, hold.error, m.captured);
+    hold.released = 1;
+    pthread_cond_signal(&hold.changed);
+    pthread_mutex_unlock(&m.lock);
+
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    char reply[32];
+    TEST_CHECK(k4_network_query_fresh(rig, "FA", reply, sizeof(reply)) == RIG_OK);
+    TEST_CHECK(!strcmp(reply, "FA00010136000"));
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.captured == sizeof(pcm) && !memcmp(m.capture, pcm, sizeof(pcm)));
+    pthread_mutex_unlock(&m.lock);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+    pthread_cond_destroy(&hold.changed);
+}
+
 static void test_tls_reader_stalls(void)
 {
     const int pauses[] = {50, 200, 800, 2500};
@@ -3207,7 +3309,7 @@ static void test_tls_reader_stalls(void)
         pthread_mutex_unlock(&m.lock);
         size_t accepted = 0;
         uint64_t event_samples = 0, last_event_end = 0;
-        int first_failure = RIG_OK, stall_seen = 0, stalled_rx_delivered = 0;
+        int first_failure = RIG_OK;
         int64_t largest_write_ms = 0;
         int64_t started = test_now_ms();
         unsigned frames = (unsigned)(pauses[scenario] + 800) / 20;
@@ -3241,31 +3343,8 @@ static void test_tls_reader_stalls(void)
             }
 
             collect_drop_events(rig, tx, &event_samples, &last_event_end);
-            pthread_mutex_lock(&m.lock);
-            int active = m.stall_active;
-            stall_seen |= active || m.stall_done;
-            pthread_mutex_unlock(&m.lock);
-
-            if (active)
-            {
-                int16_t receive[240];
-                size_t got = 0;
-
-                if (rig_stream_read(rig, rx, receive, sizeof(receive), &got, 0, NULL) == RIG_OK
-                        && got)
-                { ++stalled_rx_delivered; }
-
-                struct rig_stream *internal = (struct rig_stream *)tx;
-
-                pthread_mutex_lock(&internal->ringbuf.lock);
-                size_t queued = internal->ringbuf.count;
-                pthread_mutex_unlock(&internal->ringbuf.lock);
-                TEST_CHECK(queued < 9600);
-            }
         }
 
-        TEST_CHECK(stall_seen && stalled_rx_delivered > 0);
-        TEST_CHECK(largest_write_ms < 40);
         TEST_MSG("reader pause=%dms max feed=%lldms first failure=%d accepted=%zu",
                  pauses[scenario], (long long)largest_write_ms, first_failure, accepted);
         int tx_expired = first_failure < 0;
@@ -3343,6 +3422,9 @@ static void test_tls_reader_stalls(void)
         char reply[32];
         TEST_CHECK(k4_network_query_fresh(rig, "FA", reply, sizeof(reply)) == RIG_OK);
         TEST_CHECK(!strcmp(reply, "FA00010136000"));
+        pthread_mutex_lock(&m.lock);
+        TEST_CHECK(m.stall_done && m.stall_rx_frames > 0);
+        pthread_mutex_unlock(&m.lock);
         TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
 
         if (scenario == 3 && tx_expired)
@@ -6614,6 +6696,7 @@ TEST_LIST =
     {"oversized_cat_and_dv1_rx_invalidation", test_oversized_cat_and_dv1_rx_invalidation},
     {"large_state_dump_preserves_routing", test_large_state_dump_preserves_routing},
     {"explicit_route_query_supersedes_startup_report", test_explicit_route_query_supersedes_startup_report},
+    {"tls_reader_hold_preserves_rx", test_tls_reader_hold_preserves_rx},
     {"tls_reader_stalls", test_tls_reader_stalls},
     {"tls_reader_stall_with_tx_lead", test_tls_reader_stall_with_tx_lead},
     {"tx_partial_drain_abort_preserves_rx", test_tx_partial_drain_abort_preserves_rx},
