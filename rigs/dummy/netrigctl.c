@@ -1026,7 +1026,7 @@ static int netrigctl_open(RIG *rig)
                     break;
                 }
 
-                if (caps_count < HAMLIB_MAX_STREAM_CAPS)
+                if (caps_count < HAMLIB_MAX_STREAM_CAPS && strncmp(buf, "stream_caps:", 12) != 0)
                 {
                     struct rig_stream_caps sc;
 
@@ -3589,7 +3589,25 @@ static int netrigctl_stream_simple_cmd(RIG *rig, struct rig_stream *stream,
 
     SNPRINTF(cmd, sizeof(cmd), "+\\%s %d\n", cmd_name, sess->remote_stream_id);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
-    return (ret < 0) ? ret : RIG_OK;
+
+    if (ret >= 0)
+    {
+        size_t name_len = strlen(cmd_name);
+
+        if (strncmp(buf, cmd_name, name_len) == 0 && buf[name_len] == ':')
+        {
+            ret = read_string(RIGPORT(rig), (unsigned char *)buf, BUF_MAX,
+                              "\n", 1, 0, 1);
+        }
+
+        if (ret >= 0)
+        {
+            ret = strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0
+                  ? parse_rprt_status(buf) : -RIG_EPROTO;
+        }
+    }
+
+    return ret;
 }
 
 

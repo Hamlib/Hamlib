@@ -28,6 +28,7 @@
 
 #include "acutest.h"
 #include "test_debug.h"
+#include <hamlib/port.h>
 /* Socket headers come from stream_proto.h (via rigctld_stream.h), which picks
  * the right set for the host; do not include them directly. */
 #include "../tests/rigctld_stream.h"
@@ -3396,6 +3397,151 @@ void test_udp_error_send_backpressure(void)
 }
 
 
+struct drain_reply_fixture
+{
+    int peer;
+    int completed;
+    int failed;
+};
+
+static int receive_stream_command(int peer, char *command, size_t capacity)
+{
+    size_t used = 0;
+    memset(command, 0, capacity);
+
+    while (!strchr(command, '\n'))
+    {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(peer, &readable);
+        struct timeval timeout = { 4, 0 };
+
+        if (used == capacity - 1 ||
+            select(peer + 1, &readable, NULL, NULL, &timeout) != 1)
+        {
+            return -1;
+        }
+
+        int count = recv(peer, command + used, capacity - used - 1, 0);
+
+        if (count <= 0)
+        {
+            return -1;
+        }
+
+        used += count;
+    }
+
+    return 0;
+}
+
+static const char *drain_replies[] =
+{
+    "stream_drain: 6\nRPRT -5\n",
+    "stream_drain: 6\nRPRT 0\n",
+    "stream_drain: 6\nRPRT -6\n",
+    "stream_drain: 6\ninvalid status\n",
+    "RPRT 0\n",
+    "RPRT -5\n",
+    "stream_drain: 6\n"
+};
+
+static void *serve_drain_replies(void *arg)
+{
+    struct drain_reply_fixture *fixture = arg;
+
+    for (size_t i = 0; i < sizeof(drain_replies) / sizeof(drain_replies[0]); ++i)
+    {
+        char command[64];
+
+        if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n"))
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        size_t sent = 0;
+        size_t length = strlen(drain_replies[i]);
+
+        while (sent < length)
+        {
+            int count = send(fixture->peer, drain_replies[i] + sent,
+                             length - sent, 0);
+
+            if (count <= 0)
+            {
+                fixture->failed = 1;
+                return NULL;
+            }
+
+            sent += count;
+        }
+
+        ++fixture->completed;
+    }
+
+    return NULL;
+}
+
+static RIG *create_stream_command_rig(int *peer)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(listener >= 0);
+    struct sockaddr_in address = { 0 };
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_ASSERT(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+    TEST_ASSERT(listen(listener, 1) == 0);
+    socklen_t length = sizeof(address);
+    TEST_ASSERT(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(client >= 0);
+    TEST_ASSERT(connect(client, (struct sockaddr *)&address, length) == 0);
+    *peer = accept(listener, NULL, NULL);
+    TEST_ASSERT(*peer >= 0);
+    socket_close(listener);
+
+    RIG *rig = rig_init(RIG_MODEL_NETRIGCTL);
+    TEST_ASSERT(rig != NULL);
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->fd = client;
+    RIGPORT(rig)->timeout = 500;
+    return rig;
+}
+
+void test_net_stream_drain_status(void)
+{
+    struct drain_reply_fixture fixture = { 0 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    TEST_ASSERT(rig->caps->stream_drain != NULL);
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_drain_replies, &fixture) == 0);
+    const int expected[] =
+    {
+        -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO,
+        RIG_OK, -RIG_ETIMEOUT, -RIG_ETIMEOUT
+    };
+
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
+    {
+        int result = rig->caps->stream_drain(rig, &stream, 20);
+        TEST_CHECK(result == expected[i]);
+        TEST_MSG("drain response %zu returned %d, expected %d",
+                 i, result, expected[i]);
+    }
+
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(fixture.completed == sizeof(drain_replies) / sizeof(drain_replies[0]));
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+}
+
 /* --- require_native stage list on the wire --- */
 
 /* The mask renders to the stage names the \stream_open require_native= key
@@ -3648,6 +3794,7 @@ TEST_LIST =
     { "jumbo_datagram_received_intact", test_jumbo_datagram_received_intact },
     { "net_send_data_packet_format",   test_net_send_data_packet_format },
     { "net_session_cleanup",           test_net_session_cleanup },
+    { "net_stream_drain_status",       test_net_stream_drain_status },
 
     /* stream_caps line parser */
     { "net_parse_caps_line_audio_rx",  test_net_parse_caps_line_audio_rx },
