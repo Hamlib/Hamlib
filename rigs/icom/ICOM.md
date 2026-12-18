@@ -369,6 +369,32 @@ attempting later frames. If the worker cannot encode a frame, or if the
 underlying session ends, the TX stream is marked failed so further writes and
 drains return `-RIG_EIO`. Reopening the stream clears the error.
 
+### Manual IC-9700 check with PTT locked
+
+The optional `icomtxsmoke` program sends silent audio over the LAN. It
+never requests transmit or changes the PTT Lock or VOX settings. Before
+running it, enable **MENU → SET → Function → PTT Lock**, turn **VOX off**,
+disable other keying sources and use a suitable dummy load. The software
+samples radio status at checkpoints and cannot guarantee RF silence.
+
+From a configured build directory, set `HAMLIB_ICOM_USER` and
+`HAMLIB_ICOM_PASSWORD` in the environment for the radio's network account.
+Substitute the radio's IPv4 address below. An optional final argument
+selects a control port other than 50001.
+
+```sh
+make -C tests icomtxsmoke
+tests/icomtxsmoke --unkeyed 192.0.2.1
+```
+
+The test requires fresh CI-V replies confirming PTT Lock on, VOX off and
+receive status before each write. It drains one 20 ms frame of 48 kHz
+mono PCM per TX open, closes and reopens TX with RX running, then repeats
+after a clean disconnect and new login. A pass confirms local submission
+and continued RX activity. The loopback tests cover forced send failures
+and replacement of a connection during a retry. Neither test verifies RF
+playout.
+
 ### Packet loss on audio and I/Q
 
 Received audio and I/Q packets are delivered **in sequence order**, never in
