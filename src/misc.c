@@ -57,6 +57,7 @@
 #include "serial.h"
 #include "network.h"
 #include "sprintflst.h"
+#include "rig_internal.h"
 #include "../rigs/icom/icom.h"
 
 #if defined(_WIN32)
@@ -2148,6 +2149,8 @@ static vfo_t vfo_fixup_worker(
     static const char name[] = "vfo_fixup_from_snapshot";
     const struct rig_state *rs = STATE(rig);
     vfo_t currvfo = routing->current_vfo;
+    // with an A and a B on each, Main and Sub are no other names for A and B
+    int main_sub_are_a_b = !rig_has_independent_main_sub_vfos(rig);
 
     if (log)
     {
@@ -2238,7 +2241,7 @@ static vfo_t vfo_fixup_worker(
     {
         vfo = routing->rx_vfo;
     }
-    else if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
+    else if (vfo == RIG_VFO_A || (vfo == RIG_VFO_MAIN && main_sub_are_a_b))
     {
         vfo = RIG_VFO_A; // default to mapping VFO_MAIN to VFO_A
 
@@ -2273,7 +2276,7 @@ static vfo_t vfo_fixup_worker(
                       name, rig_strvfo(vfo), split, satmode);
         }
     }
-    else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
+    else if (vfo == RIG_VFO_B || (vfo == RIG_VFO_SUB && main_sub_are_a_b))
     {
         vfo = RIG_VFO_B;  // default to VFO_B
 

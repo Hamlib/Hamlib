@@ -17,6 +17,7 @@
 #include "hamlib/rig_state.h"
 #include "cache.h"
 #include "misc.h"
+#include "rig_internal.h"
 
 #define ITERATION_COUNT 50000
 #define INVALID_CACHE_AGE_MS 10000
@@ -629,6 +630,88 @@ cleanup:
     return failed;
 }
 
+static int check_fixup(RIG *rig, const char *name, vfo_t vfo, split_t split,
+                       vfo_t expected)
+{
+    vfo_t fixed = vfo_fixup(rig, vfo, split);
+
+    if (fixed == expected) { return 0; }
+
+    fprintf(stderr, "%s: %s with split %d became %s, expected %s\n", name,
+            rig_strvfo(vfo), split, rig_strvfo(fixed), rig_strvfo(expected));
+    return 1;
+}
+
+/* A rig that declares an A and a B on Main and on Sub keeps the names Main
+   and Sub; every other name is resolved as on a rig that does not. */
+static int check_independent_main_sub_vfos(void)
+{
+    static const vfo_t unchanged[] =
+    {
+        RIG_VFO_A, RIG_VFO_B, RIG_VFO_TX, RIG_VFO_RX, RIG_VFO_OTHER,
+        RIG_VFO_NONE, RIG_VFO_CURR, RIG_VFO_MAIN_A, RIG_VFO_SUB_B
+    };
+    RIG *declared = rig_init(RIG_MODEL_DUMMY);
+    RIG *plain = rig_init(RIG_MODEL_DUMMY);
+    int result = 1;
+    size_t i;
+    int split;
+
+    if (!declared || !plain)
+    {
+        fprintf(stderr, "failed to initialize the rigs\n");
+        goto cleanup;
+    }
+
+    rig_set_independent_main_sub_vfos(declared);
+
+    if (!rig_has_independent_main_sub_vfos(declared)
+            || rig_has_independent_main_sub_vfos(plain))
+    {
+        fprintf(stderr, "the declaration of one rig reached another\n");
+        goto cleanup;
+    }
+
+    for (split = RIG_SPLIT_OFF; split <= RIG_SPLIT_ON; split++)
+    {
+        rig_set_vfo_state(declared, RIG_VFO_A, RIG_VFO_A);
+        rig_set_vfo_state(plain, RIG_VFO_A, RIG_VFO_A);
+        rig_set_split_routing_state(declared, split, RIG_VFO_A,
+                                    split ? RIG_VFO_B : RIG_VFO_A);
+        rig_set_split_routing_state(plain, split, RIG_VFO_A,
+                                    split ? RIG_VFO_B : RIG_VFO_A);
+
+        if (check_fixup(declared, "declared", RIG_VFO_MAIN, split,
+                        RIG_VFO_MAIN)
+                || check_fixup(declared, "declared", RIG_VFO_SUB, split,
+                               RIG_VFO_SUB)
+                || check_fixup(plain, "plain", RIG_VFO_MAIN, split, RIG_VFO_A)
+                || check_fixup(plain, "plain", RIG_VFO_SUB, split, RIG_VFO_B))
+        {
+            goto cleanup;
+        }
+
+        for (i = 0; i < sizeof(unchanged) / sizeof(unchanged[0]); i++)
+        {
+            if (check_fixup(declared, "declared", unchanged[i], split,
+                            vfo_fixup(plain, unchanged[i], split)))
+            {
+                goto cleanup;
+            }
+        }
+    }
+
+    result = 0;
+
+cleanup:
+
+    if (declared) { rig_cleanup(declared); }
+
+    if (plain) { rig_cleanup(plain); }
+
+    return result;
+}
+
 int main(void)
 {
     RIG *rig;
@@ -680,7 +763,8 @@ int main(void)
     if (run_workers(rig, "cache tuple", write_cache_tuple, read_cache_tuple)
             || check_snapshot_values(rig)
             || check_current_frequency_invalidation(rig)
-            || check_split_setter_cache(rig))
+            || check_split_setter_cache(rig)
+            || check_independent_main_sub_vfos())
     {
         goto cleanup;
     }
