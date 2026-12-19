@@ -24,6 +24,7 @@
 #include "cache.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
+#include "rig_internal.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -47,6 +48,7 @@ struct rig_cache
     freq_t freqSubA;
     freq_t freqSubB;
     freq_t freqSubC;
+    freq_t freqSub;
     freq_t freqMem;
     rmode_t modeCurr;
     rmode_t modeOther;
@@ -56,6 +58,7 @@ struct rig_cache
     rmode_t modeSubA;
     rmode_t modeSubB;
     rmode_t modeSubC;
+    rmode_t modeSub;
     rmode_t modeMem;
     pbwidth_t widthCurr;
     pbwidth_t widthOther;
@@ -65,6 +68,7 @@ struct rig_cache
     pbwidth_t widthSubA;
     pbwidth_t widthSubB;
     pbwidth_t widthSubC;
+    pbwidth_t widthSub;
     pbwidth_t widthMem;
     ptt_t ptt;
     split_t split;
@@ -77,6 +81,7 @@ struct rig_cache
     struct timespec time_freqSubA;
     struct timespec time_freqSubB;
     struct timespec time_freqSubC;
+    struct timespec time_freqSub;
     struct timespec time_freqMem;
     struct timespec time_vfo;
     struct timespec time_modeCurr;
@@ -87,6 +92,7 @@ struct rig_cache
     struct timespec time_modeSubA;
     struct timespec time_modeSubB;
     struct timespec time_modeSubC;
+    struct timespec time_modeSub;
     struct timespec time_modeMem;
     struct timespec time_widthCurr;
     struct timespec time_widthOther;
@@ -96,11 +102,25 @@ struct rig_cache
     struct timespec time_widthSubA;
     struct timespec time_widthSubB;
     struct timespec time_widthSubC;
+    struct timespec time_widthSub;
     struct timespec time_widthMem;
     struct timespec time_ptt;
     struct timespec time_split;
     int satmode;
 };
+
+/* The VFO whose entry holds what is cached under vfo.  Sub has an entry of
+   its own where Main and Sub each have a VFO A and a VFO B; elsewhere Sub
+   and VFO B are one VFO and share B's. */
+static vfo_t cache_entry_vfo(const RIG *rig, vfo_t vfo)
+{
+    if (vfo == RIG_VFO_SUB && !rig_has_independent_main_sub_vfos(rig))
+    {
+        return RIG_VFO_B;
+    }
+
+    return vfo;
+}
 
 struct rig_cache *rig_cache_create(void)
 {
@@ -274,6 +294,7 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
         elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cachep->time_modeSub, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeMem, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthCurr, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthOther, HAMLIB_ELAPSED_INVALIDATE);
@@ -283,11 +304,12 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
         elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cachep->time_widthSub, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthMem, HAMLIB_ELAPSED_INVALIDATE);
         goto done;
     }
 
-    switch (vfo)
+    switch (cache_entry_vfo(rig, vfo))
     {
     case RIG_VFO_A:
     case RIG_VFO_VFO:
@@ -302,8 +324,17 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
 
         break;
 
-    case RIG_VFO_B:
     case RIG_VFO_SUB:
+        entry = (struct mode_cache_entry)
+        {
+            &cachep->modeSub,
+            &cachep->widthSub, &cachep->time_modeSub,
+            &cachep->time_widthSub
+        };
+
+        break;
+
+    case RIG_VFO_B:
     case RIG_VFO_MAIN_B:
         entry = (struct mode_cache_entry)
         {
@@ -488,7 +519,7 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         elapsed_ms(&cachep->time_freqCurr, flag);
     }
 
-    switch (vfo)
+    switch (cache_entry_vfo(rig, vfo))
     {
     case RIG_VFO_ALL: // we'll use NONE to reset all VFO caches
         elapsed_ms(&cachep->time_freqMainA, HAMLIB_ELAPSED_INVALIDATE);
@@ -497,6 +528,7 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         elapsed_ms(&cachep->time_freqSubA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_freqSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_freqSubC, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cachep->time_freqSub, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_freqMem, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeMainA, HAMLIB_ELAPSED_INVALIDATE);
@@ -505,12 +537,14 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cachep->time_modeSub, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthMainA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthMainB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthMainC, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cachep->time_widthSub, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
         elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_INVALIDATE);
         break;
@@ -523,9 +557,13 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         elapsed_ms(&cachep->time_freqMainA, flag);
         break;
 
+    case RIG_VFO_SUB:
+        cachep->freqSub = freq;
+        elapsed_ms(&cachep->time_freqSub, flag);
+        break;
+
     case RIG_VFO_B:
     case RIG_VFO_MAIN_B:
-    case RIG_VFO_SUB:
         cachep->freqMainB = freq;
         elapsed_ms(&cachep->time_freqMainB, flag);
         break;
@@ -621,7 +659,7 @@ void rig_invalidate_cache_current_freq(RIG *rig)
         vfo = RIG_VFO_SUB_A;
     }
 
-    switch (vfo)
+    switch (cache_entry_vfo(rig, vfo))
     {
     case RIG_VFO_NONE:
     case RIG_VFO_CURR:
@@ -632,8 +670,11 @@ void rig_invalidate_cache_current_freq(RIG *rig)
         elapsed_ms(&cachep->time_freqMainA, HAMLIB_ELAPSED_INVALIDATE);
         break;
 
-    case RIG_VFO_B:
     case RIG_VFO_SUB:
+        elapsed_ms(&cachep->time_freqSub, HAMLIB_ELAPSED_INVALIDATE);
+        break;
+
+    case RIG_VFO_B:
     case RIG_VFO_MAIN_B:
         elapsed_ms(&cachep->time_freqMainB, HAMLIB_ELAPSED_INVALIDATE);
         break;
@@ -805,7 +846,7 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
     // If we're in satmode we map SUB to SUB_A
     if (vfo == RIG_VFO_SUB && cachep->satmode) { vfo = RIG_VFO_SUB_A; };
 
-    switch (vfo)
+    switch (cache_entry_vfo(rig, vfo))
     {
     case RIG_VFO_CURR:
         *freq = cachep->freqCurr;
@@ -846,8 +887,19 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
                                      HAMLIB_ELAPSED_GET);
         break;
 
-    case RIG_VFO_B:
     case RIG_VFO_SUB:
+        *freq = cachep->freqSub;
+        *mode = cachep->modeSub;
+        *width = cachep->widthSub;
+        *cache_ms_freq = elapsed_ms(&cachep->time_freqSub,
+                                    HAMLIB_ELAPSED_GET);
+        *cache_ms_mode = elapsed_ms(&cachep->time_modeSub,
+                                    HAMLIB_ELAPSED_GET);
+        *cache_ms_width = elapsed_ms(&cachep->time_widthSub,
+                                     HAMLIB_ELAPSED_GET);
+        break;
+
+    case RIG_VFO_B:
     case RIG_VFO_MAIN_B:
         *freq = cachep->freqMainB;
         *mode = cachep->modeMainB;
@@ -1188,6 +1240,7 @@ void rig_invalidate_cache(RIG *rig)
     elapsed_ms(&cachep->time_freqMainB, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_freqSubA, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_freqSubB, HAMLIB_ELAPSED_INVALIDATE);
+    elapsed_ms(&cachep->time_freqSub, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_modeMainA, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_modeMainB, HAMLIB_ELAPSED_INVALIDATE);
@@ -1195,12 +1248,14 @@ void rig_invalidate_cache(RIG *rig)
     elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
+    elapsed_ms(&cachep->time_modeSub, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthMainA, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthMainB, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthMainC, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
+    elapsed_ms(&cachep->time_widthSub, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
@@ -1304,6 +1359,7 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->freqSubA = cachep->freqSubA;
     snapshot->freqSubB = cachep->freqSubB;
     snapshot->freqSubC = cachep->freqSubC;
+    snapshot->freqSub = cachep->freqSub;
     snapshot->freqMem = cachep->freqMem;
     snapshot->modeCurr = cachep->modeCurr;
     snapshot->modeOther = cachep->modeOther;
@@ -1313,6 +1369,7 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->modeSubA = cachep->modeSubA;
     snapshot->modeSubB = cachep->modeSubB;
     snapshot->modeSubC = cachep->modeSubC;
+    snapshot->modeSub = cachep->modeSub;
     snapshot->modeMem = cachep->modeMem;
     snapshot->widthCurr = cachep->widthCurr;
     snapshot->widthOther = cachep->widthOther;
@@ -1322,6 +1379,7 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->widthSubA = cachep->widthSubA;
     snapshot->widthSubB = cachep->widthSubB;
     snapshot->widthSubC = cachep->widthSubC;
+    snapshot->widthSub = cachep->widthSub;
     snapshot->widthMem = cachep->widthMem;
     snapshot->ptt = cachep->ptt;
     snapshot->split = cachep->split;
@@ -1359,6 +1417,14 @@ static void rig_cache_show_snapshot(RIG *rig,
                   "%s(%d): freqSubB=%.0f, modeSubB=%s, widthSubB=%d\n", func, line,
                   cachep->freqSubB, rig_strrmode(cachep->modeSubB),
                   (int)cachep->widthSubB);
+    }
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        rig_debug(RIG_DEBUG_CACHE,
+                  "%s(%d): freqSub=%.0f, modeSub=%s, widthSub=%d\n", func, line,
+                  cachep->freqSub, rig_strrmode(cachep->modeSub),
+                  (int)cachep->widthSub);
     }
 }
 

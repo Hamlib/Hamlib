@@ -22,6 +22,13 @@
 #define ITERATION_COUNT 50000
 #define INVALID_CACHE_AGE_MS 10000
 
+/* which of a VFO's cached frequency, mode and width check_vfo_cache() wants
+   valid */
+#define CACHED_FREQ  1
+#define CACHED_MODE  2
+#define CACHED_WIDTH 4
+#define CACHED_ALL   (CACHED_FREQ | CACHED_MODE | CACHED_WIDTH)
+
 struct start_gate
 {
     pthread_mutex_t mutex;
@@ -712,6 +719,222 @@ cleanup:
     return result;
 }
 
+static int check_vfo_cache(RIG *rig, const char *name, vfo_t vfo,
+                           freq_t want_freq, rmode_t want_mode,
+                           pbwidth_t want_width, int want_valid)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int freq_age, mode_age, width_age;
+    int valid = 0;
+
+    if (check_status(name, rig_get_cache(rig, vfo, &freq, &freq_age, &mode,
+                                         &mode_age, &width, &width_age)))
+    {
+        return 1;
+    }
+
+    valid |= freq_age < INVALID_CACHE_AGE_MS ? CACHED_FREQ : 0;
+    valid |= mode_age < INVALID_CACHE_AGE_MS ? CACHED_MODE : 0;
+    valid |= width_age < INVALID_CACHE_AGE_MS ? CACHED_WIDTH : 0;
+
+    if (valid != want_valid
+            || ((want_valid & CACHED_FREQ) && freq != want_freq)
+            || ((want_valid & CACHED_MODE) && mode != want_mode)
+            || ((want_valid & CACHED_WIDTH) && width != want_width))
+    {
+        fprintf(stderr, "%s: %s %.0f Hz %s %d Hz, ages %d/%d/%d ms\n", name,
+                rig_strvfo(vfo), freq, rig_strrmode(mode), (int)width,
+                freq_age, mode_age, width_age);
+        return 1;
+    }
+
+    return 0;
+}
+
+/* A rig that declares an A and a B on Main and on Sub (here a Dummy made
+ * to) has Sub cached apart from B; elsewhere B and Sub share one entry (the
+ * IC-7610 has Main and Sub only, the ID-5100 selects its Sub side for both
+ * names). */
+static int check_sub_cache_slot(rig_model_t model, int declare, int sub_is_b)
+{
+    RIG *rig = rig_init(model);
+    freq_t b_freq = sub_is_b ? 437794000 : 145000000;
+    rmode_t b_mode = sub_is_b ? RIG_MODE_FM : RIG_MODE_USB;
+    pbwidth_t b_width = sub_is_b ? 15000 : 2400;
+    int b_after_sub_invalidated = sub_is_b ? 0 : CACHED_ALL;
+    int failed = 1;
+
+    if (rig == NULL)
+    {
+        fprintf(stderr, "failed to initialize model %u\n", (unsigned)model);
+        return 1;
+    }
+
+    if (declare) { rig_set_independent_main_sub_vfos(rig); }
+
+    STATE(rig)->comm_state = 1;
+    rig_set_cache_satmode(rig, 0);
+    rig_set_vfo_state(rig, RIG_VFO_B, RIG_VFO_B);
+
+    if (check_status("set B frequency",
+                     rig_set_cache_freq(rig, RIG_VFO_B, 145000000))
+            || check_status("set B mode",
+                            rig_set_cache_mode(rig, RIG_VFO_B, RIG_MODE_USB, 2400))
+            || check_status("set Sub frequency",
+                            rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000))
+            || check_status("set Sub mode",
+                            rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000))
+            || check_vfo_cache(rig, "B after Sub set", RIG_VFO_B,
+                               b_freq, b_mode, b_width, CACHED_ALL)
+            || check_vfo_cache(rig, "current B after Sub set", RIG_VFO_CURR,
+                               b_freq, b_mode, b_width, CACHED_ALL)
+            || check_vfo_cache(rig, "Sub after Sub set", RIG_VFO_SUB,
+                               437794000, RIG_MODE_FM, 15000, CACHED_ALL))
+    {
+        goto cleanup;
+    }
+
+    /* invalidating Sub leaves B alone, where B is not Sub */
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 0);
+
+    if (check_vfo_cache(rig, "B after Sub frequency invalidated", RIG_VFO_B,
+                        b_freq, b_mode, b_width,
+                        sub_is_b ? CACHED_MODE | CACHED_WIDTH : CACHED_ALL)
+            || check_vfo_cache(rig, "Sub after Sub frequency invalidated",
+                               RIG_VFO_SUB, 0, RIG_MODE_FM, 15000,
+                               CACHED_MODE | CACHED_WIDTH))
+    {
+        goto cleanup;
+    }
+
+    rig_invalidate_cache_mode(rig, RIG_VFO_SUB);
+
+    if (check_vfo_cache(rig, "B after Sub invalidated", RIG_VFO_B,
+                        b_freq, b_mode, b_width, b_after_sub_invalidated)
+            || check_vfo_cache(rig, "Sub after Sub invalidated", RIG_VFO_SUB,
+                               0, RIG_MODE_NONE, 0, 0))
+    {
+        goto cleanup;
+    }
+
+    /* and so does invalidating the current VFO, Sub */
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_set_cache_freq(rig, RIG_VFO_B, 145000000);
+    rig_set_cache_mode(rig, RIG_VFO_B, RIG_MODE_USB, 2400);
+    rig_set_current_vfo_state(rig, RIG_VFO_SUB);
+    rig_invalidate_cache_current_freq(rig);
+
+    {
+        freq_t freq;
+        int b_age, sub_age;
+
+        rig_get_cache_freq(rig, RIG_VFO_B, &freq, &b_age);
+        rig_get_cache_freq(rig, RIG_VFO_SUB, &freq, &sub_age);
+
+        if (sub_age < INVALID_CACHE_AGE_MS
+                || (b_age < INVALID_CACHE_AGE_MS) != !sub_is_b)
+        {
+            fprintf(stderr, "current Sub invalidated: B age %d ms, Sub age %d ms\n",
+                    b_age, sub_age);
+            goto cleanup;
+        }
+    }
+
+    /* whole-cache invalidation reaches Sub; a frequency reset of all VFOs
+       drops their modes and widths too, a mode reset keeps the frequencies */
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_set_cache_freq(rig, RIG_VFO_ALL, 0);
+
+    if (check_vfo_cache(rig, "Sub after all frequencies invalidated",
+                        RIG_VFO_SUB, 0, RIG_MODE_NONE, 0, 0))
+    {
+        goto cleanup;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_set_cache_mode(rig, RIG_VFO_ALL, RIG_MODE_NONE, 0);
+
+    if (check_vfo_cache(rig, "Sub after all modes invalidated", RIG_VFO_SUB,
+                        437794000, RIG_MODE_NONE, 0, CACHED_FREQ))
+    {
+        goto cleanup;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_invalidate_cache(rig);
+
+    if (check_vfo_cache(rig, "Sub after rig_invalidate_cache()", RIG_VFO_SUB,
+                        0, RIG_MODE_NONE, 0, 0))
+    {
+        goto cleanup;
+    }
+
+    failed = 0;
+
+cleanup:
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    return failed;
+}
+
+/* A frequency set and read through the public calls lands in the cache
+ * entry that a cache read of the same VFO name returns: B's too where Sub
+ * is VFO B, not B's on a rig that declares Sub's own A and B. */
+static int check_public_sub_read(int declare)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+    freq_t freq = 0, cached = 0, cached_b = 0;
+    int age = INVALID_CACHE_AGE_MS, age_b = INVALID_CACHE_AGE_MS;
+    int failed = 1;
+
+    if (rig == NULL)
+    {
+        fprintf(stderr, "failed to initialize Dummy rig\n");
+        return 1;
+    }
+
+    if (declare) { rig_set_independent_main_sub_vfos(rig); }
+
+    STATE(rig)->comm_state = 1;
+
+    if (check_status("set VFO A", rig_set_vfo(rig, RIG_VFO_A))
+            || check_status("set Sub frequency",
+                            rig_set_freq(rig, RIG_VFO_SUB, 145123000))
+            || check_status("read Sub frequency",
+                            rig_get_freq(rig, RIG_VFO_SUB, &freq))
+            || check_status("read cached Sub frequency",
+                            rig_get_cache_freq(rig, RIG_VFO_SUB, &cached, &age))
+            || check_status("read cached B frequency",
+                            rig_get_cache_freq(rig, RIG_VFO_B, &cached_b,
+                                               &age_b)))
+    {
+        goto cleanup;
+    }
+
+    if (freq != 145123000 || cached != freq || age >= INVALID_CACHE_AGE_MS
+            || (cached_b == freq && age_b < INVALID_CACHE_AGE_MS) != !declare)
+    {
+        fprintf(stderr, "Dummy%s Sub read %.0f Hz, cached Sub %.0f Hz "
+                "(%d ms), cached B %.0f Hz (%d ms)\n",
+                declare ? " with Sub's own A and B" : "", freq, cached, age,
+                cached_b, age_b);
+        goto cleanup;
+    }
+
+    failed = 0;
+
+cleanup:
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    return failed;
+}
+
 int main(void)
 {
     RIG *rig;
@@ -764,7 +987,18 @@ int main(void)
             || check_snapshot_values(rig)
             || check_current_frequency_invalidation(rig)
             || check_split_setter_cache(rig)
-            || check_independent_main_sub_vfos())
+            || check_independent_main_sub_vfos()
+            || check_public_sub_read(0)
+            || check_public_sub_read(1))
+    {
+        goto cleanup;
+    }
+
+    if (check_status("rig_load_backend", rig_load_backend("icom"))
+            || check_sub_cache_slot(RIG_MODEL_DUMMY, 1, 0)
+            || check_sub_cache_slot(RIG_MODEL_DUMMY, 0, 1)
+            || check_sub_cache_slot(RIG_MODEL_IC7610, 0, 1)
+            || check_sub_cache_slot(RIG_MODEL_ID5100, 0, 1))
     {
         goto cleanup;
     }

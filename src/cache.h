@@ -60,6 +60,7 @@ struct rig_cache_snapshot
     freq_t freqSubA;
     freq_t freqSubB;
     freq_t freqSubC;
+    freq_t freqSub;
     freq_t freqMem;
     rmode_t modeCurr;
     rmode_t modeOther;
@@ -69,6 +70,7 @@ struct rig_cache_snapshot
     rmode_t modeSubA;
     rmode_t modeSubB;
     rmode_t modeSubC;
+    rmode_t modeSub;
     rmode_t modeMem;
     pbwidth_t widthCurr;
     pbwidth_t widthOther;
@@ -78,6 +80,7 @@ struct rig_cache_snapshot
     pbwidth_t widthSubA;
     pbwidth_t widthSubB;
     pbwidth_t widthSubC;
+    pbwidth_t widthSub;
     pbwidth_t widthMem;
     ptt_t ptt;
     split_t split;

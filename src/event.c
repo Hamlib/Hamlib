@@ -201,11 +201,11 @@ static void *rig_poll_routine(void *arg)
 
     vfo_t vfo = RIG_VFO_NONE, tx_vfo = RIG_VFO_NONE;
     freq_t freq_main_a = 0, freq_main_b = 0, freq_main_c = 0, freq_sub_a = 0,
-           freq_sub_b = 0, freq_sub_c = 0;
+           freq_sub_b = 0, freq_sub_c = 0, freq_sub = 0;
     rmode_t mode_main_a = 0, mode_main_b = 0, mode_main_c = 0, mode_sub_a = 0,
-            mode_sub_b = 0, mode_sub_c = 0;
+            mode_sub_b = 0, mode_sub_c = 0, mode_sub = 0;
     pbwidth_t width_main_a = 0, width_main_b = 0, width_main_c = 0, width_sub_a = 0,
-              width_sub_b = 0, width_sub_c = 0;
+              width_sub_b = 0, width_sub_c = 0, width_sub = 0;
     ptt_t ptt = RIG_PTT_OFF;
     split_t split = RIG_SPLIT_OFF;
 
@@ -274,6 +274,12 @@ static void *rig_poll_routine(void *arg)
                 update_occurred = 1;
             }
 
+            if (snapshot.freqSub != freq_sub)
+            {
+                freq_sub = snapshot.freqSub;
+                update_occurred = 1;
+            }
+
             if (snapshot.ptt != ptt)
             {
                 ptt = snapshot.ptt;
@@ -322,6 +328,12 @@ static void *rig_poll_routine(void *arg)
                 update_occurred = 1;
             }
 
+            if (snapshot.modeSub != mode_sub)
+            {
+                mode_sub = snapshot.modeSub;
+                update_occurred = 1;
+            }
+
             if (snapshot.widthMainA != width_main_a)
             {
                 width_main_a = snapshot.widthMainA;
@@ -355,6 +367,12 @@ static void *rig_poll_routine(void *arg)
             if (snapshot.widthSubC != width_sub_c)
             {
                 width_sub_c = snapshot.widthSubC;
+                update_occurred = 1;
+            }
+
+            if (snapshot.widthSub != width_sub)
+            {
+                width_sub = snapshot.widthSub;
                 update_occurred = 1;
             }
         }
