@@ -273,8 +273,8 @@ extern int ftx1_get_effective_tuner_type(RIG *rig, int *type);
 extern int ftx1_set_ex_checked(RIG *rig, int readback);
 
 /*
- * ftx1_ex_settle - after an exchange that stopped early, bring the replies
- * back in step before reading a menu item (defined in ftx1_ext.c).
+ * ftx1_ex_settle - after an EX or PC exchange that stopped early, bring the
+ * replies back in step before the next command (defined in ftx1_ext.c).
  */
 extern int ftx1_ex_settle(RIG *rig);
 
