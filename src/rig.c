@@ -209,6 +209,8 @@ static void morse_busy_store(struct rig_state *rs, bool busy)
 struct rig_private
 {
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
+    /* Main and Sub each have a VFO A and a VFO B; set by rig_init only */
+    int independent_main_sub_vfos;
     rig_raw_prepare_t raw_prepare;
     rig_raw_complete_t raw_complete;
     /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
@@ -486,6 +488,16 @@ void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
 {
     rig->private_addr->raw_prepare = prepare;
     rig->private_addr->raw_complete = complete;
+}
+
+void rig_set_independent_main_sub_vfos(RIG *rig)
+{
+    rig->private_addr->independent_main_sub_vfos = 1;
+}
+
+int rig_has_independent_main_sub_vfos(const RIG *rig)
+{
+    return rig->private_addr->independent_main_sub_vfos;
 }
 
 static void no_get_vfo_set(RIG *rig)
