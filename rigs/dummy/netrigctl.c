@@ -89,13 +89,17 @@ static int parse_rprt_status(const char *response)
     errno = 0;
     status = strtol(token, &end, 10);
 
+    if (errno == ERANGE || end == token || status > 0 || status < INT_MIN)
+    {
+        return -RIG_EPROTO;
+    }
+
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
     {
         ++end;
     }
 
-    if (errno == ERANGE || end == token || *end != '\0'
-            || status > 0 || status < INT_MIN || status > INT_MAX)
+    if (*end != '\0')
     {
         return -RIG_EPROTO;
     }

@@ -3443,6 +3443,9 @@ static const char *drain_replies[] =
     "stream_drain: 6\ninvalid status\n",
     "RPRT 0\n",
     "RPRT -5\n",
+    "stream_drain: 6\nRPRT \n",
+    "RPRT \t \r\n",
+    "RPRT 0 \t\r\n",
     "stream_drain: 6\n"
 };
 
@@ -3522,7 +3525,8 @@ void test_net_stream_drain_status(void)
     const int expected[] =
     {
         -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO,
-        RIG_OK, -RIG_ETIMEOUT, -RIG_ETIMEOUT
+        RIG_OK, -RIG_ETIMEOUT, -RIG_EPROTO, -RIG_EPROTO,
+        RIG_OK, -RIG_ETIMEOUT
     };
 
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
