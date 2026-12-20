@@ -35,6 +35,7 @@
 #include "../tests/rigctld_client.h"
 #include <hamlib/rig.h>
 #include "../src/stream.h"
+#include "../src/stream_convert.h"
 #include "../src/stream_proto.h"
 #include <string.h>
 #include <stdio.h>
@@ -112,12 +113,14 @@ extern int is_rigctld;
 #define EXPECTED_AUDIO_RATES \
     "800,1000,1600,2000,2400,3000,3200,4000,4800,6000,8000,9600,11025," \
     "12000,16000,19200,22050,24000,32000,44100,48000,96000"
+#define EXPECTED_AUDIO_TX_RATES EXPECTED_AUDIO_RATES ",192000"
 #define EXPECTED_IQ_RATES \
     "2400,3000,4000,4800,6000,8000,9600,11025,12000,16000,19200,22050," \
     "24000,32000,38400,44100,48000,64000,96000,192000"
 #else
 /* Without the resampler the effective sets equal the native sets. */
 #define EXPECTED_AUDIO_RATES EXPECTED_AUDIO_NATIVE_RATES
+#define EXPECTED_AUDIO_TX_RATES EXPECTED_AUDIO_NATIVE_RATES
 #define EXPECTED_IQ_RATES    EXPECTED_IQ_NATIVE_RATES
 #endif
 
@@ -131,7 +134,7 @@ extern int is_rigctld;
     "native_rates=" EXPECTED_AUDIO_NATIVE_RATES " native_channels=1,2"
 #define EXPECTED_AUDIO_TX_LINE \
     "type=AUDIO_TX formats=PCM_S8,PCM_U8,PCM_S16,PCM_F32,OPUS " \
-    "rates=" EXPECTED_AUDIO_RATES " channels=1,2 max_streams=4 " \
+    "rates=" EXPECTED_AUDIO_TX_RATES " channels=1,2 max_streams=4 " \
     "flags=TIMED_TX_COARSE,TIMED_TX_SAMPLE,BURST_PTT tx_horizon_ms=30000 " \
     "native_formats=PCM_F32,OPUS " \
     "native_rates=" EXPECTED_AUDIO_NATIVE_RATES " native_channels=1,2"
@@ -942,6 +945,58 @@ static int send_ping_pkt(int client_sock, int server_port,
 {
     return send_control_pkt(client_sock, server_port, stream_type, stream_id,
                             RIG_STREAM_CTRL_PING);
+}
+
+
+static int wait_for_pong(int sock, int timeout_ms)
+{
+    for (int i = 0; i < 32; i++)
+    {
+        unsigned char rbuf[256];
+        ssize_t rn = udp_recv_timeout(sock, rbuf, sizeof(rbuf), timeout_ms);
+
+        if (rn < RIG_STREAM_HEADER_SIZE)
+        {
+            return 0;
+        }
+
+        struct rig_stream_packet_header rhdr;
+
+        if (stream_packet_header_unpack(rbuf, (size_t)rn, &rhdr) == 0
+                && (rhdr.control & RIG_STREAM_CTRL_PONG))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static HAMLIB_ATOMIC int tx_retry_test_id;
+static HAMLIB_ATOMIC int tx_retry_test_read;
+static HAMLIB_ATOMIC int tx_retry_test_hold_converter;
+
+void rigctld_commands_test_tx_write_timeout(const struct rigctld_stream *stream)
+{
+    if (stream->stream_id == tx_retry_test_id)
+    {
+        tx_retry_test_id = 0;
+        rig_stream_t *tx = stream->backend_stream;
+
+        if (tx_retry_test_hold_converter)
+        {
+            tx_retry_test_hold_converter = 0;
+            pthread_mutex_lock(&tx->ringbuf.lock);
+            tx->conv_busy = 1;
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+        }
+        else
+        {
+            unsigned char output[1920];
+            tx_retry_test_read = (int)stream_ringbuf_read(&tx->ringbuf, output,
+                sizeof(output), 0);
+        }
+    }
 }
 
 
@@ -4417,6 +4472,852 @@ void test_cmd_stream_drain(void)
 }
 
 
+#ifdef HAVE_SAMPLERATE
+static void test_cmd_stream_drain_keeps_resampler_open(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id, port;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 12000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_get_conversions(tx) & RIG_STREAM_CONV_RATE);
+
+    int16_t pcm[480] = { 0 };
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 0,
+                                 NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    uint64_t before = rig_stream_get_samples_written(tx);
+    TEST_ASSERT(before > 0);
+
+    snprintf(command, sizeof(command), "\\stream_drain %d", id);
+    TEST_CHECK(run_cmd(rig, command, response, sizeof(response)) == RIG_OK);
+    TEST_CHECK(rig_stream_get_samples_written(tx) == before);
+
+    /* A data packet overtaken by the control command still belongs to
+     * the ongoing conversion segment. */
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + sizeof(pcm)];
+    size_t len = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX, (uint16_t)id,
+                                   0, 480, 12000, RIG_STREAM_FMT_ID_PCM_S16, 1,
+                                   pcm, sizeof(pcm));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, len) == 0);
+    uint64_t expected = (uint64_t)960 * tx->backend_config.sample_rate / 12000;
+    WAIT_UNTIL_MS(rig_stream_get_samples_written(tx) > before, FEEDER_TAKEUP_MS);
+    TEST_CHECK(rig_stream_get_samples_written(tx) > before);
+    TEST_CHECK(rig_stream_get_samples_written(tx) < expected);
+
+    /* Tagging a UDP packet with EOB finishes the server-side resampler
+     * segment in sample order and flushes the full filter tail. */
+    unsigned char eob_pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE];
+    struct rig_stream_packet_header hdr = { 0 };
+    hdr.version = 1;
+    hdr.type = RIG_STREAM_TYPE_AUDIO_TX;
+    hdr.control = RIG_STREAM_CTRL_TIME;
+    hdr.stream_id = (uint16_t)id;
+    hdr.subscribe_token = get_stream_token(id);
+    hdr.seq = 1;
+    hdr.timestamp = 960;
+    hdr.sample_rate = 12000;
+    hdr.format = RIG_STREAM_FMT_ID_PCM_S16;
+    hdr.channels = 1;
+    hdr.payload_len = RIG_STREAM_TIME_BLOCK_SIZE;
+    stream_packet_header_pack(&hdr, eob_pkt);
+
+    struct rig_stream_time_anchor blk = { 0 };
+    blk.flags = RIG_STREAM_TIME_FLAG_EOB;
+    stream_time_block_pack(&blk, eob_pkt + RIG_STREAM_HEADER_SIZE);
+
+    TEST_CHECK(send_data_pkt(sock, port, eob_pkt, sizeof(eob_pkt)) == 0);
+    WAIT_UNTIL_MS(rig_stream_get_samples_written(tx) == expected, FEEDER_TAKEUP_MS);
+    TEST_CHECK(rig_stream_get_samples_written(tx) == expected);
+    close(sock);
+
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+#endif
+
+static size_t build_tx_time_packet(unsigned char *pkt,
+                                   const struct rigctld_stream *stream,
+                                   uint32_t seq, uint64_t timestamp,
+                                   uint8_t time_flags,
+                                   const void *payload, size_t payload_len)
+{
+    struct rig_stream_packet_header hdr = { 0 };
+    hdr.version = 1;
+    hdr.type = RIG_STREAM_TYPE_AUDIO_TX;
+    hdr.control = RIG_STREAM_CTRL_TIME;
+    hdr.stream_id = (uint16_t)stream->stream_id;
+    hdr.subscribe_token = stream->subscribe_token;
+    hdr.seq = seq;
+    hdr.timestamp = timestamp;
+    hdr.sample_rate = stream->config.sample_rate;
+    hdr.format = stream_format_to_id(stream->config.format);
+    hdr.channels = 1;
+    hdr.payload_len = (uint16_t)(RIG_STREAM_TIME_BLOCK_SIZE + payload_len);
+    stream_packet_header_pack(&hdr, pkt);
+
+    struct rig_stream_time_anchor blk = { 0 };
+    blk.flags = time_flags;
+
+    if (time_flags & RIG_STREAM_TIME_FLAG_TX_TIMED)
+    {
+        blk.seconds = time(NULL) + 10;
+    }
+
+    stream_time_block_pack(&blk, pkt + RIG_STREAM_HEADER_SIZE);
+
+    if (payload_len > 0)
+    {
+        memcpy(pkt + RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE,
+               payload, payload_len);
+    }
+
+    return RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE + payload_len;
+}
+
+static void test_tx_feeder_partial_pcm_burst(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_F32 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(tx->conv == NULL);
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    const float samples[] = {0.125f, 0.25f, 0.5f, 0.75f};
+    size_t capacity = tx->ringbuf.capacity;
+    TEST_ASSERT(capacity > sizeof(samples) + 1920);
+    unsigned char *contents = calloc(1, capacity);
+    TEST_ASSERT(contents != NULL);
+
+    for (int exhaust = 0; exhaust < 2; ++exhaust)
+    {
+        size_t padding = capacity - 2 * sizeof(float);
+        TEST_ASSERT(stream_ringbuf_write_bounded(&tx->ringbuf, contents, padding,
+                    sizeof(float)) == padding);
+        uint64_t start = rig_stream_get_samples_written(tx);
+        uint64_t timestamp = s->timestamp;
+        unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                          + sizeof(samples)];
+        size_t len = build_tx_time_packet(pkt, s, (uint32_t)exhaust, timestamp,
+                                          RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB,
+                                          samples, sizeof(samples));
+        tx_retry_test_read = 0;
+        tx_retry_test_id = exhaust ? 0 : id;
+        TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+
+        if (exhaust)
+        {
+            unsigned char reply[256];
+            ssize_t n = udp_recv_timeout(sock, reply, sizeof(reply), 2000);
+            struct rig_stream_packet_header hdr;
+            struct rig_stream_write_status ev;
+            TEST_ASSERT(n >= RIG_STREAM_HEADER_SIZE + RIG_STREAM_WRITE_STATUS_WIRE_SIZE);
+            TEST_ASSERT(stream_packet_header_unpack(reply, (size_t)n, &hdr) == 0);
+            TEST_ASSERT(hdr.control & RIG_STREAM_CTRL_WRITE_STATUS);
+            TEST_ASSERT(stream_write_status_unpack(reply + RIG_STREAM_HEADER_SIZE,
+                        hdr.payload_len, &ev) == 0);
+            TEST_CHECK(hdr.timestamp == start + 2);
+            TEST_CHECK(ev.event == RIG_STREAM_WRITE_EVENT_OVERRUN);
+            TEST_CHECK(ev.dropped_samples == 2);
+        }
+
+        TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                                  (uint16_t)id) == 0);
+        TEST_ASSERT(wait_for_pong(sock, 2000));
+        size_t accepted = exhaust ? 2 : 4;
+        TEST_CHECK(tx_retry_test_read == (exhaust ? 0 : 1920));
+        TEST_CHECK(s->timestamp == timestamp + accepted);
+        TEST_CHECK(rig_stream_get_samples_written(tx) == start + accepted);
+        struct rig_stream_tx_target target;
+        TEST_ASSERT(rig_stream_pop_tx_target(tx, start, &target) == 1);
+        TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB && target.sample_index == start);
+        TEST_ASSERT(rig_stream_pop_tx_target(tx, start + accepted, &target) == 1);
+        TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB
+                   && target.sample_index == start + accepted);
+        TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+        size_t queued = stream_ringbuf_available(&tx->ringbuf);
+        TEST_ASSERT(queued >= accepted * sizeof(float) && queued <= capacity);
+        TEST_ASSERT(stream_ringbuf_read(&tx->ringbuf, contents, queued, 0) == queued);
+        TEST_CHECK(memcmp(contents + queued - accepted * sizeof(float), samples,
+                          accepted * sizeof(float)) == 0);
+    }
+
+    free(contents);
+    close(sock);
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+static void test_tx_feeder_failed_eob_rejects_next_pcm(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_get_conversions(tx) == RIG_STREAM_CONV_FORMAT);
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    size_t capacity = tx->ringbuf.capacity;
+    unsigned char *contents = calloc(1, capacity);
+    TEST_ASSERT(contents != NULL);
+    TEST_ASSERT(stream_ringbuf_write_bounded(&tx->ringbuf, contents, capacity,
+            sizeof(float)) == capacity);
+
+    int16_t pcm[STREAM_CONV_CHUNK_FRAMES + 1];
+
+    for (size_t i = 0; i < sizeof(pcm) / sizeof(pcm[0]); ++i)
+    {
+        pcm[i] = 4096;
+    }
+
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                      + sizeof(pcm)];
+    size_t len = build_tx_time_packet(pkt, s, 0, 0,
+                                      RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB,
+                                      pcm, sizeof(pcm));
+
+    /* Hold conversion after the feeder's partial write. The EOB-only
+     * fallback cannot acquire the converter when the suffix expires. */
+    tx_retry_test_hold_converter = 1;
+    tx_retry_test_id = id;
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+
+    int32_t error = 0;
+    uint32_t reason = 0;
+    TEST_CHECK(await_error_frame(sock, 3000, &error, &reason));
+    TEST_CHECK(error == -RIG_EIO);
+    TEST_CHECK(stream_is_failed(tx));
+
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    TEST_CHECK(tx->pending_eob_bytes == sizeof(pcm[0]));
+    TEST_CHECK(tx->conv_busy);
+    tx->conv_busy = 0;
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+    TEST_CHECK(stream_ringbuf_read(&tx->ringbuf, contents, capacity, 0)
+               == capacity);
+
+    /* Once space and conversion ownership are available, a new sample
+     * could otherwise complete the abandoned suffix's EOB. */
+    int16_t next_sample = -8192;
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, &next_sample, sizeof(next_sample),
+                                &written, 0, NULL) == -RIG_EIO);
+    TEST_CHECK(written == 0);
+
+    free(contents);
+    close(sock);
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+static void test_tx_feeder_dropped_codec_eob_closes_burst(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id = -1, port = -1;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX OPUS 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    unsigned char frame[100];
+    memset(frame, 0x55, sizeof(frame));
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                      + sizeof(frame)];
+
+    /* Frame 1 opens a codec burst via UDP. */
+    size_t len = build_tx_time_packet(pkt, s, 0, 0, RIG_STREAM_TIME_FLAG_SOB,
+                                      frame, sizeof(frame));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 1000) == 1);
+
+    /* Fill the remaining codec ring so the final EOB frame overruns. */
+    struct rig_stream_write_info cinfo = { 0 };
+    cinfo.codec_frame_samples = 960;
+
+    for (int i = 0; i < 4096; i++)
+    {
+        size_t written = 0;
+        int wret = rig_stream_write(rig, tx, frame, sizeof(frame),
+                                    &written, 0, &cinfo);
+
+        if (wret == -RIG_ETIMEOUT)
+        {
+            break;
+        }
+
+        TEST_ASSERT(wret == RIG_OK);
+    }
+
+    len = build_tx_time_packet(pkt, s, 1, 960, RIG_STREAM_TIME_FLAG_EOB,
+                               frame, sizeof(frame));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 1000) == 1);
+
+    TEST_CHECK(!stream_is_failed(tx));
+    struct rig_stream_tx_target target;
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB);
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
+    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+
+    close(sock);
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+static void test_tx_feeder_misaligned_pcm_eob_closes_burst(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id = -1, port = -1;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    int16_t pcm[4] = { 1000, -1000, 2000, -2000 };
+    unsigned char bad[3] = { 1, 2, 3 };
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                      + sizeof(pcm)];
+
+    /* Valid SOB packet opens the burst; misaligned EOB packet is rejected
+     * with -RIG_EINVAL, so the feeder must still close the open burst. */
+    size_t len = build_tx_time_packet(pkt, s, 0, 0, RIG_STREAM_TIME_FLAG_SOB,
+                                      pcm, sizeof(pcm));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    len = build_tx_time_packet(pkt, s, 1, 4, RIG_STREAM_TIME_FLAG_EOB,
+                               bad, sizeof(bad));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 1000) == 1);
+
+    TEST_CHECK(!stream_is_failed(tx));
+    struct rig_stream_tx_target target;
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB
+               && target.sample_index == 0);
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB
+               && target.sample_index == 4);
+    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+
+    close(sock);
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+#ifdef HAVE_SAMPLERATE
+static void seal_tx_with_pending_refill(RIG *rig, rig_stream_t *tx,
+                                        const int16_t *pcm, size_t pcm_bytes)
+{
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, pcm_bytes, &written, 0,
+                                 NULL) == RIG_OK);
+    TEST_ASSERT(written == pcm_bytes);
+
+    size_t free_bytes = tx->ringbuf.capacity
+                        - stream_ringbuf_available(&tx->ringbuf);
+
+    if (free_bytes > 0)
+    {
+        unsigned char *pad = calloc(1, free_bytes);
+        TEST_ASSERT(pad != NULL);
+        TEST_ASSERT(stream_ringbuf_write_bounded(&tx->ringbuf, pad, free_bytes,
+                (size_t)tx->frame_bytes)
+                    == free_bytes);
+        free(pad);
+    }
+
+    struct rig_stream_write_info eob_info = { 0 };
+
+    eob_info.flags = RIG_STREAM_TIME_FLAG_EOB;
+
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 0, &written, 0,
+                                 &eob_info) == RIG_OK);
+
+    TEST_ASSERT(tx->ringbuf.refill != NULL);
+}
+
+static int tx_refill_pending(rig_stream_t *tx)
+{
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    int pending = tx->ringbuf.refill != NULL;
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+    return pending;
+}
+
+static int tx_target_count(rig_stream_t *tx)
+{
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    int count = tx->tx_target_count;
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+    return count;
+}
+
+static void test_tx_feeder_tail_refill_retry_and_overrun(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id = -1, port = -1;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 12000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_get_conversions(tx) & RIG_STREAM_CONV_RATE);
+
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    int16_t pcm[480];
+
+    for (size_t i = 0; i < 480; i++)
+    {
+        pcm[i] = 12000;
+    }
+
+    /* Subcase 1: bounded retry succeeds when the consumer makes room. */
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    seal_tx_with_pending_refill(rig, tx, pcm, sizeof(pcm));
+
+    /* The test consumer reads 480 native frames after the first real write
+     * timeout. This frees space for both the retained tail and the retry. */
+    int16_t burst[120];
+    memset(burst, 0, sizeof(burst));
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                      + sizeof(burst)];
+    size_t plen = build_tx_time_packet(pkt, s, 0, 0,
+                                       RIG_STREAM_TIME_FLAG_SOB
+                                       | RIG_STREAM_TIME_FLAG_EOB,
+                                       burst, sizeof(burst));
+    tx_retry_test_read = 0;
+    tx_retry_test_id = id;
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+    tx_retry_test_id = 0;
+    TEST_CHECK(tx_retry_test_read == 1920);
+    TEST_CHECK(!tx_refill_pending(tx));
+    TEST_CHECK(s->packet_count == 1);
+    TEST_MSG("packet_count=%llu expected 1", (unsigned long long)s->packet_count);
+    TEST_CHECK(s->timestamp == 120);
+    TEST_MSG("timestamp=%llu expected 120", (unsigned long long)s->timestamp);
+
+    struct rig_stream_stats stats_after_retry;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_after_retry) == RIG_OK);
+    TEST_CHECK(stats_after_retry.overruns == 0);
+    TEST_MSG("overruns=%u expected 0", stats_after_retry.overruns);
+
+    /* Wait until ring drains before starting Subcase 2. */
+    TEST_ASSERT(rig_stream_resume(rig, tx) == RIG_OK);
+    WAIT_UNTIL_MS(stream_ringbuf_available(&tx->ringbuf) == 0
+                  && !tx_refill_pending(tx), FEEDER_TAKEUP_MS);
+    TEST_ASSERT(stream_ringbuf_available(&tx->ringbuf) == 0
+                && !tx_refill_pending(tx));
+
+    /* Subcase 2: when the consumer stays paused past the retry budget, the
+     * feeder drops the standalone SOB|EOB burst, leaves packet/sample counters
+     * unchanged, reports OVERRUN, and emits no stray PTT target. */
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    seal_tx_with_pending_refill(rig, tx, pcm, sizeof(pcm));
+
+    struct rig_stream_stats stats_before;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_before) == RIG_OK);
+    uint64_t packets_before = s->packet_count;
+    uint64_t ts_before = s->timestamp;
+    uint64_t written_before = rig_stream_get_samples_written(tx);
+    int targets_before = tx_target_count(tx);
+
+    plen = build_tx_time_packet(pkt, s, 1, 120,
+                                RIG_STREAM_TIME_FLAG_SOB
+                                | RIG_STREAM_TIME_FLAG_EOB,
+                                burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+
+    /* Wait for the async WRITE_STATUS OVERRUN datagram back on the client UDP socket. */
+    int got_overrun_pkt = 0;
+
+    for (int i = 0; i < 10 && !got_overrun_pkt; i++)
+    {
+        unsigned char rbuf[256];
+        ssize_t rn = udp_recv_timeout(sock, rbuf, sizeof(rbuf), 500);
+
+        if (rn < RIG_STREAM_HEADER_SIZE)
+        {
+            break;
+        }
+
+        struct rig_stream_packet_header rhdr;
+
+        if (stream_packet_header_unpack(rbuf, (size_t)rn, &rhdr) == 0
+                && (rhdr.control & RIG_STREAM_CTRL_WRITE_STATUS)
+                && (size_t)rn >= RIG_STREAM_HEADER_SIZE
+                + RIG_STREAM_WRITE_STATUS_WIRE_SIZE)
+        {
+            struct rig_stream_write_status ev;
+
+            if (stream_write_status_unpack(rbuf + RIG_STREAM_HEADER_SIZE,
+                                           (size_t)rn - RIG_STREAM_HEADER_SIZE,
+                                           &ev) == 0
+                    && ev.event == RIG_STREAM_WRITE_EVENT_OVERRUN)
+            {
+                got_overrun_pkt = 1;
+            }
+        }
+    }
+
+    TEST_CHECK(got_overrun_pkt == 1);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+    /* Only the outbound WRITE_STATUS frame bumped packet_count, not the dropped TX burst. */
+    TEST_CHECK(s->packet_count == packets_before + 1);
+    TEST_CHECK(s->timestamp == ts_before);
+    TEST_CHECK(rig_stream_get_samples_written(tx) == written_before);
+    TEST_CHECK(tx_target_count(tx) == targets_before);
+
+    struct rig_stream_stats stats_after;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_after) == RIG_OK);
+    TEST_CHECK(stats_after.overruns > stats_before.overruns);
+
+    /* Multi-packet burst whose opening SOB is dropped must also suppress a
+     * trailing EOB-only packet rather than pushing an orphaned EOB. */
+    plen = build_tx_time_packet(pkt, s, 2, 120,
+                                RIG_STREAM_TIME_FLAG_SOB,
+                                burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    unsigned char rbuf[256];
+    TEST_CHECK(udp_recv_timeout(sock, rbuf, sizeof(rbuf), 1000)
+               >= RIG_STREAM_HEADER_SIZE);
+
+    plen = build_tx_time_packet(pkt, s, 3, 240,
+                                RIG_STREAM_TIME_FLAG_EOB, NULL, 0);
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+    /* Only the outbound WRITE_STATUS for seq 2 bumped packet_count (PONG does not). */
+    TEST_CHECK(s->packet_count == packets_before + 2);
+    TEST_CHECK(s->timestamp == ts_before);
+    TEST_CHECK(tx_target_count(tx) == targets_before);
+
+    /* A split write can carry TX_TIMED alone on its first packet. If this
+     * start times out, the continuations must not play without their gate. */
+    plen = build_tx_time_packet(pkt, s, 4, 240,
+                                RIG_STREAM_TIME_FLAG_TX_TIMED,
+                                burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_CHECK(udp_recv_timeout(sock, rbuf, sizeof(rbuf), 1000)
+               >= RIG_STREAM_HEADER_SIZE);
+
+    TEST_ASSERT(rig_stream_resume(rig, tx) == RIG_OK);
+    WAIT_UNTIL_MS(stream_ringbuf_available(&tx->ringbuf) == 0
+                  && !tx_refill_pending(tx), FEEDER_TAKEUP_MS);
+    TEST_ASSERT(stream_ringbuf_available(&tx->ringbuf) == 0
+                && !tx_refill_pending(tx));
+
+    uint64_t written_after_clear = rig_stream_get_samples_written(tx);
+    int targets_after_clear = tx_target_count(tx);
+
+    /* Middle continuation (audio, no flags) and closing continuation (audio +
+     * EOB, as netrigctl_stream_write sends for a split burst). */
+    unsigned char cont_pkt[RIG_STREAM_HEADER_SIZE + sizeof(burst)];
+    size_t clen = build_data_packet(cont_pkt, RIG_STREAM_TYPE_AUDIO_TX,
+                                    (uint16_t)id, 5, 360, 12000,
+                                    RIG_STREAM_FMT_ID_PCM_S16, 1,
+                                    burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, cont_pkt, clen) == 0);
+    plen = build_tx_time_packet(pkt, s, 6, 480,
+                                RIG_STREAM_TIME_FLAG_EOB,
+                                burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+
+    TEST_CHECK(rig_stream_get_samples_written(tx) == written_after_clear);
+    TEST_CHECK(tx_target_count(tx) == targets_after_clear);
+    TEST_CHECK(s->timestamp == ts_before);
+
+    /* Once the dropped burst's EOB was consumed, the next fresh burst is
+     * admitted cleanly. */
+    plen = build_tx_time_packet(pkt, s, 7, 600,
+                                RIG_STREAM_TIME_FLAG_SOB
+                                | RIG_STREAM_TIME_FLAG_EOB,
+                                burst, sizeof(burst));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+    TEST_CHECK(s->timestamp == ts_before + 120);
+    TEST_CHECK(rig_stream_get_samples_written(tx) > written_after_clear);
+
+    /* Failure takes precedence over dropping continuations. */
+    WAIT_UNTIL_MS(stream_ringbuf_available(&tx->ringbuf) == 0
+                  && !tx_refill_pending(tx), FEEDER_TAKEUP_MS);
+    TEST_ASSERT(stream_ringbuf_available(&tx->ringbuf) == 0
+                && !tx_refill_pending(tx));
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    seal_tx_with_pending_refill(rig, tx, pcm, sizeof(pcm));
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_before) == RIG_OK);
+    plen = build_tx_time_packet(pkt, s, 8, 720,
+                                RIG_STREAM_TIME_FLAG_SOB, burst, sizeof(burst));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, plen) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 1000));
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_after) == RIG_OK);
+    TEST_CHECK(stats_after.overruns == stats_before.overruns + 1);
+    stream_mark_failed(tx, RIG_COMM_REASON_LINK_TIMEOUT);
+
+    clen = build_data_packet(cont_pkt, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id, 9, 840, 12000,
+                             RIG_STREAM_FMT_ID_PCM_S16, 1,
+                             burst, sizeof(burst));
+    TEST_ASSERT(send_data_pkt(sock, port, cont_pkt, clen) == 0);
+    int32_t rig_error = 0;
+    uint32_t reason = 0;
+    TEST_CHECK(await_error_frame(sock, 1000, &rig_error, &reason));
+    TEST_CHECK(rig_error == -RIG_EIO);
+    TEST_CHECK(reason == RIG_COMM_REASON_LINK_TIMEOUT);
+
+    close(sock);
+
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+#endif
+
+/* A codec TX timeout can occur after stream_bind_tx_target() already bound
+ * markers, so the UDP feeder must not retry codec datagrams and duplicate
+ * SOB/EOB targets in the bounded target queue. */
+static void test_tx_codec_overrun_is_not_retried(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id = -1, port = -1;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX OPUS 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(tx->is_codec == 1);
+
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+
+    unsigned char frame[100];
+    memset(frame, 0x55, sizeof(frame));
+    struct rig_stream_write_info cinfo = { 0 };
+    cinfo.codec_frame_samples = 960;
+
+    for (int i = 0; i < 4096; i++)
+    {
+        size_t written = 0;
+        int wret = rig_stream_write(rig, tx, frame, sizeof(frame),
+                                    &written, 0, &cinfo);
+
+        if (wret == -RIG_ETIMEOUT)
+        {
+            break;
+        }
+
+        TEST_ASSERT(wret == RIG_OK);
+    }
+
+    int targets_before = tx->tx_target_count;
+    struct rig_stream_stats stats_before;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_before) == RIG_OK);
+
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE
+                      + sizeof(frame)];
+    struct rig_stream_packet_header hdr = { 0 };
+    hdr.version = 1;
+    hdr.type = RIG_STREAM_TYPE_AUDIO_TX;
+    hdr.control = RIG_STREAM_CTRL_TIME;
+    hdr.stream_id = (uint16_t)id;
+    hdr.subscribe_token = get_stream_token(id);
+    hdr.seq = 0;
+    hdr.sample_rate = 48000;
+    hdr.format = RIG_STREAM_FMT_ID_OPUS;
+    hdr.channels = 1;
+    hdr.payload_len = (uint16_t)(RIG_STREAM_TIME_BLOCK_SIZE + sizeof(frame));
+    stream_packet_header_pack(&hdr, pkt);
+
+    struct rig_stream_time_anchor blk = { 0 };
+    blk.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
+    stream_time_block_pack(&blk, pkt + RIG_STREAM_HEADER_SIZE);
+    memcpy(pkt + RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE,
+           frame, sizeof(frame));
+
+    TEST_CHECK(send_data_pkt(sock, port, pkt, sizeof(pkt)) == 0);
+    TEST_CHECK(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                             (uint16_t)id) == 0);
+    TEST_CHECK(wait_for_pong(sock, 1000) == 1);
+
+    /* Single non-retried call binds at most SOB + EOB (2 entries), never a
+     * retry storm filling the target queue. */
+    TEST_CHECK(tx->tx_target_count <= targets_before + 2);
+    TEST_MSG("tx_target_count=%d (before=%d)", tx->tx_target_count,
+             targets_before);
+
+    struct rig_stream_stats stats_after;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats_after) == RIG_OK);
+    TEST_CHECK(stats_after.overruns == stats_before.overruns + 1);
+
+    TEST_ASSERT(rig_stream_resume(rig, tx) == RIG_OK);
+    close(sock);
+
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+
+static void test_cmd_stream_drain_errors_stay_stream_local(void)
+{
+    RIG *rig = stream_test_begin();
+    TEST_ASSERT(rig != NULL);
+    struct rig_caps *original_caps = rig->caps;
+    struct rig_caps caps = *original_caps;
+    rig->caps = &caps;
+
+    char buf[1024], cmd[64];
+    int id1 = -1, port1 = -1;
+    int id2 = -1, port2 = -1;
+    int rprt = 0;
+
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 48000",
+                        buf, sizeof(buf)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(buf, &id1, &port1) == 0);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_RX PCM_S16 48000",
+                        buf, sizeof(buf)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(buf, &id2, &port2) == 0);
+
+    struct rigctld_stream *s1 = rigctld_stream_registry_find_by_id(
+                                    &g_stream_registry, id1);
+    TEST_ASSERT(s1 != NULL && s1->backend_stream != NULL);
+
+    /* Case 1: drain timeout (-RIG_ETIMEOUT) reports RPRT -11 to the client
+     * and returns RIG_OK to the daemon loop so sibling streams survive. */
+    TEST_ASSERT(rig_stream_pause(rig, s1->backend_stream) == RIG_OK);
+    int16_t pcm[480] = { 0 };
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, s1->backend_stream, pcm, sizeof(pcm),
+                                 &written, 100, NULL) == RIG_OK);
+
+    snprintf(cmd, sizeof(cmd), "\\stream_drain %d", id1);
+    TEST_CHECK(run_cmd(rig, cmd, buf, sizeof(buf)) == RIG_OK);
+    TEST_CHECK(parse_rprt_code(buf, &rprt) == 0);
+    TEST_CHECK(rprt == -RIG_ETIMEOUT);
+
+    /* Sibling stream remains open and usable. */
+    snprintf(cmd, sizeof(cmd), "\\stream_status %d", id2);
+    TEST_CHECK(run_cmd_ext(rig, cmd, buf, sizeof(buf)) == RIG_OK);
+    TEST_CHECK(strstr(buf, "AUDIO_RX") != NULL);
+
+    /* Case 2: drain on a failed ring (-RIG_EIO) reports RPRT -5 to the client
+     * and returns RIG_OK to the daemon loop so sibling streams survive. */
+    stream_ringbuf_reset(&s1->backend_stream->ringbuf);
+    TEST_ASSERT(rig_stream_resume(rig, s1->backend_stream) == RIG_OK);
+    stream_mark_failed(s1->backend_stream, RIG_COMM_REASON_LINK_TIMEOUT);
+
+    snprintf(cmd, sizeof(cmd), "\\stream_drain %d", id1);
+    TEST_CHECK(run_cmd(rig, cmd, buf, sizeof(buf)) == RIG_OK);
+    TEST_CHECK(parse_rprt_code(buf, &rprt) == 0);
+    TEST_CHECK(rprt == -RIG_EIO);
+
+    snprintf(cmd, sizeof(cmd), "\\stream_status %d", id2);
+    TEST_CHECK(run_cmd_ext(rig, cmd, buf, sizeof(buf)) == RIG_OK);
+    TEST_CHECK(strstr(buf, "AUDIO_RX") != NULL);
+
+    snprintf(cmd, sizeof(cmd), "\\stream_close %d", id1);
+    run_cmd(rig, cmd, buf, sizeof(buf));
+    snprintf(cmd, sizeof(cmd), "\\stream_close %d", id2);
+    run_cmd(rig, cmd, buf, sizeof(buf));
+
+    /* Case 3: a rig-open failure still returns -RIG_EIO so rigctld runs
+     * its connection recovery path. */
+    TEST_ASSERT(rig_close(rig) == RIG_OK);
+    caps.rig_open = stream_test_open_failed;
+    TEST_CHECK(run_cmd(rig, "\\stream_drain 1", buf, sizeof(buf)) == -RIG_EIO);
+    TEST_CHECK(parse_rprt_code(buf, &rprt) == 0);
+    TEST_CHECK(rprt == -RIG_EIO);
+
+    rig->caps = original_caps;
+    stream_test_end(rig);
+}
+
+
 void test_cmd_stream_drain_not_found(void)
 {
     RIG *rig = stream_test_begin();
@@ -7000,6 +7901,16 @@ TEST_LIST =
     { "cmd_stream_status_not_found",        test_cmd_stream_status_not_found },
     { "cmd_stream_metadata_read",            test_cmd_stream_metadata_read },
     { "cmd_stream_drain",                   test_cmd_stream_drain },
+    { "cmd_stream_drain_errors_stay_stream_local", test_cmd_stream_drain_errors_stay_stream_local },
+    { "tx_codec_overrun_is_not_retried", test_tx_codec_overrun_is_not_retried },
+    { "tx_feeder_partial_pcm_burst", test_tx_feeder_partial_pcm_burst },
+    { "tx_feeder_failed_eob_rejects_next_pcm", test_tx_feeder_failed_eob_rejects_next_pcm },
+    { "tx_feeder_dropped_codec_eob_closes_burst", test_tx_feeder_dropped_codec_eob_closes_burst },
+    { "tx_feeder_misaligned_pcm_eob_closes_burst", test_tx_feeder_misaligned_pcm_eob_closes_burst },
+#ifdef HAVE_SAMPLERATE
+    { "cmd_stream_drain_keeps_resampler_open", test_cmd_stream_drain_keeps_resampler_open },
+    { "tx_feeder_tail_refill_retry_and_overrun", test_tx_feeder_tail_refill_retry_and_overrun },
+#endif
     { "cmd_stream_drain_not_found",         test_cmd_stream_drain_not_found },
     { "cmd_stream_list",                    test_cmd_stream_list },
     { "cmd_stream_list_empty",              test_cmd_stream_list_empty },

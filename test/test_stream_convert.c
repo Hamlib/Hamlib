@@ -797,6 +797,319 @@ void test_conversion_context_rate_bounds(void)
     TEST_CHECK(conv == NULL);
 }
 
+/* As with an undersized dummy loopback RX ring, keep the latest sample. */
+static size_t keep_last_sample(void *ctx, const void *buf, size_t len)
+{
+    memcpy(ctx, (const unsigned char *)buf + len - sizeof(int16_t),
+           sizeof(int16_t));
+    return sizeof(int16_t);
+}
+
+static void test_conv_overwrite_sink(void)
+{
+    int16_t blocks[][6] = {{10, 10, 20, 20, 30, 30}, {40, 40, 50, 50, 60, 60}};
+    struct stream_conv *conv = NULL;
+    TEST_ASSERT(stream_conv_init(&conv,
+                                 RIG_STREAM_FORMAT_PCM_S16, 48000, 2,
+                                 RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                 0, RIG_RESAMPLE_MEDIUM) == RIG_OK);
+
+    for (size_t i = 0; i < 2; ++i)
+    {
+        int16_t last = 0;
+        ssize_t used = stream_conv_process(conv, blocks[i], sizeof(blocks[i]),
+                                           keep_last_sample, &last);
+        TEST_CHECK(used == 2 * (ssize_t)sizeof(int16_t));
+        TEST_CHECK(last == blocks[i][5]);
+    }
+
+    stream_conv_free(conv);
+}
+
+#ifdef HAVE_SAMPLERATE
+struct bounded_capture_sink
+{
+    unsigned char *buf;
+    size_t cap;
+    size_t len;
+    size_t budget;
+    int limit_active;
+};
+
+static size_t bounded_capture_write(void *ctx, const void *buf, size_t len)
+{
+    struct bounded_capture_sink *s = ctx;
+    size_t take = len;
+
+    if (s->limit_active && take > s->budget)
+    {
+        take = s->budget;
+    }
+
+    if (take > s->cap - s->len)
+    {
+        take = s->cap - s->len;
+    }
+
+    if (take > 0)
+    {
+        memcpy(s->buf + s->len, buf, take);
+        s->len += take;
+
+        if (s->limit_active)
+        {
+            s->budget -= take;
+        }
+    }
+
+    return take;
+}
+
+static void test_conv_finish_and_reset(void)
+{
+    struct stream_conv *conv = NULL;
+    int16_t input[1200];
+    int16_t seg1[5200];
+    int16_t seg2[5200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = 16000;
+    }
+
+    TEST_CHECK(stream_conv_init(&conv,
+                                RIG_STREAM_FORMAT_PCM_S16, 12000, 1,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                0, RIG_RESAMPLE_MEDIUM) == RIG_OK);
+    TEST_ASSERT(conv != NULL);
+
+    struct bounded_capture_sink s1 =
+    {
+        (unsigned char *)seg1, sizeof(seg1), 0, 0, 0
+    };
+    TEST_CHECK(stream_conv_process(conv, input, sizeof(input),
+                                   bounded_capture_write, &s1)
+               == (ssize_t)sizeof(input));
+
+    /* Filter delay retains part of the 4800-sample output before finish. */
+    size_t pre_finish = s1.len / sizeof(int16_t);
+    TEST_CHECK(pre_finish < 4800);
+
+    TEST_CHECK(stream_conv_finish(conv, bounded_capture_write, &s1) == 0);
+    size_t post_finish = s1.len / sizeof(int16_t);
+    TEST_CHECK(post_finish == 4800);
+    TEST_CHECK(seg1[4795] > 14000);
+    TEST_CHECK(seg1[4799] > 0);
+
+    /* Calling finish again is idempotent and emits no duplicate samples. */
+    TEST_CHECK(stream_conv_finish(conv, bounded_capture_write, &s1) == 0);
+    TEST_CHECK(s1.len == post_finish * sizeof(int16_t));
+
+    /* Next process resets the resampler and reproduces segment 1 identically. */
+    struct bounded_capture_sink s2 =
+    {
+        (unsigned char *)seg2, sizeof(seg2), 0, 0, 0
+    };
+    TEST_CHECK(stream_conv_process(conv, input, sizeof(input),
+                                   bounded_capture_write, &s2)
+               == (ssize_t)sizeof(input));
+    TEST_CHECK(stream_conv_finish(conv, bounded_capture_write, &s2) == 0);
+    TEST_CHECK(s2.len == s1.len);
+
+    if (s2.len == s1.len)
+    {
+        TEST_CHECK(memcmp(seg1, seg2, s1.len) == 0);
+    }
+
+    stream_conv_free(conv);
+}
+
+static void test_conv_backpressure_retains_tail(void)
+{
+    struct stream_conv *ref_conv = NULL;
+    struct stream_conv *bp_conv = NULL;
+    int16_t input[1200];
+    int16_t ref_out[5200];
+    int16_t bp_out[5200];
+
+    for (size_t i = 0; i < 1200; i++)
+    {
+        input[i] = (int16_t)((i % 64) * 300 - 9600);
+    }
+
+    TEST_CHECK(stream_conv_init(&ref_conv,
+                                RIG_STREAM_FORMAT_PCM_S16, 12000, 1,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                0, RIG_RESAMPLE_MEDIUM) == RIG_OK);
+    TEST_CHECK(stream_conv_init(&bp_conv,
+                                RIG_STREAM_FORMAT_PCM_S16, 12000, 1,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                0, RIG_RESAMPLE_MEDIUM) == RIG_OK);
+    TEST_ASSERT(ref_conv != NULL && bp_conv != NULL);
+
+    struct bounded_capture_sink ref_sink =
+    {
+        (unsigned char *)ref_out, sizeof(ref_out), 0, 0, 0
+    };
+    TEST_CHECK(stream_conv_process(ref_conv, input, sizeof(input),
+                                   bounded_capture_write, &ref_sink)
+               == (ssize_t)sizeof(input));
+    TEST_CHECK(stream_conv_finish(ref_conv, bounded_capture_write,
+                                  &ref_sink) == 0);
+
+    struct bounded_capture_sink bp_sink =
+    {
+        (unsigned char *)bp_out, sizeof(bp_out), 0, 0, 0
+    };
+    TEST_CHECK(stream_conv_process(bp_conv, input, sizeof(input),
+                                   bounded_capture_write, &bp_sink)
+               == (ssize_t)sizeof(input));
+
+    /* Zero budget during finish retains pending tail and blocks new writes. */
+    bp_sink.limit_active = 1;
+    TEST_CHECK(stream_conv_finish(bp_conv, bounded_capture_write,
+                                  &bp_sink) == 1);
+    TEST_CHECK(stream_conv_is_finishing(bp_conv));
+    TEST_CHECK(stream_conv_process(bp_conv, input, sizeof(int16_t),
+                                   bounded_capture_write, &bp_sink) == -1);
+
+    int done = 1;
+
+    while (done == 1)
+    {
+        bp_sink.budget = 32;
+        size_t before = bp_sink.len;
+        done = stream_conv_finish(bp_conv, bounded_capture_write, &bp_sink);
+        TEST_ASSERT(done >= 0);
+        TEST_ASSERT(done == 0 || bp_sink.len > before);
+    }
+
+    TEST_CHECK(done == 0);
+    TEST_CHECK(!stream_conv_is_finishing(bp_conv));
+    TEST_CHECK(bp_sink.len == ref_sink.len);
+
+    if (bp_sink.len == ref_sink.len)
+    {
+        TEST_CHECK(memcmp(bp_out, ref_out, ref_sink.len) == 0);
+    }
+
+    stream_conv_free(ref_conv);
+    stream_conv_free(bp_conv);
+}
+#endif
+
+struct partial_sink
+{
+    float output[64];
+    size_t bytes;
+};
+
+static size_t accept_partial(void *ctx, const void *buf, size_t len)
+{
+    struct partial_sink *sink = ctx;
+
+    if (len > sizeof(float)) { len = sizeof(float); }
+
+    memcpy((unsigned char *)sink->output + sink->bytes, buf, len);
+    sink->bytes += len;
+    return len;
+}
+
+static void test_conversion_retains_partial_output(void)
+{
+    struct stream_conv *conv = NULL;
+    TEST_ASSERT(stream_conv_init(&conv,
+                                 RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                                 RIG_STREAM_FORMAT_PCM_F32, 48000, 1,
+                                 0, RIG_RESAMPLE_FAST) == RIG_OK);
+    int16_t input[64];
+
+    for (int i = 0; i < 64; ++i) { input[i] = (int16_t)(i * 100); }
+
+    struct partial_sink sink = { { 0 }, 0 };
+
+    TEST_CHECK(stream_conv_process_bounded(conv, input, sizeof(input), accept_partial,
+                                           &sink) == sizeof(input));
+
+    for (int i = 0; i < 64; ++i)
+    {
+        if (!stream_conv_flush_pending(conv, accept_partial, &sink)) { break; }
+    }
+
+    TEST_CHECK(sink.bytes == sizeof(sink.output));
+
+    for (int i = 0; i < 64; ++i)
+    {
+        TEST_CHECK(fabs(sink.output[i] - input[i] / 32768.0) < 0.0001);
+    }
+
+    stream_conv_free(conv);
+}
+
+#ifdef HAVE_SAMPLERATE
+struct resample_sink
+{
+    float output[10000];
+    size_t bytes;
+    size_t limit;
+};
+
+static size_t collect_resampled(void *ctx, const void *buf, size_t len)
+{
+    struct resample_sink *sink = ctx;
+
+    if (len > sink->limit) { len = sink->limit; }
+
+    TEST_ASSERT(sink->bytes + len <= sizeof(sink->output));
+    memcpy((unsigned char *)sink->output + sink->bytes, buf, len);
+    sink->bytes += len;
+    return len;
+}
+
+static void test_resampler_backpressure_preserves_state(void)
+{
+    struct resample_sink full = { { 0 }, 0, 40000 };
+    struct resample_sink partial = { { 0 }, 0, 28 };
+    float input[2048];
+
+    for (int i = 0; i < 2048; ++i) { input[i] = (float)sin(i * 0.03); }
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        struct stream_conv *conv = NULL;
+        TEST_ASSERT(stream_conv_init(&conv,
+                                     RIG_STREAM_FORMAT_PCM_F32, 12000, 1,
+                                     RIG_STREAM_FORMAT_PCM_F32, 48000, 1,
+                                     0, RIG_RESAMPLE_FAST) == RIG_OK);
+        struct resample_sink *sink = pass ? &partial : &full;
+        size_t offset = 0;
+
+        for (int i = 0; i < 10000 && offset < sizeof(input); ++i)
+        {
+            ssize_t n = stream_conv_process_bounded(conv,
+                                                    (unsigned char *)input + offset,
+                                                    sizeof(input) - offset,
+                                                    collect_resampled, sink);
+            TEST_ASSERT(n >= 0);
+            offset += (size_t)n;
+        }
+
+        TEST_CHECK(offset == sizeof(input));
+
+        for (int i = 0; i < 10000; ++i)
+        {
+            if (!stream_conv_flush_pending(conv, collect_resampled, sink)) { break; }
+        }
+
+        stream_conv_free(conv);
+    }
+
+    TEST_CHECK(full.bytes > 0);
+    TEST_CHECK(partial.bytes == full.bytes);
+    TEST_CHECK(memcmp(partial.output, full.output, full.bytes) == 0);
+}
+#endif
+
 
 TEST_LIST =
 {
@@ -850,5 +1163,12 @@ TEST_LIST =
         "conversion_context_rate_bounds",
         test_conversion_context_rate_bounds
     },
+    { "conv_overwrite_sink",      test_conv_overwrite_sink },
+    { "conversion_retains_partial_output", test_conversion_retains_partial_output },
+#ifdef HAVE_SAMPLERATE
+    { "conv_finish_and_reset",    test_conv_finish_and_reset },
+    { "conv_backpressure_retains_tail", test_conv_backpressure_retains_tail },
+    { "resampler_backpressure_preserves_state", test_resampler_backpressure_preserves_state },
+#endif
     { NULL, NULL }
 };
