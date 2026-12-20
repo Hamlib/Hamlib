@@ -35,7 +35,7 @@
 #include "misc.h"
 #include "flex.h"
 
-#define F6K_MODES (RIG_MODE_CW|RIG_MODE_SSB|RIG_MODE_AM|RIG_MODE_FM|RIG_MODE_PKTLSB|RIG_MODE_PKTUSB)
+#define F6K_MODES (RIG_MODE_CW|RIG_MODE_CWR|RIG_MODE_SSB|RIG_MODE_AM|RIG_MODE_FM|RIG_MODE_PKTLSB|RIG_MODE_PKTUSB)
 
 #define F6K_FUNC_ALL (RIG_FUNC_VOX|RIG_FUNC_TUNER)
 
@@ -68,6 +68,36 @@ static rmode_t flex_mode_table[KENWOOD_MODE_TABLE_MAX] =
     [8] = RIG_MODE_NONE,
     [9] = RIG_MODE_PKTUSB
 };
+
+/*
+ * ZZMD codes of SmartSDR CAT (User Guide 3.3.20).  MD has one value for both
+ * CW modes, ZZMD has CWL (CW with lower sideband style tuning) and CWU.  The
+ * modes after the blank line are only read, as the mode MD reports for them.
+ */
+static const struct
+{
+    int code;
+    rmode_t mode;
+} flex6k_zzmd_modes[] =
+{
+    { 0, RIG_MODE_LSB },
+    { 1, RIG_MODE_USB },
+    { 3, RIG_MODE_CWR },
+    { 4, RIG_MODE_CW },
+    { 5, RIG_MODE_FM },
+    { 6, RIG_MODE_AM },
+    { 7, RIG_MODE_PKTUSB },
+    { 9, RIG_MODE_PKTLSB },
+
+    { 10, RIG_MODE_AM },     /* SAM */
+    { 11, RIG_MODE_FM },     /* NFM */
+    { 12, RIG_MODE_FM },     /* DFM */
+    { 20, RIG_MODE_FM },     /* FDV */
+    { 30, RIG_MODE_PKTLSB }, /* RTTY */
+    { 40, RIG_MODE_FM },     /* D-STAR */
+};
+
+#define FLEX6K_ZZMD_MODES (sizeof(flex6k_zzmd_modes) / sizeof(flex6k_zzmd_modes[0]))
 
 static rmode_t powersdr_mode_table[KENWOOD_MODE_TABLE_MAX] =
 {
@@ -157,10 +187,10 @@ static int dsp_bw_sam_powersdr[DSP_BW_NUM_POWERSDR] =
 
 static int flex6k_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
-    struct kenwood_priv_caps *caps = kenwood_caps(rig);
     char modebuf[10];
     int index;
     int retval;
+    size_t i;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -169,14 +199,24 @@ static int flex6k_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         return -RIG_EINVAL;
     }
 
-    retval = kenwood_safe_transaction(rig, "MD", modebuf, 6, 3);
+    retval = kenwood_safe_transaction(rig, "ZZMD", modebuf, 10, 6);
 
     if (retval != RIG_OK)
     {
         return retval;
     }
 
-    *mode = kenwood2rmode(modebuf[2] - '0', caps->mode_table);
+    index = atoi(&modebuf[4]);
+    *mode = RIG_MODE_NONE;
+
+    for (i = 0; i < FLEX6K_ZZMD_MODES; i++)
+    {
+        if (flex6k_zzmd_modes[i].code == index)
+        {
+            *mode = flex6k_zzmd_modes[i].mode;
+            break;
+        }
+    }
 
     if ((vfo == RIG_VFO_VFO) || (vfo == RIG_VFO_CURR))
     {
@@ -226,6 +266,7 @@ static int flex6k_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         break;
 
     case RIG_MODE_CW:
+    case RIG_MODE_CWR:
         *width = dsp_bw_cw[index];
         break;
 
@@ -335,6 +376,7 @@ static int flex6k_find_width(rmode_t mode, pbwidth_t width, int *ridx)
         break;
 
     case RIG_MODE_CW:
+    case RIG_MODE_CWR:
         w_a = dsp_bw_cw;
         break;
 
@@ -426,24 +468,32 @@ static int powersdr_find_width(rmode_t mode, pbwidth_t width, int *ridx)
 
 static int flex6k_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
-    struct kenwood_priv_caps *caps = kenwood_caps(rig);
     char buf[10];
-    int kmode;
+    int code = -1;
     int idx;
     int err;
+    size_t i;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    kmode = rmode2kenwood(mode, caps->mode_table);
+    // the first match is the code to set, see flex6k_zzmd_modes
+    for (i = 0; i < FLEX6K_ZZMD_MODES; i++)
+    {
+        if (flex6k_zzmd_modes[i].mode == mode)
+        {
+            code = flex6k_zzmd_modes[i].code;
+            break;
+        }
+    }
 
-    if (kmode < 0)
+    if (code < 0)
     {
         rig_debug(RIG_DEBUG_WARN, "%s: unsupported mode '%s'\n",
                   __func__, rig_strrmode(mode));
         return -RIG_EINVAL;
     }
 
-    SNPRINTF(buf, sizeof(buf), "MD%c", '0' + kmode);
+    SNPRINTF(buf, sizeof(buf), "ZZMD%02d", code);
     err = kenwood_transaction(rig, buf, NULL, 0);
 
     if (err != RIG_OK)
@@ -491,6 +541,59 @@ static int flex6k_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     {
         return err;
     }
+
+    return RIG_OK;
+}
+
+/*
+ * In the IF answer of SmartSDR CAT P10 is the active VFO, same as FR, and P12
+ * the transmit VFO, same as FT (User Guide 3.4.9).  Split creates a slice for
+ * VFO B, and that slice can be the active one, so the transmit VFO must come
+ * from P12 alone.
+ */
+static int flex6k_get_split_vfo(RIG *rig, vfo_t rxvfo, split_t *split,
+                                vfo_t *txvfo)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int retval;
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
+
+    if (!split || !txvfo)
+    {
+        return -RIG_EINVAL;
+    }
+
+    retval = kenwood_get_if(rig);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    switch (priv->info[32])
+    {
+    case '0':
+        *split = RIG_SPLIT_OFF;
+        *txvfo = RIG_VFO_A;
+        break;
+
+    case '1':
+        *split = RIG_SPLIT_ON;
+        *txvfo = RIG_VFO_B;
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported split %c\n",
+                  __func__, priv->info[32]);
+        return -RIG_EPROTO;
+    }
+
+    /* Remember both for the shared Kenwood functions */
+    priv->split = *split;
+    priv->tx_vfo = *txvfo;
+    rig_set_split_routing_state(rig, *split, rig_get_current_vfo_state(rig),
+                                *txvfo);
 
     return RIG_OK;
 }
@@ -1346,7 +1449,7 @@ struct rig_caps f6k_caps =
     RIG_MODEL(RIG_MODEL_F6K),
     .model_name =       "6xxx",
     .mfg_name =     "FlexRadio",
-    .version =      "20240829.0",
+    .version =      "20261220.0",
     .copyright =        "LGPL",
     .status =       RIG_STATUS_STABLE,
     .rig_type =     RIG_TYPE_TRANSCEIVER,
@@ -1425,11 +1528,11 @@ struct rig_caps f6k_caps =
         {RIG_MODE_SSB, kHz(1.6)},
         {RIG_MODE_SSB, kHz(4.0)},
         {RIG_MODE_SSB, RIG_FLT_ANY},
-        {RIG_MODE_CW, kHz(0.4)},
-        {RIG_MODE_CW, kHz(1.5)},
-        {RIG_MODE_CW, Hz(50)},
-        {RIG_MODE_CW, kHz(3.0)},
-        {RIG_MODE_CW, RIG_FLT_ANY},
+        {RIG_MODE_CW | RIG_MODE_CWR, kHz(0.4)},
+        {RIG_MODE_CW | RIG_MODE_CWR, kHz(1.5)},
+        {RIG_MODE_CW | RIG_MODE_CWR, Hz(50)},
+        {RIG_MODE_CW | RIG_MODE_CWR, kHz(3.0)},
+        {RIG_MODE_CW | RIG_MODE_CWR, RIG_FLT_ANY},
         {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, kHz(1.5)},
         {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, kHz(3.0)},
         {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, kHz(0.1)},
@@ -1459,7 +1562,7 @@ struct rig_caps f6k_caps =
     .set_vfo =      kenwood_set_vfo,
     .get_vfo =      kenwood_get_vfo_if,
     .set_split_vfo =    kenwood_set_split_vfo,
-    .get_split_vfo =    kenwood_get_split_vfo_if,
+    .get_split_vfo =    flex6k_get_split_vfo,
     .get_ptt =      kenwood_get_ptt,
     .set_ptt =      kenwood_set_ptt,
     // TODO copy over kenwood_[set|get]_level and modify to handle DSP filter values
