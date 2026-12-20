@@ -6,6 +6,7 @@
 #include "hamlib/rig_state.h"
 #include "misc.h"
 #include "cache.h"
+#include "rig_internal.h"
 #include "snapshot_data.h"
 #include "hamlibdatetime.h"
 #include "sprintflst.h"
@@ -34,7 +35,7 @@ static int snapshot_serialize_rig(cJSON *rig_node, RIG *rig)
     cJSON_AddItemToObject(rig_node, "id", id_node);
 
     node = cJSON_AddStringToObject(rig_node, "status",
-                                   rig_strcommstatus(rs->comm_status));
+                                   rig_strcommstatus(rig_comm_status_load(rs)));
 
     if (node == NULL)
     {

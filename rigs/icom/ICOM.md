@@ -321,8 +321,10 @@ included: it numbers its idles in the same sequence as its CI-V frames, so
 tracking only the frames saw a false gap for every idle. A CI-V frame that
 arrives twice is delivered once, since a repeated ACK or reply would be taken as
 the answer to the next command. A sender that starts counting again (a reopened
-stream) is recognised and tracking restarts from it. Audio and I/Q follow their
-own rules, below.
+stream) is recognised and tracking restarts from it. A packet addressed to
+another client is dropped: a radio still holding the previous client's stream
+may send that client's packets, e.g. in answer to a retransmit request. Audio
+and I/Q follow their own rules, below.
 
 Packets are classified by the socket they arrive on. Lengths alone are
 ambiguous: a CI-V or audio packet can be exactly as long as a token or status
@@ -351,9 +353,11 @@ A partial frame can wait for up to 100 ms for more input. If the wait expires,
 the worker pads the frame with silence and records an underrun. A zero-time
 drain checks progress without forcing the worker to pad.
 
-If the worker cannot encode a frame or send a fragment, subsequent drains
-return `-RIG_EIO` immediately, even if newer audio is pending. The worker
-continues attempting later frames. Reopening the stream clears the error.
+If the worker cannot send a fragment, subsequent drains return `-RIG_EIO`
+immediately, even if newer audio is pending, while the worker continues
+attempting later frames. If the worker cannot encode a frame, or if the
+underlying session ends, the TX stream is marked failed so further writes and
+drains return `-RIG_EIO`. Reopening the stream clears the error.
 
 ### Packet loss on audio and I/Q
 
@@ -485,8 +489,9 @@ static const struct icom_network_model ic9700net_model =
 Then:
 
 1. A model number in `include/hamlib/riglist.h`.
-2. `<model>net_init_caps(); rig_register(&<model>net_caps);` in `icom.c`,
-   next to the serial model.
+2. In `icom.c`, call `<model>net_init_caps()` in `icom_init_network_caps()`
+   and register `&<model>net_caps` next to the serial model in the backend
+   initializer.
 3. The file in `rigs/icom/local.mk`.
 4. Declarations in `icom.h`.
 5. The model in `bindings/python/test_Hamlib_class.py`, alphabetically.
@@ -521,10 +526,12 @@ a local peer, so there the same refusal simply looks like silence. They do
 not end the session by themselves: a path that fails for a moment is ridden out
 for as long as `net_liveness_timeout` allows, and `0` still means never. They
 name the cause instead: a socket that went silent after reporting an error is
-lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While a socket reports
-errors, a CI-V command or TX audio packet sent on it fails at once with
-`-RIG_EIO`; the next packet received clears that, which on a working CI-V
-socket is a few tens of milliseconds away.
+lost as `SOCKET_ERROR` rather than `LINK_TIMEOUT`. While the CI-V socket
+reports errors, a CI-V command sent on it fails at once with `-RIG_EIO`; the
+next packet received clears that, which on a working CI-V socket is a few tens
+of milliseconds away. TX audio sends report the outcome of their own local
+socket submission, while receive-side audio socket errors still classify
+sustained audio silence as `SOCKET_ERROR`.
 
 An unsolicited disconnect from the radio ends the session immediately. Either
 way:

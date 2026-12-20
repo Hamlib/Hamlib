@@ -130,7 +130,7 @@ static void *anytone_thread(void *vrig)
     {
         // Skip keepalive if a raw command (rig_send_raw / rigctld 'w')
         // or a backend transaction is in progress
-        if (STATE(rig)->transaction_active)
+        if (rig_transaction_active(STATE(rig)))
         {
             hl_usleep(1000 * 1000);
             continue;

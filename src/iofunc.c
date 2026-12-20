@@ -241,7 +241,7 @@ int HAMLIB_API port_prepare_async(hamlib_port_t *p)
 
 void HAMLIB_API port_cleanup_async(hamlib_port_t *p)
 {
-    p->asyncio = 0;
+    port_set_async_io(p, 0);
     close_sync_data_pipe(p);
 }
 
@@ -257,7 +257,7 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
     p->fd = -1;
     init_sync_data_pipe(p);
-    p->asyncio = 0;
+    port_set_async_io(p, 0);
 
     switch (p->type.rig)
     {
@@ -387,6 +387,9 @@ int HAMLIB_API port_open(hamlib_port_t *p)
  * \param p rig port descriptor
  * \param port_type equivalent rig port type
  * \return status
+ *
+ * The reader's start and stop create and close the asynchronous pipes; a
+ * port opened by ser_open() or network_open() has none, only zeroed fields.
  */
 int HAMLIB_API port_close(hamlib_port_t *p, rig_port_t port_type)
 {
@@ -423,8 +426,6 @@ int HAMLIB_API port_close(hamlib_port_t *p, rig_port_t port_type)
 
         p->fd = -1;
     }
-
-    port_cleanup_async(p);
 
     return (ret);
 }
@@ -991,7 +992,7 @@ int HAMLIB_API port_flush_sync_pipes(hamlib_port_t *p)
     int n;
     int nbytes;
 
-    if (!p->asyncio)
+    if (!port_uses_async_io(p))
     {
         return RIG_OK;
     }
@@ -1182,7 +1183,7 @@ static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called, direct=%d\n", __func__, direct);
 
-    if (!p->asyncio && !direct)
+    if (!port_uses_async_io(p) && !direct)
     {
         return -RIG_EINTERNAL;
     }
@@ -1292,7 +1293,7 @@ static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
 int HAMLIB_API read_block(hamlib_port_t *p, unsigned char *rxbuffer,
                           size_t count)
 {
-    return read_block_generic(p, rxbuffer, count, !p->asyncio);
+    return read_block_generic(p, rxbuffer, count, !port_uses_async_io(p));
 }
 
 /**
@@ -1334,7 +1335,7 @@ static int read_string_generic(hamlib_port_t *p,
     int i = 0;
     static int minlen = 1; // dynamic minimum length of rig response data
 
-    if (p != NULL && !p->asyncio && !direct)
+    if (p != NULL && !port_uses_async_io(p) && !direct)
     {
         return -RIG_EINTERNAL;
     }
@@ -1569,7 +1570,7 @@ int HAMLIB_API read_string(hamlib_port_t *p,
                            int expected_len)
 {
     return read_string_generic(p, rxbuffer, rxmax, stopset, stopset_len, flush_flag,
-                               expected_len, !p->asyncio);
+                               expected_len, !port_uses_async_io(p));
 }
 
 

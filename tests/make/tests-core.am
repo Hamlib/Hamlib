@@ -54,5 +54,8 @@ testpoll_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir) -DHAMLIB_TEST_POLL
 testpoll_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testpoll_LDADD = $(PTHREAD_LIBS) $(LDADD)
 
+check_PROGRAMS += testregister
+TESTS += testregister
+
 check_PROGRAMS += testtunercontrol
 TESTS += testtunercontrol

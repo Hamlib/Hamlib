@@ -10,9 +10,11 @@
 
 #undef rig_monotonic_ms
 #undef read_string_direct
+#undef elapsed_ms
+#include <locale.h>
 #include <math.h>
 #include <pthread.h>
-#include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -36,6 +38,21 @@ extern struct rig_caps k4_caps;
 extern struct rig_caps k3_caps;
 extern struct rig_caps k3s_caps;
 
+enum
+{
+    SETTER_TIMEOUT_MS = 1000,
+    PEER_WATCHDOG_MS = 3000,
+    SCRIPT_FRAME_MS = 25,
+    CONFIRMATION_CLOCK_START_MS = 1,
+    CONFIRMATION_READBACK_MS = 600
+};
+
+static int confirmation_clock_ms;
+static int scripted_clock_ms;
+
+static int bound_peer_reads(int fd);
+static void finish_test_writes(int fd);
+
 struct peer_case
 {
     int fd;
@@ -43,7 +60,8 @@ struct peer_case
     const char *const *responses;
     size_t count;
     int status;
-    const int *delay_ms;
+    struct reply_gate *gate;
+    size_t hold_at;
     bool check_eof;
 };
 
@@ -130,6 +148,25 @@ static int open_test_connection(int sockets[2])
 #endif
 }
 
+static int open_k4_connection(int sockets[2])
+{
+    if (open_test_connection(sockets)) { return -1; }
+    if (!bound_peer_reads(sockets[1])) { return 0; }
+
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+    return -1;
+}
+
+static void close_scripted_peer(const int sockets[2], pthread_t thread)
+{
+    scripted_clock_ms = 0;
+    finish_test_writes(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[0]);
+    close_test_socket(sockets[1]);
+}
+
 static int read_command(int fd, char *buffer, size_t capacity)
 {
     size_t used = 0;
@@ -138,6 +175,7 @@ static int read_command(int fd, char *buffer, size_t capacity)
     {
         int count = read_test_socket(fd, buffer + used, 1);
 
+        if (!count && !used) { return 1; }
         if (count != 1) { return -1; }
 
         if (buffer[used++] == ';')
@@ -166,6 +204,8 @@ static int write_all(int fd, const char *buffer, size_t length)
     return 0;
 }
 
+static int hold_reply(struct reply_gate *gate, int stage);
+
 static void *run_peer(void *arg)
 {
     struct peer_case *test = arg;
@@ -182,7 +222,7 @@ static void *run_peer(void *arg)
             return NULL;
         }
 
-        if (test->delay_ms) { hl_usleep(test->delay_ms[i] * 1000); }
+        if (test->gate && i == test->hold_at && hold_reply(test->gate, 1)) { return NULL; }
 
         if (test->responses[i] != NULL
                 && write_all(test->fd, test->responses[i],
@@ -199,6 +239,94 @@ static void *run_peer(void *arg)
 
     test->status = 0;
     return NULL;
+}
+
+static int test_k3_dcd(void)
+{
+    static const char *commands[] = { "IC;", "IC;", "IC;", "IC;", "IC;", "IC;" };
+    static const char *responses[] =
+    {
+        "IC\x80\x88\x84\xc0\x80;", "IC\x80\x88\x84\xc0\x90;",
+        "IC\x80\x89\x84\xc0\x88;", "IC\x80\x88\x84\xc0\x80;",
+        "IC\xc0\x88\x84\xc0\x80;", "IC\x80x\x84\xc0\x80;"
+    };
+    static const vfo_t vfos[] =
+    {
+        RIG_VFO_CURR, RIG_VFO_CURR, RIG_VFO_B, RIG_VFO_SUB, RIG_VFO_A, RIG_VFO_A
+    };
+    static const int expected[] =
+    {
+        RIG_DCD_ON, RIG_DCD_OFF, RIG_DCD_OFF,
+        -RIG_ENAVAIL, -RIG_ENAVAIL, -RIG_EPROTO
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    dcd_t state = RIG_DCD_OFF;
+
+    if (rig->caps->get_dcd(rig, RIG_VFO_CURR, &state) != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "K3 DCD should be unavailable on older firmware\n");
+        failed = 1;
+    }
+
+    priv->has_k3_squelch_status = true;
+
+    for (size_t i = 0; i < peer.count; i++)
+    {
+        state = RIG_DCD_OFF;
+        int retval = rig->caps->get_dcd(rig, vfos[i], &state);
+
+        if (retval != (expected[i] < 0 ? expected[i] : RIG_OK)
+                || (expected[i] >= 0 && state != expected[i]))
+        {
+            fprintf(stderr, "K3 DCD case %zu: expected %d, got result %d, state %d\n",
+                    i, expected[i], retval, state);
+            failed = 1;
+        }
+    }
+
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
 }
 
 static int test_k3_agc_and_nb(void)
@@ -314,7 +442,7 @@ static int run_case(const char *name, const char *fr, const char *ft,
     vfo_t actual_tx_vfo;
     int retval;
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         fprintf(stderr, "test socket setup failed\n");
         return 1;
@@ -333,14 +461,13 @@ static int run_case(const char *name, const char *fr, const char *ft,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
     rig_set_rx_vfo_state(rig, initial_rx_vfo);
@@ -357,9 +484,7 @@ static int run_case(const char *name, const char *fr, const char *ft,
 
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (expected_retval != RIG_OK)
     {
@@ -381,6 +506,106 @@ static int run_case(const char *name, const char *fr, const char *ft,
     }
 
     return 0;
+}
+
+static int test_k3s_attenuator(void)
+{
+    static const char *commands[] =
+    {
+        "RA;", "RA;", "RA;", "RA;", "RA;", "RA;", "RA;",
+        "RA00;", "ID;", "RA05;", "ID;", "RA10;", "ID;", "RA15;", "ID;",
+        "RA01;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "RA00;", "RA01;", "RA05;", "RA10;", "RA15;", "RA02;", "RA0x;",
+        NULL, "ID017;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;",
+        NULL, "ID017;"
+    };
+    static const int readbacks[] = { 0, 10, 5, 10, 15, -RIG_EPROTO, -RIG_EPROTO };
+    static const int settings[] = { 0, 5, 10, 15 };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3S);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->is_k3s = true;
+
+    for (size_t i = 0; i < sizeof(readbacks) / sizeof(readbacks[0]); i++)
+    {
+        value_t level = { .i = -1 };
+        int retval = rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, &level);
+        int expected = readbacks[i];
+
+        if (retval != (expected < 0 ? expected : RIG_OK)
+                || level.i != (expected < 0 ? -1 : expected))
+        {
+            fprintf(stderr, "K3S ATT reply %s: result %d, level %d\n",
+                    responses[i], retval, level.i);
+            failed = 1;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++)
+    {
+        value_t level = { .i = settings[i] };
+
+        if (rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, level) != RIG_OK)
+        {
+            fprintf(stderr, "K3S ATT set %d dB failed\n", level.i);
+            failed = 1;
+        }
+    }
+
+    priv->has_k3s_ra01 = true;
+    value_t ten_db = { .i = 10 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, ten_db) != RIG_OK;
+
+    value_t invalid = { .i = 7 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, invalid)
+              != -RIG_EINVAL;
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
 }
 
 static int test_k3_vfo_steps(void)
@@ -506,7 +731,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
     pbwidth_t width = 0;
     int retval;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if ((is_k4 ? open_k4_connection(sockets) : open_test_connection(sockets)) != 0) { return 1; }
 
     test.fd = sockets[1];
 
@@ -521,9 +746,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
@@ -532,6 +755,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
     priv->is_k3 = !is_k4;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    if (is_k4) { scripted_clock_ms = CONFIRMATION_CLOCK_START_MS; }
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
@@ -546,9 +770,7 @@ static int run_mode_get_case(const char *name, int split, int is_k4,
 
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (test.status != 0 || retval != RIG_OK || mode != expected_mode
             || width != 4820)
@@ -973,7 +1195,7 @@ static int run_meter_case(const char *name, setting_t level,
     value_t value = { .f = -1.0f };
     int retval;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     test.fd = sockets[1];
 
@@ -988,9 +1210,7 @@ static int run_meter_case(const char *name, setting_t level,
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
@@ -1000,6 +1220,7 @@ static int run_meter_case(const char *name, setting_t level,
     STATE(rig)->comm_state = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
@@ -1008,9 +1229,7 @@ static int run_meter_case(const char *name, setting_t level,
     STATE(rig)->comm_state = 0;
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (test.status != 0 || retval != expected_retval
             || !(fabsf(value.f - (retval == RIG_OK ? expected_value : -1.0f))
@@ -1147,7 +1366,7 @@ static int run_k4_power_control_case(int has_pa, unsigned int mw,
 
     int sockets[2];
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         rig_cleanup(rig);
         return 1;
@@ -1170,6 +1389,7 @@ static int run_k4_power_control_case(int has_pa, unsigned int mw,
     STATE(rig)->comm_state = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
 
@@ -1190,9 +1410,7 @@ static int run_k4_power_control_case(int has_pa, unsigned int mw,
     STATE(rig)->comm_state = 0;
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (failed || peer.status != 0)
     {
@@ -1212,6 +1430,83 @@ static int test_k4_power_control(void)
            || run_k4_power_control_case(1, 11000, "PC011H;")
            || run_k4_power_control_case(1, 50000, "PC050H;")
            || run_k4_power_control_case(1, 110000, "PC110H;");
+}
+
+static int run_k3_ai_restore_case(bool restore)
+{
+    static const char *commands[] =
+    {
+        "ID;", "K2;", "K22;", "OM;", "K2;", "K3;", "RVM;", "RVD;", "RVA;",
+        "RVR;", "RVF;", "AI;", "AI0;", "ID;", "K20;", "ID;", "AI2;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "ID017;", "K20;", NULL, "OM AP----------;", "K22;", "K30;",
+        "RVM05.67;", "RVD02.88;", "RVA99.99;", "RVR99.99;", "RVF01.26;",
+        "AI2;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]) - (restore ? 0 : 2),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->auto_power_on = 0;
+    STATE(rig)->auto_power_off = 0;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    const int saved_no_restore_ai = no_restore_ai;
+    no_restore_ai = !restore;
+    const int opened = rig->caps->rig_open(rig);
+    const int closed = opened == RIG_OK ? rig->caps->rig_close(rig) : opened;
+    no_restore_ai = saved_no_restore_ai;
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    if (opened != RIG_OK || closed != RIG_OK || peer.status != 0)
+    {
+        fprintf(stderr, "K3 AI restore %d: open %d, close %d, peer %d\n",
+                restore, opened, closed, peer.status);
+        return 1;
+    }
+
+    return 0;
 }
 
 static int run_k3_passband_readback(void)
@@ -1356,21 +1651,90 @@ struct setter_peer
     int status;
 };
 
-enum
+struct reply_gate
 {
-    SETTER_TIMEOUT_MS = 1000,
-    PEER_WATCHDOG_MS = 3000,
-    CONFIRMATION_CLOCK_START_MS = 1,
-    CONFIRMATION_READBACK_MS = 600
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    int waiting;
+    int released;
+    int release_on_timeout;
 };
 
-static int confirmation_clock_ms;
+#define REPLY_GATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 }
+
+static int wait_for_stage(struct reply_gate *gate, int *value, int stage)
+{
+    struct timespec end = {time(NULL) + 6, 0};
+    while (*value < stage)
+    {
+        if (pthread_cond_timedwait(&gate->condition, &gate->mutex, &end))
+        { return -1; }
+    }
+    return 0;
+}
+
+static int hold_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->waiting = stage;
+    pthread_cond_signal(&gate->condition);
+    int result = wait_for_stage(gate, &gate->released, stage);
+    pthread_mutex_unlock(&gate->mutex);
+    return result;
+}
+
+static void release_reply(struct reply_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->mutex);
+    gate->released = stage;
+    pthread_cond_signal(&gate->condition);
+    pthread_mutex_unlock(&gate->mutex);
+}
+
+static void destroy_gate(struct reply_gate *gate)
+{
+    pthread_cond_destroy(&gate->condition);
+    pthread_mutex_destroy(&gate->mutex);
+}
+
+/* Only the CAT reader accesses this script. The peer shares the gate. */
+static struct reply_gate *timeout_gate;
+static const char *timeout_prefix;
+static int timeout_stage;
+
+static void expect_read_timeout(struct reply_gate *gate, const char *prefix)
+{
+    timeout_gate = gate;
+    timeout_prefix = prefix;
+    timeout_stage = gate->released + 1;
+}
+
+static int finish_read_timeout(struct reply_gate *gate)
+{
+    int missed = timeout_gate != NULL;
+    timeout_gate = NULL;
+    if (timeout_stage && gate->released < timeout_stage) { release_reply(gate, timeout_stage); }
+    timeout_stage = 0;
+    return missed;
+}
+
 static int second_confirmation_readback;
 static int confirmation_read_timeout_ms;
 static int confirmation_read_past_deadline;
 
+/* The two IF queries exercise truncation and reuse of the full cached reply. */
+static struct timespec *fresh_if_cache;
+
+double HAMLIB_API testelecraft_elapsed_ms(struct timespec *start, int option)
+{
+    if (fresh_if_cache && start == fresh_if_cache && option == HAMLIB_ELAPSED_GET) { return 0; }
+    return elapsed_ms(start, option);
+}
+
 int64_t testelecraft_monotonic_ms(void)
 {
+    if (scripted_clock_ms) { return scripted_clock_ms; }
+
     int now = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
     return now ? now : rig_monotonic_ms();
 }
@@ -1382,7 +1746,7 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
     int timeout = port->timeout;
     int controlled_clock = __atomic_load_n(&confirmation_clock_ms, __ATOMIC_RELAXED);
 
-    if (controlled_clock)
+    if (controlled_clock || scripted_clock_ms)
     {
         if (controlled_clock >= CONFIRMATION_CLOCK_START_MS + SETTER_TIMEOUT_MS)
         {
@@ -1393,9 +1757,40 @@ int testelecraft_read_string_direct(hamlib_port_t *port, unsigned char *buffer,
         port->timeout = PEER_WATCHDOG_MS;
     }
 
+    /* Start the real timeout only after the expected bytes were consumed
+     * and the peer has received the command and withheld its reply. */
+    int expiring = timeout_gate && !*timeout_prefix;
+    if (expiring)
+    {
+        pthread_mutex_lock(&timeout_gate->mutex);
+        int ready = wait_for_stage(timeout_gate, &timeout_gate->waiting, timeout_stage);
+        pthread_mutex_unlock(&timeout_gate->mutex);
+        port->timeout = timeout;
+        if (ready != 0) { return -RIG_EIO; }
+    }
+
     int retval = read_string_direct(port, buffer, size, stopset, stopset_len,
                                     flush, expected_len);
     port->timeout = timeout;
+
+    if (expiring && retval == -RIG_ETIMEOUT)
+    {
+        /* The power query retries inside the same API call. */
+        if (timeout_gate->release_on_timeout) { release_reply(timeout_gate, timeout_stage); }
+        timeout_gate = NULL;
+    }
+    else if (timeout_gate && retval == 1)
+    {
+        if (expiring || buffer[0] != (unsigned char)*timeout_prefix) { return -RIG_EPROTO; }
+        timeout_prefix++;
+    }
+
+    /* Bound repeated confirmation attempts without charging for the length
+     * of a CAT reply or scheduling delays between single-byte reads. */
+    if (scripted_clock_ms && retval == 1 && buffer[0] == ';')
+    {
+        scripted_clock_ms += SCRIPT_FRAME_MS;
+    }
 
     /* Let the second FA reply start in time and expire before it finishes. */
     if (controlled_clock && retval == 1 && buffer[0] == 'F'
@@ -1627,7 +2022,8 @@ static void *run_setter_peer(void *arg)
     struct setter_peer *peer = arg;
     char command[64];
 
-    while (read_command(peer->fd, command, sizeof(command)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
     {
         if (handle_setter_command(peer, command) != 0)
         {
@@ -1637,6 +2033,7 @@ static void *run_setter_peer(void *arg)
         }
     }
 
+    if (result < 0) { peer->status = 1; }
     return NULL;
 }
 
@@ -1661,14 +2058,7 @@ static int run_setter_case(const struct setter_case *test)
                              ? test->rollback : test->initial;
     freq_t expected_api = test->retained_api ? test->retained_api : expected_actual;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
-
-    if (bound_peer_reads(sockets[1]) != 0)
-    {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        return 1;
-    }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     peer.fd = sockets[1];
     rig = rig_init(RIG_MODEL_K4);
@@ -1723,6 +2113,10 @@ static int run_setter_case(const struct setter_case *test)
         __atomic_store_n(&second_confirmation_readback, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&confirmation_clock_ms, CONFIRMATION_CLOCK_START_MS,
                          __ATOMIC_RELAXED);
+    }
+    else if (!test->verify_timeout && !test->timeout_readback && !test->retry_id)
+    {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     }
 
     if (test->vfo == RIG_VFO_NONE)
@@ -1833,6 +2227,7 @@ static int run_setter_case(const struct setter_case *test)
     rig_cleanup(rig);
     finish_test_writes(sockets[0]);
     pthread_join(thread, NULL);
+    scripted_clock_ms = 0;
     __atomic_store_n(&confirmation_clock_ms, 0, __ATOMIC_RELAXED);
     close_test_socket(sockets[0]);
     close_test_socket(sockets[1]);
@@ -1890,12 +2285,8 @@ struct recovery_peer
     int generic_setter;
     const char *setter_rejection;
     int partial;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int expect_peer_command(int fd, const char *expected)
@@ -1905,34 +2296,11 @@ static int expect_peer_command(int fd, const char *expected)
            && strcmp(command, expected) == 0 ? 0 : -1;
 }
 
-static void signal_peer_started(pthread_mutex_t *mutex,
-                                pthread_cond_t *condition, int *started)
-{
-    pthread_mutex_lock(mutex);
-    *started = 1;
-    pthread_cond_signal(condition);
-    pthread_mutex_unlock(mutex);
-}
-
-static void wait_peer_started(pthread_mutex_t *mutex,
-                              pthread_cond_t *condition, const int *started)
-{
-    pthread_mutex_lock(mutex);
-
-    while (!*started)
-    {
-        pthread_cond_wait(condition, mutex);
-    }
-
-    pthread_mutex_unlock(mutex);
-}
-
 static void *run_recovery_peer(void *arg)
 {
     struct recovery_peer *peer = arg;
 
     peer->status = 1;
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
     if (peer->generic_setter)
     {
@@ -1954,12 +2322,7 @@ static void *run_recovery_peer(void *arg)
 
     if (peer->partial && write_all(peer->fd, "FA000", 5) != 0) { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-    peer->waiting = 1;
-
-    while (!peer->released) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (!peer->setter_rejection && hold_reply(&peer->gate, 1)) { return NULL; }
 
     /* The abandoned response must not satisfy the next operation. */
     const char *abandoned = peer->partial ? "28075000;ID017;"
@@ -2001,18 +2364,15 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     {
         .reader = reader, .partial = partial,
         .generic_setter = generic_setter, .setter_rejection = setter_rejection,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if (open_k4_connection(sockets) != 0) { return 1; }
 
     rig = rig_init(RIG_MODEL_K4);
 
-    if (!rig || bound_peer_reads(sockets[1]) != 0)
+    if (!rig)
     {
-        if (rig) { rig_cleanup(rig); }
-
         close_test_socket(sockets[0]);
         close_test_socket(sockets[1]);
         return 1;
@@ -2033,15 +2393,16 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (!setter_rejection)
+    {
+        expect_read_timeout(&peer.gate, generic_setter ? "FA000"
+                            : partial ? "ID017;FA000" : "ID017;");
+    }
     first = generic_setter ? kenwood_transaction(rig, "MD1", NULL, 0)
             : kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply));
-    pthread_mutex_lock(&peer.mutex);
-    int waited = peer.waiting;
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-    RIGPORT(rig)->timeout = 1000;
+    int waited = !finish_read_timeout(&peer.gate);
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
     if (reader == RECOVERY_RAW)
     {
         second = rig_send_raw(rig, (const unsigned char *)"FA;", 3,
@@ -2060,8 +2421,8 @@ static int run_recovery_case(enum recovery_reader reader, int partial,
     close_test_socket(sockets[1]);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     int expected_second = reader == RECOVERY_RAW ? 14 : RIG_OK;
     const char *expected_reply = reader == RECOVERY_RAW ? "FA00028076000;"
@@ -2122,7 +2483,7 @@ static int run_failed_write_reset_case(int raw_write)
             || kenwood_transaction(rig, "FA", reply, sizeof(reply)) != -RIG_EIO)
     { failed = 1; }
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         rig_cleanup(rig);
         return 1;
@@ -2131,7 +2492,7 @@ static int run_failed_write_reset_case(int raw_write)
     peer.fd = sockets[1];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->fd = sockets[0];
-    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->timeout = PEER_WATCHDOG_MS;
 
     if (rig_send_raw(rig, (const unsigned char *)"FA;", 3, NULL, 0, NULL)
             != -RIG_EIO) { failed = 1; }
@@ -2147,6 +2508,7 @@ static int run_failed_write_reset_case(int raw_write)
         return 1;
     }
 
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     if (kenwood_transaction_k4_read(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
@@ -2160,6 +2522,7 @@ static int run_failed_write_reset_case(int raw_write)
     if (kenwood_transaction(rig, "FA", reply, sizeof(reply)) != RIG_OK
             || strcmp(reply, "FA00028076000") != 0) { failed = 1; }
 
+    scripted_clock_ms = 0;
     STATE(rig)->comm_state = 0;
 
     finish_test_writes(sockets[0]);
@@ -2197,12 +2560,8 @@ struct raw_exchange_peer
 {
     int fd;
     const struct raw_exchange_case *test;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     int status;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static void *run_raw_exchange_peer(void *arg)
@@ -2211,7 +2570,7 @@ static void *run_raw_exchange_peer(void *arg)
     const struct raw_exchange_case *test = peer->test;
     char byte;
 
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
+    if (hold_reply(&peer->gate, 1)) { return NULL; }
 
     for (size_t i = 0; i < strlen(test->command); i++)
     {
@@ -2223,15 +2582,7 @@ static void *run_raw_exchange_peer(void *arg)
             && write_all(peer->fd, test->response, strlen(test->response)) != 0)
     { return NULL; }
 
-    pthread_mutex_lock(&peer->mutex);
-    peer->waiting = 1;
-
-    while (!peer->released)
-    {
-        pthread_cond_wait(&peer->condition, &peer->mutex);
-    }
-
-    pthread_mutex_unlock(&peer->mutex);
+    if (hold_reply(&peer->gate, 2)) { return NULL; }
 
     if (test->late_response
             && write_all(peer->fd, test->late_response,
@@ -2263,10 +2614,7 @@ static void *run_raw_exchange_peer(void *arg)
         {
             size_t prefix = strlen(boundary) - 2;
             if (write_all(peer->fd, boundary, prefix) != 0) { return NULL; }
-            pthread_mutex_lock(&peer->mutex);
-            peer->waiting = 2;
-            while (peer->released < 2) { pthread_cond_wait(&peer->condition, &peer->mutex); }
-            pthread_mutex_unlock(&peer->mutex);
+            if (hold_reply(&peer->gate, 3)) { return NULL; }
             boundary += prefix;
         }
         if (write_all(peer->fd, boundary, strlen(boundary)) != 0) { return NULL; }
@@ -2292,21 +2640,20 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     struct raw_exchange_peer peer =
     {
         .test = test, .status = -1,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
 
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
 
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->rig = rig;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
-    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 300 : 1000;
+    /* The initial raw read uses the generic socket path outside the CAT clock. */
+    RIGPORT(rig)->timeout = test->expected == -RIG_ETIMEOUT ? 1500 : PEER_WATCHDOG_MS;
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
     STATE(rig)->twiddle_timeout = 0;
@@ -2324,7 +2671,11 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (wait_for_stage(&peer.gate, &peer.gate.waiting, 1)) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 1);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
 
     /* Rejected arguments must not create a raw exchange or poison the stream. */
     if (rig_send_raw(rig, (const unsigned char *)"ID;", 3, reply, 0,
@@ -2346,22 +2697,18 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
 
     if (first > 0 && memcmp(reply, test->response, first) != 0) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    if (test->expected == -RIG_ETIMEOUT && !peer.waiting) { failed = 1; }
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
+    pthread_mutex_lock(&peer.gate.mutex);
+    if (test->expected == -RIG_ETIMEOUT && peer.gate.waiting != 2) { failed = 1; }
+    pthread_mutex_unlock(&peer.gate.mutex);
+    release_reply(&peer.gate, 2);
     if (test->partial_marker)
     {
         RIGPORT(rig)->timeout = 300;
+        expect_read_timeout(&peer.gate, "ID017;RVM03.3");
         if (rig_send_raw(rig, (const unsigned char *)"MD;", 3, reply, sizeof(reply),
                          (unsigned char *)";") != -RIG_ETIMEOUT
                 || priv->k4_frame_length != strlen("RVM03.3")) { failed = 1; }
-        pthread_mutex_lock(&peer.mutex);
-        if (peer.waiting < 2) { failed = 1; }
-        peer.released = 2;
-        pthread_cond_signal(&peer.condition);
-        pthread_mutex_unlock(&peer.mutex);
+        if (finish_read_timeout(&peer.gate)) { failed = 1; }
     }
     RIGPORT(rig)->timeout = 1000;
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
@@ -2393,8 +2740,8 @@ static int run_raw_exchange_case(const struct raw_exchange_case *test)
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
     if (failed || peer.status != 0)
     {
@@ -2476,12 +2823,8 @@ struct query_failure_peer
     int tx;
     int setters;
     int failed;
-    int started;
-    int waiting;
-    int released;
+    struct reply_gate gate;
     freq_t frequency;
-    pthread_mutex_t mutex;
-    pthread_cond_t condition;
 };
 
 static int query_failure_command(struct query_failure_peer *peer, const char *command)
@@ -2508,11 +2851,7 @@ static int query_failure_command(struct query_failure_peer *peer, const char *co
 
             if (!test->reply && !test->backlog)
             {
-                pthread_mutex_lock(&peer->mutex);
-                peer->waiting = 1;
-                while (!peer->released)
-                { pthread_cond_wait(&peer->condition, &peer->mutex); }
-                pthread_mutex_unlock(&peer->mutex);
+                if (hold_reply(&peer->gate, 1)) { return -1; }
 
                 if (test->missing_marker) { return 0; }
                 const char *stale = test->partial ? "1;" : "TQ1;";
@@ -2543,9 +2882,9 @@ static void *run_query_failure_peer(void *arg)
     struct query_failure_peer *peer = arg;
     char command[64];
 
-    signal_peer_started(&peer->mutex, &peer->condition, &peer->started);
 
-    while (read_command(peer->fd, command, sizeof(command)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
     {
         if (query_failure_command(peer, command) != 0)
         {
@@ -2555,6 +2894,7 @@ static void *run_query_failure_peer(void *arg)
             break;
         }
     }
+    if (result < 0) { peer->failed = 1; }
     return NULL;
 }
 
@@ -2567,19 +2907,17 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     struct query_failure_peer peer =
     {
         .test = test, .frequency = 7074000,
-        .mutex = PTHREAD_MUTEX_INITIALIZER,
-        .condition = PTHREAD_COND_INITIALIZER
+        .gate = REPLY_GATE_INIT
     };
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = serial ? RIG_PORT_SERIAL : RIG_PORT_NETWORK;
-    /* The backlog case must reach the frame limit before its time limit. */
-    RIGPORT(rig)->timeout = test->backlog ? 3000
+    /* Budget for the frame limit and for draining the remaining reports on retry. */
+    RIGPORT(rig)->timeout = test->backlog ? test->backlog * SCRIPT_FRAME_MS
                             : (test->expected == -RIG_ETIMEOUT ? 300 : 1000);
     RIGPORT(rig)->retry = 0;
     STATE(rig)->comm_state = 1;
@@ -2597,19 +2935,19 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
         return 1;
     }
 
-    wait_peer_started(&peer.mutex, &peer.condition, &peer.started);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+    if (test->expected == -RIG_ETIMEOUT)
+    {
+        expect_read_timeout(&peer.gate, test->transmit ? "ID017;" : test->partial ? "TQ" : "");
+    }
     int first = test->transmit ? rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_ON)
                 : rig_get_ptt(rig, RIG_VFO_A, &ptt);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
     if (first != test->expected || priv->k4_stream_unusable) { failed = 1; }
 
-    pthread_mutex_lock(&peer.mutex);
-    if (!test->reply && !test->backlog && !peer.waiting) { failed = 1; }
-    peer.released = 1;
-    pthread_cond_signal(&peer.condition);
-    pthread_mutex_unlock(&peer.mutex);
-
-    if (!test->missing_marker) { RIGPORT(rig)->timeout = 1000; }
+    if (finish_read_timeout(&peer.gate)) { failed = 1; }
+    if (test->missing_marker) { scripted_clock_ms = 0; }
+    else if (!test->backlog) { RIGPORT(rig)->timeout = 1000; }
     int second = rig_get_ptt(rig, RIG_VFO_A, &ptt);
     int set_frequency = RIG_OK;
     int stop_transmit = RIG_OK;
@@ -2634,9 +2972,10 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    pthread_cond_destroy(&peer.condition);
-    pthread_mutex_destroy(&peer.mutex);
+    scripted_clock_ms = 0;
+    destroy_gate(&peer.gate);
 
+    if (!test->missing_marker && peer.queries != 2 + test->transmit) { failed = 1; }
     if (test->missing_marker && (peer.queries != 1 || peer.markers != 1)) { failed = 1; }
     if (!test->missing_marker && peer.setters != 1) { failed = 1; }
     if (peer.tx != test->transmit || peer.rx != test->transmit) { failed = 1; }
@@ -2667,7 +3006,7 @@ static int run_query_contract_case(int power_retry)
     };
     static const char *power_commands[] = { "PS;", "ID;", "PS;", "ID;" };
     static const char *power_responses[] = { NULL, "PS0;ID017;", "PS1;", "ID017;" };
-    static const int power_delays[] = { 0, 650, 0, 0 };
+    struct reply_gate power_gate = REPLY_GATE_INIT;
     static const struct
     {
         const char *command;
@@ -2686,7 +3025,7 @@ static int run_query_contract_case(int power_retry)
         .commands = power_retry ? power_commands : commands,
         .responses = power_retry ? power_responses : responses,
         .count = power_retry ? 4 : sizeof(commands) / sizeof(commands[0]),
-        .delay_ms = power_retry ? power_delays : NULL,
+        .gate = power_retry ? &power_gate : NULL, .hold_at = 1,
         .status = -1
     };
     int sockets[2];
@@ -2696,9 +3035,8 @@ static int run_query_contract_case(int power_retry)
     RIG *rig = rig_init(RIG_MODEL_K4);
 
     if (!rig) { return 1; }
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->timeout = 2000;
@@ -2718,11 +3056,16 @@ static int run_query_contract_case(int power_retry)
     {
         powerstat_t power = RIG_POWER_OFF;
         priv->has_ps = 1;
+        power_gate.release_on_timeout = 1;
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
+        expect_read_timeout(&power_gate, "");
         if (kenwood_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON)
         { failed = 1; }
+        if (finish_read_timeout(&power_gate)) { failed = 1; }
     }
     else
     {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
         const char *invalid[] = { NULL, "", "FA;FB", "FA;\r" };
         for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
         {
@@ -2733,6 +3076,7 @@ static int run_query_contract_case(int power_retry)
         if (kenwood_transaction(rig, "FA", NULL, sizeof(reply)) != -RIG_EINVAL
                 || priv->k4_stream_unusable || priv->k4_marker_pending)
         { failed = 1; }
+        fresh_if_cache = &priv->cache_start;
         for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
         {
             memset(reply, 'X', sizeof(reply));
@@ -2747,12 +3091,11 @@ static int run_query_contract_case(int power_retry)
         }
     }
 
-    finish_test_writes(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[0]);
-    close_test_socket(sockets[1]);
+    fresh_if_cache = NULL;
+    close_scripted_peer(sockets, thread);
     RIGPORT(rig)->fd = -1;
     rig_cleanup(rig);
+    destroy_gate(&power_gate);
     if (failed || peer.status != 0)
     {
         fprintf(stderr, "query contracts power=%d: failed=%d peer=%d\n",
@@ -2770,7 +3113,7 @@ static RIG *open_k4_fixture(int sockets[2], pthread_t *thread,
 
     if (!rig) { return NULL; }
 
-    if (open_test_connection(sockets) != 0)
+    if (open_k4_connection(sockets) != 0)
     {
         rig_cleanup(rig);
         return NULL;
@@ -2778,7 +3121,7 @@ static RIG *open_k4_fixture(int sockets[2], pthread_t *thread,
 
     *peer_fd = sockets[1];
 
-    if (bound_peer_reads(sockets[1]) || pthread_create(thread, NULL, run, data))
+    if (pthread_create(thread, NULL, run, data))
     {
         close_test_socket(sockets[0]);
         close_test_socket(sockets[1]);
@@ -2796,15 +3139,13 @@ static RIG *open_k4_fixture(int sockets[2], pthread_t *thread,
     RIGPORT(rig)->retry = 0;
     rig_set_current_vfo_state(rig, RIG_VFO_A);
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     return rig;
 }
 
 static void close_k4_fixture(RIG *rig, const int sockets[2], pthread_t thread)
 {
-    finish_test_writes(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[0]);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
@@ -2825,7 +3166,8 @@ static void *run_split_mode_peer(void *arg)
     struct split_mode_peer *peer = arg;
     char cmd[32];
 
-    while (read_command(peer->fd, cmd, sizeof(cmd)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, cmd, sizeof(cmd))) == 0)
     {
         char response[16] = "";
 
@@ -2877,6 +3219,7 @@ static void *run_split_mode_peer(void *arg)
         }
     }
 
+    if (result < 0) { peer->failed = 1; }
     return NULL;
 }
 
@@ -2940,7 +3283,6 @@ static int test_k4_receiver_functions(void)
         "ID;", "AG;", "ID;",
         "ID;", "AG;", "ID;", "AG/;", "ID;", "ID;", "AG;", "ID;",
         "ID;", "AG;", "ID;",
-        "NB$1;", "ID;", "NB$0;", "ID;",
         "ID;", "BL;", "ID;",
         "ID;", "BL;", "ID;", "ID;", "AG$;", "ID;", "AG$/;", "ID;"
     };
@@ -2951,14 +3293,15 @@ static int test_k4_receiver_functions(void)
         "ID017;", "AG000;", "ID017;",
         "ID017;", "AG000;", "ID017;", NULL, "ID017;", "ID017;", "AG025;", "ID017;",
         "ID017;", "AG025;", "ID017;",
-        NULL, "ID017;", NULL, "ID017;",
         "ID017;", "BL1+00;", "ID017;",
         "ID017;", "BL0+00;", "ID017;", "ID017;", "AG$000;", "ID017;", NULL, NULL
     };
+    struct reply_gate mute_gate = REPLY_GATE_INIT;
     struct peer_case peer =
     {
         .commands = commands, .responses = responses,
         .count = sizeof(commands) / sizeof(commands[0]),
+        .gate = &mute_gate, .hold_at = sizeof(commands) / sizeof(commands[0]) - 1,
         .check_eof = true
     };
     int sockets[2];
@@ -2972,17 +3315,103 @@ static int test_k4_receiver_functions(void)
                  || rig_set_func(rig, RIG_VFO_A, RIG_FUNC_MUTE, 1) != RIG_OK
                  || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
                  || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, 0) != RIG_OK
-                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
-                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
-                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) != -RIG_ENAVAIL
-                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) != -RIG_ETIMEOUT;
+                 || rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_MUTE, 0) != -RIG_ENAVAIL;
+
+    if (!failed)
+    {
+        expect_read_timeout(&mute_gate, "ID017;BL0+00;ID017;ID017;AG$000;ID017;");
+        if (rig_set_func(rig, RIG_VFO_B, RIG_FUNC_MUTE, 0) != -RIG_ETIMEOUT)
+        { failed = 1; }
+        if (finish_read_timeout(&mute_gate)) { failed = 1; }
+    }
 
     close_k4_fixture(rig, sockets, thread);
+    destroy_gate(&mute_gate);
 
     if (failed || peer.status)
     {
         fprintf(stderr, "K4 receiver functions failed=%d peer=%d\n", failed,
                 peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int test_k4_noise_blanker(void)
+{
+    static const char *const commands[] =
+    {
+        "NB$1;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "NB$0;", "ID;", "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB$;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;",
+        "ID;", "NB;", "ID;"
+    };
+    static const char *const responses[] =
+    {
+        NULL, "ID017;", "ID017;", "NB$1412;", "ID017;",
+        "ID017;", "NB1501;", "ID017;",
+        NULL, "ID017;", "ID017;", "NB$1402;", "ID017;",
+        "ID017;", "NB071;", "ID017;",
+        "ID017;", "NB10;", "ID017;",
+        "ID017;", "NB0;", "ID017;",
+        "ID017;", "NB$1422;", "ID017;",
+        "ID017;", "NB0113;", "ID017;",
+        "ID017;", "NB1610;", "ID017;",
+        "ID017;", "NB11;", "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = open_k4_fixture(sockets, &thread, run_peer, &peer, &peer.fd);
+
+    if (!rig) { return 1; }
+
+    int status = -1;
+    int failed = rig_set_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, 1) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_B, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_set_func(rig, RIG_VFO_B, RIG_FUNC_NB, 0) != RIG_OK
+                 || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0
+                 || rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 1
+                 || rig_get_func(rig, RIG_VFO_A, RIG_FUNC_NB, &status) != RIG_OK
+                 || status != 0;
+
+    status = -1;
+    failed = failed
+             || rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MAIN, RIG_FUNC_NB, &status) != -RIG_EPROTO
+             || status != -1
+             || rig_get_func(rig, RIG_VFO_MEM, RIG_FUNC_NB, &status) != -RIG_ENTARGET
+             || status != -1;
+
+    close_k4_fixture(rig, sockets, thread);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "K4 noise blanker failed=%d peer=%d\n", failed, peer.status);
         return 1;
     }
 
@@ -3104,7 +3533,8 @@ static void *run_combined_split_peer(void *arg)
                               ? "DT$2;" : "DT$0;";
     char cmd[32];
 
-    while (read_command(peer->fd, cmd, sizeof(cmd)) == 0)
+    int result;
+    while ((result = read_command(peer->fd, cmd, sizeof(cmd))) == 0)
     {
         const char *reply = NULL;
 
@@ -3140,6 +3570,7 @@ static void *run_combined_split_peer(void *arg)
         }
     }
 
+    if (result < 0) { peer->failed = 1; }
     return NULL;
 }
 
@@ -3158,10 +3589,9 @@ static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
 
     if (!rig) { return 1; }
 
-    if (open_test_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
+    if (open_k4_connection(sockets) != 0) { rig_cleanup(rig); return 1; }
 
     peer.fd = sockets[1];
-    bound_peer_reads(peer.fd);
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->timeout = 500;
@@ -3179,8 +3609,10 @@ static int run_k4_combined_split_case(split_t initial_split, rmode_t mode,
 
     if (!failed)
     {
+        scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
         int rc = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 7075000, mode,
                                          RIG_PASSBAND_NOCHANGE);
+        scripted_clock_ms = 0;
         finish_test_writes(sockets[0]);
         pthread_join(thread, NULL);
 
@@ -3244,7 +3676,7 @@ static int run_mode_set_rttyr_case(int is_k4)
     struct kenwood_priv_data *priv;
     int retval;
 
-    if (open_test_connection(sockets) != 0) { return 1; }
+    if ((is_k4 ? open_k4_connection(sockets) : open_test_connection(sockets)) != 0) { return 1; }
 
     test.fd = sockets[1];
 
@@ -3259,9 +3691,7 @@ static int run_mode_set_rttyr_case(int is_k4)
 
     if (rig == NULL)
     {
-        close_test_socket(sockets[0]);
-        close_test_socket(sockets[1]);
-        pthread_join(thread, NULL);
+        close_scripted_peer(sockets, thread);
         return 1;
     }
 
@@ -3271,6 +3701,7 @@ static int run_mode_set_rttyr_case(int is_k4)
     STATE(rig)->comm_state = 1;
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    if (is_k4) { scripted_clock_ms = CONFIRMATION_CLOCK_START_MS; }
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
     rig_set_vfo_state(rig, RIG_VFO_A, RIG_VFO_B);
@@ -3280,9 +3711,7 @@ static int run_mode_set_rttyr_case(int is_k4)
     RIGPORT(rig)->fd = -1;
     STATE(rig)->comm_state = 0;
     rig_cleanup(rig);
-    close_test_socket(sockets[0]);
-    pthread_join(thread, NULL);
-    close_test_socket(sockets[1]);
+    close_scripted_peer(sockets, thread);
 
     if (test.status != 0 || retval != RIG_OK)
     {
@@ -3814,6 +4243,289 @@ cleanup:
     return failed;
 }
 
+struct smeter_open_case
+{
+    rig_model_t model;
+    const char *om;
+    const char *mcu;        /* RVM reply */
+    const char *others;     /* digits answered to RVD, RVA, RVR and RVF */
+    const char *smh;        /* SMH reply */
+    int expected;           /* dB relative to S9 */
+};
+
+enum { SMETER_UNREAD = -999 };
+
+struct smeter_open_peer
+{
+    int fd;
+    const struct smeter_open_case *test;
+    unsigned int sm_reads;
+    unsigned int smh_reads;
+    int status;
+};
+
+/* Answer every query elecraft_open() and the S-meter read can send. */
+static void *run_smeter_open_peer(void *arg)
+{
+    struct smeter_open_peer *peer = arg;
+    const struct smeter_open_case *test = peer->test;
+    char command[32];
+    int result;
+
+    while ((result = read_command(peer->fd, command, sizeof(command))) == 0)
+    {
+        static const char *const fixed[][2] =
+        {
+            { "ID;", "ID017;" }, { "K2;", "K20;" }, { "K3;", "K30;" },
+            { "AI;", "AI0;" }, { "FR;", "FR0;" }, { "FT;", "FT0;" },
+            { "TQ;", "TQ0;" }, { "SM;", "SM0003;" }
+        };
+        char reply[32] = "";
+        size_t i;
+
+        peer->sm_reads += strcmp(command, "SM;") == 0;
+        peer->smh_reads += strcmp(command, "SMH;") == 0;
+
+        for (i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+        {
+            if (strcmp(command, fixed[i][0]) == 0)
+            {
+                snprintf(reply, sizeof(reply), "%s", fixed[i][1]);
+            }
+        }
+
+        if (strcmp(command, "OM;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->om);
+        }
+        else if (strcmp(command, "RVM;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->mcu);
+        }
+        else if (strncmp(command, "RV", 2) == 0)
+        {
+            snprintf(reply, sizeof(reply), "%.3s%s;", command, test->others);
+        }
+        else if (strcmp(command, "SMH;") == 0)
+        {
+            snprintf(reply, sizeof(reply), "%s", test->smh);
+        }
+
+        if (*reply && write_all(peer->fd, reply, strlen(reply)) != 0)
+        {
+            return NULL;
+        }
+    }
+
+    peer->status = result == 1 ? 0 : -1;
+    return NULL;
+}
+
+struct smeter_rig
+{
+    RIG *rig;
+    int sockets[2];
+    pthread_t thread;
+    struct smeter_open_peer peer;
+};
+
+static int open_smeter_rig(struct smeter_rig *handle,
+                           const struct smeter_open_case *test)
+{
+    memset(handle, 0, sizeof(*handle));
+    handle->peer.test = test;
+    handle->peer.status = -1;
+    handle->rig = rig_init(test->model);
+
+    if (!handle->rig) { return -1; }
+
+    if (open_k4_connection(handle->sockets) != 0)
+    {
+        rig_cleanup(handle->rig);
+        return -1;
+    }
+
+    handle->peer.fd = handle->sockets[1];
+
+    if (pthread_create(&handle->thread, NULL, run_smeter_open_peer,
+                       &handle->peer) != 0)
+    {
+        close_test_socket(handle->sockets[0]);
+        close_test_socket(handle->sockets[1]);
+        rig_cleanup(handle->rig);
+        return -1;
+    }
+
+    STATE(handle->rig)->comm_state = 1;
+    STATE(handle->rig)->auto_power_on = 0;
+    RIGPORT(handle->rig)->fd = handle->sockets[0];
+    RIGPORT(handle->rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(handle->rig)->timeout = 500;
+    RIGPORT(handle->rig)->retry = 0;
+    rig_set_cache_timeout_ms(handle->rig, HAMLIB_CACHE_ALL, 0);
+
+    return 0;
+}
+
+static int close_smeter_rig(struct smeter_rig *handle)
+{
+    STATE(handle->rig)->comm_state = 0;
+    close_scripted_peer(handle->sockets, handle->thread);
+    RIGPORT(handle->rig)->fd = -1;
+    rig_cleanup(handle->rig);
+    return handle->peer.status;
+}
+
+/* The S-meter command follows the MCU revision, not that of another module. */
+static int check_smeter(const char *name, struct smeter_rig *handle)
+{
+    const struct smeter_open_case *test = handle->peer.test;
+    value_t value = { .i = SMETER_UNREAD };
+    int retval = rig_get_level(handle->rig, RIG_VFO_CURR, RIG_LEVEL_STRENGTH,
+                               &value);
+
+    if (retval == RIG_OK && value.i == test->expected) { return 0; }
+
+    fprintf(stderr, "%s: %s %s others %s: level %d, expected %d dB, got %d dB\n",
+            name, handle->rig->caps->model_name, test->mcu, test->others, retval,
+            test->expected, value.i);
+    return 1;
+}
+
+static int run_smeter_open_case(const char *name,
+                                const struct smeter_open_case *test)
+{
+    struct smeter_rig handle;
+    int failed;
+
+    if (open_smeter_rig(&handle, test) != 0) { return 1; }
+
+    failed = handle.rig->caps->rig_open(handle.rig) != RIG_OK
+             || check_smeter(name, &handle);
+
+    if (close_smeter_rig(&handle) != 0) { failed = 1; }
+
+    if (failed) { fprintf(stderr, "%s: S-meter after open failed\n", name); }
+
+    return failed;
+}
+
+static const struct smeter_open_case k3_mcu_436 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM04.36;", "05.00", "?;", -24
+};
+static const struct smeter_open_case k3_mcu_437 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM04.37;", "01.26", "SMH042;", 0
+};
+static const struct smeter_open_case k3_mcu_567 =
+{
+    RIG_MODEL_K3, "OM AP----------;", "RVM05.67;", "01.26", "SMH042;", 0
+};
+
+/* Opening a newer K3 must not change the command an open older one gets. */
+static int test_smeter_two_rigs(void)
+{
+    struct smeter_rig older;
+    struct smeter_rig newer;
+    int failed;
+
+    if (open_smeter_rig(&older, &k3_mcu_436) != 0) { return 1; }
+
+    if (open_smeter_rig(&newer, &k3_mcu_567) != 0)
+    {
+        close_smeter_rig(&older);
+        return 1;
+    }
+
+    failed = older.rig->caps->rig_open(older.rig) != RIG_OK
+             || check_smeter("two rigs, older alone", &older)
+             || newer.rig->caps->rig_open(newer.rig) != RIG_OK
+             || check_smeter("two rigs, older", &older)
+             || check_smeter("two rigs, newer", &newer);
+
+    if (close_smeter_rig(&newer) != 0) { failed = 1; }
+
+    if (!failed) { failed = check_smeter("two rigs, newer closed", &older); }
+
+    if (close_smeter_rig(&older) != 0) { failed = 1; }
+
+    /* The peers are joined, so their counters are final. */
+    if (older.peer.sm_reads != 3 || older.peer.smh_reads != 0
+            || newer.peer.sm_reads != 0 || newer.peer.smh_reads != 1)
+    {
+        fprintf(stderr, "two rigs: older SM %u SMH %u, newer SM %u SMH %u\n",
+                older.peer.sm_reads, older.peer.smh_reads,
+                newer.peer.sm_reads, newer.peer.smh_reads);
+        failed = 1;
+    }
+
+    return failed;
+}
+
+/* A decimal-comma locale must not move the 4.37 cutoff. */
+static int test_smeter_comma_locale(void)
+{
+    static const char *const locales[] =
+    {
+        "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+        "German_Germany.1252", "French_France.1252"
+    };
+    char saved[128];
+    const char *current = setlocale(LC_NUMERIC, NULL);
+    int failed = 0;
+    size_t i;
+
+    snprintf(saved, sizeof(saved), "%s", current ? current : "C");
+
+    for (i = 0; i < sizeof(locales) / sizeof(locales[0]); i++)
+    {
+        if (setlocale(LC_NUMERIC, locales[i]) != NULL
+                && strcmp(localeconv()->decimal_point, ",") == 0)
+        {
+            break;
+        }
+    }
+
+    if (i == sizeof(locales) / sizeof(locales[0]))
+    {
+        fprintf(stderr, "S-meter: no decimal-comma locale installed, not tested\n");
+    }
+    else
+    {
+        failed = run_smeter_open_case("comma locale", &k3_mcu_436)
+                 | run_smeter_open_case("comma locale", &k3_mcu_437);
+    }
+
+    setlocale(LC_NUMERIC, saved);
+    return failed;
+}
+
+static int test_smeter_after_open(void)
+{
+    /* SM0003 is -24 dB and SMH042 is 0 dB in the calibration tables. */
+    static const struct smeter_open_case cases[] =
+    {
+        { RIG_MODEL_K3S, "OM AP--------R-;", "RVM05.67;", "02.88", "SMH042;", 0 },
+        { RIG_MODEL_K4, "OM AP-S----4---;", "RVM01.00;", "01.00", "SMH-073;", -24 },
+        { RIG_MODEL_K4, "OM AP-S----4---;", "RVM05.00;", "05.00", "SMH-073;", -24 }
+    };
+    int failed = run_smeter_open_case("K3 4.36", &k3_mcu_436)
+                 | run_smeter_open_case("K3 4.37", &k3_mcu_437)
+                 | run_smeter_open_case("K3 5.67", &k3_mcu_567);
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        failed |= run_smeter_open_case("K3S/K4", &cases[i]);
+    }
+
+    failed |= test_smeter_two_rigs();
+    failed |= test_smeter_comma_locale();
+
+    return failed;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -3834,6 +4546,12 @@ int main(void)
     rig_register(&k3s_caps);
     rig_register(&kx3_caps);
     rig_register(&kx2_caps);
+
+    if (run_k3_ai_restore_case(true) || run_k3_ai_restore_case(false))
+    {
+        failed = 1;
+        goto cleanup;
+    }
 
     if (run_case("receive-vfo-a", "FR0;", "FT0;", "TQ0;", RIG_OK,
                  RIG_VFO_A, RIG_VFO_MAIN, RIG_VFO_A) != 0)
@@ -3872,6 +4590,12 @@ int main(void)
 
     if (run_case("transmit-split-on", "FR0;", "FT1;", "TQ1;", RIG_OK,
                  RIG_VFO_B, RIG_VFO_MAIN, RIG_VFO_B) != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3_dcd() != 0)
     {
         failed = 1;
         goto cleanup;
@@ -4013,9 +4737,12 @@ int main(void)
     failed = test_k4_split_mode_only(RIG_SPLIT_OFF)
              || test_k4_split_mode_only(RIG_SPLIT_ON)
              || test_k4_receiver_functions()
+             || test_k4_noise_blanker()
              || test_k4_vox();
 
+    if (!failed) { failed = test_k3s_attenuator(); }
     if (!failed) { failed = test_meters(); }
+    if (!failed) { failed = test_smeter_after_open(); }
 
     if (!failed) { failed = test_k4_power_control(); }
     if (!failed) { failed = run_setter_cases(); }

@@ -52,6 +52,7 @@
 #include "hamlib/amplifier.h"
 
 #include "misc.h"
+#include "iofunc.h"
 #include "cache.h"
 #include "serial.h"
 #include "network.h"
@@ -768,7 +769,7 @@ static const struct
     { RIG_BANDSELECT_10M,   "BAND10M", 28000000, 29999999},
     { RIG_BANDSELECT_6M,    "BAND6M", 50000000, 53999999},
     { RIG_BANDSELECT_WFM,   "BANDWFM", 74800000, 107999999},
-    { RIG_BANDSELECT_MW,    "BANDMW", 530000000, 1700999999},
+    { RIG_BANDSELECT_MW,    "BANDMW", 530000, 1700999},
     { RIG_BANDSELECT_AIR,   "BANDAIR", 108000000, 136999999},
     { RIG_BANDSELECT_2M,    "BAND2M", 144000000, 145999999},
     { RIG_BANDSELECT_1_25M, "BAND1_25M", 219000000, 224999999},
@@ -1076,6 +1077,8 @@ static const struct
     { RIG_LEVEL_USB_AF, "USB_AF" },
     { RIG_LEVEL_USB_AF_INPUT, "USB_AF_INPUT" },
     { RIG_LEVEL_AGC_TIME, "AGC_TIME" },
+    { RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ, "SPECTRUM_EDGE_LOW_KHZ" },
+    { RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ, "SPECTRUM_EDGE_HIGH_KHZ" },
     { RIG_LEVEL_NONE, "" },
 };
 
@@ -2136,17 +2139,23 @@ vfo_t HAMLIB_API vfo_fixup_current2a(RIG *rig, vfo_t vfo,
 // Hamlib uses VFO_A  and VFO_B as TX/RX as of 2021-04-13
 // So we map these to Main/Sub as required
 // We need to add some exceptions to this like the ID-5100
-vfo_t HAMLIB_API vfo_fixup_from_snapshot(
+static vfo_t vfo_fixup_worker(
     RIG *rig, vfo_t vfo, split_t split,
     const struct rig_cache_routing_snapshot *routing,
-    const char *func, int line)
+    const char *func, int line, int log)
 {
+    // the name its messages have always carried
+    static const char name[] = "vfo_fixup_from_snapshot";
     const struct rig_state *rs = STATE(rig);
     vfo_t currvfo = routing->current_vfo;
 
-    rig_debug(RIG_DEBUG_TRACE, "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
-              __func__, func, line,
-              rig_strvfo(vfo), rig_strvfo(currvfo), split);
+    if (log)
+    {
+        rig_debug(RIG_DEBUG_TRACE,
+                  "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
+                  name, func, line,
+                  rig_strvfo(vfo), rig_strvfo(currvfo), split);
+    }
 
     if (rig->caps->rig_model == RIG_MODEL_ID5100
             || rig->caps->rig_model == RIG_MODEL_IC9700)
@@ -2193,7 +2202,11 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
 
     if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
     {
-        rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", __func__);
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", name);
+        }
+
         return vfo;  // don't modify vfo for RIG_VFO_CURR
     }
 
@@ -2235,8 +2248,13 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
     {
         int satmode = routing->satmode;
 
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", __func__,
-                  __LINE__, split, rig_strvfo(vfo), rig_strvfo(routing->tx_vfo));
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE,
+                      "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", name,
+                      __LINE__, split, rig_strvfo(vfo),
+                      rig_strvfo(routing->tx_vfo));
+        }
 
         if (VFO_HAS_MAIN_SUB_ONLY && !split && !satmode && vfo != RIG_VFO_B) { vfo = RIG_VFO_MAIN; }
 
@@ -2248,9 +2266,12 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
 
         else if (VFO_HAS_A_B_ONLY) { vfo = split ? RIG_VFO_B : RIG_VFO_A; }
 
-        rig_debug(RIG_DEBUG_TRACE,
-                  "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n", __func__,
-                  rig_strvfo(vfo), split, satmode);
+        if (log)
+        {
+            rig_debug(RIG_DEBUG_TRACE,
+                      "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n",
+                      name, rig_strvfo(vfo), split, satmode);
+        }
     }
     else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
@@ -2259,9 +2280,27 @@ vfo_t HAMLIB_API vfo_fixup_from_snapshot(
         if (VFO_HAS_MAIN_SUB_ONLY) { vfo = RIG_VFO_SUB; }
     }
 
-    rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", __func__, rig_strvfo(vfo));
+    if (log)
+    {
+        rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", name, rig_strvfo(vfo));
+    }
 
     return vfo;
+}
+
+vfo_t HAMLIB_API vfo_fixup_from_snapshot(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *routing,
+    const char *func, int line)
+{
+    return vfo_fixup_worker(rig, vfo, split, routing, func, line, 1);
+}
+
+vfo_t vfo_fixup_from_snapshot_quiet(
+    RIG *rig, vfo_t vfo, split_t split,
+    const struct rig_cache_routing_snapshot *routing)
+{
+    return vfo_fixup_worker(rig, vfo, split, routing, NULL, 0, 0);
 }
 
 vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)
@@ -2413,7 +2452,7 @@ int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
     }
 
     // Flush also the async I/O pipes
-    if (port->asyncio && flush_async_data)
+    if (port_uses_async_io(port) && flush_async_data)
     {
         port_flush_sync_pipes(port);
     }
@@ -2444,7 +2483,7 @@ int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
 int HAMLIB_API rig_flush(hamlib_port_t *port)
 {
     // Data should never be flushed when using async I/O
-    if (port->asyncio)
+    if (port_uses_async_io(port))
     {
         return RIG_OK;
     }
@@ -3275,11 +3314,49 @@ hamlib_band_t rig_get_band(RIG *rig, freq_t freq, int band)
     return RIG_BAND_UNUSED;
 }
 
-// Gets the rig's band index from the hamlib_band_t
+/* Position of band in the rig's BANDSELECT list (e.g.
+ * "BAND160M,BAND80M,BANDUNUSED,BAND40M"), which is the value the rig uses,
+ * or -RIG_EINVAL when the rig's list does not have it. */
+static int rig_band_index(RIG *rig, const char *band)
+{
+    const char *bands =
+        rig->caps->parm_gran[rig_setting2idx(RIG_PARM_BANDSELECT)].step.s;
+    char bandlist[512];
+    char *saveptr = NULL;
+    const char *token;
+    int n = 0;
+
+    if (bands == NULL || bands[0] == '\0')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig does not have bandlist\n", __func__);
+        return RIG_BAND_GEN;
+    }
+
+    if (strlen(bands) >= sizeof(bandlist))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: bandlist too long\n", __func__);
+        return RIG_BAND_GEN;
+    }
+
+    strcpy(bandlist, bands);
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
+
+    for (token = strtok_r(bandlist, ",", &saveptr); token != NULL;
+            token = strtok_r(NULL, ",", &saveptr))
+    {
+        if (strcmp(token, band) == 0) { return n; }
+
+        n++;
+    }
+
+    rig_debug(RIG_DEBUG_ERR, "%s: unknown band %s\n", __func__, band);
+    return -RIG_EINVAL;
+}
+
+/* Gets the rig's band index for a band name, or for the band freq is in
+ * when freq is not 0.  Returns -RIG_EINVAL for a band the rig does not have. */
 int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 {
-    char bandlist[512];
-
     if (freq == 0 && band == NULL)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: bad combo of freq==0 && band==NULL\n", __func__);
@@ -3288,54 +3365,20 @@ int rig_get_band_rig(RIG *rig, freq_t freq, const char *band)
 
     if (freq == 0)
     {
-        bandlist[0] = 0;
-        rig_sprintf_parm_gran(bandlist, sizeof(bandlist) - 1, RIG_PARM_BANDSELECT,
-                              rig->caps->parm_gran);
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: bandlist=%s\n", __func__, bandlist);
-
-        // e.g. BANDSELECT(BAND160M,BAND80M,BANDUNUSED,BAND40M)
-        if (strlen(bandlist) == 0)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: rig does not have bandlist\n", __func__);
-            return RIG_BAND_GEN;
-        }
-
-        char *p = strchr(bandlist, '(') + 1;
-        const char *token;
-
-        if (p == NULL)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: unable to find open paren in '%s'\n", __func__,
-                      bandlist);
-            return 0;
-        }
-
-        int n = 0;
-
-        while ((token = strtok_r(p, ",", &p)))
-        {
-            if (strcmp(token, band) == 0) { return n; }
-
-            n++;
-        }
-
-        rig_debug(RIG_DEBUG_ERR, "%s: unknown band %s\n", __func__, band);
-        return 0;
+        return rig_band_index(rig, band);
     }
 
     for (int i = 0 ; rig_bandselect_str[i].str != NULL; i++)
     {
         if (freq >= rig_bandselect_str[i].start && freq <= rig_bandselect_str[i].stop)
         {
-            // now we know the hamlib_band_t so we can look it up now
-            // this is 1-time recursive
-            return rig_get_band_rig(rig, 0.0, rig_bandselect_str[i].str);
+            return rig_band_index(rig, rig_bandselect_str[i].str);
         }
     }
 
     rig_debug(RIG_DEBUG_ERR, "%s: unable to find band=%s, freq=%f\n", __func__,
-              band, freq);
-    return 0; // just give a value for now of the 1st band -- this should be an error
+              band ? band : "(none)", freq);
+    return -RIG_EINVAL;
 }
 
 // Returns RIG_OK if 2038 time routines pass tests

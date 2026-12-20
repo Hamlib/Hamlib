@@ -35,7 +35,12 @@
 // Our shared secret password 
 #define HAMLIB_SECRET_LENGTH 32
 
-#define HAMLIB_TRACE rig_debug(RIG_DEBUG_TRACE,"%s%s(%d) trace\n",hl_stars(STATE(rig)->depth), __FILE__, __LINE__)
+#if defined(__GNUC__) || defined(__clang__)
+#define HAMLIB_DEPTH_LOAD(r) __atomic_load_n(&STATE(r)->depth, __ATOMIC_RELAXED)
+#else
+#define HAMLIB_DEPTH_LOAD(r) (STATE(r)->depth)
+#endif
+#define HAMLIB_TRACE rig_debug(RIG_DEBUG_TRACE, "%s%s(%d) trace\n", hl_stars(HAMLIB_DEPTH_LOAD(rig)), __FILE__, __LINE__)
 #define __FILENAME__ (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
 
 #include <stdio.h>
@@ -1176,8 +1181,10 @@ typedef uint64_t rig_level_e;
 #define RIG_LEVEL_USB_AF               CONSTANT_64BIT_FLAG(50)      /*!< \c ACC/USB AF output level */
 #define RIG_LEVEL_USB_AF_INPUT         CONSTANT_64BIT_FLAG(51)      /*!< \c ACC/USB AF input level */
 #define RIG_LEVEL_AGC_TIME             CONSTANT_64BIT_FLAG(52)      /*!< \c AGC_TIME -- in seconds, rig dependent */
-#define RIG_LEVEL_53           CONSTANT_64BIT_FLAG(53)      /*!< \c Future use */
-#define RIG_LEVEL_54           CONSTANT_64BIT_FLAG(54)      /*!< \c Future use */
+#define RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ  CONSTANT_64BIT_FLAG(53)  /*!< \c SPECTRUM_EDGE_LOW_KHZ -- Fixed scope low edge, arg int (kHz) */
+#define RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ CONSTANT_64BIT_FLAG(54)  /*!< \c SPECTRUM_EDGE_HIGH_KHZ -- Fixed scope high edge, arg int (kHz) */
+#define RIG_LEVEL_53           RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ
+#define RIG_LEVEL_54           RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ
 #define RIG_LEVEL_55           CONSTANT_64BIT_FLAG(55)      /*!< \c Future use */
 #define RIG_LEVEL_56           CONSTANT_64BIT_FLAG(56)      /*!< \c Future use */
 #define RIG_LEVEL_57           CONSTANT_64BIT_FLAG(57)      /*!< \c Future use */
@@ -4019,7 +4026,7 @@ extern HAMLIB_EXPORT_VAR(char) debugmsgsave3[DEBUGMSGSAVE_SIZE];  // last-2 debu
 
 // Measuring elapsed time -- local variable inside function when macro is used
 #define ELAPSED1 struct timespec __begin; elapsed_ms(&__begin, HAMLIB_ELAPSED_SET);
-#define ELAPSED2 rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s: elapsed=%.0lfms\n", hl_stars(STATE(rig)->depth), STATE(rig)->depth, __func__, elapsed_ms(&__begin, HAMLIB_ELAPSED_GET));
+#define ELAPSED2 { int __hl_depth = HAMLIB_DEPTH_LOAD(rig); rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s: elapsed=%.0lfms\n", hl_stars(__hl_depth), __hl_depth, __func__, elapsed_ms(&__begin, HAMLIB_ELAPSED_GET)); }
 
 // use this instead of snprintf for automatic detection of buffer limit
 #define SNPRINTF(s,n,...) { if (snprintf(s,n,##__VA_ARGS__) >= (n)) fprintf(stderr,"***** %s(%d): message truncated *****\n", __func__, __LINE__); }
@@ -4031,16 +4038,41 @@ rig_set_debug_callback(vprintf_cb_t cb,
 extern HAMLIB_EXPORT(FILE *)
 rig_set_debug_file(FILE *stream);
 
+/**
+ * \brief Register caller-owned capabilities under a unique model ID.
+ * \param caps Capabilities whose object and referenced storage must remain valid
+ * while registered and until all RIG handles using them have been cleaned up;
+ * keep the model ID unchanged while registered.
+ * \return RIG_OK on success, -RIG_EINVAL for NULL or an already registered model
+ * ID (including the same capabilities pointer), or -RIG_ENOMEM on allocation
+ * failure. A failed registration leaves existing registrations unchanged.
+ */
 extern HAMLIB_EXPORT(int)
 rig_register(struct rig_caps *caps);
 
+/**
+ * \brief Remove a model registration without freeing its capabilities.
+ * \param rig_model Model ID to unregister.
+ * \return RIG_OK on success, or -RIG_EINVAL if the model is not registered.
+ * \note Existing RIG handles retain their capabilities pointers.
+ */
 extern HAMLIB_EXPORT(int)
 rig_unregister(rig_model_t rig_model);
 
+/**
+ * \brief Enumerate registered capabilities until the callback returns zero.
+ * \note A callback may unregister a model. Models removed before their turn
+ * are skipped while absent.
+ * \return RIG_OK, -RIG_EINVAL for a NULL callback, or -RIG_ENOMEM if a
+ * collision bucket could not be copied for enumeration.
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach(int (*cfunc)(const struct rig_caps *, rig_ptr_t),
                  rig_ptr_t data);
 
+/**
+ * \brief Enumerate registered model IDs with the rules of rig_list_foreach().
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach_model(int (*cfunc)(const rig_model_t rig_model, rig_ptr_t),
                        rig_ptr_t data);

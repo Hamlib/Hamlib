@@ -159,6 +159,7 @@ static int k3_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t tx_freq,
 static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width);
 static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 static int k3_get_vfo(RIG *rig, vfo_t *vfo);
+static int k3_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd);
 static int k3_set_vfo(RIG *rig, vfo_t vfo);
 static int k3_set_ext_level(RIG *rig, vfo_t vfo, hamlib_token_t token,
                             value_t val);
@@ -357,7 +358,7 @@ struct rig_caps k3_caps =
     .get_xit =      kenwood_get_xit,
     .get_ptt =      k4_get_ptt,
     .set_ptt =      k4_set_ptt,
-    .get_dcd =      kenwood_get_dcd,
+    .get_dcd =      k3_get_dcd,
     .set_func =     k3_set_func,
     .get_func =     k3_get_func,
     .set_ext_parm =     kenwood_set_ext_parm,
@@ -520,7 +521,7 @@ struct rig_caps k3s_caps =
     .get_xit =      kenwood_get_xit,
     .get_ptt =      k4_get_ptt,
     .set_ptt =      k4_set_ptt,
-    .get_dcd =      kenwood_get_dcd,
+    .get_dcd =      k3_get_dcd,
     .set_func =     k3_set_func,
     .get_func =     k3_get_func,
     .set_ext_parm =     kenwood_set_ext_parm,
@@ -1786,6 +1787,48 @@ static int k3_set_vfo(RIG *rig, vfo_t vfo)
     RETURNFUNC(RIG_OK);
 }
 
+static int k3_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
+{
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
+    const bool sub = vfo == RIG_VFO_B || vfo == RIG_VFO_SUB;
+    char status[9];
+
+    if (!dcd)
+    {
+        return -RIG_EINVAL;
+    }
+
+    if (!priv->has_k3_squelch_status)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    int retval = kenwood_safe_transaction(rig, "IC", status, sizeof(status), 7);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    for (size_t i = 2; i < 7; i++)
+    {
+        if (!(status[i] & 0x80))
+        {
+            return -RIG_EPROTO;
+        }
+    }
+
+    /* BSET can invalidate IC flags. Byte b bit 0 marks sub RX on
+     * (Elecraft G5, Table 4). */
+    if ((status[2] & 0x40) || (sub && !(status[3] & 0x01)))
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    *dcd = (status[6] & (sub ? 0x08 : 0x10)) ? RIG_DCD_OFF : RIG_DCD_ON;
+    return RIG_OK;
+}
+
 static int k3_get_vfo(RIG *rig, vfo_t *vfo)
 {
     ENTERFUNC;
@@ -2516,6 +2559,7 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     char levelbuf[16];
     int kenwood_val;
     float pwr;
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -2556,6 +2600,19 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         break;
 
     case RIG_LEVEL_ATT:
+        if (priv->is_k3s)
+        {
+            if (val.i != 0 && val.i != 5 && val.i != 10 && val.i != 15)
+            {
+                return -RIG_EINVAL;
+            }
+
+            /* RA01 preserves the saved per-band ON level (Elecraft G5, RA). */
+            int setting = val.i == 10 && priv->has_k3s_ra01 ? 1 : val.i;
+            SNPRINTF(levelbuf, sizeof(levelbuf), "RA%02d", setting);
+            break;
+        }
+
         if (val.i == 0)
         {
             SNPRINTF(levelbuf, sizeof(levelbuf), "RA00");
@@ -2647,21 +2704,14 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
     switch (level)
     {
-        float firmware_have;
-        float firmware_need;
-
     case RIG_LEVEL_STRENGTH:
         /* As of FW rev 4.37 the K3 supports an 'SMH' command that
          * offers a higher resolution, 0-100 (mine went to 106),
          * rawstr value for more precise S-meter reporting.
+         * The K4 answers RVM with its FP revision and SMH in dBm, so it is
+         * read with SM in the K3 compatible format.
          */
-        firmware_have = 0;
-
-        if (priv->fw_rev != NULL) { sscanf(priv->fw_rev, "%f", &firmware_have); }
-
-        sscanf("4.37", "%f", &firmware_need);
-
-        if (firmware_have < firmware_need)
+        if (RIG_IS_K4 || priv->fw_rev_uint < 437)
         {
             cal_table_t str_cal = K3_SM_CAL;
 
@@ -2866,6 +2916,24 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         if (retval != RIG_OK)
         {
             return retval;
+        }
+
+        if (priv->is_k3s)
+        {
+            if (strspn(levelbuf + 2, "0123456789") != 2)
+            {
+                return -RIG_EPROTO;
+            }
+
+            lvl = atoi(levelbuf + 2);
+
+            if (lvl != 0 && lvl != 1 && lvl != 5 && lvl != 10 && lvl != 15)
+            {
+                return -RIG_EPROTO;
+            }
+
+            val->i = lvl == 1 ? 10 : lvl;
+            return RIG_OK;
         }
 
         sscanf(levelbuf + 2, "%d", &lvl);
@@ -3412,6 +3480,57 @@ static int k4_vox_group(RIG *rig, char *group)
     }
 }
 
+static int k4_get_nb(RIG *rig, vfo_t vfo, int *status)
+{
+    vfo = k4_receiver_vfo(rig, vfo);
+
+    if (vfo != RIG_VFO_A && vfo != RIG_VFO_B) { return -RIG_ENTARGET; }
+
+    const char *command = vfo == RIG_VFO_B ? "NB$" : "NB";
+    char reply[16];
+    int err = kenwood_transaction_k4_read(rig, command, reply, sizeof(reply));
+
+    if (err != RIG_OK) { return err; }
+
+    size_t prefix = strlen(command);
+
+    if (strncmp(reply, command, prefix) != 0) { return -RIG_EPROTO; }
+
+    const char *fields = reply + prefix;
+    size_t len = strlen(fields);
+    char enabled;
+
+    switch (len)
+    {
+    case 1:
+    case 2:
+        if (len == 2 && fields[1] != '0') { return -RIG_EPROTO; }
+
+        enabled = fields[0];
+        break;
+
+    case 3:
+    case 4:
+        if (strspn(fields, "0123456789") != len
+                || (fields[0] - '0') * 10 + fields[1] - '0' > 15
+                || (len == 4 && fields[3] > '2'))
+        {
+            return -RIG_EPROTO;
+        }
+
+        enabled = fields[2];
+        break;
+
+    default:
+        return -RIG_EPROTO;
+    }
+
+    if (enabled != '0' && enabled != '1') { return -RIG_EPROTO; }
+
+    *status = enabled - '0';
+    return RIG_OK;
+}
+
 static int k4_get_vox(RIG *rig, vfo_t vfo, int *status)
 {
     char group, reply[16];
@@ -3459,6 +3578,8 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     switch (func)
     {
     case RIG_FUNC_NB:
+        if (RIG_IS_K4) { return k4_get_nb(rig, vfo, status); }
+
         if (RIG_IS_K3 || RIG_IS_K3S)
         {
             char buf[16];

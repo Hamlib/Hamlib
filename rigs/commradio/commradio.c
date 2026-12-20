@@ -33,7 +33,7 @@ int commradio_transaction(RIG *rig, const unsigned char *cmd, int cmd_len,
     ENTERFUNC;
 
     rs = STATE(rig);
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
     /*
      * Flush is needed until async mode is done. The CTX-10 sends frames every
@@ -72,7 +72,7 @@ int commradio_transaction(RIG *rig, const unsigned char *cmd, int cmd_len,
     //TODO: check for error response 0x11
 
 transaction_quit:
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
     RETURNFUNC(ret);
 }
 

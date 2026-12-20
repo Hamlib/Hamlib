@@ -37,6 +37,21 @@
 %include <hamlib/rig.h>
 %include <hamlib/rig_state.h>
 
+#ifdef SWIGPYTHON
+%extend rig_caps {
+%pythoncode %{
+    def __getattribute__(self, name):
+        value = object.__getattribute__(self, name)
+        if (name != "_rig" and hasattr(value, "this")
+                and hasattr(value, "__dict__")):
+            owner = object.__getattribute__(self, "__dict__").get("_rig")
+            if owner is not None:
+                value._rig = owner
+        return value
+%}
+}
+#endif
+
 %apply int *OUTPUT { int *};
 
 %apply unsigned int *OUTPUT { ant_t * };
@@ -45,6 +60,14 @@
 %apply uint64_t *OUTPUT { rmode_t * };
 %apply int *OUTPUT { split_t * };
 %apply unsigned int *OUTPUT { vfo_t * };
+
+#ifdef SWIGPYTHON
+/* Rig.caps points at memory the Rig may own: netrigctl and quisk give each
+ * handle its own caps, which rig_cleanup() frees.  The Python property
+ * below returns the caps with a reference to their Rig, so the Rig is not
+ * freed while the caps are still in use. */
+%rename(_caps) Rig::caps;
+#endif
 
 %inline %{
 
@@ -455,6 +478,19 @@ int rig_spectrum_cb_python(RIG *rig, struct rig_spectrum_line *rig_spectrum_line
 
 #ifndef SWIGJAVA
 %apply char *OUTPUT { char *returnstr };
+#endif
+
+#ifdef SWIGPYTHON
+%extend Rig {
+%pythoncode %{
+    @property
+    def caps(self):
+        caps = self._caps
+        if caps is not None:
+            caps._rig = self
+        return caps
+%}
+}
 #endif
 
 /*

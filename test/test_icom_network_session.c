@@ -678,6 +678,63 @@ void test_session_civ_duplicate_dropped(void)
     mock_stop(&mock);
 }
 
+/* A radio still holding the previous client's CI-V stream first sends one
+ * packet of it, numbered past 0, before or just after the stream is opened,
+ * and then numbers the new stream from 0. Asked for the numbers below that
+ * packet, it sends the previous stream's packets, addressed to the previous
+ * client, once the stream is open. The new stream's packets with those
+ * numbers, the reply to the first command among them, must not be taken for
+ * copies. */
+void test_session_civ_reply_after_left_over_packet(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n, after_open;
+
+    for (after_open = 0; after_open <= 1; after_open++)
+    {
+        mock_start(&mock);
+        mock.civ_left_over = 40;
+        mock.civ_left_over_after_open = after_open;
+        s = civ_session(&mock);
+
+        TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+        n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+        TEST_CHECK_(n == (int)sizeof(mock_freq_resp),
+                    "first reply, left-over packet %s the open: %d",
+                    after_open ? "after" : "before", n);
+
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+/* A packet addressed to the previous client is not this stream's, even with
+ * the number of the reply that follows it: the reply is the frame read. */
+void test_session_civ_reply_after_packet_for_previous_client(void)
+{
+    struct mock_server mock;
+    struct icom_network_session *s;
+    uint8_t cmd[] = { 0xfe, 0xfe, 0x98, 0xe0, 0x03, 0xfd };
+    uint8_t rx[256];
+    int n;
+
+    mock_start(&mock);
+    mock.civ_foreign_before_reply = 1;
+    s = civ_session(&mock);
+
+    TEST_ASSERT(icom_network_civ_send(s, cmd, sizeof(cmd)) == (int)sizeof(cmd));
+    n = icom_network_civ_recv(s, rx, sizeof(rx), 1000);
+    TEST_CHECK_(n == (int)sizeof(mock_freq_resp)
+                && memcmp(rx, mock_freq_resp, sizeof(mock_freq_resp)) == 0,
+                "first frame read: %d bytes", n);
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 /* A socket error the system would pass on as momentary, and one it would not.
  * The session must tell them apart, and the codes differ per platform. */
 #ifdef __MINGW32__
@@ -2465,6 +2522,86 @@ void test_session_audio_users(void)
     mock_stop(&mock);
 }
 
+/* A receive-side error recorded on the shared audio socket must not make a
+ * locally successful TX audio send report -RIG_EIO, nor clear the socket error
+ * flag that classifies sustained audio silence as SOCKET_ERROR. */
+void test_session_audio_send_succeeds_despite_receive_error(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    struct icom_network_session *s;
+    unsigned gen = 0;
+    uint8_t first[16], second[16];
+    int waited;
+    int i;
+
+    for (i = 0; i < (int)sizeof(first); i++)
+    {
+        first[i] = (uint8_t)(0x20 + i);
+        second[i] = (uint8_t)(0x60 + i);
+    }
+
+    mock_start(&mock);
+    /* Suppress unsolicited startup audio and audio ping replies so the injected
+     * audio socket error stays active across both TX sends and the subsequent
+     * liveness check. */
+    mock.audio_silent_rx = 1;
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    config.liveness_timeout_ms = 60000;
+
+    s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX,
+                                         &gen) == RIG_OK);
+
+    icom_network_session_test_fail_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                          TEST_HARD_SOCKET_ERROR);
+
+    TEST_CHECK(icom_network_audio_send(s, gen, first, sizeof(first))
+               == (int)sizeof(first));
+    TEST_CHECK(icom_network_audio_send(s, gen, second, sizeof(second))
+               == (int)sizeof(second));
+
+    for (i = 0; i < 2000 && (mock.audio_tx_packets < 2
+                             || mock.audio_tx_bytes < (int)(sizeof(first)
+                                     + sizeof(second))); i++)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(mock.audio_tx_packets == 2);
+    TEST_CHECK(mock.audio_tx_bytes == (int)(sizeof(first) + sizeof(second)));
+
+    if (TEST_CHECK(mock.tx_audio_length[0] == sizeof(first)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[0], first, sizeof(first)) == 0);
+    }
+
+    if (TEST_CHECK(mock.tx_audio_length[1] == sizeof(second)))
+    {
+        TEST_CHECK(memcmp(mock.tx_audio[1], second, sizeof(second)) == 0);
+    }
+
+    TEST_CHECK(icom_network_session_is_valid(s));
+
+    /* Successful TX sends must not clear the audio socket error: once the
+     * audio socket stays silent past liveness_timeout_ms, the session still
+     * ends with SOCKET_ERROR rather than LINK_TIMEOUT. */
+    icom_network_session_test_age_socket(s, ICOM_NETWORK_ROLE_AUDIO,
+                                         config.liveness_timeout_ms + 5000);
+    waited = wait_lost(s, 3000);
+    TEST_CHECK_(waited >= 0,
+                "session stayed valid after silent failing audio socket");
+    TEST_CHECK_(icom_network_session_loss_reason(s) == RIG_COMM_REASON_SOCKET_ERROR,
+                "reason %u, expected SOCKET_ERROR",
+                icom_network_session_loss_reason(s));
+
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
     { "handshake_and_civ_roundtrip", test_session_handshake_and_civ_roundtrip },
@@ -2497,6 +2634,8 @@ TEST_LIST =
     { "civ_reply_with_management_length", test_session_civ_reply_with_management_length },
     { "civ_idles_not_requested",     test_session_civ_idles_not_requested },
     { "civ_duplicate_dropped",       test_session_civ_duplicate_dropped },
+    { "civ_reply_after_left_over_packet", test_session_civ_reply_after_left_over_packet },
+    { "civ_reply_after_packet_for_previous_client", test_session_civ_reply_after_packet_for_previous_client },
     { "civ_silence_is_link_timeout", test_session_civ_silence_is_link_timeout },
     { "civ_pings_alone_are_link_timeout", test_session_civ_pings_alone_are_link_timeout },
 #ifndef __MINGW32__
@@ -2528,5 +2667,6 @@ TEST_LIST =
     { "auto_reconnect",              test_session_auto_reconnect },
     { "reconnect_refuses_old_audio_users", test_session_reconnect_refuses_old_audio_users },
     { "audio_users",                 test_session_audio_users },
+    { "audio_send_succeeds_despite_receive_error", test_session_audio_send_succeeds_despite_receive_error },
     { NULL, NULL }
 };

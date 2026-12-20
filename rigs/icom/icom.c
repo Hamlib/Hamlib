@@ -27,6 +27,8 @@
 #include <unistd.h>     /* UNIX standard function definitions */
 // cppcheck-suppress *
 #include <math.h>
+#include <limits.h>
+#include <pthread.h>
 
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
@@ -3391,6 +3393,40 @@ int icom_set_vfo(RIG *rig, vfo_t vfo)
     RETURNFUNC2(RIG_OK);
 }
 
+/*
+ * The code a 0..1 value is sent as: the nearest of the codes 0000 to 0255
+ * on its scale, so that a value read from the rig sets the code it came
+ * from. -RIG_EINVAL for a value whose nearest code is off them (a percent
+ * given for a fraction) and for one that is not a number.
+ *
+ * The product is made as a double: as a float, one just below the half
+ * between two codes rounds up to that half.
+ */
+int icom_level_code(float value, int scale)
+{
+    double product = (double) value * scale;
+
+    /*
+     * The products that lround() turns into 0 to 255. Negated, so that
+     * NaN, for which every comparison is false, is refused too.
+     */
+    if (!(product > -0.5 && product < 255.5))
+    {
+        return -RIG_EINVAL;
+    }
+
+    return (int) lround(product);
+}
+
+/*
+ * The CI-V code a 0..1 level has at 1.0: 255, or less where the codes
+ * above it are more than 1.0 (240 for the IC-R75's noise reduction).
+ */
+static int icom_level_scale(RIG *rig, setting_t level)
+{
+    return (RIG_IS_ICR75 && level == RIG_LEVEL_NR) ? 240 : 255;
+}
+
 static int icom_set_cmd(RIG *rig, vfo_t vfo, struct cmdparams *par, value_t val)
 {
     ENTERFUNC;
@@ -3440,8 +3476,17 @@ static int icom_set_cmd(RIG *rig, vfo_t vfo, struct cmdparams *par, value_t val)
         break;
 
     case CMD_DAT_LVL:
-        to_bcd_be(&cmdbuf[cmdlen], (int)(val.f * 255.0), (par->datlen * 2));
+    {
+        int code = icom_level_code(val.f, 255);
+
+        if (code < 0)
+        {
+            RETURNFUNC(code);
+        }
+
+        to_bcd_be(&cmdbuf[cmdlen], code, (par->datlen * 2));
         break;
+    }
 
     case CMD_DAT_TIM: // returned as seconds since midnight
         to_bcd_be(&cmdbuf[cmdlen],
@@ -3549,6 +3594,140 @@ static int icom_get_cmd(RIG *rig, vfo_t vfo, struct cmdparams *par, value_t *val
     RETURNFUNC(RIG_OK);
 }
 
+enum { ICOM_FIXED_SCOPE_PRESET_SIZE = 2 + 2 * 6 };
+
+static int icom_read_fixed_scope_preset(RIG *rig, vfo_t vfo,
+        unsigned char data[ICOM_FIXED_SCOPE_PRESET_SIZE], int *edge_bytes)
+{
+    int range_id;
+    value_t preset;
+    int retval = icom_get_spectrum_edge_frequency_range(rig, vfo, &range_id);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    retval = icom_get_ext_level(rig, vfo, TOK_SCOPE_EDG, &preset);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    if (preset.i < 0 || preset.i > 3)
+    {
+        return -RIG_EPROTO;
+    }
+
+    to_bcd(data, range_id, 2);
+    data[1] = preset.i + 1;
+    *edge_bytes = RIG_IS_IC905 && range_id == 6 ? 6 : 5;
+
+    unsigned char response[MAXFRAMELEN];
+    int response_len;
+    retval = icom_transaction(rig, C_CTL_SCP, S_SCP_FEF, data, 2,
+                              response, &response_len);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    if (response_len != 4 + 2 * *edge_bytes
+            || response[0] != C_CTL_SCP || response[1] != S_SCP_FEF
+            || memcmp(response + 2, data, 2) != 0)
+    {
+        return -RIG_EPROTO;
+    }
+
+    const unsigned char *bcd = response + 4;
+
+    for (int i = 0; i < 2 * *edge_bytes; i++)
+    {
+        if ((bcd[i] & 0xf) > 9 || (bcd[i] >> 4) > 9)
+        {
+            return -RIG_EPROTO;
+        }
+    }
+
+    memcpy(data + 2, bcd, 2 * *edge_bytes);
+    return RIG_OK;
+}
+
+static int icom_fixed_scope_edge_index(setting_t level)
+{
+    return level == RIG_LEVEL_SPECTRUM_EDGE_LOW
+           || level == RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ ? 0 : 1;
+}
+
+static unsigned int icom_fixed_scope_edge_scale(setting_t level)
+{
+    return level == RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ
+           || level == RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ ? 1000 : 1;
+}
+
+static int icom_get_fixed_scope_edge(RIG *rig, vfo_t vfo, setting_t level,
+                                     value_t *val)
+{
+    unsigned char preset[ICOM_FIXED_SCOPE_PRESET_SIZE];
+    int edge_bytes;
+    int retval = icom_read_fixed_scope_preset(rig, vfo, preset, &edge_bytes);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    int offset = 2 + icom_fixed_scope_edge_index(level) * edge_bytes;
+    unsigned long long frequency = from_bcd(preset + offset, 2 * edge_bytes)
+                                   / icom_fixed_scope_edge_scale(level);
+
+    if (frequency > INT_MAX)
+    {
+        return -RIG_EDOM;
+    }
+
+    val->i = (int)frequency;
+    return RIG_OK;
+}
+
+static int icom_set_fixed_scope_edge(RIG *rig, vfo_t vfo, setting_t level,
+                                     int value)
+{
+    if (value < 0)
+    {
+        return -RIG_EDOM;
+    }
+
+    unsigned char preset[ICOM_FIXED_SCOPE_PRESET_SIZE];
+    int edge_bytes;
+    int retval = icom_read_fixed_scope_preset(rig, vfo, preset, &edge_bytes);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    unsigned long long frequency = (unsigned long long)value
+                                   * icom_fixed_scope_edge_scale(level);
+    unsigned long long limit = edge_bytes == 6 ? 1000000000000ULL : 10000000000ULL;
+
+    if (frequency >= limit)
+    {
+        return -RIG_EDOM;
+    }
+
+    int offset = 2 + icom_fixed_scope_edge_index(level) * edge_bytes;
+    to_bcd(preset + offset, frequency, 2 * edge_bytes);
+
+    unsigned char ack[MAXFRAMELEN];
+    int ack_len;
+    retval = icom_transaction(rig, C_CTL_SCP, S_SCP_FEF, preset,
+                              2 + 2 * edge_bytes, ack, &ack_len);
+    return retval == RIG_OK ? icom_check_ack(ack_len, ack) : retval;
+}
+
 /*
  * icom_set_level
  * Assumes rig!=NULL, STATE(rig)->priv!=NULL
@@ -3576,40 +3755,34 @@ int icom_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         }
     }
 
-    /*
-     * Many levels of float type are in [0.0..1.0] range
-     */
-    if (RIG_LEVEL_IS_FLOAT(level))
-    {
-        icom_val = val.f * 255;
-    }
-    else
+    if (!RIG_LEVEL_IS_FLOAT(level))
     {
         icom_val = val.i;
     }
-
-    /* convert values to 0 .. 255 range */
-    if (RIG_IS_ICR75)
+    else if (level == RIG_LEVEL_AGC_TIME || level == RIG_LEVEL_SPECTRUM_REF)
     {
-        switch (level)
+        /* in seconds and in dB, converted where the command is chosen */
+        icom_val = 0;
+    }
+    else if (RIG_IS_ICR75
+             && (level == RIG_LEVEL_PBT_IN || level == RIG_LEVEL_PBT_OUT))
+    {
+        /* in Hz around code 128 */
+        icom_val = (val.f / 10.0) + 128;
+
+        if (icom_val > 255)
         {
-        case RIG_LEVEL_NR:
-            icom_val = val.f * 240;
-            break;
+            icom_val = 255;
+        }
+    }
+    else
+    {
+        /* The other levels of float type are in [0.0..1.0] range. */
+        icom_val = icom_level_code(val.f, icom_level_scale(rig, level));
 
-        case RIG_LEVEL_PBT_IN:
-        case RIG_LEVEL_PBT_OUT:
-            icom_val = (val.f / 10.0) + 128;
-
-            if (icom_val > 255)
-            {
-                icom_val = 255;
-            }
-
-            break;
-
-        default:
-            break;
+        if (icom_val < 0)
+        {
+            RETURNFUNC(icom_val);
         }
     }
 
@@ -4052,60 +4225,9 @@ int icom_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 
     case RIG_LEVEL_SPECTRUM_EDGE_LOW:
     case RIG_LEVEL_SPECTRUM_EDGE_HIGH:
-    {
-        int range_id;
-        value_t edge_number_value;
-        value_t opposite_edge_value;
-        setting_t level_opposite_edge =
-            (level == RIG_LEVEL_SPECTRUM_EDGE_LOW) ?
-            RIG_LEVEL_SPECTRUM_EDGE_HIGH : RIG_LEVEL_SPECTRUM_EDGE_LOW;
-
-        lvl_cn = C_CTL_SCP;
-        lvl_sc = S_SCP_FEF;
-        cmd_len = 12;
-
-        // Modify the frequency range currently active
-        retval = icom_get_spectrum_edge_frequency_range(rig, vfo, &range_id);
-
-        if (retval != RIG_OK)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: error getting spectrum edge frequency range\n",
-                      __func__);
-            RETURNFUNC(retval);
-        }
-
-        // Modify the edge number currently active
-        retval = icom_get_ext_level(rig, vfo, TOK_SCOPE_EDG, &edge_number_value);
-
-        if (retval != RIG_OK)
-        {
-            RETURNFUNC(retval);
-        }
-
-        // Get the current opposite edge frequency
-        retval = icom_get_level(rig, vfo, level_opposite_edge, &opposite_edge_value);
-
-        if (retval != RIG_OK)
-        {
-            RETURNFUNC(retval);
-        }
-
-        to_bcd(cmdbuf, range_id, 1 * 2);
-        to_bcd(cmdbuf + 1, edge_number_value.i + 1, 1 * 2);
-
-        if (level == RIG_LEVEL_SPECTRUM_EDGE_LOW)
-        {
-            to_bcd(cmdbuf + 2, val.i, 5 * 2);
-            to_bcd(cmdbuf + 7, opposite_edge_value.i, 5 * 2);
-        }
-        else
-        {
-            to_bcd(cmdbuf + 2, opposite_edge_value.i, 5 * 2);
-            to_bcd(cmdbuf + 7, val.i, 5 * 2);
-        }
-
-        break;
-    }
+    case RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ:
+    case RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ:
+        RETURNFUNC(icom_set_fixed_scope_edge(rig, vfo, level, val.i));
 
     case RIG_LEVEL_SPECTRUM_ATT:
         lvl_cn = C_CTL_SCP;
@@ -4439,36 +4561,9 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
     case RIG_LEVEL_SPECTRUM_EDGE_LOW:
     case RIG_LEVEL_SPECTRUM_EDGE_HIGH:
-    {
-        int range_id;
-        value_t edge_number_value;
-
-        lvl_cn = C_CTL_SCP;
-        lvl_sc = S_SCP_FEF;
-        cmd_len = 2;
-
-        // Get the frequency range currently active
-        retval = icom_get_spectrum_edge_frequency_range(rig, vfo, &range_id);
-
-        if (retval != RIG_OK)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: error getting spectrum edge frequency range\n",
-                      __func__);
-            RETURNFUNC(retval);
-        }
-
-        // Get the edge number currently active
-        retval = icom_get_ext_level(rig, vfo, TOK_SCOPE_EDG, &edge_number_value);
-
-        if (retval != RIG_OK)
-        {
-            RETURNFUNC(retval);
-        }
-
-        to_bcd(cmdbuf, range_id, 1 * 2);
-        to_bcd(cmdbuf + 1, edge_number_value.i + 1, 1 * 2);
-        break;
-    }
+    case RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ:
+    case RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ:
+        RETURNFUNC(icom_get_fixed_scope_edge(rig, vfo, level, val));
 
     case RIG_LEVEL_SPECTRUM_ATT:
         lvl_cn = C_CTL_SCP;
@@ -4826,14 +4921,6 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         break;
     }
 
-    case RIG_LEVEL_SPECTRUM_EDGE_LOW:
-        val->i = (int) from_bcd(respbuf + cmdhead, 5 * 2);
-        break;
-
-    case RIG_LEVEL_SPECTRUM_EDGE_HIGH:
-        val->i = (int) from_bcd(respbuf + cmdhead + 5, 5 * 2);
-        break;
-
     case RIG_LEVEL_AGC_TIME:
 
         // some rigs have different level interpretations for different modes
@@ -4852,7 +4939,7 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     default:
         if (RIG_LEVEL_IS_FLOAT(level))
         {
-            val->f = (float) icom_val / 255;
+            val->f = (float) icom_val / icom_level_scale(rig, level);
         }
         else
         {
@@ -4865,10 +4952,6 @@ int icom_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     {
         switch (level)
         {
-        case RIG_LEVEL_NR:
-            val->f = (float) icom_val / 240;
-            break;
-
         case RIG_LEVEL_PBT_IN:
         case RIG_LEVEL_PBT_OUT:
             if (icom_val == 255)
@@ -9892,7 +9975,12 @@ int icom_set_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,
 
     if (RIG_LEVEL_IS_FLOAT(level))
     {
-        icom_val = (int)(val.f * 255.0f);
+        icom_val = icom_level_code(val.f, 255);
+
+        if (icom_val < 0)
+        {
+            RETURNFUNC(icom_val);
+        }
     }
     else
     {
@@ -10197,17 +10285,19 @@ static int icom_get_spectrum_edge_frequency_range(RIG *rig, vfo_t vfo,
 
     for (int i = 0; i < ICOM_MAX_SPECTRUM_FREQ_RANGES; i++)
     {
-        int id = priv_caps->spectrum_edge_frequency_ranges[i].range_id;
+        const struct icom_spectrum_edge_frequency_range *range =
+            &priv_caps->spectrum_edge_frequency_ranges[i];
 
-        if (id < 1)
+        if (range->range_id < 1)
         {
             break;
         }
 
-        if (freq >= priv_caps->spectrum_edge_frequency_ranges[i].low_freq
-                && freq < priv_caps->spectrum_edge_frequency_ranges[i].high_freq)
+        if (freq >= range->low_freq
+                && (freq < range->high_freq
+                    || (RIG_IS_IC905 && freq == range->high_freq)))
         {
-            *range_id = id;
+            *range_id = range->range_id;
             RETURNFUNC2(RIG_OK);
         }
     }
@@ -10517,16 +10607,28 @@ static int icom_get_vfo_number_x25x26(RIG *rig, vfo_t vfo)
     return vfo_number;
 }
 
+static void icom_init_network_caps(void)
+{
+    ic705net_init_caps();
+    ic7300mk2net_init_caps();
+    ic7610net_init_caps();
+    ic7760net_init_caps();
+    ic905net_init_caps();
+    ic9700net_init_caps();
+}
+
 /*
  * initrigs_icom is called by rig_backend_load
  */
 DECLARE_INITRIG_BACKEND(icom)
 {
+    static pthread_once_t network_caps_once = PTHREAD_ONCE_INIT;
+
     rig_debug(RIG_DEBUG_VERBOSE, "%s: _init called\n", __func__);
 
+    pthread_once(&network_caps_once, icom_init_network_caps);
     rig_register(&ic703_caps);
     rig_register(&ic705_caps);
-    ic705net_init_caps();
     rig_register(&ic705net_caps);
     rig_register(&ic706_caps);
     rig_register(&ic706mkii_caps);
@@ -10559,13 +10661,10 @@ DECLARE_INITRIG_BACKEND(icom)
     rig_register(&ic7200_caps);
     rig_register(&ic7300_caps);
     rig_register(&ic7300mk2_caps);
-    ic7300mk2net_init_caps();
     rig_register(&ic7300mk2net_caps);
     rig_register(&ic7610_caps);
-    ic7610net_init_caps();
     rig_register(&ic7610net_caps);
     rig_register(&ic7760_caps);
-    ic7760net_init_caps();
     rig_register(&ic7760net_caps);
     rig_register(&ic781_caps);
     rig_register(&ic707_caps);
@@ -10575,13 +10674,11 @@ DECLARE_INITRIG_BACKEND(icom)
     rig_register(&ic820h_caps);
     rig_register(&ic821h_caps);
     rig_register(&ic905_caps);
-    ic905net_init_caps();
     rig_register(&ic905net_caps);
     rig_register(&ic910_caps);
     rig_register(&ic9100_caps);
     rig_register(&ic970_caps);
     rig_register(&ic9700_caps);
-    ic9700net_init_caps();
     rig_register(&ic9700net_caps);
 
     rig_register(&icrx7_caps);
