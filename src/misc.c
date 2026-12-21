@@ -57,7 +57,6 @@
 #include "serial.h"
 #include "network.h"
 #include "sprintflst.h"
-#include "../rigs/icom/icom.h"
 
 #if defined(_WIN32)
 #  include <time.h>
@@ -2135,33 +2134,62 @@ vfo_t HAMLIB_API vfo_fixup_current2a(RIG *rig, vfo_t vfo,
                                    func, line);
 }
 
-// we're mapping our VFO here to work with either VFO A/B rigs or Main/Sub
-// Hamlib uses VFO_A  and VFO_B as TX/RX as of 2021-04-13
-// So we map these to Main/Sub as required
-// We need to add some exceptions to this like the ID-5100
-static vfo_t vfo_fixup_worker(
+/* Resolve OTHER only when both halves of the pair are known. */
+vfo_t rig_other_vfo(RIG *rig, vfo_t current, int satmode)
+{
+    if (rig_has_hierarchical_vfos(rig) && !satmode
+            && (current == RIG_VFO_MAIN || current == RIG_VFO_SUB))
+    {
+        return RIG_VFO_OTHER;
+    }
+
+    switch (current)
+    {
+    case RIG_VFO_A:
+        return RIG_VFO_B;
+
+    case RIG_VFO_MAIN:
+        return RIG_VFO_SUB;
+
+    case RIG_VFO_B:
+        return RIG_VFO_A;
+
+    case RIG_VFO_SUB:
+        return RIG_VFO_MAIN;
+
+    case RIG_VFO_MAIN_A:
+        return RIG_VFO_MAIN_B;
+
+    case RIG_VFO_MAIN_B:
+        return RIG_VFO_MAIN_A;
+
+    case RIG_VFO_SUB_A:
+        return RIG_VFO_SUB_B;
+
+    case RIG_VFO_SUB_B:
+        return RIG_VFO_SUB_A;
+    }
+
+    return RIG_VFO_OTHER;
+}
+
+vfo_t HAMLIB_API vfo_fixup_from_snapshot(
     RIG *rig, vfo_t vfo, split_t split,
     const struct rig_cache_routing_snapshot *routing,
-    const char *func, int line, int log)
+    const char *func, int line)
 {
-    // the name its messages have always carried
-    static const char name[] = "vfo_fixup_from_snapshot";
     const struct rig_state *rs = STATE(rig);
     vfo_t currvfo = routing->current_vfo;
 
-    if (log)
-    {
-        rig_debug(RIG_DEBUG_TRACE,
-                  "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
-                  name, func, line,
-                  rig_strvfo(vfo), rig_strvfo(currvfo), split);
-    }
+    rig_debug(RIG_DEBUG_TRACE,
+              "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
+              __func__, func, line,
+              rig_strvfo(vfo), rig_strvfo(currvfo), split);
 
-    if (rig->caps->rig_model == RIG_MODEL_ID5100
-            || rig->caps->rig_model == RIG_MODEL_IC9700)
+    if (rig->caps->rig_model == RIG_MODEL_ID5100)
     {
         // dualwatch on ID5100 is TX=Main, RX=Sub
-        if (rig->caps->rig_model == RIG_MODEL_ID5100 && rs->dual_watch)
+        if (rs->dual_watch)
         {
             if (vfo == RIG_VFO_TX || vfo == RIG_VFO_MAIN) { return RIG_VFO_MAIN; }
 
@@ -2172,73 +2200,25 @@ static vfo_t vfo_fixup_worker(
 
         return vfo; // no change to requested vfo
     }
-    else if (RIG_IS_IC9700)
-    {
-        if (vfo == RIG_VFO_A && (currvfo == RIG_VFO_MAIN || currvfo == RIG_VFO_MAIN_A))
-        {
-            vfo = RIG_VFO_MAIN_A;
 
-            // only have Main/Sub when in satmode
-            if (routing->satmode) { vfo = RIG_VFO_MAIN; }
-        }
-        else if (vfo == RIG_VFO_B && (currvfo == RIG_VFO_MAIN
-                                      || currvfo == RIG_VFO_MAIN_A))
-        {
-            vfo = RIG_VFO_MAIN_B;
-        }
-        else if (vfo == RIG_VFO_A && (currvfo == RIG_VFO_SUB
-                                      || currvfo == RIG_VFO_SUB_A || currvfo == RIG_VFO_SUB_B))
-        {
-            vfo = RIG_VFO_SUB_A;
-        }
-        else if (vfo == RIG_VFO_B && (currvfo == RIG_VFO_SUB
-                                      || currvfo == RIG_VFO_SUB_A || currvfo == RIG_VFO_SUB_B))
-        {
-            vfo = RIG_VFO_SUB_B;
-        }
-    }
+    /* Keep relative selectors live until the backend checks the panel. */
+    if (rig_has_hierarchical_vfos(rig)) { return vfo; }
 
     if (vfo == RIG_VFO_NONE) { vfo = RIG_VFO_A; }
 
     if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
     {
-        if (log)
-        {
-            rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", name);
-        }
+        rig_debug(RIG_DEBUG_TRACE, "%s: Leaving currVFO alone\n", __func__);
 
         return vfo;  // don't modify vfo for RIG_VFO_CURR
     }
 
     if (vfo == RIG_VFO_OTHER)
     {
-        switch (routing->current_vfo)
-        {
-        case RIG_VFO_A:
-            return RIG_VFO_B;
-
-        case RIG_VFO_MAIN:
-            return RIG_VFO_SUB;
-
-        case RIG_VFO_B:
-            return RIG_VFO_A;
-
-        case RIG_VFO_SUB:
-            return RIG_VFO_MAIN;
-
-        case RIG_VFO_SUB_A:
-            return RIG_VFO_SUB_B;
-
-        case RIG_VFO_SUB_B:
-            return RIG_VFO_SUB_A;
-        }
+        return rig_other_vfo(rig, currvfo, routing->satmode);
     }
 
-    if (vfo == RIG_VFO_RX)
-    {
-        vfo = routing->rx_vfo;
-    }
-    else if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
+    if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
     {
         vfo = RIG_VFO_A; // default to mapping VFO_MAIN to VFO_A
 
@@ -2248,13 +2228,10 @@ static vfo_t vfo_fixup_worker(
     {
         int satmode = routing->satmode;
 
-        if (log)
-        {
-            rig_debug(RIG_DEBUG_VERBOSE,
-                      "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", name,
-                      __LINE__, split, rig_strvfo(vfo),
-                      rig_strvfo(routing->tx_vfo));
-        }
+        rig_debug(RIG_DEBUG_VERBOSE,
+                  "%s(%d): split=%d, vfo==%s tx_vfo=%s\n", __func__,
+                  __LINE__, split, rig_strvfo(vfo),
+                  rig_strvfo(routing->tx_vfo));
 
         if (VFO_HAS_MAIN_SUB_ONLY && !split && !satmode && vfo != RIG_VFO_B) { vfo = RIG_VFO_MAIN; }
 
@@ -2266,12 +2243,9 @@ static vfo_t vfo_fixup_worker(
 
         else if (VFO_HAS_A_B_ONLY) { vfo = split ? RIG_VFO_B : RIG_VFO_A; }
 
-        if (log)
-        {
-            rig_debug(RIG_DEBUG_TRACE,
-                      "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n",
-                      name, rig_strvfo(vfo), split, satmode);
-        }
+        rig_debug(RIG_DEBUG_TRACE,
+                  "%s: RIG_VFO_TX changed to %s, split=%d, satmode=%d\n",
+                  __func__, rig_strvfo(vfo), split, satmode);
     }
     else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
@@ -2280,27 +2254,9 @@ static vfo_t vfo_fixup_worker(
         if (VFO_HAS_MAIN_SUB_ONLY) { vfo = RIG_VFO_SUB; }
     }
 
-    if (log)
-    {
-        rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", name, rig_strvfo(vfo));
-    }
+    rig_debug(RIG_DEBUG_TRACE, "%s: final vfo=%s\n", __func__, rig_strvfo(vfo));
 
     return vfo;
-}
-
-vfo_t HAMLIB_API vfo_fixup_from_snapshot(
-    RIG *rig, vfo_t vfo, split_t split,
-    const struct rig_cache_routing_snapshot *routing,
-    const char *func, int line)
-{
-    return vfo_fixup_worker(rig, vfo, split, routing, func, line, 1);
-}
-
-vfo_t vfo_fixup_from_snapshot_quiet(
-    RIG *rig, vfo_t vfo, split_t split,
-    const struct rig_cache_routing_snapshot *routing)
-{
-    return vfo_fixup_worker(rig, vfo, split, routing, NULL, 0, 0);
 }
 
 vfo_t HAMLIB_API vfo_fixup(RIG *rig, vfo_t vfo, split_t split)

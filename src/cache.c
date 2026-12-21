@@ -25,11 +25,22 @@
 #include "hamlib/rig_state.h"
 #include "misc.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 
 #define CHECK_RIG_ARG(r) (!(r) || !(r)->caps || !STATE(r)->comm_state)
 #define CACHE(r) ((r)->cache_addr)
+
+struct vfo_cache
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    struct timespec time_freq;
+    struct timespec time_mode;
+    struct timespec time_width;
+};
 
 struct rig_cache
 {
@@ -39,64 +50,14 @@ struct rig_cache
     vfo_t observed_vfo;
     vfo_t rx_vfo;
     vfo_t tx_vfo;
-    freq_t freqCurr;
-    freq_t freqOther;
-    freq_t freqMainA;
-    freq_t freqMainB;
-    freq_t freqMainC;
-    freq_t freqSubA;
-    freq_t freqSubB;
-    freq_t freqSubC;
-    freq_t freqMem;
-    rmode_t modeCurr;
-    rmode_t modeOther;
-    rmode_t modeMainA;
-    rmode_t modeMainB;
-    rmode_t modeMainC;
-    rmode_t modeSubA;
-    rmode_t modeSubB;
-    rmode_t modeSubC;
-    rmode_t modeMem;
-    pbwidth_t widthCurr;
-    pbwidth_t widthOther;
-    pbwidth_t widthMainA;
-    pbwidth_t widthMainB;
-    pbwidth_t widthMainC;
-    pbwidth_t widthSubA;
-    pbwidth_t widthSubB;
-    pbwidth_t widthSubC;
-    pbwidth_t widthMem;
+    struct vfo_cache current, other;
+    struct vfo_cache main_a, main_b, main_c;
+    struct vfo_cache sub_a, sub_b, sub_c;
+    struct vfo_cache mem;
     ptt_t ptt;
     split_t split;
     vfo_t split_vfo;
-    struct timespec time_freqCurr;
-    struct timespec time_freqOther;
-    struct timespec time_freqMainA;
-    struct timespec time_freqMainB;
-    struct timespec time_freqMainC;
-    struct timespec time_freqSubA;
-    struct timespec time_freqSubB;
-    struct timespec time_freqSubC;
-    struct timespec time_freqMem;
     struct timespec time_vfo;
-    struct timespec time_modeCurr;
-    struct timespec time_modeOther;
-    struct timespec time_modeMainA;
-    struct timespec time_modeMainB;
-    struct timespec time_modeMainC;
-    struct timespec time_modeSubA;
-    struct timespec time_modeSubB;
-    struct timespec time_modeSubC;
-    struct timespec time_modeMem;
-    struct timespec time_widthCurr;
-    struct timespec time_widthOther;
-    struct timespec time_widthMainA;
-    struct timespec time_widthMainB;
-    struct timespec time_widthMainC;
-    struct timespec time_widthSubA;
-    struct timespec time_widthSubB;
-    struct timespec time_widthSubC;
-    struct timespec time_widthMem;
     struct timespec time_ptt;
     struct timespec time_split;
     int satmode;
@@ -150,12 +111,6 @@ static void rig_cache_unlock(RIG *rig)
     pthread_mutex_unlock(&CACHE(rig)->mutex);
 }
 
-static void rig_get_cache_snapshot_locked(RIG *rig,
-        struct rig_cache_snapshot *snapshot);
-static void rig_cache_show_snapshot(RIG *rig,
-                                    const struct rig_cache_snapshot *snapshot,
-                                    const char *func, int line);
-
 static void rig_get_cache_routing_snapshot_locked(
     RIG *rig, struct rig_cache_routing_snapshot *snapshot)
 {
@@ -183,37 +138,219 @@ enum cache_width_action
     CACHE_WIDTH_INVALIDATE
 };
 
-struct mode_cache_entry
+/* A single bit identifies a cache slot. Multiple bits describe the
+ * possible destinations of a write whose exact target is unknown. */
+static vfo_t resolve_scope_locked(RIG *rig, vfo_t vfo, vfo_t current)
 {
-    rmode_t *mode;
-    pbwidth_t *width;
-    struct timespec *time_mode;
-    struct timespec *time_width;
-};
+    struct rig_cache *cache = CACHE(rig);
+    const vfo_t main_pair = RIG_VFO_MAIN_A | RIG_VFO_MAIN_B;
+    const vfo_t sub_pair = RIG_VFO_SUB_A | RIG_VFO_SUB_B;
 
-static void update_mode_cache_entry(struct mode_cache_entry *entry,
-                                    rmode_t mode, pbwidth_t width,
-                                    enum cache_width_action width_action,
-                                    bool invalidate_mode)
+    if (vfo == RIG_VFO_TX) { vfo = cache->tx_vfo; }
+
+    if (vfo == RIG_VFO_CURR) { vfo = current; }
+
+    /* Only the resolver may construct a mask of possible slots. */
+    if (vfo != RIG_VFO_TX && (vfo & (vfo - 1))) { return RIG_VFO_NONE; }
+
+    if (vfo == RIG_VFO_OTHER)
+    {
+        vfo = rig_other_vfo(rig, current, cache->satmode);
+    }
+
+    if (!rig_has_hierarchical_vfos(rig))
+    {
+        switch (vfo)
+        {
+        case RIG_VFO_CURR:
+        case RIG_VFO_NONE:
+        case RIG_VFO_VFO:
+        case RIG_VFO_A:
+        case RIG_VFO_MAIN:
+            return RIG_VFO_MAIN_A;
+
+        case RIG_VFO_SUB:
+            return cache->satmode ? RIG_VFO_SUB_A : RIG_VFO_MAIN_B;
+
+        case RIG_VFO_B:
+            return RIG_VFO_MAIN_B;
+
+        case RIG_VFO_C:
+            return RIG_VFO_MAIN_C;
+
+        case RIG_VFO_TX:
+            return RIG_VFO_NONE;
+
+        default:
+            return vfo;
+        }
+    }
+
+    if (vfo == RIG_VFO_MEM || vfo == RIG_VFO_ALL) { return vfo; }
+
+    if (cache->satmode)
+    {
+        if (vfo == RIG_VFO_MAIN || vfo == RIG_VFO_A) { return RIG_VFO_MAIN_A; }
+
+        if (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) { return RIG_VFO_SUB_A; }
+
+        return RIG_VFO_MAIN_A | RIG_VFO_SUB_A;
+    }
+
+    switch (vfo)
+    {
+    case RIG_VFO_MAIN:
+        return current & main_pair ? current : main_pair;
+
+    case RIG_VFO_SUB:
+        return current & sub_pair ? current : sub_pair;
+
+    case RIG_VFO_A:
+    case RIG_VFO_B:
+        if (current & (main_pair | RIG_VFO_MAIN))
+        {
+            return vfo == RIG_VFO_A ? RIG_VFO_MAIN_A : RIG_VFO_MAIN_B;
+        }
+
+        if (current & (sub_pair | RIG_VFO_SUB))
+        {
+            return vfo == RIG_VFO_A ? RIG_VFO_SUB_A : RIG_VFO_SUB_B;
+        }
+
+        return vfo == RIG_VFO_A ? RIG_VFO_MAIN_A | RIG_VFO_SUB_A
+               : RIG_VFO_MAIN_B | RIG_VFO_SUB_B;
+
+    case RIG_VFO_OTHER:
+        if (current == RIG_VFO_MAIN) { return main_pair; }
+
+        if (current == RIG_VFO_SUB) { return sub_pair; }
+
+        return VFO_DUAL;
+
+    case RIG_VFO_CURR:
+    case RIG_VFO_NONE:
+    case RIG_VFO_VFO:
+    case RIG_VFO_TX:
+        return VFO_DUAL;
+
+    default:
+        return vfo;
+    }
+}
+
+static vfo_t cache_scope_locked(RIG *rig, vfo_t vfo)
 {
-    if (invalidate_mode)
+    return resolve_scope_locked(rig, vfo, CACHE(rig)->current_vfo);
+}
+
+/* A panel change can precede a live write or unsolicited event. The
+ * last selected band and letter cannot identify the affected register. */
+static vfo_t cache_write_scope_locked(RIG *rig, vfo_t vfo)
+{
+    vfo_t current = CACHE(rig)->current_vfo;
+
+    if (rig_has_hierarchical_vfos(rig) && current != RIG_VFO_MEM)
     {
-        elapsed_ms(entry->time_mode, HAMLIB_ELAPSED_INVALIDATE);
+        current = RIG_VFO_CURR;
     }
-    else
+
+    return resolve_scope_locked(rig, vfo, current);
+}
+
+static struct vfo_cache *cache_entry(struct rig_cache *cache, vfo_t slot)
+{
+    switch (slot)
     {
-        *entry->mode = mode;
-        elapsed_ms(entry->time_mode, HAMLIB_ELAPSED_SET);
+    case RIG_VFO_MAIN_A: return &cache->main_a;
+
+    case RIG_VFO_MAIN_B: return &cache->main_b;
+
+    case RIG_VFO_MAIN_C: return &cache->main_c;
+
+    case RIG_VFO_SUB_A: return &cache->sub_a;
+
+    case RIG_VFO_SUB_B: return &cache->sub_b;
+
+    case RIG_VFO_SUB_C: return &cache->sub_c;
+
+    case RIG_VFO_MEM: return &cache->mem;
+
+    case RIG_VFO_OTHER: return &cache->other;
+
+    default: return NULL;
     }
+}
+
+vfo_t rig_cache_slot(RIG *rig, vfo_t vfo)
+{
+    rig_cache_lock(rig);
+    vfo_t scope = cache_scope_locked(rig, vfo);
+    rig_cache_unlock(rig);
+    return scope & (scope - 1) ? RIG_VFO_NONE : scope;
+}
+
+static void invalidate_scope_locked(RIG *rig, vfo_t scope, bool frequency,
+                                    bool mode)
+{
+    static const vfo_t slots[] =
+    {
+        RIG_VFO_MAIN_A, RIG_VFO_MAIN_B, RIG_VFO_MAIN_C,
+        RIG_VFO_SUB_A, RIG_VFO_SUB_B, RIG_VFO_SUB_C,
+        RIG_VFO_MEM, RIG_VFO_CURR, RIG_VFO_OTHER
+    };
+    struct rig_cache *cache = CACHE(rig);
+    bool clear = rig_has_hierarchical_vfos(rig);
+
+    if (scope & cache_scope_locked(rig, RIG_VFO_CURR))
+    {
+        scope |= RIG_VFO_CURR;
+    }
+
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
+    {
+        vfo_t slot = slots[i];
+
+        if (!(scope & RIG_VFO_ALL) && !(slot & scope)) { continue; }
+
+        struct vfo_cache *entry = slot == RIG_VFO_CURR ? &cache->current
+                                  : cache_entry(cache, slot);
+
+        if (frequency)
+        {
+            if (clear) { entry->freq = 0; }
+
+            elapsed_ms(&entry->time_freq, HAMLIB_ELAPSED_INVALIDATE);
+        }
+
+        if (mode)
+        {
+            if (clear)
+            {
+                entry->mode = RIG_MODE_NONE;
+                entry->width = 0;
+            }
+
+            elapsed_ms(&entry->time_mode, HAMLIB_ELAPSED_INVALIDATE);
+            elapsed_ms(&entry->time_width, HAMLIB_ELAPSED_INVALIDATE);
+        }
+    }
+}
+
+static void update_mode_cache_entry(struct vfo_cache *entry, rmode_t mode,
+                                    pbwidth_t width,
+                                    enum cache_width_action width_action)
+{
+    entry->mode = mode;
+    elapsed_ms(&entry->time_mode, HAMLIB_ELAPSED_SET);
 
     if (width_action == CACHE_WIDTH_SET)
     {
-        *entry->width = width;
-        elapsed_ms(entry->time_width, HAMLIB_ELAPSED_SET);
+        entry->width = width;
+        elapsed_ms(&entry->time_width, HAMLIB_ELAPSED_SET);
     }
     else if (width_action == CACHE_WIDTH_INVALIDATE)
     {
-        elapsed_ms(entry->time_width, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&entry->time_width, HAMLIB_ELAPSED_INVALIDATE);
     }
 }
 
@@ -222,197 +359,33 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
                                      enum cache_width_action width_action,
                                      bool invalidate_mode)
 {
-    struct rig_cache *cachep = CACHE(rig);
-    struct mode_cache_entry entry;
-    struct rig_cache_routing_snapshot routing;
-    struct rig_cache_snapshot before, after;
-    const char *routed = NULL;
-    vfo_t routed_vfo = RIG_VFO_NONE;
-    bool other = false;
+    struct rig_cache *cache = CACHE(rig);
     int retval = RIG_OK;
 
-    ENTERFUNC;
-
     rig_cache_lock(rig);
-    rig_get_cache_snapshot_locked(rig, &before);
+    vfo_t scope = cache_write_scope_locked(rig, vfo);
+    struct vfo_cache *entry = cache_entry(cache, scope);
 
-    if (vfo == RIG_VFO_CURR)
+    if (invalidate_mode || scope == RIG_VFO_ALL || (scope & (scope - 1)))
     {
-        // if CURR then update this before we figure out the real VFO
-        vfo = cachep->current_vfo;
+        invalidate_scope_locked(rig, scope, false, true);
     }
-    else if (vfo == RIG_VFO_TX)
+    else if (entry)
     {
-        vfo = routed_vfo = cachep->tx_vfo;
-        routed = "TX";
-    }
-    else if (vfo == RIG_VFO_RX)
-    {
-        vfo = routed_vfo = cachep->rx_vfo;
-        routed = "RX";
-    }
+        update_mode_cache_entry(entry, mode, width, width_action);
 
-    // pick a sane default
-    if (vfo == RIG_VFO_NONE || vfo == RIG_VFO_CURR) { vfo = RIG_VFO_A; }
-
-    if (vfo == RIG_VFO_SUB && cachep->satmode) { vfo = RIG_VFO_SUB_A; };
-
-    if (vfo == RIG_VFO_OTHER)
-    {
-        rig_get_cache_routing_snapshot_locked(rig, &routing);
-        vfo = vfo_fixup_from_snapshot_quiet(rig, vfo, routing.split, &routing);
-        other = true;
-    }
-
-    if (vfo == RIG_VFO_ALL)
-    {
-        elapsed_ms(&cachep->time_modeCurr, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeOther, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMem, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthCurr, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthOther, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMem, HAMLIB_ELAPSED_INVALIDATE);
-        goto done;
-    }
-
-    switch (vfo)
-    {
-    case RIG_VFO_A:
-    case RIG_VFO_VFO:
-    case RIG_VFO_MAIN:
-    case RIG_VFO_MAIN_A:
-        entry = (struct mode_cache_entry)
+        if (scope == cache_scope_locked(rig, RIG_VFO_CURR))
         {
-            &cachep->modeMainA,
-            &cachep->widthMainA, &cachep->time_modeMainA,
-            &cachep->time_widthMainA
-        };
-
-        break;
-
-    case RIG_VFO_B:
-    case RIG_VFO_SUB:
-    case RIG_VFO_MAIN_B:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeMainB,
-            &cachep->widthMainB, &cachep->time_modeMainB,
-            &cachep->time_widthMainB
-        };
-
-        break;
-
-    case RIG_VFO_C:
-    case RIG_VFO_MAIN_C:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeMainC,
-            &cachep->widthMainC, &cachep->time_modeMainC,
-            &cachep->time_widthMainC
-        };
-
-        break;
-
-    case RIG_VFO_SUB_A:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeSubA,
-            &cachep->widthSubA, &cachep->time_modeSubA,
-            &cachep->time_widthSubA
-        };
-
-        break;
-
-    case RIG_VFO_SUB_B:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeSubB,
-            &cachep->widthSubB, &cachep->time_modeSubB,
-            &cachep->time_widthSubB
-        };
-
-        break;
-
-    case RIG_VFO_SUB_C:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeSubC,
-            &cachep->widthSubC, &cachep->time_modeSubC,
-            &cachep->time_widthSubC
-        };
-
-        break;
-
-    case RIG_VFO_MEM:
-        entry = (struct mode_cache_entry)
-        {
-            &cachep->modeMem,
-            &cachep->widthMem, &cachep->time_modeMem,
-            &cachep->time_widthMem
-        };
-
-        break;
-
-    default:
-        retval = -RIG_EINTERNAL;
-        goto done;
-    }
-
-    if (vfo == cachep->current_vfo)
-    {
-        struct mode_cache_entry current_entry = { &cachep->modeCurr,
-            &cachep->widthCurr, &cachep->time_modeCurr,
-            &cachep->time_widthCurr
-        };
-        update_mode_cache_entry(&current_entry, mode, width, width_action,
-                                invalidate_mode);
-    }
-
-    update_mode_cache_entry(&entry, mode, width, width_action,
-                            invalidate_mode);
-
-done:
-    rig_get_cache_snapshot_locked(rig, &after);
-    rig_cache_unlock(rig);
-
-    rig_cache_show_snapshot(rig, &before, __func__, __LINE__);
-
-    if (routed != NULL)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s VFO = %s\n", __func__, routed,
-                  rig_strvfo(routed_vfo));
-    }
-
-    if (other)
-    {
-        // once more from the same snapshot, for the messages it logs
-        vfo_fixup_from_snapshot(rig, RIG_VFO_OTHER, routing.split, &routing,
-                                __func__, __LINE__);
-    }
-
-    if (retval != RIG_OK)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s\n", __func__, __LINE__,
-                  rig_strvfo(vfo));
+            update_mode_cache_entry(&cache->current, mode, width, width_action);
+        }
     }
     else
     {
-        rig_cache_show_snapshot(rig, &after, __func__, __LINE__);
+        retval = -RIG_EINTERNAL;
     }
 
-    RETURNFUNC(retval);
+    rig_cache_unlock(rig);
+    return retval;
 }
 
 int rig_set_cache_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
@@ -451,229 +424,59 @@ int rig_invalidate_cache_mode(RIG *rig, vfo_t vfo)
 
 int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
-    int flag = HAMLIB_ELAPSED_SET;
-    struct rig_cache *cachep = CACHE(rig);
-    struct rig_cache_snapshot before, after;
-    bool show = rig_need_debug(RIG_DEBUG_CACHE);
-    vfo_t asked_vfo = vfo;
-    vfo_t current_vfo;
+    struct rig_cache *cache = CACHE(rig);
     int retval = RIG_OK;
 
     rig_cache_lock(rig);
+    /* Flat rigs have never accepted TX as a frequency event source. */
+    vfo_t scope = vfo == RIG_VFO_TX && !rig_has_hierarchical_vfos(rig)
+                  ? RIG_VFO_NONE : cache_write_scope_locked(rig, vfo);
+    struct vfo_cache *entry = cache_entry(cache, scope);
 
-    if (show)
+    if (scope == RIG_VFO_ALL)
     {
-        rig_get_cache_snapshot_locked(rig, &before);
+        invalidate_scope_locked(rig, scope, true, true);
+        elapsed_ms(&cache->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cache->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
+        elapsed_ms(&cache->time_split, HAMLIB_ELAPSED_INVALIDATE);
     }
-
-    current_vfo = cachep->current_vfo;
-
-    if (vfo == RIG_VFO_CURR)
+    else if (scope & (scope - 1))
     {
-        // if CURR then update this before we figure out the real VFO
-        vfo = cachep->current_vfo;
+        invalidate_scope_locked(rig, scope, true, false);
     }
-
-    // if freq == 0 then we are asking to invalidate the cache
-    if (freq == 0) { flag = HAMLIB_ELAPSED_INVALIDATE; }
-
-    // pick a sane default
-    if (vfo == RIG_VFO_NONE || vfo == RIG_VFO_CURR) { vfo = RIG_VFO_A; }
-
-    if (vfo == RIG_VFO_SUB && cachep->satmode) { vfo = RIG_VFO_SUB_A; };
-
-    if (vfo == cachep->current_vfo)
+    else if (entry && scope != RIG_VFO_OTHER)
     {
-        cachep->freqCurr = freq;
-        elapsed_ms(&cachep->time_freqCurr, flag);
+        entry->freq = freq;
+        elapsed_ms(&entry->time_freq, freq == 0 ? HAMLIB_ELAPSED_INVALIDATE
+                   : HAMLIB_ELAPSED_SET);
+
+        if (scope == cache_scope_locked(rig, RIG_VFO_CURR))
+        {
+            cache->current.freq = freq;
+            cache->current.time_freq = entry->time_freq;
+        }
     }
-
-    switch (vfo)
+    else if (!entry)
     {
-    case RIG_VFO_ALL: // we'll use NONE to reset all VFO caches
-        elapsed_ms(&cachep->time_freqMainA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqMainB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqMainC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqSubA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqSubB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqSubC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_freqMem, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeMainC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthMainC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
-        elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_A:
-    case RIG_VFO_VFO:
-    case RIG_VFO_MAIN:
-    case RIG_VFO_MAIN_A:
-        cachep->freqMainA = freq;
-        elapsed_ms(&cachep->time_freqMainA, flag);
-        break;
-
-    case RIG_VFO_B:
-    case RIG_VFO_MAIN_B:
-    case RIG_VFO_SUB:
-        cachep->freqMainB = freq;
-        elapsed_ms(&cachep->time_freqMainB, flag);
-        break;
-
-    case RIG_VFO_C:
-    case RIG_VFO_MAIN_C:
-        cachep->freqMainC = freq;
-        elapsed_ms(&cachep->time_freqMainC, flag);
-        break;
-
-    case RIG_VFO_SUB_A:
-        cachep->freqSubA = freq;
-        elapsed_ms(&cachep->time_freqSubA, flag);
-        break;
-
-    case RIG_VFO_SUB_B:
-        cachep->freqSubB = freq;
-        elapsed_ms(&cachep->time_freqSubB, flag);
-        break;
-
-    case RIG_VFO_SUB_C:
-        cachep->freqSubC = freq;
-        elapsed_ms(&cachep->time_freqSubC, flag);
-        break;
-
-    case RIG_VFO_MEM:
-        cachep->freqMem = freq;
-        elapsed_ms(&cachep->time_freqMem, flag);
-        break;
-
-    case RIG_VFO_OTHER:
-        break;
-
-    default:
         retval = -RIG_EINVAL;
-        break;
-    }
-
-    if (show)
-    {
-        rig_get_cache_snapshot_locked(rig, &after);
     }
 
     rig_cache_unlock(rig);
 
-    if (show)
-    {
-        rig_cache_show_snapshot(rig, &before, __func__, __LINE__);
-    }
-
-    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
-              __LINE__,
-              rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
-
-    if (show)
-    {
-        rig_debug(RIG_DEBUG_CACHE, "%s(%d): set vfo=%s to freq=%.0f\n", __func__,
-                  __LINE__,
-                  rig_strvfo(vfo), freq);
-    }
-
-    if (vfo == RIG_VFO_OTHER)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_OTHER\n", __func__,
-                  __LINE__);
-    }
-
     if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo?, vfo=%s\n", __func__, __LINE__,
-                  rig_strvfo(vfo));
-    }
-    else if (show)
-    {
-        rig_cache_show_snapshot(rig, &after, __func__, __LINE__);
+        rig_debug(RIG_DEBUG_WARN, "%s: unknown vfo=%s\n", __func__, rig_strvfo(vfo));
     }
 
-    return (retval);
+    return retval;
 }
 
 void rig_invalidate_cache_current_freq(RIG *rig)
 {
-    struct rig_cache *cachep = CACHE(rig);
-    bool known = true;
-    vfo_t vfo;
-
     rig_cache_lock(rig);
-    vfo = cachep->current_vfo;
-    elapsed_ms(&cachep->time_freqCurr, HAMLIB_ELAPSED_INVALIDATE);
-
-    if (vfo == RIG_VFO_SUB && cachep->satmode)
-    {
-        vfo = RIG_VFO_SUB_A;
-    }
-
-    switch (vfo)
-    {
-    case RIG_VFO_NONE:
-    case RIG_VFO_CURR:
-    case RIG_VFO_A:
-    case RIG_VFO_VFO:
-    case RIG_VFO_MAIN:
-    case RIG_VFO_MAIN_A:
-        elapsed_ms(&cachep->time_freqMainA, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_B:
-    case RIG_VFO_SUB:
-    case RIG_VFO_MAIN_B:
-        elapsed_ms(&cachep->time_freqMainB, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_C:
-    case RIG_VFO_MAIN_C:
-        elapsed_ms(&cachep->time_freqMainC, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_SUB_A:
-        elapsed_ms(&cachep->time_freqSubA, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_SUB_B:
-        elapsed_ms(&cachep->time_freqSubB, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_SUB_C:
-        elapsed_ms(&cachep->time_freqSubC, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_MEM:
-        elapsed_ms(&cachep->time_freqMem, HAMLIB_ELAPSED_INVALIDATE);
-        break;
-
-    case RIG_VFO_OTHER:
-        break;
-
-    default:
-        known = false;
-        break;
-    }
-
+    invalidate_scope_locked(rig, cache_scope_locked(rig, RIG_VFO_CURR),
+                            true, false);
     rig_cache_unlock(rig);
-
-    if (!known)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: unknown current VFO %s\n", __func__,
-                  rig_strvfo(vfo));
-    }
 }
 
 /**
@@ -715,12 +518,6 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
                            int *cache_ms_mode, pbwidth_t *width,
                            int *cache_ms_width)
 {
-    struct rig_cache *cachep;
-    vfo_t asked_vfo = vfo;
-    vfo_t current_vfo;
-    const char *routed = NULL;
-    vfo_t routed_vfo = RIG_VFO_NONE;
-    bool other_known = true;
     int retval = RIG_OK;
 
     if (!rig || !CACHE(rig) || !freq || !cache_ms_freq || !mode
@@ -729,243 +526,42 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
         return -RIG_EINVAL;
     }
 
-    if (rig_need_debug(RIG_DEBUG_CACHE))
-    {
-        ENTERFUNC2;
-    }
-
-    cachep = CACHE(rig);
     rig_cache_lock(rig);
-    current_vfo = cachep->current_vfo;
+    vfo_t scope = cache_scope_locked(rig, vfo);
+    struct vfo_cache *entry = cache_entry(CACHE(rig), scope);
 
-    if (vfo == RIG_VFO_CURR)
+    if (entry)
     {
-        vfo = cachep->current_vfo;
-    }
-    else if (vfo == RIG_VFO_TX)
-    {
-        vfo = routed_vfo = cachep->tx_vfo;
-        routed = "TX";
-    }
-    else if (vfo == RIG_VFO_RX)
-    {
-        vfo = routed_vfo = cachep->rx_vfo;
-        routed = "RX";
-    }
-    else if (vfo == RIG_VFO_OTHER)
-    {
-        switch (cachep->current_vfo)
+        *freq = entry->freq;
+        *mode = entry->mode;
+        *width = entry->width;
+        *cache_ms_freq = elapsed_ms(&entry->time_freq, HAMLIB_ELAPSED_GET);
+        *cache_ms_mode = elapsed_ms(&entry->time_mode, HAMLIB_ELAPSED_GET);
+        *cache_ms_width = elapsed_ms(&entry->time_width, HAMLIB_ELAPSED_GET);
+
+        if (rig_has_hierarchical_vfos(rig))
         {
-        case RIG_VFO_CURR:
-            break;  // no change
+            if (!*freq) { *cache_ms_freq = INT_MAX; }
 
-        case RIG_VFO_OTHER:
-            vfo = RIG_VFO_OTHER;
-            break;
+            if (*mode == RIG_MODE_NONE) { *cache_ms_mode = INT_MAX; }
 
-        case RIG_VFO_A:
-            vfo = RIG_VFO_B;
-            break;
-
-        case RIG_VFO_MAIN_A:
-            vfo = RIG_VFO_MAIN_B;
-            break;
-
-        case RIG_VFO_MAIN:
-            vfo = RIG_VFO_SUB;
-            break;
-
-        case RIG_VFO_B:
-            vfo = RIG_VFO_A;
-            break;
-
-        case RIG_VFO_MAIN_B:
-            vfo = RIG_VFO_MAIN_A;
-            break;
-
-        case RIG_VFO_SUB_A:
-            vfo = RIG_VFO_SUB_B;
-            break;
-
-        case RIG_VFO_SUB_B:
-            vfo = RIG_VFO_SUB_A;
-            break;
-
-        case RIG_VFO_NONE:
-            break;
-
-        default:
-            other_known = false;
+            if (!*width) { *cache_ms_width = INT_MAX; }
         }
     }
-
-    // pick a sane default
-    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_NONE) { vfo = RIG_VFO_A; }
-
-    // If we're in satmode we map SUB to SUB_A
-    if (vfo == RIG_VFO_SUB && cachep->satmode) { vfo = RIG_VFO_SUB_A; };
-
-    switch (vfo)
+    else if (scope & (scope - 1))
     {
-    case RIG_VFO_CURR:
-        *freq = cachep->freqCurr;
-        *mode = cachep->modeCurr;
-        *width = cachep->widthCurr;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqCurr,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeCurr,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthCurr,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_OTHER:
-        *freq = cachep->freqOther;
-        *mode = cachep->modeOther;
-        *width = cachep->widthOther;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqOther,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeOther,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthOther,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_A:
-    case RIG_VFO_VFO:
-    case RIG_VFO_MAIN:
-    case RIG_VFO_MAIN_A:
-        *freq = cachep->freqMainA;
-        *mode = cachep->modeMainA;
-        *width = cachep->widthMainA;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqMainA,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeMainA,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthMainA,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_B:
-    case RIG_VFO_SUB:
-    case RIG_VFO_MAIN_B:
-        *freq = cachep->freqMainB;
-        *mode = cachep->modeMainB;
-        *width = cachep->widthMainB;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqMainB,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeMainB,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthMainB,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_SUB_A:
-        *freq = cachep->freqSubA;
-        *mode = cachep->modeSubA;
-        *width = cachep->widthSubA;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqSubA,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeSubA,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthSubA,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_SUB_B:
-        *freq = cachep->freqSubB;
-        *mode = cachep->modeSubB;
-        *width = cachep->widthSubB;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqSubB,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeSubB,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthSubB,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_C:
-        //case RIG_VFO_MAINC: // not used by any rig yet
-        *freq = cachep->freqMainC;
-        *mode = cachep->modeMainC;
-        *width = cachep->widthMainC;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqMainC,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeMainC,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthMainC,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_SUB_C:
-        *freq = cachep->freqSubC;
-        *mode = cachep->modeSubC;
-        *width = cachep->widthSubC;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqSubC,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeSubC,
-                                    HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthSubC,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    case RIG_VFO_MEM:
-        *freq = cachep->freqMem;
-        *mode = cachep->modeMem;
-        *width = cachep->widthMem;
-        *cache_ms_freq = elapsed_ms(&cachep->time_freqMem, HAMLIB_ELAPSED_GET);
-        *cache_ms_mode = elapsed_ms(&cachep->time_modeMem, HAMLIB_ELAPSED_GET);
-        *cache_ms_width = elapsed_ms(&cachep->time_widthMem,
-                                     HAMLIB_ELAPSED_GET);
-        break;
-
-    default:
+        *freq = 0;
+        *mode = RIG_MODE_NONE;
+        *width = 0;
+        *cache_ms_freq = *cache_ms_mode = *cache_ms_width = INT_MAX;
+    }
+    else
+    {
         retval = -RIG_EINVAL;
-        break;
     }
 
     rig_cache_unlock(rig);
-
-    rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
-              __LINE__,
-              rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
-
-    if (routed != NULL)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s VFO = %s\n", __func__, routed,
-                  rig_strvfo(routed_vfo));
-    }
-
-    if (asked_vfo == RIG_VFO_OTHER && current_vfo == RIG_VFO_NONE)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): ignoring VFO_NONE\n", __func__,
-                  __LINE__);
-    }
-
-    if (!other_known)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo=%s, curr_vfo=%s\n", __func__,
-                  __LINE__,
-                  rig_strvfo(asked_vfo), rig_strvfo(current_vfo));
-    }
-
-    if (retval != RIG_OK)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s(%d): unknown vfo?, vfo=%s\n", __func__, __LINE__,
-                  rig_strvfo(vfo));
-        RETURNFUNC2(retval);
-    }
-
-    rig_debug(RIG_DEBUG_CACHE, "%s(%d): vfo=%s, freq=%.0f, mode=%s, width=%d\n",
-              __func__, __LINE__, rig_strvfo(vfo),
-              (double)*freq, rig_strrmode(*mode), (int)*width);
-
-    if (rig_need_debug(RIG_DEBUG_CACHE))
-    {
-        RETURNFUNC2(RIG_OK);
-    }
-
-    return RIG_OK;
+    return retval;
 }
 
 /**
@@ -1184,23 +780,8 @@ void rig_invalidate_cache(RIG *rig)
     struct rig_cache *cachep = CACHE(rig);
 
     rig_cache_lock(rig);
-    elapsed_ms(&cachep->time_freqMainA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_freqMainB, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_freqSubA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_freqSubB, HAMLIB_ELAPSED_INVALIDATE);
+    invalidate_scope_locked(rig, RIG_VFO_ALL, true, true);
     elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeMainA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeMainB, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeMainC, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeSubA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeSubB, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_modeSubC, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthMainA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthMainB, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthMainC, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthSubA, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthSubB, HAMLIB_ELAPSED_INVALIDATE);
-    elapsed_ms(&cachep->time_widthSubC, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
@@ -1265,7 +846,26 @@ void rig_get_cache_split(RIG *rig, split_t *split, vfo_t *split_vfo,
 void rig_set_cache_satmode(RIG *rig, int satmode)
 {
     rig_cache_lock(rig);
-    CACHE(rig)->satmode = satmode;
+    struct rig_cache *cache = CACHE(rig);
+
+    if (cache->satmode != satmode && rig_has_hierarchical_vfos(rig))
+    {
+        invalidate_scope_locked(rig, VFO_DUAL, true, true);
+        elapsed_ms(&cache->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
+        struct rig_cache_routing_snapshot routing =
+        {
+            .current_vfo = RIG_VFO_CURR,
+            .rx_vfo = satmode ? RIG_VFO_MAIN : RIG_VFO_CURR,
+            .tx_vfo = satmode ? RIG_VFO_SUB : RIG_VFO_TX,
+            .split = RIG_SPLIT_OFF,
+            .split_vfo = satmode ? RIG_VFO_SUB : RIG_VFO_TX
+        };
+        rig_publish_routing_state_locked(rig, ROUTING_CURRENT | ROUTING_RX
+                                         | ROUTING_TX | ROUTING_SPLIT, &routing);
+        elapsed_ms(&cache->time_split, HAMLIB_ELAPSED_INVALIDATE);
+    }
+
+    cache->satmode = satmode;
     rig_cache_unlock(rig);
 }
 
@@ -1296,33 +896,33 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->observed_vfo = cachep->observed_vfo;
     snapshot->rx_vfo = cachep->rx_vfo;
     snapshot->tx_vfo = cachep->tx_vfo;
-    snapshot->freqCurr = cachep->freqCurr;
-    snapshot->freqOther = cachep->freqOther;
-    snapshot->freqMainA = cachep->freqMainA;
-    snapshot->freqMainB = cachep->freqMainB;
-    snapshot->freqMainC = cachep->freqMainC;
-    snapshot->freqSubA = cachep->freqSubA;
-    snapshot->freqSubB = cachep->freqSubB;
-    snapshot->freqSubC = cachep->freqSubC;
-    snapshot->freqMem = cachep->freqMem;
-    snapshot->modeCurr = cachep->modeCurr;
-    snapshot->modeOther = cachep->modeOther;
-    snapshot->modeMainA = cachep->modeMainA;
-    snapshot->modeMainB = cachep->modeMainB;
-    snapshot->modeMainC = cachep->modeMainC;
-    snapshot->modeSubA = cachep->modeSubA;
-    snapshot->modeSubB = cachep->modeSubB;
-    snapshot->modeSubC = cachep->modeSubC;
-    snapshot->modeMem = cachep->modeMem;
-    snapshot->widthCurr = cachep->widthCurr;
-    snapshot->widthOther = cachep->widthOther;
-    snapshot->widthMainA = cachep->widthMainA;
-    snapshot->widthMainB = cachep->widthMainB;
-    snapshot->widthMainC = cachep->widthMainC;
-    snapshot->widthSubA = cachep->widthSubA;
-    snapshot->widthSubB = cachep->widthSubB;
-    snapshot->widthSubC = cachep->widthSubC;
-    snapshot->widthMem = cachep->widthMem;
+    snapshot->freqCurr = cachep->current.freq;
+    snapshot->freqOther = cachep->other.freq;
+    snapshot->freqMainA = cachep->main_a.freq;
+    snapshot->freqMainB = cachep->main_b.freq;
+    snapshot->freqMainC = cachep->main_c.freq;
+    snapshot->freqSubA = cachep->sub_a.freq;
+    snapshot->freqSubB = cachep->sub_b.freq;
+    snapshot->freqSubC = cachep->sub_c.freq;
+    snapshot->freqMem = cachep->mem.freq;
+    snapshot->modeCurr = cachep->current.mode;
+    snapshot->modeOther = cachep->other.mode;
+    snapshot->modeMainA = cachep->main_a.mode;
+    snapshot->modeMainB = cachep->main_b.mode;
+    snapshot->modeMainC = cachep->main_c.mode;
+    snapshot->modeSubA = cachep->sub_a.mode;
+    snapshot->modeSubB = cachep->sub_b.mode;
+    snapshot->modeSubC = cachep->sub_c.mode;
+    snapshot->modeMem = cachep->mem.mode;
+    snapshot->widthCurr = cachep->current.width;
+    snapshot->widthOther = cachep->other.width;
+    snapshot->widthMainA = cachep->main_a.width;
+    snapshot->widthMainB = cachep->main_b.width;
+    snapshot->widthMainC = cachep->main_c.width;
+    snapshot->widthSubA = cachep->sub_a.width;
+    snapshot->widthSubB = cachep->sub_b.width;
+    snapshot->widthSubC = cachep->sub_c.width;
+    snapshot->widthMem = cachep->mem.width;
     snapshot->ptt = cachep->ptt;
     snapshot->split = cachep->split;
     snapshot->split_vfo = cachep->split_vfo;

@@ -1,5 +1,5 @@
 /*
- * Hamlib cache snapshot concurrency tests
+ * Hamlib cache routing and snapshot concurrency tests
  * Copyright (c) 2026 by Hamlib Team
  *
  * This library is free software; you can redistribute it and/or
@@ -16,6 +16,7 @@
 #include "hamlib/riglist.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "event.h"
 #include "misc.h"
 
 #define ITERATION_COUNT 50000
@@ -503,6 +504,298 @@ static int check_current_frequency_invalidation(RIG *rig)
     return 0;
 }
 
+struct cache_value
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+};
+
+static const struct cache_value empty = { 0, RIG_MODE_NONE, 0 };
+static const struct cache_value main_a = { 144174000, RIG_MODE_USB, 2200 };
+static const struct cache_value main_b = { 145500000, RIG_MODE_FM, 12000 };
+static const struct cache_value sub_a = { 432100000, RIG_MODE_CW, 500 };
+static const struct cache_value sub_b = { 433200000, RIG_MODE_LSB, 2400 };
+static const struct cache_value memory = { 146520000, RIG_MODE_FMN, 6000 };
+
+static int put_cache(RIG *rig, vfo_t vfo, struct cache_value value)
+{
+    return check_status("set frequency",
+                        rig_set_cache_freq(rig, vfo, value.freq))
+           || check_status("set mode",
+                           rig_set_cache_mode(rig, vfo, value.mode, value.width));
+}
+
+static int expect_cache(RIG *rig, vfo_t vfo, struct cache_value expected)
+{
+    freq_t freq = -1;
+    rmode_t mode = RIG_MODE_AM;
+    pbwidth_t width = -1;
+    int freq_ms = -1, mode_ms = -1, width_ms = -1;
+    int status = rig_get_cache(rig, vfo, &freq, &freq_ms,
+                               &mode, &mode_ms, &width, &width_ms);
+
+    if (check_status("get cache", status)) { return 1; }
+
+    if (freq != expected.freq || mode != expected.mode || width != expected.width
+            || freq_ms < 0 || mode_ms < 0 || width_ms < 0
+            || (freq_ms >= INVALID_CACHE_AGE_MS) != (expected.freq == 0)
+            || (mode_ms >= INVALID_CACHE_AGE_MS) != (expected.mode == RIG_MODE_NONE)
+            || (width_ms >= INVALID_CACHE_AGE_MS) != (expected.width == 0))
+    {
+        fprintf(stderr, "%s cache %.0f/%s/%ld ages %d/%d/%d, expected %.0f/%s/%ld\n",
+                rig_strvfo(vfo), freq, rig_strrmode(mode), (long)width,
+                freq_ms, mode_ms, width_ms,
+                expected.freq, rig_strrmode(expected.mode), (long)expected.width);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_aliases(RIG *rig)
+{
+    return put_cache(rig, RIG_VFO_A, main_a)
+           || put_cache(rig, RIG_VFO_B, main_b)
+           || expect_cache(rig, RIG_VFO_MAIN, main_a)
+           || expect_cache(rig, RIG_VFO_SUB, main_b)
+           || put_cache(rig, RIG_VFO_MAIN, sub_a)
+           || put_cache(rig, RIG_VFO_SUB, sub_b)
+           || expect_cache(rig, RIG_VFO_A, sub_a)
+           || expect_cache(rig, RIG_VFO_B, sub_b);
+}
+
+static int check_hierarchical_cache(RIG *rig)
+{
+    const struct
+    {
+        vfo_t selector;
+        vfo_t affected;
+    } writes[] =
+    {
+        { RIG_VFO_SUB, RIG_VFO_SUB_A | RIG_VFO_SUB_B },
+        { RIG_VFO_MAIN, RIG_VFO_MAIN_A | RIG_VFO_MAIN_B },
+        { RIG_VFO_A, RIG_VFO_MAIN_A | RIG_VFO_SUB_A },
+        { RIG_VFO_B, RIG_VFO_MAIN_B | RIG_VFO_SUB_B }
+    };
+    const struct
+    {
+        vfo_t vfo;
+        struct cache_value value;
+    } slots[] =
+    {
+        { RIG_VFO_MAIN_A, main_a }, { RIG_VFO_MAIN_B, main_b },
+        { RIG_VFO_SUB_A, sub_a }, { RIG_VFO_SUB_B, sub_b },
+        { RIG_VFO_MEM, memory }
+    };
+    size_t i, j;
+
+    rig_set_vfo_state(rig, RIG_VFO_CURR, RIG_VFO_CURR);
+
+    if (put_cache(rig, RIG_VFO_SUB, sub_a)
+            || expect_cache(rig, RIG_VFO_B, empty))
+    {
+        return 1;
+    }
+
+    for (i = 0; i < sizeof(writes) / sizeof(writes[0]); ++i)
+    {
+        vfo_t selector = writes[i].selector;
+
+        for (j = 0; j < sizeof(slots) / sizeof(slots[0]); ++j)
+        {
+            if (put_cache(rig, slots[j].vfo, slots[j].value)) { return 1; }
+        }
+
+        if (vfo_fixup_current(rig, selector) != selector
+                || expect_cache(rig, RIG_VFO_CURR, empty)
+                || expect_cache(rig, selector, empty)
+                || check_status("ambiguous frequency",
+                                rig_set_cache_freq(rig, selector, memory.freq)))
+        {
+            fprintf(stderr, "unresolved %s routing failed\n", rig_strvfo(selector));
+            return 1;
+        }
+
+        for (j = 0; j < sizeof(slots) / sizeof(slots[0]); ++j)
+        {
+            struct cache_value expected = slots[j].value;
+
+            if (writes[i].affected & slots[j].vfo) { expected.freq = 0; }
+
+            if (expect_cache(rig, slots[j].vfo, expected)) { return 1; }
+        }
+
+        if (check_status("ambiguous mode",
+                         rig_set_cache_mode(rig, selector, memory.mode, memory.width)))
+        {
+            return 1;
+        }
+
+        for (j = 0; j < sizeof(slots) / sizeof(slots[0]); ++j)
+        {
+            int affected = (writes[i].affected & slots[j].vfo) != 0;
+
+            if (expect_cache(rig, slots[j].vfo, affected ? empty : slots[j].value))
+            {
+                fprintf(stderr, "after writing %s\n", rig_strvfo(selector));
+                return 1;
+            }
+        }
+    }
+
+    const struct cache_value sub_a_freq = { sub_a.freq, RIG_MODE_NONE, 0 };
+    const struct cache_value sub_b_freq = { sub_b.freq, RIG_MODE_NONE, 0 };
+
+    if (put_cache(rig, RIG_VFO_MAIN_A, main_a)
+            || put_cache(rig, RIG_VFO_MAIN_B, main_b)
+            || put_cache(rig, RIG_VFO_SUB_A, sub_a)
+            || put_cache(rig, RIG_VFO_SUB_B, sub_b)
+            || check_status("ambiguous mode only",
+                            rig_set_cache_mode_only(rig, RIG_VFO_SUB, RIG_MODE_AM))
+            || expect_cache(rig, RIG_VFO_SUB_A, sub_a_freq)
+            || expect_cache(rig, RIG_VFO_SUB_B, sub_b_freq))
+    {
+        return 1;
+    }
+
+    rig_set_vfo_state(rig, RIG_VFO_SUB, RIG_VFO_MAIN_B);
+
+    if (put_cache(rig, RIG_VFO_SUB_A, sub_a)
+            || put_cache(rig, RIG_VFO_SUB_B, sub_b)
+            || expect_cache(rig, RIG_VFO_SUB, empty)
+            || expect_cache(rig, RIG_VFO_OTHER, empty)
+            || expect_cache(rig, RIG_VFO_B, sub_b))
+    {
+        return 1;
+    }
+
+    rig_set_vfo_state(rig, RIG_VFO_SUB_B, RIG_VFO_MAIN_B);
+    const struct cache_value changed = { sub_b.freq, RIG_MODE_AM, sub_b.width };
+
+    if (expect_cache(rig, RIG_VFO_MAIN_A, main_a)
+            || expect_cache(rig, RIG_VFO_CURR, sub_b)
+            || expect_cache(rig, RIG_VFO_SUB, sub_b)
+            || expect_cache(rig, RIG_VFO_B, sub_b)
+            || expect_cache(rig, RIG_VFO_A, sub_a)
+            || expect_cache(rig, RIG_VFO_OTHER, sub_a)
+            || expect_cache(rig, RIG_VFO_TX, main_b)
+            || expect_cache(rig, RIG_VFO_MAIN, empty)
+            || check_status("known mode only",
+                            rig_set_cache_mode_only(rig, RIG_VFO_SUB_B, changed.mode))
+            || expect_cache(rig, RIG_VFO_SUB_B, changed))
+    {
+        return 1;
+    }
+
+    if (put_cache(rig, RIG_VFO_SUB, memory)
+            || expect_cache(rig, RIG_VFO_SUB_A, empty)
+            || expect_cache(rig, RIG_VFO_SUB_B, empty)
+            || expect_cache(rig, RIG_VFO_MAIN_A, main_a)
+            || put_cache(rig, RIG_VFO_SUB_B, sub_b))
+    {
+        return 1;
+    }
+
+    if (rig_fire_freq_event(rig, RIG_VFO_CURR, memory.freq) != RIG_OK
+            || rig_fire_mode_event(rig, RIG_VFO_CURR, memory.mode, memory.width) != RIG_OK
+            || expect_cache(rig, RIG_VFO_SUB_B, empty)
+            || expect_cache(rig, RIG_VFO_MAIN_A, empty)
+            || expect_cache(rig, RIG_VFO_MEM, memory))
+    {
+        fprintf(stderr, "Unidentified panel event reused the last selection\n");
+        return 1;
+    }
+
+    struct rig_cache_routing_snapshot routing;
+
+    rig_set_split_routing_state(rig, RIG_SPLIT_ON, RIG_VFO_A, RIG_VFO_B);
+    rig_set_cache_satmode(rig, 1);
+    rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (routing.split != RIG_SPLIT_OFF || routing.split_vfo != RIG_VFO_SUB
+            || routing.tx_vfo != RIG_VFO_SUB
+            || expect_cache(rig, RIG_VFO_MAIN, empty)
+            || expect_cache(rig, RIG_VFO_SUB, empty)
+            || check_aliases(rig))
+    {
+        return 1;
+    }
+
+    rig_set_cache_satmode(rig, 1);
+
+    if (expect_cache(rig, RIG_VFO_SUB, sub_b)) { return 1; }
+
+    rig_set_cache_satmode(rig, 0);
+
+    if (expect_cache(rig, RIG_VFO_MAIN_A, empty)
+            || expect_cache(rig, RIG_VFO_MAIN_B, empty)
+            || expect_cache(rig, RIG_VFO_SUB_A, empty)
+            || expect_cache(rig, RIG_VFO_SUB_B, empty)
+            || expect_cache(rig, RIG_VFO_MEM, memory))
+    {
+        return 1;
+    }
+
+    rig_invalidate_cache(rig);
+    return expect_cache(rig, RIG_VFO_MEM, empty);
+}
+
+static int check_vfo_topologies(RIG *rig)
+{
+    struct rig_caps *saved_caps = rig->caps;
+    struct rig_caps caps = *saved_caps;
+    vfo_t saved_list = STATE(rig)->vfo_list;
+    int failed = 1;
+
+    STATE(rig)->vfo_list = RIG_VFO_A | RIG_VFO_B;
+
+    if (vfo_fixup_current(rig, RIG_VFO_MAIN) != RIG_VFO_A
+            || vfo_fixup_current(rig, RIG_VFO_SUB) != RIG_VFO_B
+            || check_aliases(rig))
+    {
+        fprintf(stderr, "A/B-only routing failed\n");
+        goto cleanup;
+    }
+
+    STATE(rig)->vfo_list = RIG_VFO_MAIN | RIG_VFO_SUB;
+
+    if (vfo_fixup_current(rig, RIG_VFO_A) != RIG_VFO_MAIN
+            || vfo_fixup_current(rig, RIG_VFO_B) != RIG_VFO_SUB
+            || check_aliases(rig))
+    {
+        fprintf(stderr, "Main/Sub-only routing failed\n");
+        goto cleanup;
+    }
+
+    STATE(rig)->vfo_list |= RIG_VFO_A | RIG_VFO_B;
+    caps.rig_model = RIG_MODEL_ID5100;
+    rig->caps = &caps;
+    rig_set_current_vfo_state(rig, RIG_VFO_MAIN);
+
+    if (vfo_fixup_current(rig, RIG_VFO_SUB) != RIG_VFO_SUB
+            || vfo_fixup_current(rig, RIG_VFO_B) != RIG_VFO_B
+            || check_aliases(rig)
+            || expect_cache(rig, RIG_VFO_OTHER, sub_b))
+    {
+        fprintf(stderr, "ID-5100 routing failed\n");
+        goto cleanup;
+    }
+
+    rig_set_current_vfo_state(rig, RIG_VFO_SUB);
+
+    if (expect_cache(rig, RIG_VFO_OTHER, sub_a)) { goto cleanup; }
+
+    rig->caps = saved_caps;
+    STATE(rig)->vfo_list |= VFO_DUAL | RIG_VFO_MEM;
+    failed = check_hierarchical_cache(rig);
+
+cleanup:
+    STATE(rig)->vfo_list = saved_list;
+    rig->caps = saved_caps;
+    return failed;
+}
+
 static int split_set_calls;
 
 static int rejected_split_setter(RIG *rig, vfo_t rx_vfo, split_t split,
@@ -680,7 +973,8 @@ int main(void)
     if (run_workers(rig, "cache tuple", write_cache_tuple, read_cache_tuple)
             || check_snapshot_values(rig)
             || check_current_frequency_invalidation(rig)
-            || check_split_setter_cache(rig))
+            || check_split_setter_cache(rig)
+            || check_vfo_topologies(rig))
     {
         goto cleanup;
     }
