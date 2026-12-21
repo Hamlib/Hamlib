@@ -94,6 +94,19 @@ rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg);
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
 
+/* Temporary selection for settings which only address the active VFO. */
+typedef int (*rig_select_target_t)(RIG *rig, vfo_t *vfo, vfo_t *restore);
+typedef int (*rig_restore_target_t)(RIG *rig, vfo_t restore, int result);
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_vfo_hooks(RIG *rig, rig_select_target_t select_target,
+                  rig_restore_target_t restore_target,
+                  int (*get_receiver)(RIG *, vfo_t *));
+
+bool rig_can_target_vfo(RIG *rig, vfo_t vfo, int capability);
+int rig_prepare_vfo(RIG *rig, vfo_t vfo, vfo_t *restore);
+int rig_finish_vfo(RIG *rig, vfo_t restore, int result);
+int rig_finish_setting(RIG *rig, vfo_t restore, int result);
+
 /* Backend accounting around public raw I/O, under the API lock. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,

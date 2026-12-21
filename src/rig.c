@@ -189,8 +189,6 @@ const char hamlib_copyright[231] = /* hamlib 1.2 ABI specifies 231 bytes */
                                               __ATOMIC_ACQUIRE))
 #define CHECK_RIG_CAPS(r) (!(r) || !(r)->caps)
 
-#define ICOM_EXCEPTIONS (rig->caps->rig_model == RIG_MODEL_IC9700 || rig->caps->rig_model == RIG_MODEL_IC9100 || rig->caps->rig_model == RIG_MODEL_IC910)
-
 // Rig lock for all front side thread control
 #define LOCK(n) rig_lock(rig,n)
 
@@ -211,6 +209,9 @@ struct rig_private
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
     rig_raw_prepare_t raw_prepare;
     rig_raw_complete_t raw_complete;
+    rig_select_target_t select_target;
+    rig_restore_target_t restore_target;
+    int (*get_receiver)(RIG *, vfo_t *);
     /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
      * takes the count when it is issued, before it waits for the rig lock
      * (the Morse thread: together with the text it takes from the queue),
@@ -486,6 +487,74 @@ void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
 {
     rig->private_addr->raw_prepare = prepare;
     rig->private_addr->raw_complete = complete;
+}
+
+void rig_set_vfo_hooks(RIG *rig, rig_select_target_t select_target,
+                       rig_restore_target_t restore_target,
+                       int (*get_receiver)(RIG *, vfo_t *))
+{
+    rig->private_addr->select_target = select_target;
+    rig->private_addr->restore_target = restore_target;
+    rig->private_addr->get_receiver = get_receiver;
+}
+
+bool rig_can_target_vfo(RIG *rig, vfo_t vfo, int capability)
+{
+    if (rig->caps->targetable_vfo & capability) { return true; }
+
+    /* On dual receivers even CURR must serialize with temporary swaps. */
+    return !rig_has_hierarchical_vfos(rig)
+           && (vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig));
+}
+
+/* Flat settings and tones have always reported the operation's status. */
+int rig_finish_setting(RIG *rig, vfo_t restore, int result)
+{
+    int status = rig_finish_vfo(rig, restore, result);
+    return rig_has_hierarchical_vfos(rig) ? status : result;
+}
+
+int rig_finish_vfo(RIG *rig, vfo_t restore, int result)
+{
+    if (!rig_has_hierarchical_vfos(rig))
+    {
+        int rc = rig->caps->set_vfo(rig, restore);
+        return result == RIG_OK ? rc : result;
+    }
+
+    if (rig->private_addr->restore_target)
+    {
+        result = rig->private_addr->restore_target(rig, restore, result);
+    }
+
+    LOCK(0);
+    return result;
+}
+
+/* Keep a temporary band switch and the operation it protects under
+ * one API lock. Network clients send the selector to the daemon. */
+int rig_prepare_vfo(RIG *rig, vfo_t vfo, vfo_t *restore)
+{
+    if (!rig_has_hierarchical_vfos(rig))
+    {
+        *restore = rig_get_current_vfo_state(rig);
+        return rig->caps->set_vfo(rig, vfo);
+    }
+
+    LOCK(1);
+    *restore = RIG_VFO_NONE;
+
+    if (vfo == RIG_VFO_CURR || !rig->private_addr->select_target)
+    {
+        return RIG_OK;
+    }
+
+    int rc = rig->private_addr->select_target(rig, &vfo, restore);
+
+    /* Only frequency and mode can use unselected addressing. */
+    if (rc == RIG_OK && vfo == RIG_VFO_OTHER) { rc = -RIG_ENAVAIL; }
+
+    return rc == RIG_OK ? RIG_OK : rig_finish_vfo(rig, *restore, rc);
 }
 
 static void no_get_vfo_set(RIG *rig)
@@ -2214,19 +2283,17 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     {
         vfo_t myvfo = RIG_VFO_A;
 
-        if (ICOM_EXCEPTIONS) { myvfo = RIG_VFO_MAIN_A; }
-
-        if ((STATE(rig)->vfo_list & RIG_VFO_VFO) == RIG_VFO_VFO) { myvfo = RIG_VFO_VFO; }
+        if (rig_has_hierarchical_vfos(rig)) { myvfo = RIG_VFO_CURR; }
+        else if (rs->vfo_list & RIG_VFO_VFO) { myvfo = RIG_VFO_VFO; }
 
         retval = rig_get_freq(rig, myvfo, &freq);
 
-        if (retval == RIG_OK && rig->caps->rig_model != RIG_MODEL_F6K && ((STATE(rig)->vfo_list & RIG_VFO_VFO) == RIG_VFO_VFO))
+        if (retval == RIG_OK && rig->caps->rig_model != RIG_MODEL_F6K
+                && myvfo == RIG_VFO_VFO)
         {
             split_t split = RIG_SPLIT_OFF;
             vfo_t tx_vfo = RIG_VFO_NONE;
             myvfo = RIG_VFO_B;
-
-            if (ICOM_EXCEPTIONS) { myvfo = RIG_VFO_MAIN_B; }
 
             rig_get_freq(rig, myvfo, &freq);
             rig_get_split_vfo(rig, RIG_VFO_RX, &split, &tx_vfo);
@@ -2238,17 +2305,11 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
             if (rig->caps->get_mode)
             {
                 myvfo = RIG_VFO_A;
-
-                if (ICOM_EXCEPTIONS) { myvfo = RIG_VFO_MAIN_A; }
-
-
                 rig_get_mode(rig, myvfo, &mode, &width);
 
                 if (split)
                 {
                     myvfo = RIG_VFO_B;
-
-                    if (ICOM_EXCEPTIONS) { myvfo = RIG_VFO_MAIN_A; }
 
                     rig_debug(RIG_DEBUG_VERBOSE, "xxxsplit=%d\n", split);
                     HAMLIB_TRACE;
@@ -2759,46 +2820,54 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
               rig_strvfo(vfo), freq);
 #endif
 
-    if (rs->doppler == 0)
+    bool hierarchical = rig_has_hierarchical_vfos(rig);
+    vfo_t offset_vfo = vfo == RIG_VFO_CURR ? routing.current_vfo : vfo;
+
+    if (hierarchical)
     {
-        int last_two_digits = (int)freq_last_two_digits(freq);
+        vfo_t slot = rig_cache_slot(rig, vfo);
 
-        if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN || (vfo == RIG_VFO_CURR
-                && routing.current_vfo == RIG_VFO_A))
+        if (routing.satmode)
         {
-            rig_get_cache_freq(rig, RIG_VFO_A, &cached_freq, NULL);
-
-            if (cached_freq != freq && last_two_digits % 10 != 0
-                    && last_two_digits != 55)
-            {
-                rs->doppler = 1;
-                rig_debug(RIG_DEBUG_VERBOSE,
-                          "%s(%d): potential doppler detected because old freq %f != new && new freq has 1Hz or such values\n",
-                          __func__, __LINE__, cached_freq);
-            }
-
-            freq += rs->offset_vfoa;
+            offset_vfo = slot == RIG_VFO_MAIN_A ? RIG_VFO_A :
+                         slot == RIG_VFO_SUB_A ? RIG_VFO_B : RIG_VFO_NONE;
         }
-        else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB || (vfo == RIG_VFO_CURR
-                 && routing.current_vfo == RIG_VFO_B))
+        else if (slot & (RIG_VFO_MAIN_A | RIG_VFO_SUB_A)) { offset_vfo = RIG_VFO_A; }
+        else if (slot & (RIG_VFO_MAIN_B | RIG_VFO_SUB_B)) { offset_vfo = RIG_VFO_B; }
+        else if (offset_vfo != RIG_VFO_A && offset_vfo != RIG_VFO_B)
         {
-            rig_get_cache_freq(rig, RIG_VFO_B, &cached_freq, NULL);
-
-            if (cached_freq != freq && last_two_digits % 10 != 0
-                    && last_two_digits != 55)
-            {
-                rs->doppler = 1;
-                rig_debug(RIG_DEBUG_VERBOSE,
-                          "%s(%d): potential doppler detected because old freq %f != new && new freq has 1Hz or such values\n",
-                          __func__, __LINE__, cached_freq);
-            }
-
-            freq += rs->offset_vfob;
+            offset_vfo = RIG_VFO_NONE;
         }
     }
+    else if (vfo == RIG_VFO_CURR && offset_vfo != RIG_VFO_A
+             && offset_vfo != RIG_VFO_B)
+    {
+        offset_vfo = RIG_VFO_NONE;
+    }
 
-    if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN) { freq += rs->offset_vfoa; }
-    else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB) { freq += rs->offset_vfob; }
+    if (offset_vfo == RIG_VFO_A || offset_vfo == RIG_VFO_MAIN
+            || offset_vfo == RIG_VFO_B || offset_vfo == RIG_VFO_SUB)
+    {
+        bool first = offset_vfo == RIG_VFO_A || offset_vfo == RIG_VFO_MAIN;
+        freq_t offset = first ? rs->offset_vfoa : rs->offset_vfob;
+
+        if (!rs->doppler)
+        {
+            int digits = (int)freq_last_two_digits(freq);
+            rig_get_cache_freq(rig, hierarchical ? vfo :
+                               (first ? RIG_VFO_A : RIG_VFO_B), &cached_freq, NULL);
+
+            if ((!hierarchical || cached_freq != 0) && cached_freq != freq
+                    && digits % 10 && digits != 55)
+            {
+                rs->doppler = 1;
+            }
+
+            if (!hierarchical) { freq += offset; }
+        }
+
+        if (hierarchical || vfo != RIG_VFO_CURR) { freq += offset; }
+    }
 
     if (rs->twiddle_state == TWIDDLE_ON)
     {
@@ -2831,7 +2900,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     vfo_save = rig_get_current_vfo_state(rig);
     vfo = vfo_fixup_current(rig, vfo);
 
-    if (vfo == RIG_VFO_CURR)
+    if (!hierarchical && vfo == RIG_VFO_CURR)
     {
         vfo = vfo_save;
     }
@@ -2843,7 +2912,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         RETURNFUNC(RIG_OK);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FREQ)
+    if (hierarchical || (caps->targetable_vfo & RIG_TARGETABLE_FREQ)
             || vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig))
     {
         if (twiddling(rig))
@@ -2851,7 +2920,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+            if (!hierarchical && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
                 rig_set_vfo(rig, vfo_save);
@@ -2883,9 +2952,15 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
             // some rig will return -RIG_ENTARGET if cannot set ptt while transmitting
             // we will just return RIG_OK and the frequency set will be ignored
-            if (retcode == -RIG_ENTARGET) { LOCK(0); RETURNFUNC(RIG_OK); }
+            if (retcode == -RIG_ENTARGET && !hierarchical) { LOCK(0); RETURNFUNC(RIG_OK); }
 
-            if (retcode != RIG_OK) { LOCK(0); RETURNFUNC(retcode); }
+            if (retcode != RIG_OK)
+            {
+                if (hierarchical) { rig_set_cache_freq(rig, vfo, 0); }
+
+                LOCK(0);
+                RETURNFUNC(retcode);
+            }
 
             // Unidirectional rigs do not reset cache
             if (rig->caps->rig_model != RIG_MODEL_FT736R)
@@ -2962,7 +3037,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+            if (!hierarchical && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
                 rig_set_vfo(rig, vfo_save);
@@ -2999,7 +3074,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             }
 
             // Unidirectional rigs do not reset cache
-            if (rig->caps->rig_model != RIG_MODEL_FT736R)
+            if (!hierarchical && rig->caps->rig_model != RIG_MODEL_FT736R)
             {
                 rig_set_cache_freq(rig, RIG_VFO_ALL, (freq_t)0);
             }
@@ -3031,7 +3106,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     rig_set_cache_freq(rig, vfo, freq_new);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s, save=%s\n", __func__, rig_strvfo(vfo), rig_strvfo(vfo_save));
-    if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+    if (!hierarchical && vfo != vfo_save && vfo != RIG_VFO_CURR)
     {
         HAMLIB_TRACE;
         rig_set_vfo(rig, vfo_save);
@@ -3043,6 +3118,18 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 }
 
 
+/* A panel change can make the last selected receiver or letter stale.
+ * Only fixed addresses are safe for a live read without checking the rig. */
+static bool contextual_vfo(RIG *rig, vfo_t vfo)
+{
+    if (!rig_has_hierarchical_vfos(rig)) { return false; }
+
+    if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_OTHER) { return true; }
+
+    return !(vfo & VFO_DUAL) && vfo != RIG_VFO_MEM
+           && !rig_get_cache_satmode(rig);
+}
+
 /**
  * \brief get the frequency of the target VFO
  * \param rig   The rig handle
@@ -3052,6 +3139,9 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
  *  Retrieves the frequency of the target VFO.
  *  The value stored at \a freq location equals RIG_FREQ_NONE when the current
  *  frequency of the VFO is not defined (e.g. blank memory).
+ *  On dual receivers that cannot report A/B, the first explicit letter
+ *  read can leave that letter selected. A temporary receiver change
+ *  restores the original receiver without assuming its letter.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -3126,7 +3216,9 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
      */
     use_cache = morse_busy_load(rs);
 
-    if (vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
+    bool hierarchical = rig_has_hierarchical_vfos(rig);
+
+    if (!hierarchical && vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
 
     // we ignore get_freq for the uplink VFO for gpredict to behave better
     if ((rs->uplink == 1 && vfo == RIG_VFO_SUB)
@@ -3143,6 +3235,14 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         int cache_ms_freq, cache_ms_mode, cache_ms_width;
         rig_get_cache(rig, vfo, freq, &cache_ms_freq, &mode, &cache_ms_mode, &width,
                       &cache_ms_width);
+
+        if (use_cache && hierarchical && (!*freq || contextual_vfo(rig, vfo)))
+        {
+            *freq = 0;
+            ELAPSED2;
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+
         ELAPSED2;
         RETURNFUNC(RIG_OK);
     }
@@ -3178,7 +3278,7 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
             rig_debug(RIG_DEBUG_TRACE,
                       "%s: split is on so returning VFOA last known freq\n",
                       __func__);
-            rig_get_cache_freq(rig, RIG_VFO_A, freq, NULL);
+            rig_get_cache_freq(rig, hierarchical ? vfo : RIG_VFO_A, freq, NULL);
             ELAPSED2;
             LOCK(0);
             RETURNFUNC(RIG_OK);
@@ -3197,11 +3297,10 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     // We do not want to allow cache response with these values
     double last_two_digits = freq_last_two_digits(*freq);
     int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
-    int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
-    if (!rig_special && !wsjtx_special && *freq != 0 && (cache_ms_freq < cache_timeout_ms
-                                         || (cache_timeout_ms == HAMLIB_CACHE_ALWAYS
-                                                 || rs->use_cached_freq)))
+    if (!wsjtx_special && *freq != 0 && !contextual_vfo(rig, vfo)
+            && (cache_ms_freq < cache_timeout_ms
+                || cache_timeout_ms == HAMLIB_CACHE_ALWAYS || rs->use_cached_freq))
     {
         rig_debug(RIG_DEBUG_TRACE,
                   "%s: %s cache hit age=%dms, freq=%.0f, use_cached_freq=%d\n", __func__,
@@ -3233,13 +3332,13 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     // If we're in vfo_mode then rigctld will do any VFO swapping we need
     // If we detected doppler we skip the frequency check to make timing more consistent for relay control
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FREQ)
+    if (hierarchical || (caps->targetable_vfo & RIG_TARGETABLE_FREQ)
             || vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig)
             || (rs->vfo_opt == 1 && rig->caps->rig_model == RIG_MODEL_NETRIGCTL
                 && rs->doppler == 0))
     {
         // If rig does not have set_vfo we need to change vfo
-        if (vfo == RIG_VFO_CURR && caps->set_vfo == NULL)
+        if (!hierarchical && vfo == RIG_VFO_CURR && caps->set_vfo == NULL)
         {
             vfo = vfo_fixup_current(rig, RIG_VFO_A);
             rig_debug(RIG_DEBUG_TRACE, "%s: no set_vfo so vfo=%s\n", __func__,
@@ -3252,13 +3351,13 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
         // sometimes a network rig like FLRig will return freq=0
         // so we'll just reuse the cache for that condition
-        if (*freq == 0)
+        if (!hierarchical && *freq == 0)
         {
             int freq_ms, mode_ms, width_ms;
             rig_get_cache(rig, vfo, freq, &freq_ms, &mode, &mode_ms, &width, &width_ms);
         }
 
-        if (retcode == RIG_OK)
+        if (!hierarchical && retcode == RIG_OK)
         {
             rig_set_cache_freq(rig, vfo, *freq);
             rig_cache_show(rig, __func__, __LINE__);
@@ -3338,7 +3437,10 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         rig_cache_show(rig, __func__, __LINE__);
     }
 
-    rig_set_cache_freq(rig, vfo, *freq);
+    if (!hierarchical || (retcode == RIG_OK && !contextual_vfo(rig, vfo)))
+    {
+        rig_set_cache_freq(rig, vfo, *freq);
+    }
 
     if (retcode == RIG_OK)
     {
@@ -3483,7 +3585,9 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR)
+    bool hierarchical = rig_has_hierarchical_vfos(rig);
+
+    if (!hierarchical && vfo == RIG_VFO_CURR)
     {
         vfo = routing.current_vfo;
     }
@@ -3492,7 +3596,13 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     {
         // Use the current mode to set width
         pbwidth_t twidth;
-        rig_get_mode(rig, vfo, &mode, &twidth);
+        retcode = rig_get_mode(rig, vfo, &mode, &twidth);
+
+        if (hierarchical && retcode != RIG_OK)
+        {
+            LOCK(0);
+            RETURNFUNC(retcode);
+        }
     }
 
     vfo = vfo_fixup_current(rig, vfo);
@@ -3500,12 +3610,18 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     // Resolve a generic packet request against a specific DATA profile before setting it.
     if (caps->get_mode && (width == RIG_PASSBAND_NOCHANGE
                            || mode == RIG_MODE_PKTUSB || mode == RIG_MODE_PKTLSB)
-            && ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
+            && (hierarchical || (caps->targetable_vfo & RIG_TARGETABLE_MODE)
                 || vfo == rig_get_current_vfo_state(rig)))
     {
         rmode_t mode_curr;
         pbwidth_t width_curr;
         retcode = caps->get_mode(rig, vfo, &mode_curr, &width_curr);
+
+        if (hierarchical && retcode != RIG_OK)
+        {
+            LOCK(0);
+            RETURNFUNC(retcode);
+        }
 
         if (retcode == RIG_OK && mode_satisfies_request(mode, mode_curr))
         {
@@ -3524,7 +3640,7 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         }
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
+    if (hierarchical || (caps->targetable_vfo & RIG_TARGETABLE_MODE)
             || vfo == rig_get_current_vfo_state(rig))
     {
         HAMLIB_TRACE;
@@ -3625,6 +3741,8 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     if (retcode != RIG_OK)
     {
+        if (hierarchical) { rig_invalidate_cache_mode(rig, vfo); }
+
         rig_debug(RIG_DEBUG_TRACE, "%s: failed set_mode(%s)=%.23000s\n",
                   __func__, rig_strrmode(mode), rigerror(retcode));
         ELAPSED2;
@@ -3709,7 +3827,9 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     curr_vfo = rig_get_current_vfo_state(rig);
     vfo = vfo_fixup_current(rig, vfo);
 
-    if (vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
+    bool hierarchical = rig_has_hierarchical_vfos(rig);
+
+    if (!hierarchical && vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
 
     *mode = RIG_MODE_NONE;
     rig_cache_show(rig, __func__, __LINE__);
@@ -3723,9 +3843,25 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     rig_cache_show(rig, __func__, __LINE__);
 
     // See comments in rig_get_freq
-    use_cache = morse_busy_load(rs) || (rs->use_cached_mode != 0);
+    bool busy = morse_busy_load(rs);
+    use_cache = busy || rs->use_cached_mode;
+    bool contextual = contextual_vfo(rig, vfo);
 
-    if (cache_timeout_ms == HAMLIB_CACHE_ALWAYS || use_cache)
+    if (hierarchical && (contextual || *mode == RIG_MODE_NONE || *width <= 0))
+    {
+        if (busy)
+        {
+            *mode = RIG_MODE_NONE;
+            *width = 0;
+            ELAPSED2;
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+
+        use_cache = false;
+    }
+    else if (cache_timeout_ms == HAMLIB_CACHE_ALWAYS) { use_cache = true; }
+
+    if (use_cache)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age mode=%dms, width=%dms\n",
                   __func__, cache_ms_mode, cache_ms_width);
@@ -3734,7 +3870,7 @@ int HAMLIB_API rig_get_mode(RIG *rig,
         RETURNFUNC(RIG_OK);
     }
 
-    if ((*mode != RIG_MODE_NONE && cache_ms_mode < cache_timeout_ms)
+    if (!contextual && (*mode != RIG_MODE_NONE && cache_ms_mode < cache_timeout_ms)
             && cache_ms_width < cache_timeout_ms)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age mode=%dms, width=%dms\n",
@@ -3758,7 +3894,7 @@ int HAMLIB_API rig_get_mode(RIG *rig,
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
+    if (hierarchical || (caps->targetable_vfo & RIG_TARGETABLE_MODE)
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -3823,7 +3959,10 @@ int HAMLIB_API rig_get_mode(RIG *rig,
 
     if (retcode == RIG_OK)
     {
-        rig_set_cache_mode(rig, vfo, *mode, *width);
+        if (!contextual_vfo(rig, vfo))
+        {
+            rig_set_cache_mode(rig, vfo, *mode, *width);
+        }
     }
     else
     {
@@ -4082,7 +4221,8 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
     HAMLIB_TRACE;
     vfo_t vfo_save = rig_get_current_vfo_state(rig);
 
-    if (vfo != RIG_VFO_CURR) { rig_set_current_vfo_state(rig, vfo); }
+    /* A bare letter needs the previous receiver until selection succeeds. */
+    if (!rig_has_hierarchical_vfos(rig)) { rig_set_current_vfo_state(rig, vfo); }
 
     retcode = caps->set_vfo(rig, vfo);
 
@@ -4097,7 +4237,8 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: set_vfo %s failed with '%.10000s'\n", __func__,
                   rig_strvfo(vfo), rigerror(retcode));
-        rig_set_current_vfo_state(rig, vfo_save);
+        rig_set_current_vfo_state(rig, rig_has_hierarchical_vfos(rig)
+                                  ? RIG_VFO_CURR : vfo_save);
     }
 
     // we need to update our internal freq to avoid getting detected as twiddling
@@ -4105,11 +4246,28 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
     if (retcode == RIG_OK && caps->get_freq)
     {
         HAMLIB_TRACE;
-        retcode = caps->get_freq(rig, vfo, &curr_freq);
+        vfo_t probe = rig_has_hierarchical_vfos(rig) ? RIG_VFO_CURR : vfo;
+        retcode = caps->get_freq(rig, probe, &curr_freq);
         rig_debug(RIG_DEBUG_TRACE, "%s: retcode from rig_get_freq = %d\n",
                   __func__,
                   retcode);
-        rig_set_cache_freq(rig, vfo, curr_freq);
+
+        if (retcode == RIG_OK)
+        {
+            /* Anchor an acknowledged bare letter to the receiver used for
+             * the post-selection probe, so the next access can restore it. */
+            vfo_t receiver;
+
+            if ((vfo == RIG_VFO_A || vfo == RIG_VFO_B)
+                    && rig->private_addr->get_receiver
+                    && rig->private_addr->get_receiver(rig, &receiver) == RIG_OK)
+            {
+                vfo = rig_vfo_on_receiver(receiver, vfo);
+                rig_observe_current_vfo(rig, vfo);
+            }
+
+            rig_set_cache_freq(rig, vfo, curr_freq);
+        }
     }
     else
     {
@@ -4293,7 +4451,8 @@ int HAMLIB_API rig_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
             RETURNFUNC(-RIG_ENIMPL);
         }
 
-        if ((caps->targetable_vfo & RIG_TARGETABLE_PTT)
+        if (rig_has_hierarchical_vfos(rig)
+                || (caps->targetable_vfo & RIG_TARGETABLE_PTT)
                 || vfo == RIG_VFO_CURR
                 || vfo == rig_get_current_vfo_state(rig))
         {
@@ -4645,7 +4804,8 @@ int HAMLIB_API rig_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
             RETURNFUNC(RIG_OK);
         }
 
-        if ((caps->targetable_vfo & RIG_TARGETABLE_PTT)
+        if (rig_has_hierarchical_vfos(rig)
+                || (caps->targetable_vfo & RIG_TARGETABLE_PTT)
                 || vfo == RIG_VFO_CURR
                 || vfo == rig_get_current_vfo_state(rig))
         {
@@ -5340,6 +5500,15 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 }
 
 
+static bool has_split_target(RIG *rig,
+                             const struct rig_cache_routing_snapshot *routing)
+{
+    /* Satellite duplex routes TX to Sub with the CI-V split bit off. */
+    return (routing->split != RIG_SPLIT_OFF
+            || (routing->satmode && rig_has_hierarchical_vfos(rig)))
+           && routing->tx_vfo != RIG_VFO_NONE && routing->tx_vfo != RIG_VFO_CURR;
+}
+
 static bool rig_has_fixed_k3_split(const struct rig_caps *caps)
 {
     return caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S;
@@ -5395,8 +5564,7 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Turn split on if not enabled already
         retcode = rig_set_split_vfo(rig, routing.current_vfo, RIG_SPLIT_ON, vfo_fixup(rig,
@@ -5418,7 +5586,9 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     // While transmitting, setting the TX frequency again can drop PTT on the
     // band check in rig_set_freq() or stall on rigs that refuse it during TX
     if (routing.ptt != RIG_PTT_OFF
-            && rig_get_freq(rig, tx_vfo, &tfreq) == RIG_OK
+            && (rig_has_hierarchical_vfos(rig)
+                ? rig_get_split_freq(rig, vfo, &tfreq)
+                : rig_get_freq(rig, tx_vfo, &tfreq)) == RIG_OK
             && tfreq == tx_freq)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: TX freq already set while transmitting\n",
@@ -5428,16 +5598,27 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     }
 
     // Use set_split_freq directly if implemented and frequency is targetable
-    if (caps->set_split_freq && (caps->targetable_vfo & RIG_TARGETABLE_FREQ))
+    if (caps->set_split_freq && (rig_has_hierarchical_vfos(rig)
+                                 || (caps->targetable_vfo & RIG_TARGETABLE_FREQ)))
     {
         HAMLIB_TRACE;
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->set_split_freq(rig, tx_vfo, tx_freq);
+
         ELAPSED2;
 
         if (retcode == RIG_OK)
         {
             rig_set_cache_freq(rig, tx_vfo, tx_freq);
         }
+        else if (rig_has_hierarchical_vfos(rig))
+        {
+            rig_set_cache_freq(rig, tx_vfo, 0);
+        }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC2(retcode);
     }
@@ -5614,8 +5795,7 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Split frequency not available if split is off
         *tx_freq = 0;
@@ -5624,16 +5804,24 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     }
 
     // Use get_split_freq directly if implemented and frequency is targetable
-    if (caps->get_split_freq && (caps->targetable_vfo & RIG_TARGETABLE_FREQ))
+    if (caps->get_split_freq && (rig_has_hierarchical_vfos(rig)
+                                 || (caps->targetable_vfo & RIG_TARGETABLE_FREQ)))
     {
         HAMLIB_TRACE;
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->get_split_freq(rig, tx_vfo, tx_freq);
+
         ELAPSED2;
 
-        if (retcode == RIG_OK)
+        if (retcode == RIG_OK && !contextual_vfo(rig, tx_vfo)
+                && !(routing.ptt && rig_has_hierarchical_vfos(rig)))
         {
             rig_set_cache_freq(rig, tx_vfo, *tx_freq);
         }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC(retcode);
     }
@@ -5820,8 +6008,7 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Turn split on if not enabled already
         retcode = rig_set_split_vfo(rig, routing.current_vfo, RIG_SPLIT_ON, vfo_fixup(rig,
@@ -5857,16 +6044,27 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
     }
 
     // Use set_split_mode directly if implemented and mode is targetable
-    if (caps->set_split_mode && (caps->targetable_vfo & RIG_TARGETABLE_MODE))
+    if (caps->set_split_mode && (rig_has_hierarchical_vfos(rig)
+                                 || (caps->targetable_vfo & RIG_TARGETABLE_MODE)))
     {
         HAMLIB_TRACE;
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->set_split_mode(rig, tx_vfo, tx_mode, tx_width);
+
         ELAPSED2;
 
         if (retcode == RIG_OK)
         {
             rig_set_cache_mode(rig, tx_vfo, tx_mode, tx_width);
         }
+        else if (rig_has_hierarchical_vfos(rig))
+        {
+            rig_invalidate_cache_mode(rig, tx_vfo);
+        }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC(retcode);
     }
@@ -6057,8 +6255,7 @@ int HAMLIB_API rig_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Split mode and filter width are not available if split is off
         *tx_mode = RIG_MODE_NONE;
@@ -6068,16 +6265,23 @@ int HAMLIB_API rig_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     }
 
     // Use get_split_mode directly if implemented and mode is targetable
-    if (caps->get_split_mode && (caps->targetable_vfo & RIG_TARGETABLE_MODE))
+    if (caps->get_split_mode && (rig_has_hierarchical_vfos(rig)
+                                 || (caps->targetable_vfo & RIG_TARGETABLE_MODE)))
     {
         HAMLIB_TRACE;
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->get_split_mode(rig, tx_vfo, tx_mode, tx_width);
+
         ELAPSED2;
 
-        if (retcode == RIG_OK)
+        if (retcode == RIG_OK && !contextual_vfo(rig, tx_vfo))
         {
             rig_set_cache_mode(rig, tx_vfo, *tx_mode, *tx_width);
         }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC(retcode);
     }
@@ -6232,8 +6436,7 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Turn split on if not enabled already
         retcode = rig_set_split_vfo(rig, routing.current_vfo, RIG_SPLIT_ON, vfo_fixup(rig,
@@ -6266,7 +6469,11 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
 #endif
 
         HAMLIB_TRACE;
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->set_split_freq_mode(rig, tx_vfo, tx_freq, tx_mode, tx_width);
+
 #if 0 // this verification seems to be causing bad behavior on some rigs
 
         // we query freq after set to ensure it really gets done
@@ -6300,6 +6507,13 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
             rig_set_cache_freq(rig, tx_vfo, tx_freq);
             rig_set_cache_mode(rig, tx_vfo, tx_mode, tx_width);
         }
+        else if (rig_has_hierarchical_vfos(rig))
+        {
+            rig_set_cache_freq(rig, tx_vfo, 0);
+            rig_invalidate_cache_mode(rig, tx_vfo);
+        }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC(retcode);
     }
@@ -6311,7 +6525,7 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
 
     if (RIG_OK == retcode)
     {
-        rig_set_cache_freq(rig, vfo, tx_freq);
+        if (!rig_has_hierarchical_vfos(rig)) { rig_set_cache_freq(rig, vfo, tx_freq); }
 
         HAMLIB_TRACE;
         retcode = rig_set_split_mode(rig, vfo, tx_mode, tx_width);
@@ -6385,8 +6599,7 @@ int HAMLIB_API rig_get_split_freq_mode(RIG *rig,
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
-    if (routing.split == RIG_SPLIT_OFF || tx_vfo == RIG_VFO_NONE
-            || tx_vfo == RIG_VFO_CURR)
+    if (!has_split_target(rig, &routing))
     {
         // Split frequency, mode and filter width are not available if split is off
         *tx_freq = 0;
@@ -6398,14 +6611,19 @@ int HAMLIB_API rig_get_split_freq_mode(RIG *rig,
 
     if (caps->get_split_freq_mode)
     {
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(1); }
+
         retcode = caps->get_split_freq_mode(rig, tx_vfo, tx_freq, tx_mode, tx_width);
+
         ELAPSED2;
 
-        if (retcode == RIG_OK)
+        if (retcode == RIG_OK && !contextual_vfo(rig, tx_vfo))
         {
             rig_set_cache_freq(rig, tx_vfo, *tx_freq);
             rig_set_cache_mode(rig, tx_vfo, *tx_mode, *tx_width);
         }
+
+        if (rig_has_hierarchical_vfos(rig)) { LOCK(0); }
 
         RETURNFUNC(retcode);
     }
@@ -6508,6 +6726,36 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         rig_get_cache_routing_snapshot(rig, &routing);
         retcode = routing.ptt ? RIG_OK
                   : caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        /* The backend uses the original TX selector to distinguish
+         * receiver split in satellite mode from A/B split. */
+        LOCK(1);
+        retcode = caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+
+        if (retcode == RIG_OK)
+        {
+            rig_get_cache_routing_snapshot(rig, &routing);
+
+            if (rx_vfo == RIG_VFO_CURR) { rx_vfo = routing.current_vfo; }
+
+            if (routing.satmode)
+            {
+                /* Satellite duplex uses the two receivers with CI-V split off. */
+                split = RIG_SPLIT_OFF;
+                rx_vfo = RIG_VFO_MAIN;
+                tx_vfo = RIG_VFO_SUB;
+            }
+            else if (split == RIG_SPLIT_OFF) { tx_vfo = rx_vfo; }
+
+            rig_set_split_routing_state(rig, split, rx_vfo, tx_vfo);
+        }
+
         LOCK(0);
         ELAPSED2;
         RETURNFUNC(retcode);
@@ -6720,17 +6968,18 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
                                  vfo_t *tx_vfo)
 {
     int retcode;
-    int lock_k4;
+    int lock_split;
 
     if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
 
-    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4;
+    lock_split = rig->caps->rig_model == RIG_MODEL_K4
+                 || rig_has_hierarchical_vfos(rig);
 
-    if (lock_k4) { rig_lock(rig, 1); }
+    if (lock_split) { rig_lock(rig, 1); }
 
     retcode = rig_get_split_vfo_unlocked(rig, vfo, split, tx_vfo);
 
-    if (lock_k4) { rig_lock(rig, 0); }
+    if (lock_split) { rig_lock(rig, 0); }
 
     return retcode;
 }
@@ -7903,6 +8152,29 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
+    if (rig_has_hierarchical_vfos(rig)
+            && (op == RIG_OP_XCHG || op == RIG_OP_TOGGLE))
+    {
+        /* Exchange acts on both bands. Restoring a saved letter afterwards
+         * would change the selection that arrived with the new band. */
+        LOCK(1);
+        struct rig_cache_routing_snapshot routing;
+        rig_get_cache_routing_snapshot(rig, &routing);
+
+        if (routing.ptt)
+        {
+            LOCK(0);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+
+        retcode = caps->vfo_op(rig, RIG_VFO_CURR, op);
+
+        if (retcode != -RIG_ERJCTED) { rig_cache_band_exchange(rig); }
+
+        LOCK(0);
+        RETURNFUNC(retcode);
+    }
+
     if ((caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S)
             && (op == RIG_OP_UP || op == RIG_OP_DOWN))
     {
@@ -9002,13 +9274,31 @@ static unsigned long gen_crc(unsigned char *p, size_t n)
 }
 #endif
 
-/**
- * \brief get freq/mode/width for requested VFO
- * \param rig   The rig handle
- *
- * \returns a string for all known VFOs plus rig split status and satellite mode status
- */
-int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
+/* A two-row status poll must not change the selected receiver or letter. */
+static int cached_vfo_info(RIG *rig, vfo_t vfo, freq_t *freq,
+                           rmode_t *mode, pbwidth_t *width)
+{
+    int freq_ms, mode_ms, width_ms;
+    int ret = rig_get_cache(rig, vfo, freq, &freq_ms, mode, &mode_ms,
+                            width, &width_ms);
+
+    if (ret != RIG_OK || !rig_has_hierarchical_vfos(rig)) { return ret; }
+
+    int timeout = rig_get_cache_timeout_ms(rig, HAMLIB_CACHE_ALL);
+
+    if (timeout != HAMLIB_CACHE_ALWAYS)
+    {
+        if (freq_ms >= timeout) { *freq = 0; }
+
+        if (mode_ms >= timeout) { *mode = RIG_MODE_NONE; }
+
+        if (*mode == RIG_MODE_NONE || width_ms >= timeout) { *width = 0; }
+    }
+
+    return RIG_OK;
+}
+
+static int format_rig_info(RIG *rig, char *response, int max_response_len)
 {
     vfo_t vfoA, vfoB;
     freq_t freqA, freqB;
@@ -9019,12 +9309,7 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
     int satmode;
     int ret;
     int rxa, txa, rxb, txb;
-
-    if (CHECK_RIG_ARG(rig) || !response)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
-        return -RIG_EINVAL;
-    }
+    vfo_t receiver = RIG_VFO_NONE;
 
     response[0] = 0;
     ELAPSED1;
@@ -9032,33 +9317,85 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
 
     vfoA = vfo_fixup_current(rig, RIG_VFO_A);
     vfoB = vfo_fixup_current(rig, RIG_VFO_B);
-    ret = rig_get_vfo_info(rig, vfoA, &freqA, &modeA, &widthA, &split, &satmode);
+    bool hierarchical = rig_has_hierarchical_vfos(rig);
 
-    if (ret != RIG_OK)
+    if (hierarchical)
     {
-        ELAPSED2;
-        RETURNFUNC2(ret);
-    }
+        vfo_t tx_vfo;
+        ret = rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo);
 
-    // we need both vfo and mode targetable to avoid vfo swapping
-    if ((rig->caps->targetable_vfo & RIG_TARGETABLE_FREQ)
-            && (rig->caps->targetable_vfo & RIG_TARGETABLE_MODE))
-    {
-        ret = rig_get_vfo_info(rig, vfoB, &freqB, &modeB, &widthB, &split, &satmode);
+        if (ret != RIG_OK) { RETURNFUNC2(ret); }
 
-        if (ret != RIG_OK)
+        satmode = rig_get_cache_satmode(rig);
+
+        if (rig->private_addr->get_receiver
+                && rig_get_current_vfo_state(rig) != RIG_VFO_MEM)
         {
-            ELAPSED2;
-            RETURNFUNC2(ret);
+            ret = rig->private_addr->get_receiver(rig, &receiver);
+
+            if (ret != RIG_OK) { RETURNFUNC2(ret); }
+
+            if (rig_vfo_receiver(rig_get_current_vfo_state(rig)) != receiver)
+            {
+                rig_set_current_vfo_state(rig, receiver);
+                rig_invalidate_cache_vfo(rig);
+            }
         }
+
+        if (satmode)
+        {
+            vfoA = RIG_VFO_MAIN;
+            vfoB = RIG_VFO_SUB;
+        }
+
+        ret = cached_vfo_info(rig, vfoA, &freqA, &modeA, &widthA);
     }
     else
     {
-        // we'll use cached info instead of doing the vfo swapping
-        int cache_ms_freq, cache_ms_mode, cache_ms_width;
-        rig_get_cache(rig, vfoB, &freqB, &cache_ms_freq, &modeB, &cache_ms_mode,
-                      &widthB,
-                      &cache_ms_width);
+        ret = rig_get_vfo_info(rig, vfoA, &freqA, &modeA, &widthA, &split, &satmode);
+    }
+
+    if (ret != RIG_OK) { RETURNFUNC2(ret); }
+
+    if (!hierarchical && (rig->caps->targetable_vfo & RIG_TARGETABLE_FREQ)
+            && (rig->caps->targetable_vfo & RIG_TARGETABLE_MODE))
+    {
+        ret = rig_get_vfo_info(rig, vfoB, &freqB, &modeB, &widthB, &split, &satmode);
+    }
+    else
+    {
+        ret = cached_vfo_info(rig, vfoB, &freqB, &modeB, &widthB);
+    }
+
+    if (ret != RIG_OK) { RETURNFUNC2(ret); }
+
+    /* Only satellite mode gives the observed receiver a unique row.
+     * CURR never selects the other receiver, even if the panel moves. */
+    if (hierarchical && satmode && receiver)
+    {
+        freq_t *freq = receiver == RIG_VFO_MAIN ? &freqA : &freqB;
+        rmode_t *mode = receiver == RIG_VFO_MAIN ? &modeA : &modeB;
+        pbwidth_t *width = receiver == RIG_VFO_MAIN ? &widthA : &widthB;
+
+        bool refresh = !*freq || !*mode;
+
+        if (!*freq && rig_get_freq(rig, RIG_VFO_CURR, freq) != RIG_OK) { *freq = 0; }
+
+        if (!*mode && rig_get_mode(rig, RIG_VFO_CURR, mode, width) != RIG_OK)
+        {
+            *mode = RIG_MODE_NONE;
+            *width = 0;
+        }
+
+        vfo_t after;
+
+        if (refresh && (rig->private_addr->get_receiver(rig, &after) != RIG_OK
+                        || after != receiver))
+        {
+            *freq = 0;
+            *mode = RIG_MODE_NONE;
+            *width = 0;
+        }
     }
 
     modeAstr = (char *)rig_strrmode(modeA);
@@ -9069,9 +9406,9 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
     if (modeBstr[0] == 0) { modeBstr = "None"; }
 
     rxa = 1;
-    txa = split == 0;
+    txa = split == 0 && !(hierarchical && satmode);
     rxb = !rxa;
-    txb = split == 1;
+    txb = !txa;
     SNPRINTF(response, max_response_len - strlen("CRC=0x00000000\n"),
              "VFO=%s Freq=%.0f Mode=%s Width=%d RX=%d TX=%d\nVFO=%s Freq=%.0f Mode=%s Width=%d RX=%d TX=%d\nSplit=%d SatMode=%d\nRig=%s\nApp=%s\nVersion=20241103 1.1.0\nModel=%u\n",
              rig_strvfo(vfoA), freqA, modeAstr, (int)widthA, rxa, txa, rig_strvfo(vfoB),
@@ -9093,6 +9430,27 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
 
     ELAPSED2;
     RETURNFUNC2(RIG_OK);
+}
+
+/** Report VFO and split status without switching dual receivers. */
+int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
+{
+    if (CHECK_RIG_ARG(rig) || !response
+            || max_response_len < (int)sizeof("CRC=0x00000000\n"))
+    {
+        return -RIG_EINVAL;
+    }
+
+    if (!rig_has_hierarchical_vfos(rig))
+    {
+        return format_rig_info(rig, response, max_response_len);
+    }
+
+    response[0] = 0;
+    LOCK(1);
+    int ret = format_rig_info(rig, response, max_response_len);
+    LOCK(0);
+    return ret;
 }
 
 /**
@@ -9117,7 +9475,6 @@ int HAMLIB_API rig_get_vfo_info(RIG *rig, vfo_t vfo, freq_t *freq,
 {
     int retval;
     struct rig_cache_snapshot snapshot;
-    struct rig_cache_routing_snapshot routing;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s\n", __func__, rig_strvfo(vfo));
 
@@ -9149,7 +9506,7 @@ int HAMLIB_API rig_get_vfo_info(RIG *rig, vfo_t vfo, freq_t *freq,
     int justOnceB = (vfo & (RIG_VFO_B | RIG_VFO_SUB))
                     && (snapshot.modeMainB == RIG_MODE_NONE);
 
-    if (allTheTimeA || allTheTimeB || justOnceB)
+    if (rig_has_hierarchical_vfos(rig) || allTheTimeA || allTheTimeB || justOnceB)
     {
         HAMLIB_TRACE;
         retval = rig_get_mode(rig, vfo, mode, width);
@@ -9166,12 +9523,11 @@ int HAMLIB_API rig_get_vfo_info(RIG *rig, vfo_t vfo, freq_t *freq,
         *width = snapshot.widthMainA;
     }
 
-    rig_get_cache_routing_snapshot(rig, &routing);
-    *satmode = routing.satmode;
     // we should only need to ask for VFO_CURR to minimize display swapping
     HAMLIB_TRACE;
     vfo_t tx_vfo;
     retval = rig_get_split_vfo(rig, RIG_VFO_CURR, split, &tx_vfo);
+    *satmode = rig_get_cache_satmode(rig);
 
     if (retval != RIG_OK)
     {

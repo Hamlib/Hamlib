@@ -209,12 +209,12 @@ static vfo_t resolve_scope_locked(RIG *rig, vfo_t vfo, vfo_t current)
     case RIG_VFO_B:
         if (current & (main_pair | RIG_VFO_MAIN))
         {
-            return vfo == RIG_VFO_A ? RIG_VFO_MAIN_A : RIG_VFO_MAIN_B;
+            return rig_vfo_on_receiver(RIG_VFO_MAIN, vfo);
         }
 
         if (current & (sub_pair | RIG_VFO_SUB))
         {
-            return vfo == RIG_VFO_A ? RIG_VFO_SUB_A : RIG_VFO_SUB_B;
+            return rig_vfo_on_receiver(RIG_VFO_SUB, vfo);
         }
 
         return vfo == RIG_VFO_A ? RIG_VFO_MAIN_A | RIG_VFO_SUB_A
@@ -840,6 +840,30 @@ void rig_get_cache_split(RIG *rig, split_t *split, vfo_t *split_vfo,
     *split_vfo = cachep->split_vfo;
     *cache_ms = elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_GET);
     *timeout_ms = cachep->timeout_ms;
+    rig_cache_unlock(rig);
+}
+
+/* A band exchange moves both registers and their A/B selection. */
+void rig_cache_band_exchange(RIG *rig)
+{
+    struct rig_cache_routing_snapshot routing;
+    rig_cache_lock(rig);
+    struct rig_cache *cache = CACHE(rig);
+    rig_get_cache_routing_snapshot_locked(rig, &routing);
+    vfo_t current = rig_vfo_receiver(routing.current_vfo);
+
+    if (!current) { current = RIG_VFO_CURR; }
+
+    routing.current_vfo = current;
+    routing.rx_vfo = cache->satmode ? RIG_VFO_MAIN : current;
+    routing.tx_vfo = cache->satmode ? RIG_VFO_SUB :
+                     routing.split ? RIG_VFO_OTHER : current;
+    routing.split_vfo = routing.tx_vfo;
+    rig_publish_routing_state_locked(rig, ROUTING_CURRENT | ROUTING_RX
+                                     | ROUTING_TX | ROUTING_SPLIT, &routing);
+    invalidate_scope_locked(rig, VFO_DUAL, true, true);
+    elapsed_ms(&cache->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
+    elapsed_ms(&cache->time_split, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
 }
 

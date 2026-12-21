@@ -108,6 +108,36 @@ static inline bool rig_has_hierarchical_vfos(RIG *rig)
     return VFO_HAS_DUAL && !(STATE(rig)->vfo_list & RIG_VFO_C);
 }
 
+static inline vfo_t rig_vfo_receiver(vfo_t vfo)
+{
+    if (vfo & (RIG_VFO_MAIN | RIG_VFO_MAIN_A | RIG_VFO_MAIN_B))
+    {
+        return RIG_VFO_MAIN;
+    }
+
+    if (vfo & (RIG_VFO_SUB | RIG_VFO_SUB_A | RIG_VFO_SUB_B))
+    {
+        return RIG_VFO_SUB;
+    }
+
+    return RIG_VFO_NONE;
+}
+
+static inline vfo_t rig_vfo_on_receiver(vfo_t band, vfo_t letter)
+{
+    if (band == RIG_VFO_MAIN)
+    {
+        return letter == RIG_VFO_A ? RIG_VFO_MAIN_A : RIG_VFO_MAIN_B;
+    }
+
+    if (band == RIG_VFO_SUB)
+    {
+        return letter == RIG_VFO_A ? RIG_VFO_SUB_A : RIG_VFO_SUB_B;
+    }
+
+    return letter;
+}
+
 /* Function templates
  * Does not include those marked as part of HAMLIB_API
  */
@@ -129,6 +159,7 @@ void rig_get_cached_vfo(RIG *rig, vfo_t *vfo, int *cache_ms,
 void rig_set_cache_ptt(RIG *rig, ptt_t ptt);
 void rig_invalidate_cache_ptt(RIG *rig);
 void rig_invalidate_cache(RIG *rig);
+void rig_cache_band_exchange(RIG *rig);
 void rig_get_cache_ptt(RIG *rig, ptt_t *ptt, int *cache_ms,
                        int *timeout_ms);
 void rig_set_cache_split(RIG *rig, split_t split, vfo_t split_vfo);

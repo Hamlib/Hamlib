@@ -552,6 +552,17 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         return -RIG_ENAVAIL;
     }
 
+    if (func == RIG_FUNC_SATMODE && rig_has_hierarchical_vfos(rig))
+    {
+        rig_lock(rig, 1);
+        retcode = caps->set_func(rig, RIG_VFO_CURR, func, status);
+
+        if (retcode == RIG_OK) { rig_set_cache_satmode(rig, status != 0); }
+
+        rig_lock(rig, 0);
+        return retcode;
+    }
+
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
             || (caps->rig_model == RIG_MODEL_K4
                 && (func == RIG_FUNC_MUTE || func == RIG_FUNC_NB))
@@ -626,6 +637,17 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     if (caps->get_func == NULL || !rig_has_get_func(rig, func))
     {
         return -RIG_ENAVAIL;
+    }
+
+    if (func == RIG_FUNC_SATMODE && rig_has_hierarchical_vfos(rig))
+    {
+        rig_lock(rig, 1);
+        retcode = caps->get_func(rig, RIG_VFO_CURR, func, status);
+
+        if (retcode == RIG_OK) { rig_set_cache_satmode(rig, *status != 0); }
+
+        rig_lock(rig, 0);
+        return retcode;
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
