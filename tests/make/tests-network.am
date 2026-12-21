@@ -32,6 +32,14 @@ testnetrigctllocale.sh:
 	echo './testnetrigctl --locale' > testnetrigctllocale.sh
 	chmod +x ./testnetrigctllocale.sh
 
+check_PROGRAMS += testnetrigctlvfo
+TESTS += testnetrigctlvfo
+testnetrigctlvfo_SOURCES = testnetrigctlvfo.c testicomdual.c testicomdual.h \
+	testicomsock.c testicomsock.h
+testnetrigctlvfo_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testnetrigctlvfo_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
+EXTRA_testnetrigctlvfo_DEPENDENCIES = rigctld$(EXEEXT)
+
 check_PROGRAMS += testrigctlprotocol
 TESTS += testrigctlprotocol
 testrigctlprotocol_LDADD = $(LDADD)

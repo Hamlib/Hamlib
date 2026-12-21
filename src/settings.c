@@ -44,6 +44,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "rig_internal.h"
 #include "cal.h"
 #include "misc.h"
 
@@ -93,23 +94,17 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     }
 
     rig_lock(rig, 1);
-    if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+
+    if (level == RIG_LEVEL_KEYSPD && STATE(rig)->morse_data_handler_priv_data
+            && (rig_has_hierarchical_vfos(rig)
+                || rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_LEVEL)))
     {
+        extern int morse_data_handler_set_keyspd(RIG * rig, int keyspd);
+        morse_data_handler_set_keyspd(rig, val.i);
+    }
 
-        if (level == RIG_LEVEL_KEYSPD && STATE(rig)->morse_data_handler_priv_data != NULL)
-        {
-            /* morse_data_handler_priv_data is only ever allocated by
-               morse_data_handler_start() (send_morse()/morse-over-data
-               path) - calling into it unconditionally here null-derefs
-               and crashes for any backend/session that supports
-               RIG_LEVEL_KEYSPD but never started that subsystem, which is
-               the common case for a plain rig_set_level() call. */
-            extern int morse_data_handler_set_keyspd(RIG * rig, int keyspd);
-            morse_data_handler_set_keyspd(rig, val.i);
-        }
-
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_LEVEL))
+    {
         retcode = caps->set_level(rig, vfo, level, val);
         rig_lock(rig, 0);
         return retcode;
@@ -121,8 +116,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -131,7 +125,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     }
 
     retcode = caps->set_level(rig, vfo, level, val);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
     rig_lock(rig, 0);
     return retcode;
 }
@@ -209,9 +203,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     }
 
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_LEVEL))
     {
         retcode = caps->get_level(rig, vfo, level, val);
         rig_lock(rig, 0);
@@ -224,8 +216,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -234,7 +225,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     }
 
     retcode = caps->get_level(rig, vfo, level, val);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
     rig_lock(rig, 0);
     return retcode;
 }
@@ -552,11 +543,20 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
+    if (func == RIG_FUNC_SATMODE && rig_has_hierarchical_vfos(rig))
+    {
+        rig_lock(rig, 1);
+        retcode = caps->set_func(rig, RIG_VFO_CURR, func, status);
+
+        if (retcode == RIG_OK) { rig_set_cache_satmode(rig, status != 0); }
+
+        rig_lock(rig, 0);
+        return retcode;
+    }
+
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_FUNC)
             || (caps->rig_model == RIG_MODEL_K4
-                && (func == RIG_FUNC_MUTE || func == RIG_FUNC_NB))
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+                && (func == RIG_FUNC_MUTE || func == RIG_FUNC_NB)))
     {
 
         return caps->set_func(rig, vfo, func, status);
@@ -573,8 +573,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -582,7 +581,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     }
 
     retcode = caps->set_func(rig, vfo, func, status);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }
@@ -628,11 +627,20 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
+    if (func == RIG_FUNC_SATMODE && rig_has_hierarchical_vfos(rig))
+    {
+        rig_lock(rig, 1);
+        retcode = caps->get_func(rig, RIG_VFO_CURR, func, status);
+
+        if (retcode == RIG_OK) { rig_set_cache_satmode(rig, *status != 0); }
+
+        rig_lock(rig, 0);
+        return retcode;
+    }
+
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_FUNC)
             || (caps->rig_model == RIG_MODEL_K4
-                && (func == RIG_FUNC_NB || func == RIG_FUNC_VOX))
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+                && (func == RIG_FUNC_NB || func == RIG_FUNC_VOX)))
     {
 
         return caps->get_func(rig, vfo, func, status);
@@ -643,8 +651,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -652,7 +659,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     }
 
     retcode = caps->get_func(rig, vfo, func, status);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }
@@ -696,9 +703,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_LEVEL))
     {
 
         return caps->set_ext_level(rig, vfo, token, val);
@@ -709,8 +714,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -718,7 +722,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
     }
 
     retcode = caps->set_ext_level(rig, vfo, token, val);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }
@@ -762,9 +766,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_LEVEL))
     {
 
         return caps->get_ext_level(rig, vfo, token, val);
@@ -775,8 +777,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -784,7 +785,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
     }
 
     retcode = caps->get_ext_level(rig, vfo, token, val);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }
@@ -827,9 +828,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_FUNC))
     {
 
         return caps->set_ext_func(rig, vfo, token, status);
@@ -840,8 +839,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -849,7 +847,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
     }
 
     retcode = caps->set_ext_func(rig, vfo, token, status);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }
@@ -893,9 +891,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
         return -RIG_ENAVAIL;
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_FUNC))
     {
 
         return caps->get_ext_func(rig, vfo, token, status);
@@ -906,8 +902,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
         return -RIG_ENTARGET;
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -915,7 +910,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
     }
 
     retcode = caps->get_ext_func(rig, vfo, token, status);
-    caps->set_vfo(rig, curr_vfo);
+    retcode = rig_finish_setting(rig, curr_vfo, retcode);
 
     return retcode;
 }

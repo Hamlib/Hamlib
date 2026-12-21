@@ -43,11 +43,14 @@
 #include "misc.h"
 #include "event.h"
 #include "cache.h"
+#include "rig_internal.h"
 
 // we automatically determine availability of the 1A 03 command
 enum { ENUM_1A_03_UNK, ENUM_1A_03_YES, ENUM_1A_03_NO };
 
 static int set_vfo_curr(RIG *rig, vfo_t vfo, vfo_t curr_vfo);
+static int icom_select_target(RIG *rig, vfo_t *vfo, vfo_t *restore);
+static int icom_restore_target(RIG *rig, vfo_t restore, int result);
 static int icom_set_default_vfo(RIG *rig);
 static int icom_get_spectrum_vfo(RIG *rig, vfo_t vfo, unsigned char *scope);
 static int icom_get_spectrum_edge_frequency_range(RIG *rig, vfo_t vfo,
@@ -685,6 +688,12 @@ int icom_init(RIG *rig)
 
     // Reset 0x25/0x26 command detection for the rigs that may support it
     icom_set_x25x26_ability(rig, -1);
+
+    if (VFO_HAS_DUAL)
+    {
+        rig_set_vfo_hooks(rig, icom_select_target, icom_restore_target,
+                          RIG_IS_IC9700 ? icom_get_vfo : NULL);
+    }
 
     RETURNFUNC(RIG_OK);
 }
@@ -1456,6 +1465,12 @@ static int icom_get_tx_freq(RIG *rig, int *ack_len, unsigned char *ackbuf,
 
     if (retval == RIG_OK)
     {
+        if (VFO_HAS_DUAL && (*ack_len != 7 || ackbuf[0] != C_CTL_PTT
+                             || ackbuf[1] != S_RD_TX_FREQ))
+        {
+            return -RIG_EPROTO;
+        }
+
         *freqbuf_offset = 2;
     }
 
@@ -1465,6 +1480,281 @@ static int icom_get_tx_freq(RIG *rig, int *ack_len, unsigned char *ackbuf,
     }
 
     return retval;
+}
+
+static vfo_t icom_letter(vfo_t vfo)
+{
+    if (vfo & (RIG_VFO_A | RIG_VFO_MAIN_A | RIG_VFO_SUB_A))
+    {
+        return RIG_VFO_A;
+    }
+
+    if (vfo & (RIG_VFO_B | RIG_VFO_MAIN_B | RIG_VFO_SUB_B))
+    {
+        return RIG_VFO_B;
+    }
+
+    return RIG_VFO_NONE;
+}
+
+/* Temporary selections must not publish a new current VFO. */
+static int icom_select_register(RIG *rig, vfo_t vfo)
+{
+    unsigned char ackbuf[MAXFRAMELEN];
+    int ack_len = sizeof(ackbuf);
+    int subcmd, retval;
+
+    switch (vfo)
+    {
+    case RIG_VFO_MAIN: subcmd = S_MAIN; break;
+
+    case RIG_VFO_SUB: subcmd = S_SUB; break;
+
+    case RIG_VFO_A: subcmd = S_VFOA; break;
+
+    case RIG_VFO_B: subcmd = S_VFOB; break;
+
+    default: return -RIG_EINVAL;
+    }
+
+    retval = icom_transaction(rig, C_SET_VFO, subcmd, NULL, 0, ackbuf, &ack_len);
+
+    if (retval != RIG_OK) { return retval; }
+
+    return ack_len == 1 && ackbuf[0] == ACK ? RIG_OK : -RIG_EPROTO;
+}
+
+int ic9700_set_vfo(RIG *rig, vfo_t vfo)
+{
+    struct rig_cache_routing_snapshot routing;
+    vfo_t band, letter;
+    int retval;
+
+    if (vfo & (vfo - 1)) { return -RIG_EINVAL; }
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (routing.satmode)
+    {
+        if (vfo == RIG_VFO_A) { vfo = RIG_VFO_MAIN; }
+
+        if (vfo == RIG_VFO_B) { vfo = RIG_VFO_SUB; }
+
+        if (vfo != RIG_VFO_MAIN && vfo != RIG_VFO_SUB) { return -RIG_EINVAL; }
+    }
+
+    if (vfo == RIG_VFO_MEM) { return icom_set_vfo(rig, vfo); }
+
+    band = rig_vfo_receiver(vfo);
+    letter = icom_letter(vfo);
+
+    if (band == RIG_VFO_NONE && letter == RIG_VFO_NONE) { return -RIG_EINVAL; }
+
+    if (band != RIG_VFO_NONE)
+    {
+        retval = icom_select_register(rig, band);
+
+        if (retval != RIG_OK) { return retval; }
+    }
+
+    if (letter != RIG_VFO_NONE)
+    {
+        retval = icom_select_register(rig, letter);
+
+        if (retval != RIG_OK) { return retval; }
+
+        /* Older radios cannot query the band again after selecting A/B. */
+        if (band == RIG_VFO_NONE && !RIG_IS_IC9700)
+        {
+            vfo = rig_vfo_on_receiver(rig_vfo_receiver(routing.current_vfo), letter);
+        }
+    }
+
+    rig_set_current_vfo_state(rig, vfo);
+    return RIG_OK;
+}
+
+/* Receiver selection preserves the letter on each band. Only a letter
+ * change on the original band can require a separate letter restore. */
+static int icom_restore_target(RIG *rig, vfo_t restore, int result)
+{
+    if (restore != RIG_VFO_NONE)
+    {
+        int status;
+
+        if (!VFO_HAS_DUAL)
+        {
+            status = set_vfo_curr(rig, restore, rig_get_current_vfo_state(rig));
+            return result == RIG_OK ? status : result;
+        }
+
+        status = icom_select_register(rig, restore);
+
+        if (status != RIG_OK)
+        {
+            rig_set_current_vfo_state(rig, RIG_VFO_CURR);
+            rig_invalidate_cache(rig);
+
+            if (result == RIG_OK) { return status; }
+        }
+    }
+
+    return result;
+}
+
+/* 07 D2 reports the band, never its A/B selection. Avoid rig_set_vfo()
+ * here because it publishes the temporary target and probes its frequency. */
+static int icom_select_target(RIG *rig, vfo_t *vfo, vfo_t *restore)
+{
+    struct rig_cache_routing_snapshot routing;
+    vfo_t band, letter, active, previous;
+    int retval;
+
+    *restore = RIG_VFO_NONE;
+    rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (*vfo == RIG_VFO_CURR) { return RIG_OK; }
+
+    if (*vfo == RIG_VFO_MEM || routing.current_vfo == RIG_VFO_MEM)
+    {
+        return *vfo == routing.current_vfo ? RIG_OK : -RIG_ENAVAIL;
+    }
+
+    if (routing.satmode)
+    {
+        if (*vfo == RIG_VFO_A) { *vfo = RIG_VFO_MAIN; }
+
+        if (*vfo == RIG_VFO_B) { *vfo = RIG_VFO_SUB; }
+
+        if (*vfo & VFO_DUAL) { return -RIG_EINVAL; }
+    }
+
+    band = rig_vfo_receiver(*vfo);
+    letter = icom_letter(*vfo);
+    active = rig_vfo_receiver(routing.current_vfo);
+    previous = active ? icom_letter(routing.current_vfo) : RIG_VFO_NONE;
+
+    if (RIG_IS_IC9700 && (band || letter || active || *vfo == RIG_VFO_OTHER))
+    {
+        vfo_t observed;
+        retval = icom_get_vfo(rig, &observed);
+
+        if (retval != RIG_OK) { return retval; }
+
+        if (active != observed)
+        {
+            previous = RIG_VFO_NONE;
+            rig_set_current_vfo_state(rig, observed);
+            rig_invalidate_cache_vfo(rig);
+        }
+
+        active = observed;
+    }
+
+    if (*vfo == RIG_VFO_OTHER)
+    {
+        if (routing.satmode)
+        {
+            if (!active) { return -RIG_ENAVAIL; }
+
+            *vfo = band = active == RIG_VFO_MAIN ? RIG_VFO_SUB : RIG_VFO_MAIN;
+        }
+        else if (RIG_IS_IC9700 && active == RIG_VFO_MAIN)
+        {
+            /* 25/26 address the unselected letter on Main only. */
+            return RIG_OK;
+        }
+        else if (previous)
+        {
+            *vfo = letter = previous == RIG_VFO_A ? RIG_VFO_B : RIG_VFO_A;
+        }
+    }
+
+    if (!band && !letter) { return -RIG_ENAVAIL; }
+
+    if (band != RIG_VFO_NONE && band != active)
+    {
+        if (active == RIG_VFO_NONE || routing.ptt) { return -RIG_ENAVAIL; }
+
+        /* A lost acknowledgement can still mean the band changed. */
+        *restore = active;
+        retval = icom_select_register(rig, band);
+
+        if (retval != RIG_OK) { return retval; }
+
+        previous = RIG_VFO_NONE;
+    }
+
+    if (letter != RIG_VFO_NONE)
+    {
+        if (routing.ptt) { return -RIG_ENAVAIL; }
+
+        if (previous != RIG_VFO_NONE && previous != letter)
+        {
+            *restore = previous;
+        }
+
+        retval = icom_select_register(rig, letter);
+
+        /* A temporary selection on the other receiver is never current. */
+        if (*restore == RIG_VFO_NONE && active)
+        {
+            rig_set_current_vfo_state(rig, retval == RIG_OK
+                                      ? rig_vfo_on_receiver(active, letter) : active);
+        }
+
+        return retval;
+    }
+
+    return RIG_OK;
+}
+
+/* A rejected current-frequency write can mean the other receiver owns
+ * the requested band. Exchange only for a confirmed change of band. */
+static int icom_write_dual_freq(RIG *rig, vfo_t vfo, freq_t freq,
+                                unsigned char *data, int len)
+{
+    struct rig_cache_routing_snapshot routing;
+    int other = vfo == RIG_VFO_OTHER;
+    unsigned char ack[MAXFRAMELEN];
+    int ack_len = sizeof(ack);
+    int ret = icom_transaction(rig, other ? C_SEND_SEL_FREQ : C_SET_FREQ,
+                               other ? 1 : -1, data, len, ack, &ack_len);
+
+    if (ret == RIG_OK)
+    {
+        return ack_len == 1 && ack[0] == ACK ? RIG_OK : -RIG_EPROTO;
+    }
+
+    if (ret != -RIG_ERJCTED || vfo != RIG_VFO_CURR) { return ret; }
+
+    rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (routing.ptt || routing.satmode || routing.current_vfo == RIG_VFO_MEM
+            || !rig_has_vfo_op(rig, RIG_OP_XCHG)
+            || !rig_get_range(STATE(rig)->rx_range_list, freq, RIG_MODE_ALL)
+            || !icom_band_changing(rig, freq))
+    {
+        return ret;
+    }
+
+    ret = rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG);
+
+    if (ret != RIG_OK) { return ret; }
+
+    ack_len = sizeof(ack);
+    ret = icom_transaction(rig, C_SET_FREQ, -1, data, len, ack, &ack_len);
+
+    if (ret == RIG_OK && (ack_len != 1 || ack[0] != ACK)) { ret = -RIG_EPROTO; }
+
+    if (ret != RIG_OK)
+    {
+        int rollback = rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG);
+
+        if (rollback != RIG_OK) { return rollback; }
+    }
+
+    return ret;
 }
 
 /*
@@ -1479,7 +1769,6 @@ int icom_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     int freq_len, ack_len = sizeof(ackbuf), retval;
     int check_ack = 0;
     int cmd, subcmd = -1;
-    int force_vfo_swap = 0;
     vfo_t current_vfo = rig_get_current_vfo_state(rig);
     vfo_t vfo_save = current_vfo;
     freq_t curr_freq;
@@ -1489,16 +1778,26 @@ int icom_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     rig_debug(RIG_DEBUG_VERBOSE, "%s called %s=%" PRIfreq "\n", __func__,
               rig_strvfo(vfo), freq);
 
-    // Icom 0x25 command can only manipulate VFO A/B *or* VFO Main/Sub frequencies.
-    // With (usually satellite-capable) rigs that have Main/Sub + A/B for each,
-    // Sub receiver frequencies must be manipulated using non-targetable commands.
-    if (VFO_HAS_MAIN_SUB_A_B_ONLY && (vfo == RIG_VFO_SUB || vfo == RIG_VFO_SUB_A
-                                      || vfo == RIG_VFO_SUB_B))
+    if (VFO_HAS_DUAL)
     {
-        force_vfo_swap = 1;
+        vfo_t restore;
+        freq_len = priv->civ_731_mode && current_vfo != RIG_VFO_MEM ? 4 : 5;
+
+        /* Four BCD bytes cannot represent the VHF/UHF hundreds digit. */
+        if (freq_len == 4 && freq >= MHz(100)) { RETURNFUNC2(-RIG_EDOM); }
+
+        retval = icom_select_target(rig, &vfo, &restore);
+
+        if (retval == RIG_OK)
+        {
+            to_bcd(freqbuf, freq, freq_len * 2);
+            retval = icom_write_dual_freq(rig, vfo, freq, freqbuf, freq_len);
+        }
+
+        RETURNFUNC2(icom_restore_target(rig, restore, retval));
     }
 
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_FREQ) || force_vfo_swap)
+    if (!(rs->targetable_vfo & RIG_TARGETABLE_FREQ))
     {
         // Switch to the desired VFO (if needed) if frequency is not targetable
         HAMLIB_TRACE;
@@ -1529,15 +1828,14 @@ int icom_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     to_bcd(freqbuf, freq, freq_len * 2);
 
-    if ((rs->targetable_vfo & RIG_TARGETABLE_FREQ) && !force_vfo_swap)
+    if (rs->targetable_vfo & RIG_TARGETABLE_FREQ)
     {
         cmd = C_SEND_SEL_FREQ;
         subcmd = icom_get_vfo_number_x25x26(rig, vfo);
         retval = icom_set_freq_x25(rig, vfo, freq, freq_len, freqbuf);
     }
 
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_FREQ) || retval == -RIG_ENAVAIL
-            || force_vfo_swap)
+    if (!(rs->targetable_vfo & RIG_TARGETABLE_FREQ) || retval == -RIG_ENAVAIL)
     {
         cmd = C_SET_FREQ;
         subcmd = -1;
@@ -1652,7 +1950,7 @@ int icom_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
 /*
  * icom_get_freq
- * Assumes rig!=NULL, STATE(rig)->priv!=NULL, freq!=NULL, Main=VFOA, Sub=VFOB
+ * Assumes rig!=NULL, STATE(rig)->priv!=NULL, freq!=NULL
  * Note: old rig may return less than 4/5 bytes for get_freq
  */
 int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
@@ -1665,7 +1963,6 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     int freqbuf_offset = 1;
     int retval = RIG_OK;
     int civ_731_mode_save = 0;
-    int force_vfo_swap = 0;
     int probing_x25 = 0;
     vfo_t current_vfo = rig_get_current_vfo_state(rig);
     vfo_t vfo_save = current_vfo;
@@ -1678,7 +1975,7 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         icom_get_usb_echo_off(rig);
     }
 
-    if (vfo == RIG_VFO_MEM && (priv->civ_731_mode || RIG_IS_IC706))
+    if (!VFO_HAS_DUAL && vfo == RIG_VFO_MEM && (priv->civ_731_mode || RIG_IS_IC706))
     {
         // Memory channels have always 5-byte frequency
         rig_debug(RIG_DEBUG_TRACE, "%s: VFO=MEM so turning off civ_731\n", __func__);
@@ -1694,6 +1991,8 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
         // Attempt to read the transmit frequency directly to avoid VFO swapping
         retval = icom_get_tx_freq(rig, &freq_len, freqbuf, &freqbuf_offset);
+
+        if (VFO_HAS_DUAL && RIG_IS_IC9700 && retval != RIG_OK) { return retval; }
 
         if (retval == RIG_OK)
         {
@@ -1724,16 +2023,32 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: using vfo=%s\n", __func__,
               rig_strvfo(vfo));
 
-    // Icom 0x25 command can only manipulate VFO A/B *or* VFO Main/Sub frequencies.
-    // With (usually satellite-capable) rigs that have Main/Sub + A/B for each,
-    // Sub receiver frequencies must be manipulated using non-targetable commands.
-    if (VFO_HAS_MAIN_SUB_A_B_ONLY && (vfo == RIG_VFO_SUB || vfo == RIG_VFO_SUB_A
-                                      || vfo == RIG_VFO_SUB_B))
+    if (VFO_HAS_DUAL)
     {
-        force_vfo_swap = 1;
+        vfo_t restore;
+        retval = icom_select_target(rig, &vfo, &restore);
+
+        if (retval == RIG_OK)
+        {
+            int other = vfo == RIG_VFO_OTHER;
+            int bytes = priv->civ_731_mode && current_vfo != RIG_VFO_MEM ? 4 : 5;
+            int cmd = other ? C_SEND_SEL_FREQ : C_RD_FREQ;
+            retval = icom_transaction(rig, cmd, other ? 1 : -1, NULL, 0,
+                                      freqbuf, &freq_len);
+
+            if (retval == RIG_OK && (freq_len != 1 + bytes + other || freqbuf[0] != cmd
+                                     || (other && freqbuf[1] != 1)))
+            {
+                retval = -RIG_EPROTO;
+            }
+
+            if (retval == RIG_OK) { *freq = from_bcd(freqbuf + 1 + other, bytes * 2); }
+        }
+
+        return icom_restore_target(rig, restore, retval);
     }
 
-    if ((rs->targetable_vfo & RIG_TARGETABLE_FREQ) && !force_vfo_swap)
+    if (rs->targetable_vfo & RIG_TARGETABLE_FREQ)
     {
         probing_x25 = priv->x25cmdfails < 0
                       && !priv_caps->x25x26_always;
@@ -1757,8 +2072,7 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     // If the command 0x25 is not supported, swap VFO (if required) and read the frequency
     if (!(rs->targetable_vfo & RIG_TARGETABLE_FREQ)
             || retval == -RIG_ENAVAIL
-            || (probing_x25 && retval == -RIG_ERJCTED)
-            || force_vfo_swap)
+            || (probing_x25 && retval == -RIG_ERJCTED))
     {
         freqbuf_offset = 1;
         HAMLIB_TRACE;
@@ -2286,6 +2600,12 @@ static int icom_get_mode_x26(RIG *rig, vfo_t vfo, int *mode_len,
               "%s: mode_len=%d, modebuf=%02x %02x %02x %02x %02x\n", __func__, *mode_len,
               modebuf[0], modebuf[1], modebuf[2], modebuf[3], modebuf[4]);
 
+    if (VFO_HAS_DUAL && (*mode_len != 5 || modebuf[0] != C_SEND_SEL_MODE
+                         || modebuf[1] != vfo_number))
+    {
+        return -RIG_EPROTO;
+    }
+
     priv->filter = modebuf[4];
     return RIG_OK;
 }
@@ -2302,14 +2622,17 @@ static int icom_set_mode_x26(RIG *rig, vfo_t vfo, rmode_t mode,
     int ack_len = sizeof(ackbuf);
     int buf_len = 3;
     int mode_len;
-    unsigned char mode_buf[5];
+    unsigned char mode_buf[MAXFRAMELEN];
 
     if (priv->x26cmdfails > 0 && !priv_caps->x25x26_always)
     {
         return -RIG_ENAVAIL;
     }
 
-    icom_get_mode_x26(rig, vfo, &mode_len, mode_buf);
+    retval = icom_get_mode_x26(rig, vfo, &mode_len, mode_buf);
+
+    if (VFO_HAS_DUAL && retval != RIG_OK) { return retval; }
+
     buf[0] = icom_mode;
     buf[1] = datamode;
     // Skip filter selection, because at least IC-7300 has a bug defaulting to filter 2 when changing mode
@@ -2409,6 +2732,8 @@ static int icom_set_mode_x26(RIG *rig, vfo_t vfo, rmode_t mode,
         priv->x26cmdfails = (retval == RIG_OK) ? 0 : 1;
     }
 
+    if (VFO_HAS_DUAL && retval != RIG_OK) { return retval; }
+
     if ((retval = icom_check_ack(ack_len, ackbuf)) != RIG_OK)
     {
         return retval;
@@ -2417,10 +2742,35 @@ static int icom_set_mode_x26(RIG *rig, vfo_t vfo, rmode_t mode,
     return RIG_OK;
 }
 
-/*
- * icom_set_mode
- */
-int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+static int icom_prepare_mode(RIG *rig, vfo_t *vfo, vfo_t *restore,
+                             int *force_vfo_swap)
+{
+    if (VFO_HAS_DUAL)
+    {
+        int status = icom_select_target(rig, vfo, restore);
+        *force_vfo_swap = *vfo != RIG_VFO_OTHER;
+        return status;
+    }
+
+    *restore = RIG_VFO_NONE;
+    *force_vfo_swap = 0;
+
+    if (!(STATE(rig)->targetable_vfo & RIG_TARGETABLE_MODE))
+    {
+        vfo_t current = rig_get_current_vfo_state(rig);
+        int status = set_vfo_curr(rig, *vfo, current);
+
+        if (status == RIG_OK) { *restore = current; }
+
+        return status;
+    }
+
+    return RIG_OK;
+}
+
+static int icom_set_mode_target(RIG *rig, vfo_t vfo, rmode_t mode,
+                                pbwidth_t width,
+                                int force_vfo_swap)
 {
     struct rig_state *rs = STATE(rig);
     const struct icom_priv_data *priv = rs->priv;
@@ -2434,53 +2784,25 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     int is_data_mode = 0;
     unsigned char dm_sub_cmd =
         RIG_IS_IC7200  ? 0x04 : S_MEM_DATA_MODE;
-    int force_vfo_swap = 0;
-    vfo_t vfo_save = rig_get_current_vfo_state(rig);
 
     ENTERFUNC;
 
-    // Icom 0x26 command can only manipulate VFO A/B *or* VFO Main/Sub modes.
-    // With (usually satellite-capable) rigs that have Main/Sub + A/B for each,
-    // Sub receiver modes must be manipulated using non-targetable commands.
-    if (VFO_HAS_MAIN_SUB_A_B_ONLY && (vfo == RIG_VFO_SUB || vfo == RIG_VFO_SUB_A
-                                      || vfo == RIG_VFO_SUB_B))
-    {
-        force_vfo_swap = 1;
-    }
-
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-    {
-        retval = set_vfo_curr(
-                     rig, vfo, rig_get_current_vfo_state(rig));
-
-        if (retval != RIG_OK)
-        {
-            RETURNFUNC(retval);
-        }
-    }
+    /* The outer call owns selection until the last filter/data write. */
+    if (force_vfo_swap) { vfo = RIG_VFO_CURR; }
 
     if (!priv_caps->data_mode_supported)
     {
         // Use legacy command to set mode if data mode is not supported
         retval = icom_set_mode_without_data(rig, vfo, mode, width);
 
-        if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-        {
-            int retval2 = set_vfo_curr(
-                              rig, vfo_save, rig_get_current_vfo_state(rig));
-
-            if (retval == RIG_OK)
-            {
-                retval = retval2;
-            }
-        }
-
         RETURNFUNC(retval);
     }
 
     // Do nothing if current mode and width is not changing
     // Reading mode also sets priv->filter to current filter choice
-    retval = rig_get_mode(rig, vfo, &current_mode, &current_width);
+    retval = VFO_HAS_DUAL
+             ? icom_get_mode(rig, vfo, &current_mode, &current_width)
+             : rig_get_mode(rig, vfo, &current_mode, &current_width);
 
     if (retval != RIG_OK)
     {
@@ -2609,7 +2931,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                                            width);
             }
 
-            if (retval != RIG_OK)
+            if (retval != RIG_OK && (!VFO_HAS_DUAL || force_vfo_swap))
             {
                 HAMLIB_TRACE;
                 retval =
@@ -2639,6 +2961,8 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         }
     }
 
+    if (VFO_HAS_DUAL && retval != RIG_OK) { RETURNFUNC(retval); }
+
     // no change and not setting filter number either
     if (width <= 3)
     {
@@ -2658,15 +2982,29 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                   __func__);
     }
 
-    int retval2 = set_vfo_curr(
-                      rig, vfo_save, rig_get_current_vfo_state(rig));
+    RETURNFUNC(retval);
+}
+
+int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    vfo_t restore;
+    int force_vfo_swap;
+    int retval;
+
+    retval = icom_prepare_mode(rig, &vfo, &restore, &force_vfo_swap);
+
+    /* Unselected addressing cannot change the selected DSP width. */
+    if (retval == RIG_OK && VFO_HAS_DUAL && vfo == RIG_VFO_OTHER && width > 3)
+    {
+        retval = -RIG_ENAVAIL;
+    }
 
     if (retval == RIG_OK)
     {
-        retval = retval2;
+        retval = icom_set_mode_target(rig, vfo, mode, width, force_vfo_swap);
     }
 
-    RETURNFUNC(retval);
+    return icom_restore_target(rig, restore, retval);
 }
 
 /*
@@ -2713,8 +3051,8 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
             modebuf[2] = modebuf[4]; // copy filter to 2-byte format
             mode_len = 2;
         }
-        else if (retval == -RIG_ENAVAIL
-                 || (probing_x26 && retval == -RIG_ERJCTED))
+        else if (!VFO_HAS_DUAL && (retval == -RIG_ENAVAIL
+                                   || (probing_x26 && retval == -RIG_ERJCTED)))
         {
             retval = icom_transaction(rig, C_RD_MODE, -1, NULL, 0, modebuf, &mode_len);
         }
@@ -2729,7 +3067,18 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
         RETURNFUNC2(retval);
     }
 
-    if (--mode_len == 3)
+    if (VFO_HAS_DUAL && force_vfo_swap)
+    {
+        if ((mode_len != 2 && mode_len != 3) || modebuf[0] != C_RD_MODE)
+        {
+            RETURNFUNC2(-RIG_EPROTO);
+        }
+
+        /* 04 returns the selected filter after the mode byte. */
+        *width = priv_data->filter = mode_len == 3 ? modebuf[2] : 1;
+        mode_len--;
+    }
+    else if (--mode_len == 3)
     {
         priv_data->filter = modebuf[2];
         rig_debug(RIG_DEBUG_TRACE,
@@ -2803,7 +3152,7 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
 
     pbwidth_t filter_width = 1;
 
-    if (vfo == rig_get_current_vfo_state(rig))
+    if ((VFO_HAS_DUAL && force_vfo_swap) || vfo == rig_get_current_vfo_state(rig))
     {
         if (!((RIG_IS_IC7300 || RIG_IS_IC7300MK2 || RIG_IS_IC9700 || RIG_IS_IC705) &&
 	      (*mode == RIG_MODE_FM || *mode == RIG_MODE_PKTFM))) // can't do this in FM mode
@@ -2847,7 +3196,9 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
 /*
  * icom_get_mode
  */
-int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
+static int icom_get_mode_target(RIG *rig, vfo_t vfo, rmode_t *mode,
+                                pbwidth_t *width,
+                                int force_vfo_swap)
 {
     struct rig_state *rs = STATE(rig);
     struct icom_priv_data *priv = rs->priv;
@@ -2855,32 +3206,10 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     unsigned char databuf[MAXFRAMELEN];
     int data_len, retval;
     unsigned char dm_sub_cmd = RIG_IS_IC7200 ? 0x04 : S_MEM_DATA_MODE;
-    int force_vfo_swap = 0;
-    vfo_t vfo_save = rig_get_current_vfo_state(rig);
 
     ENTERFUNC2;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s\n", __func__, rig_strvfo(vfo));
-
-    // Icom 0x26 command can only manipulate VFO A/B *or* VFO Main/Sub modes.
-    // With (usually satellite-capable) rigs that have Main/Sub + A/B for each,
-    // Sub receiver modes must be manipulated using non-targetable commands.
-    if (VFO_HAS_MAIN_SUB_A_B_ONLY && (vfo == RIG_VFO_SUB || vfo == RIG_VFO_SUB_A
-                                      || vfo == RIG_VFO_SUB_B))
-    {
-        force_vfo_swap = 1;
-    }
-
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-    {
-        retval = set_vfo_curr(
-                     rig, vfo, rig_get_current_vfo_state(rig));
-
-        if (retval != RIG_OK)
-        {
-            RETURNFUNC2(retval);
-        }
-    }
 
     retval = icom_get_mode_without_data(rig, vfo, mode, width, force_vfo_swap);
 
@@ -2894,17 +3223,6 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     // Do not query data mode state for rigs that do not support them
     if (!priv_caps->data_mode_supported)
     {
-        if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-        {
-            int retval2 = set_vfo_curr(
-                              rig, vfo_save, rig_get_current_vfo_state(rig));
-
-            if (retval == RIG_OK)
-            {
-                retval = retval2;
-            }
-        }
-
         RETURNFUNC2(retval);
     }
 
@@ -2933,7 +3251,7 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: protocol error (%#.2x), len=%d\n",
                           __func__, databuf[0], data_len);
-                RETURNFUNC2(-RIG_ERJCTED);
+                RETURNFUNC2(VFO_HAS_DUAL ? retval : -RIG_ERJCTED);
             }
         }
 
@@ -2990,18 +3308,23 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         break;
     }
 
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-    {
-        int retval2 = set_vfo_curr(
-                          rig, vfo_save, rig_get_current_vfo_state(rig));
+    RETURNFUNC2(retval);
+}
 
-        if (retval == RIG_OK)
-        {
-            retval = retval2;
-        }
+int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
+{
+    vfo_t restore;
+    int force_vfo_swap;
+    int retval;
+
+    retval = icom_prepare_mode(rig, &vfo, &restore, &force_vfo_swap);
+
+    if (retval == RIG_OK)
+    {
+        retval = icom_get_mode_target(rig, vfo, mode, width, force_vfo_swap);
     }
 
-    RETURNFUNC2(retval);
+    return icom_restore_target(rig, restore, retval);
 }
 
 /*
@@ -3052,6 +3375,12 @@ int icom_get_vfo(RIG *rig, vfo_t *vfo)
         rig_debug(RIG_DEBUG_ERR, "%s: error reading receiver/band selection: %s\n",
                   __func__, rigerror(retval));
         RETURNFUNC(retval);
+    }
+
+    if (ack_len != 3 || ackbuf[0] != C_SET_VFO || ackbuf[1] != S_BAND_SEL
+            || ackbuf[2] > 1)
+    {
+        RETURNFUNC(-RIG_EPROTO);
     }
 
     if (ackbuf[2] == 0)
@@ -5943,6 +6272,12 @@ static int icom_get_split_vfos_from_snapshot(
                   "%s: VFO_HAS_MAIN_SUB_ONLY, split=%d, rx=%s, tx=%s\n",
                   __func__, split, rig_strvfo(*rx_vfo), rig_strvfo(*tx_vfo));
     }
+    else if (VFO_HAS_DUAL)
+    {
+        *rx_vfo = routing->satmode ? RIG_VFO_MAIN : routing->current_vfo;
+        *tx_vfo = routing->satmode ? RIG_VFO_SUB :
+                  split == RIG_SPLIT_OFF ? *rx_vfo : effective_tx_vfo;
+    }
     else if (VFO_HAS_MAIN_SUB_A_B_ONLY)
     {
         int satmode = 0;
@@ -6028,6 +6363,13 @@ int icom_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo is now %s\n", __func__, rig_strvfo(vfo));
+
+    if (VFO_HAS_DUAL)
+    {
+        if (routing.ptt && RIG_IS_IC9700) { RETURNFUNC2(-RIG_ENAVAIL); }
+
+        RETURNFUNC2(icom_set_freq(rig, vfo, tx_freq));
+    }
 
     if (routing.current_vfo == RIG_VFO_NONE
             || routing.current_vfo == RIG_VFO_CURR)
@@ -6247,6 +6589,13 @@ int icom_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     rig_debug(RIG_DEBUG_VERBOSE, "%s curr_vfo=%s\n", __func__,
               rig_strvfo(routing.current_vfo));
 
+    if (VFO_HAS_DUAL)
+    {
+        if (routing.ptt && RIG_IS_IC9700) { vfo = RIG_VFO_TX; }
+
+        RETURNFUNC2(icom_get_freq(rig, vfo, tx_freq));
+    }
+
     if (routing.current_vfo == RIG_VFO_NONE)
     {
         HAMLIB_TRACE;
@@ -6399,8 +6748,8 @@ int icom_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
     ENTERFUNC;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if ((rs->targetable_vfo & RIG_TARGETABLE_MODE)
-            && routing.current_vfo != RIG_VFO_MEM)
+    if (VFO_HAS_DUAL || ((rs->targetable_vfo & RIG_TARGETABLE_MODE)
+                         && routing.current_vfo != RIG_VFO_MEM))
     {
         RETURNFUNC(icom_set_mode(rig, vfo, tx_mode, tx_width));
     }
@@ -6510,8 +6859,8 @@ int icom_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     ENTERFUNC;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if ((rs->targetable_vfo & RIG_TARGETABLE_MODE)
-            && routing.current_vfo != RIG_VFO_MEM)
+    if (VFO_HAS_DUAL || ((rs->targetable_vfo & RIG_TARGETABLE_MODE)
+                         && routing.current_vfo != RIG_VFO_MEM))
     {
         RETURNFUNC(icom_get_mode(rig, vfo, tx_mode, tx_width));
     }
@@ -6624,27 +6973,25 @@ int icom_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t tx_freq,
     // WSJT-X calls this function before turning on split mode
     if (vfo == RIG_VFO_CURR) { split_assumed = 1; }
 
-    if (routing.current_vfo == RIG_VFO_NONE)
+    if (!VFO_HAS_DUAL && routing.current_vfo == RIG_VFO_NONE)
     {
         HAMLIB_TRACE;
         icom_set_default_vfo(rig);
         rig_get_cache_routing_snapshot(rig, &routing);
     }
 
-    if (routing.current_vfo != RIG_VFO_MEM)
+    if (VFO_HAS_DUAL || (routing.current_vfo != RIG_VFO_MEM
+                         && (rs->targetable_vfo & RIG_TARGETABLE_FREQ)
+                         && (rs->targetable_vfo & RIG_TARGETABLE_MODE)))
     {
-        if ((rs->targetable_vfo & RIG_TARGETABLE_FREQ)
-                && (rs->targetable_vfo & RIG_TARGETABLE_MODE))
+        retval = icom_set_freq(rig, vfo, tx_freq);
+
+        if (retval != RIG_OK)
         {
-            retval = icom_set_freq(rig, vfo, tx_freq);
-
-            if (retval != RIG_OK)
-            {
-                RETURNFUNC2(retval);
-            }
-
-            RETURNFUNC2(icom_set_mode(rig, vfo, tx_mode, tx_width));
+            RETURNFUNC2(retval);
         }
+
+        RETURNFUNC2(icom_set_mode(rig, vfo, tx_mode, tx_width));
     }
 
     /* This method works also in memory mode(RIG_VFO_MEM) */
@@ -6797,20 +7144,18 @@ int icom_get_split_freq_mode(RIG *rig, vfo_t vfo, freq_t *tx_freq,
     ENTERFUNC;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if (routing.current_vfo != RIG_VFO_MEM)
+    if (VFO_HAS_DUAL || (routing.current_vfo != RIG_VFO_MEM
+                         && (rs->targetable_vfo & RIG_TARGETABLE_FREQ)
+                         && (rs->targetable_vfo & RIG_TARGETABLE_MODE)))
     {
-        if ((rs->targetable_vfo & RIG_TARGETABLE_FREQ)
-                && (rs->targetable_vfo & RIG_TARGETABLE_MODE))
+        retval = icom_get_freq(rig, vfo, tx_freq);
+
+        if (retval != RIG_OK)
         {
-            retval = icom_get_freq(rig, vfo, tx_freq);
-
-            if (retval != RIG_OK)
-            {
-                RETURNFUNC(retval);
-            }
-
-            RETURNFUNC(icom_get_mode(rig, vfo, tx_mode, tx_width));
+            RETURNFUNC(retval);
         }
+
+        RETURNFUNC(icom_get_mode(rig, vfo, tx_mode, tx_width));
     }
 
     /* This method works also in memory mode(RIG_VFO_MEM) */
@@ -6936,7 +7281,10 @@ int icom_set_split_vfo(RIG *rig, vfo_t rx_vfo, split_t split, vfo_t tx_vfo)
     {
         int satmode = 0;
         // Check SATMODE status, because it affects commands related to split
-        rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+        retval = rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+
+        if (VFO_HAS_DUAL && retval != RIG_OK) { RETURNFUNC2(retval); }
+
         rig_get_cache_routing_snapshot(rig, &routing);
 
         if ((tx_vfo == RIG_VFO_MAIN || tx_vfo == RIG_VFO_SUB)
@@ -6949,13 +7297,17 @@ int icom_set_split_vfo(RIG *rig, vfo_t rx_vfo, split_t split, vfo_t tx_vfo)
             // Split cannot be turned on in satmode, so return after enabling satmode
             RETURNFUNC2(retval);
         }
-        else if ((tx_vfo == RIG_VFO_A || tx_vfo == RIG_VFO_B)
-                 && routing.satmode)
+        else if ((tx_vfo == RIG_VFO_A || tx_vfo == RIG_VFO_B
+                  || (VFO_HAS_DUAL && (tx_vfo & VFO_DUAL))) && routing.satmode)
         {
             rig_debug(RIG_DEBUG_VERBOSE,
                       "%s: requesting split for VFO A/B and satmode is ON so turning satmode OFF\n",
                       __func__);
-            rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 0);
+            retval = rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 0);
+
+            if (VFO_HAS_DUAL && retval != RIG_OK) { RETURNFUNC2(retval); }
+
+            rig_get_cache_routing_snapshot(rig, &routing);
         }
         else if ((tx_vfo == RIG_VFO_MAIN || tx_vfo == RIG_VFO_SUB)
                  && routing.satmode && split == RIG_SPLIT_ON)
@@ -6969,7 +7321,10 @@ int icom_set_split_vfo(RIG *rig, vfo_t rx_vfo, split_t split, vfo_t tx_vfo)
         }
     }
 
-    if (routing.current_vfo != rx_vfo && rx_vfo != RIG_VFO_CURR)
+    bool select_rx = RIG_IS_IC9700 && split == RIG_SPLIT_ON
+                     && (rx_vfo == RIG_VFO_A || rx_vfo == RIG_VFO_B);
+
+    if (select_rx || (routing.current_vfo != rx_vfo && rx_vfo != RIG_VFO_CURR))
     {
         // Icom split command requires switching to the RX VFO first
         retval = rig_set_vfo(rig, rx_vfo);
@@ -6978,6 +7333,17 @@ int icom_set_split_vfo(RIG *rig, vfo_t rx_vfo, split_t split, vfo_t tx_vfo)
         {
             RETURNFUNC2(retval);
         }
+    }
+
+    /* A/B split must restore the RX letter only on its original band. */
+    if (select_rx && !rig_vfo_receiver(rig_get_current_vfo_state(rig)))
+    {
+        vfo_t band;
+        retval = icom_get_vfo(rig, &band);
+
+        if (retval != RIG_OK) { RETURNFUNC2(retval); }
+
+        rig_set_current_vfo_state(rig, rig_vfo_on_receiver(band, rx_vfo));
     }
 
     switch (split)
@@ -8544,7 +8910,8 @@ int icom_set_powerstat(RIG *rig, powerstat_t status)
                     rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
                 }
 
-                rig_set_current_vfo_state(rig, icom_current_vfo(rig));
+                rig_set_current_vfo_state(rig, VFO_HAS_DUAL ? RIG_VFO_CURR
+                                          : icom_current_vfo(rig));
                 rp->retry = retry_save;
                 rp->timeout_retry = timeout_retry_save;
                 RETURNFUNC2(retval);
@@ -8640,7 +9007,7 @@ int icom_get_powerstat(RIG *rig, powerstat_t *status)
         rp->retry = 0;
         rp->timeout_retry = 0;
 
-        retval = rig_get_freq(rig, RIG_VFO_A, &freq);
+        retval = rig_get_freq(rig, VFO_HAS_DUAL ? RIG_VFO_CURR : RIG_VFO_A, &freq);
 
         if (retval != RIG_OK)
         {
@@ -10160,38 +10527,15 @@ static int set_vfo_curr(RIG *rig, vfo_t vfo, vfo_t curr_vfo)
                   __func__, rig_strvfo(vfo));
     }
 
-    /* This method works also in memory mode(RIG_VFO_MEM) */
-    // first time we will set default to VFOA or Main as
-    // So if you ask for frequency or such without setting VFO first you'll get Main/VFOA
-    if (routing.current_vfo == RIG_VFO_NONE && vfo == RIG_VFO_CURR)
-    {
-        HAMLIB_TRACE;
-        icom_set_default_vfo(rig);
-    }
-    // asking for vfo_curr so give it to them
-    else if (routing.current_vfo != RIG_VFO_NONE && vfo == RIG_VFO_CURR)
-    {
-        rig_debug(RIG_DEBUG_TRACE, "%s: using curr_vfo=%s\n", __func__,
-                  rig_strvfo(routing.current_vfo));
-        vfo = routing.current_vfo;
-    }
-    // only need to set vfo if it's changed
-    else if (routing.current_vfo != vfo)
-    {
-        if (!(VFO_HAS_MAIN_SUB_A_B_ONLY && routing.split == RIG_SPLIT_OFF
-                && !routing.satmode
-                && vfo == RIG_VFO_SUB && routing.current_vfo == RIG_VFO_B))
-        {
-            rig_debug(RIG_DEBUG_TRACE, "%s: setting new vfo=%s\n", __func__,
-                      rig_strvfo(vfo));
-            HAMLIB_TRACE;
-            retval = rig_set_vfo(rig, vfo);
+    int same_side = !VFO_HAS_DUAL && VFO_HAS_MAIN_SUB_A_B_ONLY
+                    && routing.split == RIG_SPLIT_OFF && !routing.satmode
+                    && vfo == RIG_VFO_SUB && routing.current_vfo == RIG_VFO_B;
 
-            if (retval != RIG_OK)
-            {
-                RETURNFUNC2(retval);
-            }
-        }
+    if (routing.current_vfo != vfo && !same_side)
+    {
+        retval = rig_set_vfo(rig, vfo);
+
+        if (retval != RIG_OK) { RETURNFUNC2(retval); }
     }
 
     rig_debug(RIG_DEBUG_TRACE, "%s: curr_vfo now=%s\n", __func__,
@@ -10235,7 +10579,7 @@ static int icom_get_spectrum_vfo(RIG *rig, vfo_t vfo, unsigned char *scope)
         {
             sub_scope |= RIG_VFO_B;
         }
-        else if (VFO_HAS_MAIN_SUB_A_B_ONLY && !(vfo & receivers))
+        else if (VFO_HAS_DUAL && !(vfo & receivers))
         {
             int retval = icom_get_vfo(rig, &vfo);
 
@@ -10544,6 +10888,12 @@ static int icom_get_vfo_number_x25x26(RIG *rig, vfo_t vfo)
     struct rig_cache_routing_snapshot routing;
 
     rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (VFO_HAS_DUAL)
+    {
+        /* icom_select_target has checked the selected band. */
+        return vfo == RIG_VFO_OTHER ? 1 : 0;
+    }
 
     // Rigs with *only* Main/Sub VFOs can directly address VFOs: 0 = Main, 1 = Sub
     if (RIG_IS_IC7600 || RIG_IS_IC7610 || RIG_IS_IC7760 || RIG_IS_IC7800

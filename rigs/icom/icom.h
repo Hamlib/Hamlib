@@ -370,6 +370,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width);
 int icom_get_vfo(RIG *rig, vfo_t *vfo);
 int icom_set_vfo(RIG *rig, vfo_t vfo);
+int ic9700_set_vfo(RIG *rig, vfo_t vfo);
 int icom_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift);
 int icom_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift);
 int icom_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs);

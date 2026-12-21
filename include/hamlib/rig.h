@@ -2919,7 +2919,9 @@ typedef enum {
 #define HAMLIB_ELAPSED_SET 1
 #define HAMLIB_ELAPSED_INVALIDATE 2
 
-#define HAMLIB_CACHE_ALWAYS (-1) /*!< value to set cache timeout to always use cache */
+/** Cached values never expire. Contextual VFOs on dual receivers still
+ * require live reads because the panel can change the selected register. */
+#define HAMLIB_CACHE_ALWAYS (-1)
 
 typedef enum {
     HAMLIB_CACHE_ALL, // to set all cache timeouts at once

@@ -817,6 +817,7 @@ int rig2icom_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     unsigned char icmode;
     signed char icmode_ext;
     pbwidth_t width_tmp = width;
+    const struct icom_priv_caps *priv_caps = rig->caps->priv;
     const struct icom_priv_data *priv_data = (struct icom_priv_data *)
             STATE(rig)->priv;
 
@@ -825,7 +826,10 @@ int rig2icom_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
               (int)width);
     icmode_ext = -1;
 
-    if (width == RIG_PASSBAND_NOCHANGE) // then we read width so we can reuse it
+    /* Dual-receiver data-mode setters already read the selected filter.
+     * A nested frontend read can undo the outer call's selection. */
+    if (width == RIG_PASSBAND_NOCHANGE
+            && !(VFO_HAS_DUAL && priv_caps->data_mode_supported))
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: width==RIG_PASSBAND_NOCHANGE\n", __func__);
         rmode_t tmode;
