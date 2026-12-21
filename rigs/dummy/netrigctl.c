@@ -32,6 +32,8 @@
 #include "hamlib/rig_state.h"
 #include "iofunc.h"
 #include "misc.h"
+#include "cache.h"
+#include "rig_internal.h"
 #include "rigctl_protocol.h"
 
 #include "dummy.h"
@@ -183,6 +185,62 @@ static int netrigctl_transaction(RIG *rig, char *cmd, int len, char *buf)
     return netrigctl_transaction_internal(rig, cmd, len, buf, 0);
 }
 
+/* Only the daemon can observe the receiver without selecting a VFO.
+ * Its report ends in a newline, and rigctld appends a second one. */
+static int netrigctl_get_rig_info(RIG *rig, char *response, int capacity)
+{
+    char report[BUF_MAX + 2];
+    char cmd[] = "\\get_rig_info\n";
+    char crc[32];
+    int used = 0;
+    int len = netrigctl_transaction(rig, cmd, strlen(cmd), report);
+
+    if (len == -RIG_EINVAL) { return -RIG_ENIMPL; }
+
+    for (;;)
+    {
+        if (len < 0) { return len; }
+
+        char *line = report + used;
+
+        if (!len || line[len - 1] != '\n' || memchr(line, 0, len))
+        {
+            return -RIG_EPROTO;
+        }
+
+        if (len > 1 && line[len - 2] == '\r')
+        {
+            len--;
+            line[len - 1] = '\n';
+        }
+
+        if (len == 1) { break; }
+
+        used += len;
+
+        if (used >= (int)sizeof(report) - 1) { return -RIG_ETRUNC; }
+
+        len = read_string(RIGPORT(rig), (unsigned char *)report + used,
+                          sizeof(report) - used, "\n", 1, 0, 1);
+    }
+
+    report[used] = '\0';
+    char *trailer = strstr(report, "\nCRC=");
+
+    if (strncmp(report, "VFO=", 4) || !trailer) { return -RIG_EPROTO; }
+
+    trailer++;
+    SNPRINTF(crc, sizeof(crc), "CRC=0x%08lx\n",
+             (unsigned long)CRC32_function((unsigned char *)report, trailer - report));
+
+    if (strcmp(crc, trailer)) { return -RIG_EPROTO; }
+
+    if (used >= capacity) { return -RIG_ETRUNC; }
+
+    memcpy(response, report, used + 1);
+    return RIG_OK;
+}
+
 /* this will fill vfostr with the vfo value if the vfo mode is enabled
  * otherwise string will be null terminated
  * this allows us to use the string in snprintf in either mode
@@ -202,6 +260,21 @@ static int netrigctl_vfostr(RIG *rig, char *vfostr, int len, vfo_t vfo)
     vfostr[0] = 0;
 
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
+
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        if (STATE(rig)->vfo_opt || priv->rigctld_vfo_mode)
+        {
+            SNPRINTF(vfostr, len, " %s", rig_strvfo(vfo));
+        }
+        else if (vfo != RIG_VFO_CURR)
+        {
+            /* A bare legacy command would act on the operator's current VFO. */
+            return -RIG_ENAVAIL;
+        }
+
+        return RIG_OK;
+    }
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -250,6 +323,13 @@ static int netrigctl_vfostr(RIG *rig, char *vfostr, int len, vfo_t vfo)
     return RIG_OK;
 }
 
+/* These commands historically use VFOA as a placeholder on flat rigs. */
+static int netrigctl_vfostr_or_a(RIG *rig, char *str, int len, vfo_t vfo)
+{
+    return netrigctl_vfostr(rig, str, len,
+                            rig_has_hierarchical_vfos(rig) ? vfo : RIG_VFO_A);
+}
+
 static int netrigctl_init(RIG *rig)
 {
     // cppcheck says leak here but it's freed in cleanup
@@ -283,6 +363,7 @@ static int netrigctl_init(RIG *rig)
     priv->model_caps = rig->caps;
     priv->caps = *rig->caps;
     rig->caps = &priv->caps;
+    rig_set_rig_info_hook(rig, netrigctl_get_rig_info);
 
     return RIG_OK;
 }
@@ -334,7 +415,27 @@ int parse_array_double(const char *s, const char *delim, double *array,
     return dummy_parse_rigctl_double_list(s, delim, array, array_len);
 }
 
+static void netrigctl_sync_satmode(RIG *rig)
+{
+    int satmode;
 
+    if (!rig_has_hierarchical_vfos(rig)
+            || !(STATE(rig)->has_get_func & RIG_FUNC_SATMODE))
+    {
+        return;
+    }
+
+    /* A split command can change satellite mode inside the daemon. */
+    if (rig->caps->get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE,
+                            &satmode) == RIG_OK)
+    {
+        rig_set_cache_satmode(rig, satmode != 0);
+    }
+    else
+    {
+        rig_invalidate_cache(rig);
+    }
+}
 
 static int netrigctl_open(RIG *rig)
 {
@@ -691,6 +792,8 @@ static int netrigctl_open(RIG *rig)
 
     rig->caps->has_set_parm = rs->has_set_parm = strtoll(buf, NULL, 0);
 
+    rs->vfo_list = 0;
+
     for (i = 0; i < HAMLIB_FRQRANGESIZ
             && !RIG_IS_FRNG_END(rs->rx_range_list[i]); i++)
     {
@@ -712,11 +815,23 @@ static int netrigctl_open(RIG *rig)
         rs->vfo_list = RIG_VFO_A | RIG_VFO_B;
     }
 
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        priv->vfo_curr = RIG_VFO_CURR;
+        rig_set_current_vfo_state(rig, RIG_VFO_CURR);
+        rig_set_cache_satmode(rig, 0);
+        rig_invalidate_cache(rig);
+    }
+
     dummy_reset_agc_levels(rig->caps->agc_levels,
                            &rig->caps->agc_level_count);
     dummy_reset_agc_levels(rs->agc_levels, &rs->agc_level_count);
 
-    if (prot_ver == 0) { RETURNFUNC(RIG_OK); }
+    if (prot_ver == 0)
+    {
+        netrigctl_sync_satmode(rig);
+        RETURNFUNC(RIG_OK);
+    }
 
     // otherwise we continue reading protocol 1 fields
 
@@ -1133,6 +1248,7 @@ static int netrigctl_open(RIG *rig)
         rig_set_powerstat(rig, 1);
     }
 
+    netrigctl_sync_satmode(rig);
     RETURNFUNC(RIG_OK);
 }
 
@@ -1196,6 +1312,25 @@ static int netrigctl_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
     rig_debug(RIG_DEBUG_TRACE, "%s: cmd=%s\n", __func__, strtok(cmd, "\r\n"));
+
+    /* A current-frequency write can exchange the bands inside rigctld.
+     * The reply carries no indication that the modes moved too. */
+    if (vfo == RIG_VFO_CURR && rig_has_hierarchical_vfos(rig)
+            && !rig_get_cache_satmode(rig)
+            && rig_get_current_vfo_state(rig) != RIG_VFO_MEM)
+    {
+        freq_t previous = 0;
+        rig_get_cache_freq(rig, vfo, &previous, NULL);
+
+        if (previous && rig_get_band(rig, previous, -1) != rig_get_band(rig, freq, -1))
+        {
+            rig_cache_band_exchange(rig);
+        }
+        else
+        {
+            rig_invalidate_cache_mode(rig, vfo);
+        }
+    }
 
     if (ret > 0)
     {
@@ -1347,8 +1482,12 @@ static int netrigctl_set_vfo(RIG *rig, vfo_t vfo)
         return -RIG_EPROTO;
     }
 
-    priv->vfo_curr = vfo; // remember our vfo
-    rig_set_current_vfo_state(rig, vfo);
+    if (ret == RIG_OK)
+    {
+        priv->vfo_curr = vfo;
+        rig_set_current_vfo_state(rig, vfo);
+    }
+
     return ret;
 }
 
@@ -1371,7 +1510,8 @@ static int netrigctl_get_vfo(RIG *rig, vfo_t *vfo)
     if (ret == -RIG_ENAVAIL || ret == -RIG_ENIMPL)
     {
         // for rigs without get_vfo we'll use our saved vfo
-        *vfo = priv->vfo_curr;
+        *vfo = rig_has_hierarchical_vfos(rig) ? rig_get_current_vfo_state(rig)
+               : priv->vfo_curr;
         return RIG_OK;
     }
 
@@ -1404,7 +1544,10 @@ static int netrigctl_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 
     if (pttp->type.ptt == RIG_PTT_NONE) { return RIG_OK; }
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    /* Legacy connections must always be able to release the transmitter. */
+    if (!STATE(rig)->vfo_opt && ptt == RIG_PTT_OFF) { vfo = RIG_VFO_CURR; }
+
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1434,7 +1577,9 @@ static int netrigctl_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    if (!STATE(rig)->vfo_opt) { vfo = RIG_VFO_CURR; }
+
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1461,7 +1606,7 @@ static int netrigctl_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1490,7 +1635,7 @@ static int netrigctl_set_rptr_shift(RIG *rig, vfo_t vfo,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1519,7 +1664,7 @@ static int netrigctl_get_rptr_shift(RIG *rig, vfo_t vfo,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1549,7 +1694,7 @@ static int netrigctl_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1577,7 +1722,7 @@ static int netrigctl_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1605,7 +1750,7 @@ static int netrigctl_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1633,7 +1778,7 @@ static int netrigctl_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1661,7 +1806,7 @@ static int netrigctl_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1689,7 +1834,7 @@ static int netrigctl_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1717,7 +1862,7 @@ static int netrigctl_set_ctcss_sql(RIG *rig, vfo_t vfo, tone_t tone)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1745,7 +1890,7 @@ static int netrigctl_get_ctcss_sql(RIG *rig, vfo_t vfo, tone_t *tone)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1773,7 +1918,7 @@ static int netrigctl_set_dcs_sql(RIG *rig, vfo_t vfo, unsigned int code)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1800,7 +1945,7 @@ static int netrigctl_get_dcs_sql(RIG *rig, vfo_t vfo, unsigned int *code)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1829,7 +1974,7 @@ static int netrigctl_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), RIG_VFO_CURR);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1862,7 +2007,7 @@ static int netrigctl_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), RIG_VFO_CURR);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1893,7 +2038,7 @@ static int netrigctl_set_split_mode(RIG *rig, vfo_t vfo, rmode_t tx_mode,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), RIG_VFO_CURR);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1922,7 +2067,7 @@ static int netrigctl_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), RIG_VFO_CURR);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1963,7 +2108,7 @@ static int netrigctl_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
     rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s, vfotx=%s, split=%d\n", __func__,
               rig_strvfo(vfo), rig_strvfo(tx_vfo), split);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1971,14 +2116,9 @@ static int netrigctl_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
 
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
-    if (ret > 0)
-    {
-        return -RIG_EPROTO;
-    }
-    else
-    {
-        return ret;
-    }
+    if (ret == RIG_OK) { netrigctl_sync_satmode(rig); }
+
+    return ret > 0 ? -RIG_EPROTO : ret;
 }
 
 
@@ -1992,7 +2132,9 @@ static int netrigctl_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    if (!STATE(rig)->vfo_opt) { vfo = RIG_VFO_CURR; }
+
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -2020,6 +2162,7 @@ static int netrigctl_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 
     *tx_vfo = rig_parse_vfo(buf);
 
+    netrigctl_sync_satmode(rig);
     return RIG_OK;
 }
 
@@ -2144,7 +2287,7 @@ static int netrigctl_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -2172,7 +2315,7 @@ static int netrigctl_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), RIG_VFO_A);
+    ret = netrigctl_vfostr_or_a(rig, vfostr, sizeof(vfostr), vfo);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -2810,10 +2953,18 @@ static int netrigctl_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
     int ret;
     char cmd[CMD_MAX];
     char buf[BUF_MAX];
+    char vfostr[16] = "";
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    SNPRINTF(cmd, sizeof(cmd), "g %s %d\n", rig_strscan(scan), ch);
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        ret = netrigctl_vfostr(rig, vfostr, sizeof(vfostr), vfo);
+
+        if (ret != RIG_OK) { return ret; }
+    }
+
+    SNPRINTF(cmd, sizeof(cmd), "g%s %s %d\n", vfostr, rig_strscan(scan), ch);
 
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
@@ -2961,6 +3112,12 @@ static int netrigctl_send_voice_mem(RIG *rig, vfo_t vfo, int ch)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
+    /* The daemon's send_voice_mem command takes no VFO, even with -o. */
+    if (rig_has_hierarchical_vfos(rig) && vfo != RIG_VFO_CURR)
+    {
+        return -RIG_ENAVAIL;
+    }
+
     SNPRINTF(cmd, sizeof(cmd), "\\send_voice_mem %d\n", ch);
 
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
@@ -3030,6 +3187,7 @@ static int netrigctl_stop_morse(RIG *rig, vfo_t vfo)
 
 static int netrigctl_set_vfo_opt(RIG *rig, int status)
 {
+    struct netrigctl_priv_data *priv = STATE(rig)->priv;
     char cmdbuf[32];
     char buf[BUF_MAX];
     int ret;
@@ -3042,7 +3200,9 @@ static int netrigctl_set_vfo_opt(RIG *rig, int status)
         return -RIG_EPROTO;
     }
 
-    STATE(rig)->vfo_opt = status;
+    if (ret != RIG_OK) { return ret; }
+
+    priv->rigctld_vfo_mode = STATE(rig)->vfo_opt = status;
     return RIG_OK;
 }
 

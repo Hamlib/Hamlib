@@ -101,6 +101,8 @@ HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_vfo_hooks(RIG *rig, rig_select_target_t select_target,
                   rig_restore_target_t restore_target,
                   int (*get_receiver)(RIG *, vfo_t *));
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_rig_info_hook(RIG *rig, int (*get_info)(RIG *, char *, int));
 
 bool rig_can_target_vfo(RIG *rig, vfo_t vfo, int capability);
 int rig_prepare_vfo(RIG *rig, vfo_t vfo, vfo_t *restore);

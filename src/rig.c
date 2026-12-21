@@ -212,6 +212,7 @@ struct rig_private
     rig_select_target_t select_target;
     rig_restore_target_t restore_target;
     int (*get_receiver)(RIG *, vfo_t *);
+    int (*get_rig_info)(RIG *, char *, int);
     /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
      * takes the count when it is issued, before it waits for the rig lock
      * (the Morse thread: together with the text it takes from the queue),
@@ -496,6 +497,11 @@ void rig_set_vfo_hooks(RIG *rig, rig_select_target_t select_target,
     rig->private_addr->select_target = select_target;
     rig->private_addr->restore_target = restore_target;
     rig->private_addr->get_receiver = get_receiver;
+}
+
+void rig_set_rig_info_hook(RIG *rig, int (*get_info)(RIG *, char *, int))
+{
+    rig->private_addr->get_rig_info = get_info;
 }
 
 bool rig_can_target_vfo(RIG *rig, vfo_t vfo, int capability)
@@ -9349,7 +9355,18 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
 
     response[0] = 0;
     LOCK(1);
-    int ret = format_rig_info(rig, response, max_response_len);
+    int ret = -RIG_ENAVAIL;
+
+    if (rig->private_addr->get_rig_info)
+    {
+        ret = rig->private_addr->get_rig_info(rig, response, max_response_len);
+    }
+
+    if (ret == -RIG_ENAVAIL || ret == -RIG_ENIMPL)
+    {
+        ret = format_rig_info(rig, response, max_response_len);
+    }
+
     LOCK(0);
     return ret;
 }

@@ -31,10 +31,22 @@
 #include "../rigs/dummy/dummy_common.h"
 
 #ifdef HAVE_NETRIGCTL_SOCKET_TEST
+#define DUAL_REPORT "VFO=VFOA Freq=145100000\nVFO=VFOB Freq=145200000\n" \
+    "Split=0 SatMode=0\nCRC=0x9410117d\n"
+
 enum wire_operation
 {
     WIRE_SET_FREQ,
     WIRE_GET_FREQ,
+    WIRE_GET_SUB,
+    WIRE_GET_B,
+    WIRE_GET_OTHER,
+    WIRE_GET_CURRENT,
+    WIRE_GET_RIG_INFO,
+    WIRE_SHORT_RIG_INFO,
+    WIRE_SCAN_STOP,
+    WIRE_VOICE_MEM,
+    WIRE_LEGACY_PTT_OFF,
     WIRE_SET_SPLIT_FREQ,
     WIRE_SET_LEVEL,
     WIRE_GET_LEVEL,
@@ -242,6 +254,64 @@ static int invoke_wire_operation(RIG *rig, enum wire_operation operation,
         *result = frequency;
         return status;
 
+    case WIRE_GET_SUB:
+    case WIRE_GET_B:
+    case WIRE_GET_OTHER:
+    case WIRE_GET_CURRENT:
+    {
+        vfo_t vfo = operation == WIRE_GET_SUB ? RIG_VFO_SUB :
+                    operation == WIRE_GET_OTHER ? RIG_VFO_OTHER :
+                    operation == WIRE_GET_B ? RIG_VFO_B : RIG_VFO_CURR;
+        STATE(rig)->vfo_list = VFO_DUAL | RIG_VFO_MAIN | RIG_VFO_SUB
+                               | RIG_VFO_A | RIG_VFO_B | RIG_VFO_MEM;
+        STATE(rig)->vfo_opt = 1;
+        STATE(rig)->comm_state = 1;
+        status = rig_get_freq(rig, vfo, &frequency);
+        STATE(rig)->comm_state = 0;
+        *result = frequency;
+        return status;
+    }
+
+    case WIRE_LEGACY_PTT_OFF:
+        STATE(rig)->vfo_list = VFO_DUAL | RIG_VFO_MAIN | RIG_VFO_SUB
+                               | RIG_VFO_A | RIG_VFO_B | RIG_VFO_MEM;
+        PTTPORT(rig)->type.ptt = RIG_PTT_RIG;
+        return rig->caps->set_ptt(rig, RIG_VFO_SUB, RIG_PTT_OFF);
+
+    case WIRE_GET_RIG_INFO:
+    case WIRE_SHORT_RIG_INFO:
+    {
+        char report[sizeof(DUAL_REPORT)];
+        int size = sizeof(report) - (operation == WIRE_SHORT_RIG_INFO);
+        STATE(rig)->vfo_list = VFO_DUAL;
+        STATE(rig)->comm_state = 1;
+        status = rig_get_rig_info(rig, report, size);
+        STATE(rig)->comm_state = 0;
+
+        if (status == RIG_OK) { *result = !strcmp(report, DUAL_REPORT); }
+
+        return status;
+    }
+
+    case WIRE_SCAN_STOP:
+        STATE(rig)->vfo_list = VFO_DUAL;
+        STATE(rig)->vfo_opt = 1;
+        return rig->caps->scan(rig, RIG_VFO_MAIN_B, RIG_SCAN_STOP, 0);
+
+    case WIRE_VOICE_MEM:
+        STATE(rig)->vfo_list = VFO_DUAL;
+        STATE(rig)->vfo_opt = 1;
+        STATE(rig)->comm_state = 1;
+        status = rig_send_voice_mem(rig, RIG_VFO_MAIN_B, 1);
+
+        if (status == -RIG_ENAVAIL)
+        {
+            status = rig_send_voice_mem(rig, RIG_VFO_CURR, 2);
+        }
+
+        STATE(rig)->comm_state = 0;
+        return status;
+
     case WIRE_SET_SPLIT_FREQ:
         return rig->caps->set_split_freq(rig, RIG_VFO_A, 7177000.0);
 
@@ -426,6 +496,49 @@ static int test_locale_available(void)
 
 static int test_client_parsing(void)
 {
+    static const struct wire_case vfo_cases[] =
+    {
+        {
+            "receiver", WIRE_GET_SUB, "f Sub\n", "435100000\n",
+            RIG_OK, 435100000, 1
+        },
+        {
+            "letter", WIRE_GET_B, "f VFOB\n", "145200000\n",
+            RIG_OK, 145200000, 1
+        },
+        {
+            "other", WIRE_GET_OTHER, "f otherVFO\n", "145200000\n",
+            RIG_OK, 145200000, 1
+        },
+        {
+            "current", WIRE_GET_CURRENT, "f currVFO\n", "145100000\n",
+            RIG_OK, 145100000, 1
+        },
+        {
+            "legacy unkey", WIRE_LEGACY_PTT_OFF, "T 0\n", "RPRT 0\n",
+            RIG_OK, 0, 0
+        },
+        {
+            "remote report", WIRE_GET_RIG_INFO, "\\get_rig_info\n",
+            DUAL_REPORT "\n", RIG_OK, 1, 1
+        },
+        {
+            "short report buffer", WIRE_SHORT_RIG_INFO, "\\get_rig_info\n",
+            DUAL_REPORT "\n", -RIG_ETRUNC, 0, 0
+        },
+        {
+            "bad report CRC", WIRE_GET_RIG_INFO, "\\get_rig_info\n",
+            "VFO=VFOA\nCRC=0x00000000\n\n", -RIG_EPROTO, 0, 0
+        },
+        {
+            "scan target", WIRE_SCAN_STOP, "g MainB STOP 0\n",
+            "RPRT 0\n", RIG_OK, 0, 0
+        },
+        {
+            "voice memory has no VFO", WIRE_VOICE_MEM, "\\send_voice_mem 2\n",
+            "RPRT 0\n", RIG_OK, 0, 0
+        }
+    };
     static const struct wire_case cases[] = {
         { "get fractional frequency", WIRE_GET_FREQ, "f\n", "7177000.125\n",
           RIG_OK, 7177000.125, 1 },
@@ -454,6 +567,14 @@ static int test_client_parsing(void)
     const rig_model_t models[] = { RIG_MODEL_NETRIGCTL, RIG_MODEL_QUISK };
 
     register_client_models();
+
+    for (size_t i = 0; i < sizeof(vfo_cases) / sizeof(vfo_cases[0]); i++)
+    {
+        if (run_wire_case(&vfo_cases[i], RIG_MODEL_NETRIGCTL, 0) != 0)
+        {
+            return 1;
+        }
+    }
 
     for (size_t model = 0; model < sizeof(models) / sizeof(models[0]); ++model)
     {
