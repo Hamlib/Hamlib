@@ -332,6 +332,18 @@ static int check_first_selection(RIG *rig, struct dual_peer *peer)
     return 0;
 }
 
+static int check_voice(RIG *rig, struct dual_peer *peer)
+{
+    if (rig_send_voice_mem(rig, RIG_VFO_MAIN_B, 1) != RIG_OK
+            || !peer->voice_on_b || !peer->letter[0] || peer->band)
+    {
+        fprintf(stderr, "Voice memory tried to restore an unknown VFO\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 static int check_legacy_targeting(RIG *rig, struct dual_peer *peer)
 {
     if (rig_set_vfo(rig, RIG_VFO_B) != RIG_OK
@@ -446,10 +458,14 @@ static int check_targeting(RIG *rig, struct dual_peer *peer)
     freq_t freq;
     freq_t expected_b = band ? 435200000 : 145200000;
     int reads;
+    int status;
 
     if (peer->legacy)
     {
         if (rig_get_freq(rig, RIG_VFO_SUB, &freq) != -RIG_ENAVAIL
+                || (rig->caps->rig_model == RIG_MODEL_IC9100
+                    && rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_DUAL_WATCH,
+                                    &status) != -RIG_ENAVAIL)
                 || peer->band || peer->letter_selections || peer->freq_reads
                 || rig_set_vfo(rig, RIG_VFO_MAIN) != RIG_OK)
         {
@@ -486,6 +502,13 @@ static int check_targeting(RIG *rig, struct dual_peer *peer)
     }
 
     if (peer->legacy) { return check_legacy_targeting(rig, peer); }
+
+    if (rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_DUAL_WATCH, &status) != RIG_OK
+            || peer->band != band)
+    {
+        fprintf(stderr, "Sub function read left the wrong receiver selected\n");
+        return 1;
+    }
 
     if (!band && (expect_frequency(rig, RIG_VFO_OTHER, 145100000)
                   || !peer->letter[0]))
@@ -868,6 +891,7 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, 0, 0, 0, check_exchange);
     failed |= check_dual_rig(RIG_MODEL_IC9700, 0, 0, 0, check_keyed_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, 0, 1, 0, check_first_selection);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, 0, 0, 0, check_voice);
 
     rig = rig_init(RIG_MODEL_IC9700);
 

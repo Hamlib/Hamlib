@@ -5063,7 +5063,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 {
     const struct rig_caps *caps;
     hamlib_port_t *dcdp;
-    int retcode, rc2, status;
+    int retcode, status;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -5093,8 +5093,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
             RETURNFUNC(-RIG_ENIMPL);
         }
 
-        if (vfo == RIG_VFO_CURR
-                || vfo == rig_get_current_vfo_state(rig))
+        if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
         {
             HAMLIB_TRACE;
             retcode = caps->get_dcd(rig, vfo, dcd);
@@ -5108,9 +5107,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
             RETURNFUNC(-RIG_ENAVAIL);
         }
 
-        curr_vfo = rig_get_current_vfo_state(rig);
-        HAMLIB_TRACE;
-        retcode = caps->set_vfo(rig, vfo);
+        retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
         if (retcode != RIG_OK)
         {
@@ -5120,14 +5117,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 
         HAMLIB_TRACE;
         retcode = caps->get_dcd(rig, vfo, dcd);
-        /* try and revert even if we had an error above */
-        rc2 = caps->set_vfo(rig, curr_vfo);
-
-        if (RIG_OK == retcode)
-        {
-            /* Return the first error code */
-            retcode = rc2;
-        }
+        retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
         ELAPSED2;
         RETURNFUNC(retcode);
@@ -5195,7 +5185,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -5215,8 +5205,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->set_rptr_shift(rig, vfo, rptr_shift);
@@ -5230,9 +5219,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -5242,14 +5229,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 
     HAMLIB_TRACE;
     retcode = caps->set_rptr_shift(rig, vfo, rptr_shift);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -5273,7 +5253,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -5299,8 +5279,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->get_rptr_shift(rig, vfo, rptr_shift);
@@ -5314,9 +5293,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -5326,14 +5303,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 
     HAMLIB_TRACE;
     retcode =  caps->get_rptr_shift(rig, vfo, rptr_shift);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -5357,7 +5327,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -5377,8 +5347,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->set_rptr_offs(rig, vfo, rptr_offs);
@@ -5392,9 +5361,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -5403,14 +5370,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
     }
 
     retcode = caps->set_rptr_offs(rig, vfo, rptr_offs);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -5434,7 +5394,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
 int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -5460,8 +5420,7 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->get_rptr_offs(rig, vfo, rptr_offs);
@@ -5475,9 +5434,7 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -5486,14 +5443,7 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
     }
 
     retcode = caps->get_rptr_offs(rig, vfo, rptr_offs);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -7082,7 +7032,7 @@ static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
 int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7100,9 +7050,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_RITXIT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_RITXIT))
     {
         HAMLIB_TRACE;
         retcode = caps->set_rit(rig, vfo, rit);
@@ -7114,9 +7062,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7124,14 +7070,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
     }
 
     retcode = caps->set_rit(rig, vfo, rit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7154,7 +7093,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
 int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7177,9 +7116,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_RITXIT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_RITXIT))
     {
         HAMLIB_TRACE;
         retcode = caps->get_rit(rig, vfo, rit);
@@ -7191,9 +7128,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7202,14 +7137,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 
     HAMLIB_TRACE;
     retcode = caps->get_rit(rig, vfo, rit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7234,7 +7162,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7252,9 +7180,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_RITXIT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_RITXIT))
     {
         HAMLIB_TRACE;
         retcode = caps->set_xit(rig, vfo, xit);
@@ -7266,9 +7192,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7276,14 +7200,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
     }
 
     retcode = caps->set_xit(rig, vfo, xit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7306,7 +7223,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
 int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7329,9 +7246,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_RITXIT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_RITXIT))
     {
         HAMLIB_TRACE;
         retcode = caps->get_xit(rig, vfo, xit);
@@ -7343,9 +7258,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7354,14 +7267,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 
     HAMLIB_TRACE;
     retcode = caps->get_xit(rig, vfo, xit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7384,7 +7290,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7402,8 +7308,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->set_ts(rig, vfo, ts);
@@ -7415,9 +7320,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7426,14 +7329,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 
     HAMLIB_TRACE;
     retcode = caps->set_ts(rig, vfo, ts);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7456,7 +7352,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7479,8 +7375,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_NONE))
     {
         HAMLIB_TRACE;
         retcode = caps->get_ts(rig, vfo, ts);
@@ -7492,9 +7387,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7503,14 +7396,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 
     HAMLIB_TRACE;
     retcode = caps->get_ts(rig, vfo, ts);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7538,7 +7424,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7556,9 +7442,7 @@ int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_ANT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_ANT))
     {
         HAMLIB_TRACE;
         retcode = caps->set_ant(rig, vfo, ant, option);
@@ -7570,9 +7454,7 @@ int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7581,14 +7463,7 @@ int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 
     HAMLIB_TRACE;
     retcode = caps->set_ant(rig, vfo, ant, option);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7619,7 +7494,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
                            ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
+    int retcode;
     vfo_t curr_vfo;
 
     if (CHECK_RIG_ARG(rig))
@@ -7650,9 +7525,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
     *ant_tx = *ant_rx = *ant_curr = RIG_ANT_UNKNOWN;
     option->i = 0;
 
-    if ((caps->targetable_vfo & RIG_TARGETABLE_ANT)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_can_target_vfo(rig, vfo, RIG_TARGETABLE_ANT))
     {
         HAMLIB_TRACE;
         retcode = caps->get_ant(rig, vfo, ant, option, ant_curr, ant_tx, ant_rx);
@@ -7664,9 +7537,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
 
     if (retcode != RIG_OK)
     {
@@ -7675,14 +7546,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
 
     HAMLIB_TRACE;
     retcode = caps->get_ant(rig, vfo, ant, option, ant_curr, ant_tx, ant_rx);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = rig_finish_vfo(rig, curr_vfo, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -8184,6 +8048,20 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         RETURNFUNC(retcode);
     }
 
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
+
+        if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+
+        retcode = caps->vfo_op(rig, vfo, op);
+
+        if (retcode == RIG_OK) { rig_invalidate_cache(rig); }
+
+        ELAPSED2;
+        RETURNFUNC(rig_finish_vfo(rig, curr_vfo, retcode));
+    }
+
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -8306,6 +8184,19 @@ int HAMLIB_API rig_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
             || (scan != RIG_SCAN_STOP && !rig_has_scan(rig, scan)))
     {
         RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    /* Starting a scan can deliberately enter memory mode. Only STOP
+     * needs temporary selection. Remote scans are addressed by rigctld. */
+    if (rig_has_hierarchical_vfos(rig)
+            && (scan == RIG_SCAN_STOP || !rig->private_addr->select_target))
+    {
+        retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
+
+        if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+
+        retcode = caps->scan(rig, vfo, scan, ch);
+        RETURNFUNC(rig_finish_vfo(rig, curr_vfo, retcode));
     }
 
     if (vfo == RIG_VFO_CURR
@@ -9053,6 +8944,16 @@ int HAMLIB_API rig_send_voice_mem(RIG *rig, vfo_t vfo, int ch)
     if (caps->send_voice_mem == NULL)
     {
         RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    if (rig_has_hierarchical_vfos(rig))
+    {
+        retcode = rig_prepare_vfo(rig, vfo, &curr_vfo);
+
+        if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+
+        retcode = caps->send_voice_mem(rig, vfo, ch);
+        RETURNFUNC(rig_finish_vfo(rig, curr_vfo, retcode));
     }
 
     if (vfo == RIG_VFO_CURR

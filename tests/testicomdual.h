@@ -28,6 +28,7 @@ struct dual_peer
     atomic_int band_selections;
     atomic_int letter_selections;
     atomic_int exchanges;
+    atomic_int voice_on_b;
     atomic_int freq_reads;
     atomic_int invalid_target;
 };

@@ -200,6 +200,15 @@ void *run_dual_peer(void *arg)
 
             break;
 
+        case 0x28:
+            if (length == 8 && frame[5] == 0)
+            {
+                peer->voice_on_b = !band && peer->letter[band];
+                reply[4] = 0xfb;
+            }
+
+            break;
+
         case 0x19:
         case 0x16:
         case 0x1a:
