@@ -3862,7 +3862,8 @@ static int kenwood_get_power_minmax_unlocked(RIG *rig, int *power_now, int *powe
         {
             SNPRINTF(levelbuf, sizeof(levelbuf), "PC%03d;", *power_now);
             retval = kenwood_transaction(rig, levelbuf, NULL, 0);
-            RETURNFUNC(retval);
+
+            if (retval != RIG_OK) { RETURNFUNC(retval); }
         }
     }
 

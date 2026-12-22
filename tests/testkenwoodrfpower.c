@@ -311,6 +311,31 @@ int main(void)
         failed = 1;
     }
 
+    rig_set_cache_ptt(rig, RIG_PTT_ON);
+    val.f = -1.0f;
+    retval = rig->caps->get_level(rig, RIG_VFO_A, RIG_LEVEL_RFPOWER, &val);
+
+    if (retval != RIG_OK || !isfinite(val.f) || fabsf(val.f - 0.8f) > 0.001f)
+    {
+        fprintf(stderr, "transmit get_level: expected OK/0.80, got %d/%.3f\n",
+                retval, val.f);
+        failed = 1;
+    }
+
+    rig_set_cache_mode(rig, RIG_VFO_A, RIG_MODE_AM, kHz(2.4));
+    val.f = -1.0f;
+    retval = rig->caps->get_level(rig, RIG_VFO_A, RIG_LEVEL_RFPOWER, &val);
+
+    if (retval != RIG_OK || !isfinite(val.f) || fabsf(val.f - 0.8f) > 0.001f ||
+            STATE(rig)->power_min != 5)
+    {
+        fprintf(stderr,
+                "mode change during transmit: expected OK/0.80 and min 5, got %d/%.3f and min %d\n",
+                retval, val.f, STATE(rig)->power_min);
+        failed = 1;
+    }
+
+    rig_set_cache_ptt(rig, RIG_PTT_OFF);
     val.f = -1.0f;
     retval = rig->caps->get_level(rig, RIG_VFO_A, RIG_LEVEL_RFPOWER, &val);
 
