@@ -15,6 +15,16 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 
+struct rig_vfo_scope
+{
+    vfo_t saved_vfo;
+};
+
+/* Settings and tones restore after every successful selection, even on
+ * failure, but report only the result of the operation. */
+int rig_prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope);
+int rig_restore_vfo(RIG *rig, const struct rig_vfo_scope *scope);
+
 static inline rig_comm_status_t rig_comm_status_load(const struct rig_state *rs)
 {
     return __atomic_load_n(&rs->comm_status, __ATOMIC_RELAXED);
