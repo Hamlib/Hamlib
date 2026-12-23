@@ -59,3 +59,7 @@ TESTS += testregister
 
 check_PROGRAMS += testtunercontrol
 TESTS += testtunercontrol
+
+check_PROGRAMS += testvfoselection
+TESTS += testvfoselection
+testvfoselection_LDADD = $(top_builddir)/rigs/dummy/libhamlib-dummy.la $(LDADD)
