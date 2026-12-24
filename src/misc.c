@@ -2149,8 +2149,6 @@ static vfo_t vfo_fixup_worker(
     static const char name[] = "vfo_fixup_from_snapshot";
     const struct rig_state *rs = STATE(rig);
     vfo_t currvfo = routing->current_vfo;
-    // with an A and a B on each, Main and Sub are no other names for A and B
-    int main_sub_are_a_b = !rig_has_independent_main_sub_vfos(rig);
 
     if (log)
     {
@@ -2158,6 +2156,16 @@ static vfo_t vfo_fixup_worker(
                   "%s:(from %s:%d) vfo=%s, vfo_curr=%s, split=%d\n",
                   name, func, line,
                   rig_strvfo(vfo), rig_strvfo(currvfo), split);
+    }
+
+    /* Only the backend can establish the active receiver for a live A/B
+     * request. A remembered receiver is insufficient even on a cache miss. */
+    if (rig_has_independent_main_sub_vfos(rig)
+            && (vfo == RIG_VFO_A || vfo == RIG_VFO_B
+                || vfo == RIG_VFO_MAIN || vfo == RIG_VFO_SUB
+                || vfo == RIG_VFO_OTHER))
+    {
+        return vfo;
     }
 
     if (rig->caps->rig_model == RIG_MODEL_ID5100
@@ -2241,7 +2249,7 @@ static vfo_t vfo_fixup_worker(
     {
         vfo = routing->rx_vfo;
     }
-    else if (vfo == RIG_VFO_A || (vfo == RIG_VFO_MAIN && main_sub_are_a_b))
+    else if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
     {
         vfo = RIG_VFO_A; // default to mapping VFO_MAIN to VFO_A
 
@@ -2276,7 +2284,7 @@ static vfo_t vfo_fixup_worker(
                       name, rig_strvfo(vfo), split, satmode);
         }
     }
-    else if (vfo == RIG_VFO_B || (vfo == RIG_VFO_SUB && main_sub_are_a_b))
+    else if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
         vfo = RIG_VFO_B;  // default to VFO_B
 

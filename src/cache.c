@@ -24,15 +24,26 @@
 #include "cache.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
+#include "rig_internal.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 
 #define CHECK_RIG_ARG(r) (!(r) || !(r)->caps || !STATE(r)->comm_state)
 #define CACHE(r) ((r)->cache_addr)
 
+enum cache_field
+{
+    VALID_FREQ = 1,
+    VALID_MODE = 2,
+    VALID_WIDTH = 4,
+    VALID_ALL = VALID_FREQ | VALID_MODE | VALID_WIDTH
+};
+
 struct vfo_cache
 {
+    unsigned int valid;
     freq_t freq;
     rmode_t mode;
     pbwidth_t width;
@@ -50,6 +61,7 @@ struct rig_cache
     vfo_t rx_vfo;
     vfo_t tx_vfo;
     struct vfo_cache current, other;
+    struct vfo_cache main_selected, sub_selected;
     struct vfo_cache main_a, main_b, main_c;
     struct vfo_cache sub_a, sub_b, sub_c;
     struct vfo_cache mem;
@@ -143,6 +155,97 @@ enum cache_width_action
     CACHE_WIDTH_INVALIDATE
 };
 
+static void invalidate_fields(struct vfo_cache *entry, unsigned int fields)
+{
+    entry->valid &= ~fields;
+
+    if (fields & VALID_FREQ) { entry->freq = 0; }
+
+    if (fields & VALID_MODE) { entry->mode = RIG_MODE_NONE; }
+
+    if (fields & VALID_WIDTH) { entry->width = 0; }
+}
+
+/* The cache mutex protects both the routing assumption and the entries.
+ * A nonzero field mask invalidates overlapping observations on an update. */
+static int route_independent_cache(struct rig_cache *cache, vfo_t vfo,
+                                   unsigned int fields, struct vfo_cache **target)
+{
+    const vfo_t main_pair = RIG_VFO_MAIN_A | RIG_VFO_MAIN_B;
+    const vfo_t sub_pair = RIG_VFO_SUB_A | RIG_VFO_SUB_B;
+    /* Use the receiver bits for their independently selected memories. */
+    const vfo_t memories = RIG_VFO_MAIN | RIG_VFO_SUB;
+    const vfo_t all = main_pair | sub_pair | memories;
+    const struct
+    {
+        vfo_t name;
+        vfo_t registers;
+        struct vfo_cache *entry;
+    } slots[] =
+    {
+        { RIG_VFO_MAIN_A, RIG_VFO_MAIN_A, &cache->main_a },
+        { RIG_VFO_MAIN_B, RIG_VFO_MAIN_B, &cache->main_b },
+        { RIG_VFO_SUB_A, RIG_VFO_SUB_A, &cache->sub_a },
+        { RIG_VFO_SUB_B, RIG_VFO_SUB_B, &cache->sub_b },
+        { RIG_VFO_MAIN, main_pair | RIG_VFO_MAIN, &cache->main_selected },
+        { RIG_VFO_SUB, sub_pair | RIG_VFO_SUB, &cache->sub_selected },
+        { RIG_VFO_CURR, all, &cache->current },
+        { RIG_VFO_MEM, memories, &cache->mem }
+    };
+    struct vfo_cache *entry = NULL;
+    vfo_t affected = 0;
+    size_t i;
+
+    if (vfo == RIG_VFO_TX) { vfo = cache->tx_vfo; }
+
+    /* A cached lookup can use the last receiver. A live result for a bare
+     * letter cannot establish which receiver supplied it. */
+    if (vfo == RIG_VFO_A || vfo == RIG_VFO_B)
+    {
+        affected = vfo == RIG_VFO_A ? RIG_VFO_MAIN_A | RIG_VFO_SUB_A
+                   : RIG_VFO_MAIN_B | RIG_VFO_SUB_B;
+
+        if (!fields && (cache->current_vfo & (RIG_VFO_MAIN | main_pair)))
+        {
+            vfo = affected & main_pair;
+        }
+        else if (!fields && (cache->current_vfo & (RIG_VFO_SUB | sub_pair)))
+        {
+            vfo = affected & sub_pair;
+        }
+    }
+    else if ((fields && vfo == RIG_VFO_ALL) || vfo == RIG_VFO_OTHER)
+    {
+        affected = all;
+    }
+
+    for (i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
+    {
+        if (slots[i].name == vfo)
+        {
+            entry = slots[i].entry;
+            affected = slots[i].registers;
+            break;
+        }
+    }
+
+    if (fields)
+    {
+        for (i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
+        {
+            if ((!target || slots[i].entry != entry)
+                    && (slots[i].registers & affected))
+            {
+                invalidate_fields(slots[i].entry, fields);
+            }
+        }
+    }
+
+    if (target) { *target = entry; }
+
+    return affected ? RIG_OK : -RIG_EINVAL;
+}
+
 static void update_mode_cache_entry(struct vfo_cache *entry,
                                     rmode_t mode, pbwidth_t width,
                                     enum cache_width_action width_action,
@@ -187,6 +290,31 @@ static int rig_set_cache_mode_worker(RIG *rig, vfo_t vfo, rmode_t mode,
 
     rig_cache_lock(rig);
     rig_get_cache_snapshot_locked(rig, &before);
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        retval = route_independent_cache(cachep, vfo, VALID_MODE | VALID_WIDTH,
+                                         &entry);
+
+        if (entry)
+        {
+            if (invalidate_mode || mode == RIG_MODE_NONE || entry->mode != mode
+                    || width_action == CACHE_WIDTH_INVALIDATE)
+            {
+                invalidate_fields(entry, VALID_MODE | VALID_WIDTH);
+            }
+
+            if (!invalidate_mode && mode != RIG_MODE_NONE)
+            {
+                update_mode_cache_entry(entry, mode, width, width_action, false);
+                entry->valid |= VALID_MODE;
+
+                if (width_action == CACHE_WIDTH_SET) { entry->valid |= VALID_WIDTH; }
+            }
+        }
+
+        goto done;
+    }
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -379,6 +507,29 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     current_vfo = cachep->current_vfo;
 
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        struct vfo_cache *entry;
+        unsigned int fields = vfo == RIG_VFO_ALL ? VALID_ALL : VALID_FREQ;
+        retval = route_independent_cache(cachep, vfo, fields, &entry);
+
+        if (vfo == RIG_VFO_ALL)
+        {
+            elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
+            elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
+            elapsed_ms(&cachep->time_split, HAMLIB_ELAPSED_INVALIDATE);
+        }
+        else if (entry)
+        {
+            update_freq_cache_entry(entry, freq);
+
+            if (freq) { entry->valid |= VALID_FREQ; }
+            else { invalidate_fields(entry, VALID_FREQ); }
+        }
+
+        goto done;
+    }
+
     if (vfo == RIG_VFO_CURR)
     {
         // if CURR then update this before we figure out the real VFO
@@ -464,6 +615,8 @@ int rig_set_cache_freq(RIG *rig, vfo_t vfo, freq_t freq)
         break;
     }
 
+done:
+
     if (show)
     {
         rig_get_cache_snapshot_locked(rig, &after);
@@ -514,6 +667,14 @@ void rig_invalidate_cache_current_freq(RIG *rig)
 
     rig_cache_lock(rig);
     vfo = cachep->current_vfo;
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        route_independent_cache(cachep, RIG_VFO_CURR, VALID_FREQ, NULL);
+        rig_cache_unlock(rig);
+        return;
+    }
+
     elapsed_ms(&cachep->current.time_freq, HAMLIB_ELAPSED_INVALIDATE);
 
     if (vfo == RIG_VFO_SUB && cachep->satmode)
@@ -638,6 +799,22 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
     cachep = CACHE(rig);
     rig_cache_lock(rig);
     current_vfo = cachep->current_vfo;
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        retval = route_independent_cache(cachep, vfo, 0, &entry);
+        unsigned int valid = entry ? entry->valid : 0;
+        *freq = valid & VALID_FREQ ? entry->freq : 0;
+        *mode = valid & VALID_MODE ? entry->mode : RIG_MODE_NONE;
+        *width = valid & VALID_WIDTH ? entry->width : 0;
+        *cache_ms_freq = valid & VALID_FREQ ?
+                         elapsed_ms(&entry->time_freq, HAMLIB_ELAPSED_GET) : INT_MAX;
+        *cache_ms_mode = valid & VALID_MODE ?
+                         elapsed_ms(&entry->time_mode, HAMLIB_ELAPSED_GET) : INT_MAX;
+        *cache_ms_width = valid & VALID_WIDTH ?
+                          elapsed_ms(&entry->time_width, HAMLIB_ELAPSED_GET) : INT_MAX;
+        goto done;
+    }
 
     if (vfo == RIG_VFO_CURR)
     {
@@ -769,6 +946,7 @@ int rig_get_cache_internal(RIG *rig, vfo_t vfo, freq_t *freq,
         retval = -RIG_EINVAL;
     }
 
+done:
     rig_cache_unlock(rig);
 
     rig_debug(RIG_DEBUG_CACHE, "%s(%d):  vfo=%s, current_vfo=%s\n", __func__,
@@ -895,6 +1073,14 @@ static void rig_publish_routing_state_locked(
 
     if (fields & ROUTING_CURRENT)
     {
+        if (rig_has_independent_main_sub_vfos(rig))
+        {
+            invalidate_fields(&cachep->current, VALID_ALL);
+            invalidate_fields(&cachep->main_selected, VALID_ALL);
+            invalidate_fields(&cachep->sub_selected, VALID_ALL);
+            invalidate_fields(&cachep->mem, VALID_ALL);
+        }
+
         STATE(rig)->current_vfo = routing->current_vfo;
         cachep->current_vfo = routing->current_vfo;
     }
@@ -1001,6 +1187,12 @@ void rig_get_cached_vfo(RIG *rig, vfo_t *vfo, int *cache_ms,
 void rig_invalidate_cache_vfo(RIG *rig)
 {
     rig_cache_lock(rig);
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        route_independent_cache(CACHE(rig), RIG_VFO_ALL, VALID_ALL, NULL);
+    }
+
     elapsed_ms(&CACHE(rig)->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
 }
@@ -1029,6 +1221,12 @@ void rig_invalidate_cache(RIG *rig)
     struct rig_cache *cachep = CACHE(rig);
 
     rig_cache_lock(rig);
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        route_independent_cache(cachep, RIG_VFO_ALL, VALID_ALL, NULL);
+    }
+
     elapsed_ms(&cachep->main_a.time_freq, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->main_b.time_freq, HAMLIB_ELAPSED_INVALIDATE);
     elapsed_ms(&cachep->sub_a.time_freq, HAMLIB_ELAPSED_INVALIDATE);
@@ -1110,6 +1308,12 @@ void rig_get_cache_split(RIG *rig, split_t *split, vfo_t *split_vfo,
 void rig_set_cache_satmode(RIG *rig, int satmode)
 {
     rig_cache_lock(rig);
+
+    if (rig_has_independent_main_sub_vfos(rig) && CACHE(rig)->satmode != satmode)
+    {
+        route_independent_cache(CACHE(rig), RIG_VFO_ALL, VALID_ALL, NULL);
+    }
+
     CACHE(rig)->satmode = satmode;
     rig_cache_unlock(rig);
 }
