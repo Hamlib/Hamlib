@@ -13,13 +13,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "cache.h"
 #include "event.h"
+#include "rig_internal.h"
 #include "testpoll_hooks.h"
 
 enum poll_test
 {
     NORMAL_WAIT,
-    OVERDUE_REALTIME_WAIT
+    OVERDUE_REALTIME_WAIT,
+    CACHE_CHANGE_WAIT
+};
+
+/* The initial publication is followed by a change scan before the heartbeat. */
+struct cache_change
+{
+    const char *name;
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int publications;
 };
 
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -31,6 +44,9 @@ static enum poll_test scenario;
 static int64_t now_ms;
 static int publications;
 static int wait_calls;
+static RIG *poll_rig;
+static const struct cache_change *change;
+static vfo_t selector;
 
 static void require(int condition, const char *message)
 {
@@ -75,10 +91,31 @@ static int test_wait_entered(pthread_mutex_t *mutex)
         pthread_mutex_unlock(&test_lock);
         pthread_mutex_lock(mutex);
         now_ms += RIG_POLL_CHANGE_INTERVAL_MS;
+
+        if (scenario == CACHE_CHANGE_WAIT)
+        {
+            rig_set_cache_freq(poll_rig, selector, change->freq);
+            rig_set_cache_mode(poll_rig, selector, change->mode, change->width);
+        }
+
         return 0;
     }
 
-    require(publications == 2, "Missing poll heartbeat after wait expiry");
+    if (scenario == CACHE_CHANGE_WAIT)
+    {
+        if (publications != change->publications)
+        {
+            fprintf(stderr, "%s %s: %d publications by the next scan, expected %d\n",
+                    rig_strvfo(selector), change->name, publications,
+                    change->publications);
+            exit(EXIT_FAILURE);
+        }
+    }
+    else
+    {
+        require(publications == 2, "Missing poll heartbeat after wait expiry");
+    }
+
     pthread_mutex_lock(&test_lock);
     worker_waiting = 1;
     pthread_cond_signal(&test_progress);
@@ -213,11 +250,8 @@ static void *stop_worker(void *arg)
     return NULL;
 }
 
-static void test_worker_wait(enum poll_test test)
+static void run_worker(enum poll_test test, RIG *rig, int poll_interval)
 {
-    RIG *rig = rig_init(RIG_MODEL_DUMMY);
-    require(rig != NULL, "Unable to initialize the dummy rig");
-
     scenario = test;
     now_ms = 1234;
     publications = 0;
@@ -234,7 +268,8 @@ static void test_worker_wait(enum poll_test test)
 #endif
 #endif
 
-    rig_set_poll_interval(rig, RIG_POLL_CHANGE_INTERVAL_MS);
+    poll_rig = rig;
+    rig_set_poll_interval(rig, poll_interval);
     require(rig_poll_routine_start(rig) == RIG_OK, "Unable to start the poller");
     pthread_mutex_lock(&test_lock);
     worker_started = 1;
@@ -249,7 +284,39 @@ static void test_worker_wait(enum poll_test test)
     await_progress(&worker_stopped, "Poller did not stop before the watchdog");
     require(pthread_join(stopper, NULL) == 0,
             "Unable to join the shutdown thread");
+}
+
+static void test_worker_wait(enum poll_test test)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+    require(rig != NULL, "Unable to initialize the dummy rig");
+    run_worker(test, rig, RIG_POLL_CHANGE_INTERVAL_MS);
     rig_cleanup(rig);
+}
+
+static void test_selector_change(vfo_t vfo)
+{
+    static const struct cache_change changes[] =
+    {
+        { "frequency", 437800000, RIG_MODE_FM, 15000, 2 },
+        { "mode", 437794000, RIG_MODE_USB, 15000, 2 },
+        { "width", 437794000, RIG_MODE_FM, 10000, 2 },
+        { "unchanged", 437794000, RIG_MODE_FM, 15000, 1 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(changes) / sizeof(changes[0]); i++)
+    {
+        RIG *rig = rig_init(RIG_MODEL_DUMMY);
+        require(rig != NULL, "Unable to initialize the Dummy rig");
+        rig_set_independent_main_sub_vfos(rig);
+        selector = vfo;
+        rig_set_cache_freq(rig, vfo, 437794000);
+        rig_set_cache_mode(rig, vfo, RIG_MODE_FM, 15000);
+        change = &changes[i];
+        run_worker(CACHE_CHANGE_WAIT, rig, 1000);
+        rig_cleanup(rig);
+    }
 }
 
 static void expect_result(const char *name,
@@ -373,5 +440,8 @@ int main(void)
 #if !defined(__APPLE__) && !defined(_WIN32)
     test_worker_wait(OVERDUE_REALTIME_WAIT);
 #endif
+    test_selector_change(RIG_VFO_MAIN);
+    test_selector_change(RIG_VFO_SUB);
+    test_selector_change(RIG_VFO_CURR);
     return EXIT_SUCCESS;
 }

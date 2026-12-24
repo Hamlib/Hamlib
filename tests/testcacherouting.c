@@ -21,6 +21,10 @@
 
 #define ITERATION_COUNT 50000
 #define INVALID_CACHE_AGE_MS 10000
+#define CACHED_FREQ  1
+#define CACHED_MODE  2
+#define CACHED_WIDTH 4
+#define CACHED_ALL   (CACHED_FREQ | CACHED_MODE | CACHED_WIDTH)
 
 struct start_gate
 {
@@ -713,6 +717,317 @@ cleanup:
     return result;
 }
 
+static int check_vfo_cache(RIG *rig, const char *name, vfo_t vfo,
+                           freq_t want_freq, rmode_t want_mode,
+                           pbwidth_t want_width, int want_valid)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int freq_age, mode_age, width_age;
+    int valid = 0;
+
+    if (check_status(name, rig_get_cache(rig, vfo, &freq, &freq_age, &mode,
+                                         &mode_age, &width, &width_age)))
+    {
+        return 1;
+    }
+
+    valid |= freq_age < INVALID_CACHE_AGE_MS ? CACHED_FREQ : 0;
+    valid |= mode_age < INVALID_CACHE_AGE_MS ? CACHED_MODE : 0;
+    valid |= width_age < INVALID_CACHE_AGE_MS ? CACHED_WIDTH : 0;
+
+    if (valid != want_valid
+            || ((want_valid & CACHED_FREQ) && freq != want_freq)
+            || ((want_valid & CACHED_MODE) && mode != want_mode)
+            || ((want_valid & CACHED_WIDTH) && width != want_width))
+    {
+        fprintf(stderr, "%s: %s %.0f Hz %s %d Hz, ages %d/%d/%d ms\n", name,
+                rig_strvfo(vfo), freq, rig_strrmode(mode), (int)width,
+                freq_age, mode_age, width_age);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_receiver_model(rig_model_t model, int independent)
+{
+    RIG *rig = rig_init(model);
+    int failed = 1;
+
+    if (!rig) { return 1; }
+
+    STATE(rig)->comm_state = 1;
+
+    if (rig_has_independent_main_sub_vfos(rig))
+    {
+        fprintf(stderr, "unexpected layout for model %u\n", (unsigned)model);
+        goto cleanup;
+    }
+
+    if (independent)
+    {
+        static const vfo_t selectors[] =
+        {
+            RIG_VFO_A, RIG_VFO_B, RIG_VFO_MAIN, RIG_VFO_SUB,
+            RIG_VFO_CURR, RIG_VFO_OTHER
+        };
+        static const vfo_t current[] =
+        {
+            RIG_VFO_MAIN_A, RIG_VFO_MAIN_B, RIG_VFO_SUB_A, RIG_VFO_SUB_B,
+            RIG_VFO_MAIN, RIG_VFO_SUB
+        };
+        rig_set_independent_main_sub_vfos(rig);
+
+        for (size_t i = 0; i < sizeof(current) / sizeof(current[0]); i++)
+        {
+            rig_set_current_vfo_state(rig, current[i]);
+
+            for (size_t j = 0; j < sizeof(selectors) / sizeof(selectors[0]); j++)
+            {
+                if (check_fixup(rig, rig->caps->model_name, selectors[j],
+                                RIG_SPLIT_OFF, selectors[j]))
+                {
+                    goto cleanup;
+                }
+            }
+        }
+    }
+
+    rig_set_current_vfo_state(rig, RIG_VFO_MAIN_A);
+    rig_set_cache_freq(rig, RIG_VFO_MAIN_B, 145000000);
+    rig_set_cache_mode(rig, RIG_VFO_MAIN_B, RIG_MODE_USB, 2400);
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+
+    if (check_vfo_cache(rig, "B after Sub set", RIG_VFO_B,
+                        independent ? 145000000 : 437794000,
+                        independent ? RIG_MODE_USB : RIG_MODE_FM,
+                        independent ? 2400 : 15000, CACHED_ALL)
+            || check_vfo_cache(rig, "Sub after Sub set", RIG_VFO_SUB,
+                               437794000, RIG_MODE_FM, 15000, CACHED_ALL))
+    {
+        goto cleanup;
+    }
+
+    rig_invalidate_cache_mode(rig, RIG_VFO_SUB);
+    failed = check_vfo_cache(rig, "B after Sub mode invalidated", RIG_VFO_B,
+                             independent ? 145000000 : 437794000,
+                             RIG_MODE_USB, 2400, independent ? CACHED_ALL : CACHED_FREQ);
+cleanup:
+    STATE(rig)->comm_state = 0;
+    rig_cleanup(rig);
+    return failed;
+}
+
+static int check_overlapping_entries(RIG *rig)
+{
+    rig_set_current_vfo_state(rig, RIG_VFO_CURR);
+    rig_set_cache_freq(rig, RIG_VFO_MAIN_A, 145000000);
+    rig_set_cache_freq(rig, RIG_VFO_MAIN_B, 145100000);
+    rig_set_cache_freq(rig, RIG_VFO_SUB_B, 435100000);
+    rig_set_cache_mode(rig, RIG_VFO_MAIN_A, RIG_MODE_USB, 2200);
+
+    if (check_vfo_cache(rig, "unknown receiver", RIG_VFO_B, 0, 0, 0, 0))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_MAIN, 145200000);
+
+    if (check_vfo_cache(rig, "Main", RIG_VFO_MAIN, 145200000, 0, 0, CACHED_FREQ)
+            || check_vfo_cache(rig, "Main A", RIG_VFO_MAIN_A, 0, RIG_MODE_USB,
+                               2200, CACHED_MODE | CACHED_WIDTH)
+            || check_vfo_cache(rig, "Main B", RIG_VFO_MAIN_B, 0, 0, 0, 0)
+            || check_vfo_cache(rig, "Sub B", RIG_VFO_SUB_B, 435100000, 0, 0,
+                               CACHED_FREQ))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_MAIN_B, 145300000);
+    rig_set_cache_mode_only(rig, RIG_VFO_MAIN_A, RIG_MODE_AM);
+
+    if (check_vfo_cache(rig, "after Main B", RIG_VFO_MAIN, 0, 0, 0, 0)
+            || check_vfo_cache(rig, "new mode", RIG_VFO_MAIN_A, 0, RIG_MODE_AM,
+                               0, CACHED_MODE))
+    {
+        return 1;
+    }
+
+    rig_set_current_vfo_state(rig, RIG_VFO_SUB);
+
+    if (check_vfo_cache(rig, "B on Sub", RIG_VFO_B, 435100000, 0, 0, CACHED_FREQ))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_B, 435200000);
+
+    if (check_vfo_cache(rig, "bare B", RIG_VFO_MAIN_B, 0, 0, 0, 0)
+            || check_vfo_cache(rig, "bare B", RIG_VFO_SUB_B, 0, 0, 0, 0))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_SUB, 437794000);
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_set_cache_mode(rig, RIG_VFO_ALL, RIG_MODE_NONE, 0);
+
+    if (check_vfo_cache(rig, "all modes invalidated", RIG_VFO_SUB,
+                        437794000, RIG_MODE_NONE, 0, CACHED_FREQ))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_ALL, 0);
+
+    if (check_vfo_cache(rig, "all invalidated", RIG_VFO_SUB, 0, 0, 0, 0))
+    {
+        return 1;
+    }
+
+    rig_set_cache_mode(rig, RIG_VFO_SUB, RIG_MODE_FM, 15000);
+    rig_set_current_vfo_state(rig, RIG_VFO_SUB);
+
+    if (check_vfo_cache(rig, "reselected Sub", RIG_VFO_SUB, 0, 0, 0, 0))
+    {
+        return 1;
+    }
+
+    rig_set_cache_freq(rig, RIG_VFO_MAIN_A, 145000000);
+    rig_set_cache_satmode(rig, 1);
+    rig_set_cache_satmode(rig, 0);
+    return check_vfo_cache(rig, "satellite transition", RIG_VFO_MAIN_A,
+                           0, 0, 0, 0);
+}
+
+static vfo_t freq_target, mode_target;
+static int read_status;
+
+static int read_frequency(RIG *rig, vfo_t vfo, freq_t *freq)
+{
+    freq_target = vfo;
+    *freq = 145900000;
+    return read_status;
+}
+
+static int read_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
+{
+    mode_target = vfo;
+    *mode = RIG_MODE_AM;
+    *width = 6000;
+    return read_status;
+}
+
+static int write_frequency(RIG *rig, vfo_t vfo, freq_t freq)
+{
+    freq_target = vfo;
+    return vfo == RIG_VFO_B ? -RIG_ENTARGET : RIG_OK;
+}
+
+static int write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    mode_target = vfo;
+    return RIG_OK;
+}
+
+static int check_public_cache(RIG *rig)
+{
+    static const int timeouts[] = { 0, 1000, 60000, HAMLIB_CACHE_ALWAYS };
+    struct rig_caps *saved = rig->caps;
+    struct rig_caps caps = *saved;
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int failed = 1;
+
+    caps.targetable_vfo = RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE;
+    caps.get_freq = read_frequency;
+    caps.get_mode = read_mode;
+    caps.set_freq = write_frequency;
+    caps.set_mode = write_mode;
+    rig->caps = &caps;
+    read_status = RIG_OK;
+    rig_set_current_vfo_state(rig, RIG_VFO_MAIN_A);
+
+    for (size_t i = 0; i < sizeof(timeouts) / sizeof(timeouts[0]); i++)
+    {
+        rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, timeouts[i]);
+        rig_set_cache_freq(rig, RIG_VFO_SUB_B, 435100000);
+        rig_set_cache_mode(rig, RIG_VFO_SUB_B, RIG_MODE_USB, 2400);
+
+        if (check_status("set Sub", rig_set_freq(rig, RIG_VFO_SUB, 28000000))
+                || check_status("set Sub mode", rig_set_mode(rig, RIG_VFO_SUB,
+                        RIG_MODE_FM, 15000))
+                || freq_target != RIG_VFO_SUB || mode_target != RIG_VFO_SUB
+                || check_vfo_cache(rig, "Sub write", RIG_VFO_SUB, 28000000,
+                                   RIG_MODE_FM, 15000, CACHED_ALL))
+        {
+            goto cleanup;
+        }
+
+        freq_target = mode_target = RIG_VFO_NONE;
+
+        if (rig_get_freq(rig, RIG_VFO_SUB_B, &freq) != RIG_OK
+                || rig_get_mode(rig, RIG_VFO_SUB_B, &mode, &width) != RIG_OK
+                || freq_target != RIG_VFO_SUB_B || mode_target != RIG_VFO_SUB_B
+                || freq != 145900000 || mode != RIG_MODE_AM || width != 6000)
+        {
+            fprintf(stderr, "invalid Sub B reused with timeout %d\n", timeouts[i]);
+            goto cleanup;
+        }
+    }
+
+    rig_invalidate_cache(rig);
+    STATE(rig)->use_cached_mode = 1;
+
+    if (rig_get_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+            || rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || freq_target != RIG_VFO_CURR || mode_target != RIG_VFO_CURR
+            || check_vfo_cache(rig, "current observation", RIG_VFO_MAIN_A,
+                               0, 0, 0, 0))
+    {
+        goto cleanup;
+    }
+
+    STATE(rig)->use_cached_mode = 0;
+    freq_target = mode_target = RIG_VFO_NONE;
+    STATE(rig)->morse_busy = true;
+
+    if (rig_get_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK || freq != 145900000
+            || rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_AM || width != 6000
+            || rig_get_freq(rig, RIG_VFO_MAIN_A, &freq) != -RIG_ENAVAIL
+            || rig_get_mode(rig, RIG_VFO_MAIN_A, &mode, &width) != -RIG_ENAVAIL
+            || rig_set_mode(rig, RIG_VFO_MAIN_A, RIG_MODE_NONE, 2100) != -RIG_ENAVAIL
+            || freq_target != RIG_VFO_NONE || mode_target != RIG_VFO_NONE)
+    {
+        fprintf(stderr, "cache-only reads lost selector identity\n");
+        goto cleanup;
+    }
+
+    STATE(rig)->morse_busy = false;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    read_status = -RIG_EIO;
+
+    if (rig_get_freq(rig, RIG_VFO_CURR, &freq) != -RIG_EIO
+            || rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) != -RIG_EIO
+            || check_vfo_cache(rig, "failed refresh", RIG_VFO_CURR, 0, 0, 0, 0)
+            || rig_set_freq(rig, RIG_VFO_B, 28000000) != -RIG_ENTARGET
+            || freq_target != RIG_VFO_B)
+    {
+        goto cleanup;
+    }
+
+    failed = 0;
+cleanup:
+    STATE(rig)->morse_busy = false;
+    rig->caps = saved;
+    return failed;
+}
+
 int main(void)
 {
     RIG *rig;
@@ -765,7 +1080,21 @@ int main(void)
             || check_snapshot_values(rig)
             || check_current_frequency_invalidation(rig)
             || check_split_setter_cache(rig)
-            || check_independent_main_sub_vfos())
+            || check_independent_main_sub_vfos()
+            || check_status("rig_load_backend", rig_load_backend("icom"))
+            || check_receiver_model(RIG_MODEL_DUMMY, 0)
+            || check_receiver_model(RIG_MODEL_IC7610, 0)
+            || check_receiver_model(RIG_MODEL_ID5100, 0)
+            || check_receiver_model(RIG_MODEL_IC9700, 1)
+            || check_receiver_model(RIG_MODEL_IC9700NET, 1))
+    {
+        goto cleanup;
+    }
+
+    rig_set_independent_main_sub_vfos(rig);
+    rig_invalidate_cache(rig);
+
+    if (check_overlapping_entries(rig) || check_public_cache(rig))
     {
         goto cleanup;
     }
