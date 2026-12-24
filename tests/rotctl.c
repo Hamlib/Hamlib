@@ -443,7 +443,8 @@ int main(int argc, char *argv[])
         retcode = rotctl_parse(my_rot, stdin, stdout, (const char **)argv, argc,
                                interactive, prompt, send_cmd_term);
 
-        if (retcode == 2)
+        /* -RIG_EIO ends the loop: the rotator or rotctld is gone */
+        if (retcode == 2 || retcode == -RIG_EIO)
         {
             exitcode = 2;
         }

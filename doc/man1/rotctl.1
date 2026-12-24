@@ -490,6 +490,12 @@ value, see
 option) is appended automatically at the end of the command for text
 protocols.  For binary protocols, enter hexadecimal values as
 \(lq\\0xAA\\0xBB\(rq.
+.IP
+With model 2 (NET rotctl) the command goes to
+.BR rotctld (1),
+which sends it to the rotator as text with ASCII CR: the
+.B \-t
+option must be left at its default.
 .
 .TP
 .BR U ", " set_func " \(aq" \fIFunc\fP "\(aq \(aq" "\fIFunc Status\fP" \(aq

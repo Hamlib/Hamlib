@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef HAVE_LIBREADLINE
 #  if defined(HAVE_READLINE_READLINE_H)
@@ -61,6 +62,7 @@ extern int read_history();
 #endif                              /* HAVE_READLINE_HISTORY */
 
 #include "hamlib/rotator.h"
+#include "hamlib/port.h"
 #include "hamlib/rot_state.h"
 #include "iofunc.h"
 #include "misc.h"
@@ -226,6 +228,7 @@ struct test_table test_list[] =
     { '_', "get_info",      ACTION(get_info),           ARG_OUT, "Info" },
     { 's', "get_status",    ACTION(get_status),         ARG_OUT, "Status flags" },
     { 'w', "send_cmd",      ACTION(send_cmd),           ARG_IN1 | ARG_IN_LINE | ARG_OUT2, "Cmd", "Reply" },
+    { 0x8d, "send_cmd_framed", ACTION(send_cmd),        ARG_IN1 | ARG_IN_LINE, "Cmd" }, /* rotctld only */
     { '1', "dump_caps",     ACTION(dump_caps), },
     { '3', "dump_conf",     ACTION(dump_conf), },
     { 0x8f, "dump_state",   ACTION(dump_state),         ARG_OUT },
@@ -748,6 +751,31 @@ int rotctl_parse(ROT *my_rot, FILE *fin, FILE *fout, const char *argv[],
                 if (nl)
                 {
                     *nl = '\0';    /* chomp */
+                }
+                else if (strlen(arg1) == MAXARGSZ - 1)
+                {
+                    int c = fgetc(fin);
+
+                    /* too long for arg1: drop the line, don't run a prefix */
+                    if (c != 0xa && c != EOF)
+                    {
+                        while (c != 0xa && c != EOF)
+                        {
+                            c = fgetc(fin);
+                        }
+
+                        if (prompt)
+                        {
+                            fprintf(fout, "error = %s\n", rigerror(-RIG_EINVAL));
+                        }
+                        else
+                        {
+                            fprintf(fout, NETROTCTL_RET "%d\n", -RIG_EINVAL);
+                        }
+
+                        fflush(fout);
+                        return 2;
+                    }
                 }
 
                 p1 = arg1[0] == ' ' ? arg1 + 1 : arg1;
@@ -1468,7 +1496,17 @@ int rotctl_parse(ROT *my_rot, FILE *fin, FILE *fout, const char *argv[],
 
     pthread_mutex_unlock(&rot_mutex);
 
-    if (retcode == -RIG_EIO) { return retcode; }
+    if (retcode == -RIG_EIO)
+    {
+        /* rotctld drops the connection, rotctl reports it and stops */
+        if (!(interactive && !prompt))
+        {
+            fprintf(fout, "error = %s\n", rigerror(retcode));
+            fflush(fout);
+        }
+
+        return retcode;
+    }
 
     if (retcode != RIG_OK)
     {
@@ -2531,21 +2569,172 @@ declare_proto_rot(dump_state)
 }
 
 
+#define BUFSZ 128
+
+/*
+ * Returns the status of an "RPRT <status>" line of the rotctld protocol,
+ * newline stripped: RIG_OK or one of the defined negative error codes.
+ * Anything else, including a value that doesn't fit an int, is a protocol
+ * error.
+ */
+static int netrotctl_status(const char *line)
+{
+    const char *p = line + strlen(NETROTCTL_RET);
+    char *end;
+    long val;
+
+    if (!(isdigit((unsigned char) *p)
+            || (*p == '-' && isdigit((unsigned char) p[1]))))
+    {
+        return -RIG_EPROTO;
+    }
+
+    errno = 0;
+    val = strtol(p, &end, 10);
+
+    if (*end != '\0' || errno == ERANGE || val > RIG_OK || val <= -RIG_EEND)
+    {
+        return -RIG_EPROTO;
+    }
+
+    return (int) val;
+}
+
+
+/*
+ * Reads rotctld's reply to send_cmd_framed and prints the rotator output
+ * as a local send_cmd does, or passes the frames on when framed (rotctld
+ * chained to rotctld).  The reply is:
+ *
+ *   wait=<ms>\n            how long rotctld waits for more rotator output
+ *   <len>\n<len bytes>     rotator output, any number of times
+ *   RPRT <status>\n        the final status, always last
+ *
+ * Returns that status, or an error if it doesn't arrive in time.
+ */
+static int netrotctl_send_cmd_reply(hamlib_port_t *rotp, FILE *fout,
+                                    int framed)
+{
+    char line[BUFSZ];
+    unsigned char data[BUFSZ];
+    int timeout = rotp->timeout;
+    int retval;
+
+    for (;;)
+    {
+        const char *p = line;
+        char *end;
+        long val;
+
+        retval = read_string(rotp, (unsigned char *) line, sizeof(line), "\n", 1,
+                             0, 1);
+
+        if (retval < 0)
+        {
+            break;
+        }
+
+        if (retval == 0 || line[retval - 1] != '\n')
+        {
+            retval = -RIG_EPROTO;
+            break;
+        }
+
+        line[retval - 1] = '\0';
+
+        if (strncmp(line, NETROTCTL_RET, strlen(NETROTCTL_RET)) == 0)
+        {
+            retval = netrotctl_status(line);
+            break;
+        }
+
+        if (strncmp(line, "wait=", 5) == 0)
+        {
+            p += 5;
+        }
+
+        errno = 0;
+        val = strtol(p, &end, 10);
+
+        if (!isdigit((unsigned char) *p) || *end != '\0' || errno == ERANGE)
+        {
+            retval = -RIG_EPROTO;
+            break;
+        }
+
+        if (p != line)
+        {
+            /* our own timeout on top of rotctld's wait for the rotator */
+            if (val > INT_MAX - timeout)
+            {
+                retval = -RIG_EPROTO;
+                break;
+            }
+
+            rotp->timeout = timeout + (int) val;
+
+            if (framed)
+            {
+                fprintf(fout, "wait=%d\n", rotp->timeout);
+                fflush(fout);
+            }
+
+            continue;
+        }
+
+        if (val < 1 || val >= BUFSZ)
+        {
+            retval = -RIG_EPROTO;
+            break;
+        }
+
+        retval = read_block(rotp, data, val);
+
+        if (retval < 0)
+        {
+            break;
+        }
+
+        if (framed)
+        {
+            fprintf(fout, "%ld\n", val);
+            fwrite(data, 1, val, fout);
+            fflush(fout);
+        }
+        else
+        {
+            fwrite(data, 1, val, fout);
+            fputc('\n', fout);
+        }
+    }
+
+    rotp->timeout = timeout;
+    return retval;
+}
+
+
 /*
  * Special debugging purpose send command display reply until there's a
  * timeout.
  *
- * 'w'
+ * 'w', and send_cmd_framed for netrotctl
  */
 declare_proto_rot(send_cmd)
 {
     int retval;
     hamlib_port_t *rotp = ROTPORT(rot);
     int backend_num, cmd_len;
-#define BUFSZ 128
-    unsigned char bufcmd[BUFSZ];
+    /* rotctld only: rotator output in frames, see netrotctl_send_cmd_reply */
+    int framed = cmd->cmd == 0x8d;
+    /* room for "\send_cmd_framed  " and "\n" around a full-size argument */
+    unsigned char bufcmd[BUFSZ + 24];
     unsigned char buf[BUFSZ];
     char eom_buf[4] = { 0xa, 0xd, 0, 0 };
+
+    if (framed && !(interactive && !prompt))
+    {
+        return -RIG_ENAVAIL;
+    }
 
     /*
      * binary protocols enter values as \0xZZ\0xYY..
@@ -2554,7 +2743,59 @@ declare_proto_rot(send_cmd)
      */
     backend_num = ROT_BACKEND_NUM(rot->caps->rot_model);
 
-    if (send_cmd_term == -1 || backend_num == -1)
+    if (rot->caps->rot_model == ROT_MODEL_NETROTCTL)
+    {
+        /*
+         * rotctld would wait for an empty command on the next line, and it
+         * reads at most MAXARGSZ - 1 chars of " <cmd>": the rest of a longer
+         * line would be parsed as commands of its own.
+         */
+        if (arg1[0] == '\0' || strlen(arg1) > MAXARGSZ - 2)
+        {
+            return -RIG_EINVAL;
+        }
+
+        /* a literal newline would end the command early and start another */
+        if (strchr(arg1, '\n') != NULL)
+        {
+            return -RIG_EINVAL;
+        }
+
+        /*
+         * rotctld sends the command on as text with a CR: binary (-t -1)
+         * or another termination char can't reach the rotator as given.
+         */
+        if (send_cmd_term != '\r')
+        {
+            return -RIG_EINVAL;
+        }
+
+        /*
+         * The port is a rotctld connection, not the rotator: ask rotctld to
+         * send the command on, and to frame the rotator output so that it
+         * can't be taken for the final status.  The command follows the
+         * name with " <cmd>", as it follows w.
+         */
+        SNPRINTF((char *) bufcmd, sizeof(bufcmd), "\\send_cmd_framed  %s\n", arg1);
+        cmd_len = strlen((char *) bufcmd);
+
+        rig_flush(rotp);
+
+        retval = write_block(rotp, bufcmd, cmd_len);
+
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
+
+        if (interactive && prompt)
+        {
+            fprintf(fout, "%s: ", cmd->arg2);
+        }
+
+        return netrotctl_send_cmd_reply(rotp, fout, framed);
+    }
+    else if (send_cmd_term == -1 || backend_num == -1)
     {
         const char *p = arg1;
         int i;
@@ -2609,6 +2850,20 @@ declare_proto_rot(send_cmd)
         fprintf(fout, "%s: ", cmd->arg2);
     }
 
+    if (framed)
+    {
+        int wait = rotp->timeout;
+
+        if (rotp->timeout_retry > 0)
+        {
+            wait *= rotp->timeout_retry + 1;
+        }
+
+        /* the client's timeout must cover each of our reads below */
+        fprintf(fout, "wait=%d\n", wait);
+        fflush(fout);
+    }
+
     do
     {
         /*
@@ -2631,8 +2886,16 @@ declare_proto_rot(send_cmd)
             buf[BUFSZ - 1] = '\0';
         }
 
-        fprintf(fout, "%s\n", buf);
-
+        if (framed)
+        {
+            fprintf(fout, "%d\n", retval);
+            fwrite(buf, 1, retval, fout);
+            fflush(fout);
+        }
+        else
+        {
+            fprintf(fout, "%s\n", buf);
+        }
     }
     while (retval > 0);
 
