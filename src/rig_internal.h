@@ -109,11 +109,8 @@ HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
                   rig_raw_complete_t complete);
 
-/* A backend's rig_init declares that Main and Sub each have a VFO A and a
- * VFO B of their own (the IC-9700's two bands), once it selects the band a
- * request names.  vfo_fixup() then passes an explicit Main or Sub on
- * unchanged.  Not to be set where Sub and VFO B select the same receiver
- * (ID-5100) or the same VFO (IC-7610). */
+/* Declare at rig_init that each receiver has its own A and B. The backend
+ * must handle Main, Sub, current and receiver-relative A/B directly. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_independent_main_sub_vfos(RIG *rig);
 HL_PRIVATE extern HAMLIB_EXPORT(int)

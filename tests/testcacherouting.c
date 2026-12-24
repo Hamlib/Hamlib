@@ -642,13 +642,12 @@ static int check_fixup(RIG *rig, const char *name, vfo_t vfo, split_t split,
     return 1;
 }
 
-/* A rig that declares an A and a B on Main and on Sub keeps the names Main
-   and Sub; every other name is resolved as on a rig that does not. */
+/* The declaration belongs to one handle, including when split is on. */
 static int check_independent_main_sub_vfos(void)
 {
     static const vfo_t unchanged[] =
     {
-        RIG_VFO_A, RIG_VFO_B, RIG_VFO_TX, RIG_VFO_RX, RIG_VFO_OTHER,
+        RIG_VFO_A, RIG_VFO_B, RIG_VFO_TX, RIG_VFO_RX,
         RIG_VFO_NONE, RIG_VFO_CURR, RIG_VFO_MAIN_A, RIG_VFO_SUB_B
     };
     RIG *declared = rig_init(RIG_MODEL_DUMMY);
@@ -685,6 +684,8 @@ static int check_independent_main_sub_vfos(void)
                         RIG_VFO_MAIN)
                 || check_fixup(declared, "declared", RIG_VFO_SUB, split,
                                RIG_VFO_SUB)
+                || check_fixup(declared, "declared", RIG_VFO_OTHER, split,
+                               RIG_VFO_OTHER)
                 || check_fixup(plain, "plain", RIG_VFO_MAIN, split, RIG_VFO_A)
                 || check_fixup(plain, "plain", RIG_VFO_SUB, split, RIG_VFO_B))
         {
