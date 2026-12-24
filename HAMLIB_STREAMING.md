@@ -2338,10 +2338,7 @@ what a stereo capture can show:
   `MainA` on 20 m and `SubA` on 40 m works directly.
 - **IC-9700** — normal dual watch keeps both receivers on the same band. For
   2 m on one channel and 70 cm on the other, either set both VFOs in one
-  session as above, or enable satellite mode. Note that a session opened
-  against a radio *already* in satellite mode will have every frequency and
-  mode command rejected, because `icom_satmode_fix()` only adjusts the command
-  set when `SATMODE` is set or read through Hamlib, never at `rig_open`.
+  session as above, or enable satellite mode.
 
 Two model-specific notes, both learned the hard way:
 
