@@ -1346,6 +1346,8 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->rx_vfo = cachep->rx_vfo;
     snapshot->tx_vfo = cachep->tx_vfo;
     snapshot->freqCurr = cachep->current.freq;
+    snapshot->freqMain = cachep->main_selected.freq;
+    snapshot->freqSub = cachep->sub_selected.freq;
     snapshot->freqOther = cachep->other.freq;
     snapshot->freqMainA = cachep->main_a.freq;
     snapshot->freqMainB = cachep->main_b.freq;
@@ -1355,6 +1357,8 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->freqSubC = cachep->sub_c.freq;
     snapshot->freqMem = cachep->mem.freq;
     snapshot->modeCurr = cachep->current.mode;
+    snapshot->modeMain = cachep->main_selected.mode;
+    snapshot->modeSub = cachep->sub_selected.mode;
     snapshot->modeOther = cachep->other.mode;
     snapshot->modeMainA = cachep->main_a.mode;
     snapshot->modeMainB = cachep->main_b.mode;
@@ -1364,6 +1368,8 @@ static void rig_get_cache_snapshot_locked(RIG *rig,
     snapshot->modeSubC = cachep->sub_c.mode;
     snapshot->modeMem = cachep->mem.mode;
     snapshot->widthCurr = cachep->current.width;
+    snapshot->widthMain = cachep->main_selected.width;
+    snapshot->widthSub = cachep->sub_selected.width;
     snapshot->widthOther = cachep->other.width;
     snapshot->widthMainA = cachep->main_a.width;
     snapshot->widthMainB = cachep->main_b.width;

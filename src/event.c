@@ -46,6 +46,7 @@
 #include "event.h"
 #include "misc.h"
 #include "cache.h"
+#include "rig_internal.h"
 #include "network.h"
 
 #ifdef HAMLIB_TEST_POLL
@@ -195,6 +196,7 @@ static void *rig_poll_routine(void *arg)
     rig_poll_routine_priv_data *poll_routine_priv =
         (rig_poll_routine_priv_data *) rs->poll_routine_priv_data;
     struct rig_cache_snapshot snapshot;
+    struct rig_cache_snapshot previous = { 0 };
     struct rig_poll_schedule schedule;
     struct rig_poll_schedule_result schedule_result;
     int update_occurred;
@@ -225,6 +227,21 @@ static void *rig_poll_routine(void *arg)
         if (schedule_result.scan_cache)
         {
             rig_get_cache_snapshot(rig, &snapshot);
+
+            if (rig_has_independent_main_sub_vfos(rig)
+                    && (snapshot.freqMain != previous.freqMain
+                        || snapshot.freqSub != previous.freqSub
+                        || snapshot.freqCurr != previous.freqCurr
+                        || snapshot.modeMain != previous.modeMain
+                        || snapshot.modeSub != previous.modeSub
+                        || snapshot.modeCurr != previous.modeCurr
+                        || snapshot.widthMain != previous.widthMain
+                        || snapshot.widthSub != previous.widthSub
+                        || snapshot.widthCurr != previous.widthCurr))
+            {
+                previous = snapshot;
+                update_occurred = 1;
+            }
 
             if (snapshot.current_vfo != vfo)
             {
