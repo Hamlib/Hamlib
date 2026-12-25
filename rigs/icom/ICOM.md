@@ -70,6 +70,14 @@ selected VFO on each receiver. In ordinary VFO mode, `VFOA` and `VFOB` refer
 to A and B on the active receiver. Use `MainA`, `MainB`, `SubA` or `SubB` to
 specify both. The radio can reject a Sub selection with Dualwatch off.
 
+For a passive display, poll `currVFO` or use `get_rig_info`. Opening the
+radio and polling status leave the selections alone. Status uses two rows
+named `currVFO` and `otherVFO`. On Main in ordinary mode the second row
+can show the unselected Main register. On Sub its alternate is unavailable
+and neither row identifies the Main split pair. A zero RX or TX flag on
+both rows means the role could not be assigned. A frequency or width of
+zero and a mode of `None` indicate unavailable values.
+
 CI-V can identify the active receiver but cannot report its A/B letter.
 Even a read of a specific letter can stop a scan. Hamlib switches back to
 the original receiver and restores the last letter it selected there if
@@ -107,7 +115,9 @@ retrying. A frequency change can survive a mode failure. Hamlib tries to
 undo split activation if it enabled split for the failed operation.
 
 Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
-on the whole radio regardless of the supplied VFO.
+on the whole radio regardless of the supplied VFO. The current status
+row carries TX when Sub is active. The alternate row can identify a role
+even when reading its values would require a receiver switch.
 
 #### Memory access
 

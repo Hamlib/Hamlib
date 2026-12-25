@@ -40,6 +40,7 @@
 
 int ic9700_set_vfo(RIG *rig, vfo_t vfo);
 static int ic9700_select_vfo(RIG *rig, vfo_t vfo);
+static int passive_status(RIG *rig, struct rig_passive_status *status);
 static int ic9700_set_split_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int ic9700_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
                                  pbwidth_t width);
@@ -1086,6 +1087,7 @@ static int prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope)
 void ic9700_init_vfos(RIG *rig)
 {
     rig_set_independent_main_sub_vfos(rig);
+    rig_set_passive_status_hook(rig, passive_status);
     rig_set_vfo_hooks(rig, prepare_setting, finish_target, RIG_FUNC_SATMODE);
 }
 
@@ -1290,6 +1292,53 @@ static int read_mode(RIG *rig, int relative, rmode_t *mode, pbwidth_t *width,
     }
 
     return RIG_OK;
+}
+
+static int passive_status(RIG *rig, struct rig_passive_status *status)
+{
+    vfo_t active, tx = RIG_VFO_NONE;
+    split_t split;
+    unsigned char filter;
+    int ret = ic9700_read_split(rig, &active, &split, &tx, 0);
+
+    if (tx == RIG_VFO_SUB)
+    {
+        status->satmode = 1;
+        status->split = RIG_SPLIT_ON;
+    }
+
+    if (ret != RIG_OK) { return ret; }
+
+    status->split = split;
+
+    if (status->satmode)
+    {
+        status->rx = active == RIG_VFO_MAIN ? RIG_VFO_CURR : RIG_VFO_OTHER;
+        status->tx = active == RIG_VFO_SUB ? RIG_VFO_CURR : RIG_VFO_OTHER;
+        return RIG_OK;
+    }
+
+    /* With Sub active, 25/26 still report Main and cannot describe Sub's
+     * alternate register. Neither row identifies the Main split pair. */
+    if (active != RIG_VFO_MAIN) { return RIG_OK; }
+
+    status->rx = RIG_VFO_CURR;
+    status->tx = split ? RIG_VFO_OTHER : RIG_VFO_CURR;
+    ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &status->other_freq);
+
+    int mode_ret = read_mode(rig, 1, &status->other_mode, &status->other_width,
+                             &filter);
+
+    if (mode_ret != RIG_OK)
+    {
+        status->other_mode = RIG_MODE_NONE;
+        status->other_width = 0;
+    }
+
+    /* In memory mode there is no alternate VFO to observe. */
+    if (ret == -RIG_ERJCTED && mode_ret == -RIG_ERJCTED) { return RIG_OK; }
+
+    return ret == RIG_OK ? mode_ret : ret;
 }
 
 int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
