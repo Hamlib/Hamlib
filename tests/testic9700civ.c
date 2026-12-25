@@ -1,5 +1,5 @@
 /*
- * Frame test for the IC-9700's spectrum scope addressing.
+ * Frame tests for IC-9700 receiver, VFO and spectrum scope addressing.
  *
  * The IC-9700 has a Main and a Sub receiver, each with its own VFO A
  * and B, so the selected VFO can be MAIN_A, MAIN_B, SUB_A or SUB_B.
@@ -22,6 +22,7 @@
 #include "icom.h"
 #include "icom_defs.h"
 #include "frame.h"
+#include "testicomdual.h"
 #include "testicomsock.h"
 
 #define MAX_RECORDED_FRAMES 64
@@ -46,7 +47,7 @@ enum { BAND_ANSWER, BAND_REFUSE, BAND_SILENT };
 /*
  * Records every frame; the frame itself is the evidence.  VFO selection
  * (command 07) is acknowledged so that rig_set_vfo() records the VFO it
- * selected, everything else is rejected.  As on the rig, only 07 D0 and
+ * selected, SATMODE is off and other requests are rejected. Only 07 D0 and
  * 07 D1 change the band that 07 D2 reports; 07 00 and 07 01 pick a VFO
  * of the band already selected.  07 D2 itself is answered, refused or
  * left unanswered, as band_reply says.
@@ -57,6 +58,9 @@ static void *run_peer(void *arg)
     unsigned char frame[MAXFRAMELEN];
     unsigned char nak[6] = { 0xfe, 0xfe, CTRLID, 0x00, 0xfa, 0xfd };
     unsigned char ack[6] = { 0xfe, 0xfe, CTRLID, 0x00, 0xfb, 0xfd };
+    unsigned char sat[8] = { 0xfe, 0xfe, CTRLID, 0x00, C_CTL_FUNC, S_FUNC_SATM,
+                             0x00, 0xfd
+                           };
     unsigned char band[8] = { 0xfe, 0xfe, CTRLID, 0x00, C_SET_VFO, S_BAND_SEL,
                               0x00, 0xfd
                             };
@@ -64,6 +68,7 @@ static void *run_peer(void *arg)
 
     nak[3] = test->rig_addr;
     ack[3] = test->rig_addr;
+    sat[3] = test->rig_addr;
     band[3] = test->rig_addr;
 
     while (read_frame(test->fd, frame, sizeof(frame), &length) == 0)
@@ -78,7 +83,12 @@ static void *run_peer(void *arg)
             test->frame_count++;
         }
 
-        if (length == 7 && frame[4] == C_SET_VFO)
+        if (length == 7 && frame[4] == C_CTL_FUNC && frame[5] == S_FUNC_SATM)
+        {
+            reply = sat;
+            reply_len = sizeof(sat);
+        }
+        else if (length == 7 && frame[4] == C_SET_VFO)
         {
             if (frame[5] == S_MAIN) { test->band = 0x00; }
             else if (frame[5] == S_SUB) { test->band = 0x01; }
@@ -113,6 +123,731 @@ static int frame_is(const struct peer_case *test, size_t index,
            && memcmp(&test->frames[index][4], payload, len) == 0;
 }
 
+static int expect_frequency(RIG *rig, vfo_t vfo, freq_t expected)
+{
+    freq_t freq = 0;
+    int status = rig_get_freq(rig, vfo, &freq);
+
+    if (status == RIG_OK && freq == expected) { return 0; }
+
+    fprintf(stderr, "%s frequency %.0f (status %d), expected %.0f\n",
+            rig_strvfo(vfo), freq, status, expected);
+    return 1;
+}
+
+static int check_routing(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    int satmode;
+
+    if (expect_frequency(rig, RIG_VFO_SUB, 435100000) || peer->band
+            || peer->letter_selections
+            || expect_frequency(rig, RIG_VFO_B, 145200000) || peer->band
+            || rig_set_vfo(rig, RIG_VFO_SUB) != RIG_OK
+            || expect_frequency(rig, RIG_VFO_B, 435200000) || !peer->band)
+    {
+        fprintf(stderr, "Sub and B lost their receiver identity\n");
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->letter[0] = 1;
+    peer->scanning = 1;
+    int selections = peer->band_selections;
+
+    if (expect_frequency(rig, RIG_VFO_MAIN, 145200000)
+            || rig_get_mode(rig, RIG_VFO_MAIN, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_LSB || width != RIG_PASSBAND_NORMAL
+            || peer->band_selections != selections || !peer->scanning)
+    {
+        fprintf(stderr,
+                "Main observation while on Sub selected a VFO or invented width\n");
+        return 1;
+    }
+
+    peer->scanning = 0;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK) { return 1; }
+
+    /* An unreported panel change reverses what 25 00 and 25 01 mean. */
+    peer->letter[0] = 1;
+
+    if (rig_get_vfo_info(rig, RIG_VFO_MAIN_B, &freq, &mode, &width,
+                         &split, &satmode) != RIG_OK
+            || freq != 145200000 || mode != RIG_MODE_LSB || width <= 0
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK)
+    {
+        fprintf(stderr, "Main B information did not describe Main B\n");
+        return 1;
+    }
+
+    peer->letter[0] = 1;
+
+    if (rig_set_freq(rig, RIG_VFO_MAIN_B, 145300000) != RIG_OK
+            || peer->freq[0][0] != 145100000 || peer->freq[0][1] != 145300000
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK
+            || rig_set_mode(rig, RIG_VFO_MAIN_B, RIG_MODE_RTTY,
+                            RIG_PASSBAND_NOCHANGE) != RIG_OK
+            || peer->mode[0][0] != S_USB || peer->mode[0][1] != S_RTTY
+            || peer->letter[0] || peer->band)
+    {
+        fprintf(stderr, "Named write changed the wrong register or selection\n");
+        return 1;
+    }
+
+    peer->band = 1;
+
+    if (expect_frequency(rig, RIG_VFO_B, 435200000) || !peer->band)
+    {
+        fprintf(stderr, "Bare B ignored a panel receiver change\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_BAD_BAND;
+    selections = peer->band_selections;
+
+    if (rig_get_freq(rig, RIG_VFO_SUB, &freq) == RIG_OK
+            || peer->band_selections != selections)
+    {
+        fprintf(stderr, "Invalid 07 D2 response was trusted\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_mode_target(RIG *rig, struct dual_peer *peer)
+{
+    rmode_t mode;
+    pbwidth_t width;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (rig_send_morse(rig, RIG_VFO_SUB_A, "E") != RIG_OK || peer->band
+            || rig_set_vfo(rig, RIG_VFO_SUB_A) != RIG_OK
+            || rig_send_morse(rig, RIG_VFO_MAIN_B, "E") != -RIG_EINVAL
+            || peer->morse != 1 || !peer->band)
+    {
+        fprintf(stderr, "Morse mode check and send used different targets\n");
+        return 1;
+    }
+
+    if (rig_set_mode(rig, RIG_VFO_MAIN_B, RIG_MODE_PKTUSB, 2350) != RIG_OK
+            || rig_get_mode(rig, RIG_VFO_MAIN_B, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTUSB || width != 2400 || !peer->band
+            || rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_CW || width != 500)
+    {
+        fprintf(stderr, "DATA mode or DSP filter applied to the wrong VFO\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_relative(RIG *rig, struct dual_peer *peer)
+{
+    const int timeouts[] = { 0, 1000, HAMLIB_CACHE_ALWAYS };
+    struct rig_cache_routing_snapshot routing;
+    rmode_t mode;
+    pbwidth_t width;
+
+    for (int t = 0; t < 3; t++)
+    {
+        rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, timeouts[t]);
+
+        if (t && rig_set_vfo(rig, RIG_VFO_MAIN) != RIG_OK) { return 1; }
+
+        peer->split = 0;
+        peer->letter[0] = t & 1;
+        int rx = peer->letter[0];
+        int before = t ? peer->freq[0][rx] : 145100000;
+        int selections = peer->letter_selections + peer->band_selections;
+
+        if (rig_set_split_freq(rig, RIG_VFO_CURR, 145310000 + t) != RIG_OK
+                || !peer->split || peer->freq[0][!rx] != 145310000 + t
+                || rig_set_mode(rig, RIG_VFO_OTHER, RIG_MODE_PKTFM, 10000) != RIG_OK
+                || peer->mode[0][!rx] != S_FM || !peer->data[0][!rx]
+                || peer->filter[0][!rx] != 2
+                || rig_get_mode(rig, RIG_VFO_OTHER, &mode, &width) != RIG_OK
+                || mode != RIG_MODE_PKTFM || width != 10000
+                || rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_USB,
+                                      RIG_PASSBAND_NOCHANGE) != RIG_OK
+                || peer->data[0][!rx] || peer->filter[0][!rx] != 2
+                || peer->mode[0][!rx] != S_USB
+                || rig_set_freq(rig, RIG_VFO_OTHER, 145320000 + t) != RIG_OK
+                || peer->freq[0][!rx] != 145320000 + t || peer->freq[0][rx] != before
+                || peer->letter[0] != rx || peer->band
+                || selections != peer->letter_selections + peer->band_selections)
+        {
+            fprintf(stderr, "Relative Main target failed at cache %d\n", timeouts[t]);
+            return 1;
+        }
+
+        if (rig_set_split_vfo(rig, RIG_VFO_MAIN_A, RIG_SPLIT_ON,
+                              RIG_VFO_MAIN_B) != RIG_OK) { return 1; }
+
+        if (t == 2)
+        {
+            peer->fault = DUAL_BAD_BAND;
+            int ret = rig_set_vfo(rig, RIG_VFO_B);
+            peer->fault = DUAL_NORMAL;
+            rig_get_cache_routing_snapshot(rig, &routing);
+
+            if (ret != -RIG_EPROTO || routing.tx_vfo != RIG_VFO_CURR
+                    || routing.rx_vfo != RIG_VFO_CURR) { return 1; }
+        }
+        else { peer->letter[0] = 1; }
+
+        before = peer->freq[0][1];
+        int old_mode = peer->mode[0][1];
+        selections = peer->letter_selections + peer->band_selections;
+
+        if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145330000 + t,
+                                    RIG_MODE_CW, 3) != RIG_OK
+                || peer->freq[0][1] != before || peer->mode[0][1] != old_mode
+                || peer->freq[0][0] != 145330000 + t || peer->mode[0][0] != S_CW
+                || peer->filter[0][0] != 3 || !peer->letter[0]
+                || selections != peer->letter_selections + peer->band_selections)
+        {
+            fprintf(stderr, "Split trusted an obsolete letter\n");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int check_split_errors(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145300000, RIG_MODE_USB,
+                                2400) != -RIG_ENAVAIL
+            || rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_FM, 9000) != -RIG_ENAVAIL
+            || peer->split_writes || peer->freq_writes || peer->mode_writes)
+    {
+        fprintf(stderr, "Unsupported width caused a partial write\n");
+        return 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB) || rig_set_vfo(rig, RIG_VFO_A)) { return 1; }
+
+    int selections = peer->band_selections;
+
+    if (rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B) != -RIG_ENAVAIL
+            || rig_set_split_freq(rig, RIG_VFO_CURR, 435300000) != -RIG_ENAVAIL
+            || peer->band_selections != selections || !peer->band
+            || peer->split_writes || peer->freq_writes
+            || rig_set_vfo(rig, RIG_VFO_MAIN)) { return 1; }
+
+    RIGPORT(rig)->retry = 2;
+    peer->fault = DUAL_DUPLEX;
+
+    if (rig_set_split_freq(rig, RIG_VFO_CURR, 145300000) != -RIG_ENAVAIL
+            || peer->split_writes || peer->freq_writes) { return 1; }
+
+    peer->fault = DUAL_DROP_SPLIT_ACK;
+
+    if (rig_set_split_freq(rig, RIG_VFO_CURR, 145300000) != -RIG_ETIMEOUT
+            || peer->split || peer->split_writes != 2 || peer->freq_writes)
+    {
+        fprintf(stderr, "Lost split ACK left split on or repeated activation\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_DROP_FREQ_ACK;
+
+    if (rig_set_split_freq(rig, RIG_VFO_CURR, 145300000) != -RIG_ETIMEOUT
+            || peer->freq_writes != 1 || peer->split || peer->split_writes != 4
+            || peer->freq[0][1] != 145300000) { return 1; }
+
+    peer->fault = DUAL_REFUSE_MODE_WRITE;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145310000, RIG_MODE_CW, 0)
+            != -RIG_ERJCTED || peer->freq_writes != 2 || peer->mode_writes
+            || peer->split || peer->split_writes != 6) { return 1; }
+
+    peer->split = 1;
+    peer->fault = DUAL_DROP_MODE_ACK;
+
+    if (rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_FM, 7000) != -RIG_ETIMEOUT
+            || !peer->split || peer->split_writes != 6 || peer->mode_writes != 1
+            || peer->filter[0][1] != 3 || peer->mode[0][1] != S_FM)
+    {
+        fprintf(stderr, "Mode retry or cleanup changed an existing split\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_split(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    vfo_t tx;
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_set_split_vfo(rig, RIG_VFO_MAIN_A, RIG_SPLIT_ON,
+                          RIG_VFO_SUB_B) == RIG_OK
+            || peer->split || peer->satmode || peer->band_selections
+            || peer->letter_selections)
+    {
+        fprintf(stderr, "Unsupported split changed the panel\n");
+        return 1;
+    }
+
+    peer->split = 1;
+
+    if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+            || freq != 145200000
+            || rig_set_split_freq(rig, RIG_VFO_CURR, 145300000) != RIG_OK
+            || rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_CW,
+                                  RIG_PASSBAND_NOCHANGE) != RIG_OK
+            || peer->freq[0][1] != 145300000 || peer->mode[0][1] != S_CW
+            || peer->band_selections || peer->letter_selections
+            || peer->split_writes || !peer->split)
+    {
+        fprintf(stderr, "Existing split needed a named VFO\n");
+        return 1;
+    }
+
+    for (int rx = 0; rx <= 1; rx++)
+    {
+        freq_t target = rx ? 145400000 : 145300000;
+        rmode_t tx_mode = rx ? RIG_MODE_CW : RIG_MODE_RTTY;
+
+        if (rig_set_split_vfo(rig, rx ? RIG_VFO_MAIN_B : RIG_VFO_A,
+                              RIG_SPLIT_ON, rx ? RIG_VFO_MAIN_A : RIG_VFO_B) != RIG_OK
+                || !peer->split || peer->satmode || peer->letter[0] != rx
+                || rig_set_vfo(rig, RIG_VFO_SUB) != RIG_OK
+                || rig_set_split_freq_mode(rig, RIG_VFO_CURR, target,
+                                           tx_mode, RIG_PASSBAND_NOCHANGE) != RIG_OK
+                || peer->freq[0][!rx] != target || peer->mode[0][!rx] != (rx ? S_CW : S_RTTY)
+                || peer->freq[0][rx] != (rx ? 145300000 : 145100000)
+                || peer->freq_writes != rx + 2 || peer->mode_writes != rx + 2
+                || rig_get_split_freq_mode(rig, RIG_VFO_CURR, &freq, &mode, &width)
+                != RIG_OK || freq != target || mode != tx_mode
+                || !peer->band || peer->letter[0] != rx)
+        {
+            fprintf(stderr, "Main split with RX on %c lost its target\n", 'A' + rx);
+            return 1;
+        }
+    }
+
+    int selections = peer->band_selections + peer->letter_selections;
+    rig_set_cache_ptt(rig, RIG_PTT_ON);
+
+    if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+            || freq != 145525000
+            || expect_frequency(rig, RIG_VFO_TX, 145525000)
+            || selections != peer->band_selections + peer->letter_selections)
+    {
+        fprintf(stderr, "Keyed split read did not use the TX frequency\n");
+        return 1;
+    }
+
+    rig_set_cache_ptt(rig, RIG_PTT_OFF);
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_B) != RIG_OK
+            || rig_set_vfo(rig, RIG_VFO_MAIN) != RIG_OK
+            || rig_set_split_vfo(rig, RIG_VFO_MAIN, RIG_SPLIT_ON, RIG_VFO_SUB)
+            != RIG_OK || !peer->satmode
+            || rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx) != RIG_OK
+            || split != RIG_SPLIT_ON || tx != RIG_VFO_SUB
+            || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435400000,
+                                       RIG_MODE_FM, 9000) != -RIG_ENAVAIL
+            || peer->freq_writes != 3 || peer->mode_writes != 3
+            || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435300000,
+                                       RIG_MODE_USB, RIG_PASSBAND_NOCHANGE) != RIG_OK
+            || peer->freq[1][1] != 435300000 || peer->mode[1][1] != S_USB
+            || peer->freq[1][0] != 435100000 || peer->mode[1][0] != S_CW
+            || rig_get_split_freq_mode(rig, RIG_VFO_CURR, &freq, &mode, &width)
+            != RIG_OK || freq != 435300000 || mode != RIG_MODE_USB || peer->band)
+    {
+        fprintf(stderr, "Satellite split lost the selected Sub VFO\n");
+        return 1;
+    }
+
+    RIGPORT(rig)->retry = 2;
+    peer->fault = DUAL_DROP_FREQ_ACK;
+
+    return rig_set_split_freq(rig, RIG_VFO_CURR, 435310000) != -RIG_ETIMEOUT
+           || peer->freq_writes != 5 || peer->freq[1][1] != 435310000 || peer->band;
+}
+
+static int count_mode_event(RIG *rig, vfo_t vfo, rmode_t mode,
+                            pbwidth_t width, rig_ptr_t arg)
+{
+    int *count = arg;
+    (void)rig;
+    (void)vfo;
+    (void)mode;
+    (void)width;
+    (*count)++;
+    return RIG_OK;
+}
+
+static int check_recovery(RIG *rig, struct dual_peer *peer)
+{
+    int events = 0;
+    int watch;
+    freq_t freq;
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    /* Even with only currVFO known, a setting must restore the receiver. */
+    if (rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_DUAL_WATCH, &watch) != RIG_OK
+            || !peer->band_selections || peer->band)
+    {
+        fprintf(stderr, "Scoped setting left the wrong receiver active\n");
+        return 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_B) != RIG_OK
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK
+            || rig_set_mode_callback(rig, count_mode_event, &events) != RIG_OK)
+    {
+        return 1;
+    }
+
+    /* The panel moved to Sub after Hamlib selected Main A. */
+    peer->band = 1;
+    int queries = peer->band_queries;
+
+    if (rig_get_func(rig, RIG_VFO_MAIN_A, RIG_FUNC_DUAL_WATCH, &watch) != RIG_OK
+            || peer->band_queries == queries || !peer->band)
+    {
+        fprintf(stderr, "Setting trusted a stale Main A selection\n");
+        return 1;
+    }
+
+    peer->band = 0;
+    peer->fault = DUAL_REFUSE_MODE;
+
+    if (rig_set_mode(rig, RIG_VFO_SUB_A, RIG_MODE_USB, RIG_PASSBAND_NOCHANGE)
+            != -RIG_ERJCTED || peer->mode_writes || !peer->letter[1] || peer->band)
+    {
+        fprintf(stderr, "Failed mode read disturbed the selected VFOs\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_ASYNC;
+
+    if (expect_frequency(rig, RIG_VFO_SUB_A, 435100000)
+            || !peer->injected || events || !peer->letter[1] || peer->band
+            || expect_frequency(rig, RIG_VFO_SUB, 435200000)
+            || events || peer->band)
+    {
+        fprintf(stderr, "Temporary Sub selection leaked or failed to recover\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_DUALWATCH_OFF;
+
+    if (rig_get_freq(rig, RIG_VFO_SUB, &freq) != -RIG_ERJCTED || peer->band
+            || expect_frequency(rig, RIG_VFO_CURR, 145100000))
+    {
+        fprintf(stderr, "Sub selection with Dualwatch off disturbed Main\n");
+        return 1;
+    }
+
+    int selections = peer->band_selections;
+    peer->fault = DUAL_DROP_SUB_ACK;
+
+    if (rig_get_freq(rig, RIG_VFO_SUB, &freq) == RIG_OK || peer->band
+            || peer->band_selections < selections + 2)
+    {
+        fprintf(stderr, "Lost Sub acknowledgement stranded the receiver\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_REFUSE_MAIN;
+
+    if (rig_get_func(rig, RIG_VFO_SUB, RIG_FUNC_DUAL_WATCH, &watch) != -RIG_ERJCTED
+            || !peer->band)
+    {
+        fprintf(stderr, "Setting hid a receiver restore failure\n");
+        return 1;
+    }
+
+    peer->band = 0;
+
+    if (rig_set_freq(rig, RIG_VFO_SUB, 435300000) != -RIG_ERJCTED
+            || peer->freq_writes != 1 || peer->freq[1][1] != 435300000
+            || !peer->band)
+    {
+        fprintf(stderr, "Rejected restore hid or replayed the Sub write\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_ASYNC;
+
+    if (expect_frequency(rig, RIG_VFO_CURR, 435300000) || events != 1)
+    {
+        fprintf(stderr, "Ordinary transceive frame lost after failed restore\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_memory(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB) || rig_set_vfo(rig, RIG_VFO_MEM)
+            || expect_frequency(rig, RIG_VFO_CURR, 435450000)) { return 1; }
+
+    int selections = peer->band_selections;
+    int queries = peer->band_queries;
+    peer->band = 0;
+
+    if (rig_get_freq(rig, RIG_VFO_MEM, &freq) != -RIG_ENAVAIL
+            || peer->band_queries == queries
+            || rig_set_freq(rig, RIG_VFO_MEM, 145300000) != -RIG_ENAVAIL
+            || peer->freq_writes || peer->band_selections != selections
+            || peer->memory[0] || !peer->memory[1] || peer->memory_selections != 1)
+    {
+        fprintf(stderr, "Explicit memory followed a receiver change\n");
+        return 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_MEM)
+            || expect_frequency(rig, RIG_VFO_MEM, 145450000)) { return 1; }
+
+    peer->memory[0] = 0;
+
+    if (rig_set_mode(rig, RIG_VFO_MEM, RIG_MODE_CW, 0) != -RIG_ENAVAIL
+            || rig_set_freq(rig, RIG_VFO_MEM, 145300000) != -RIG_ENAVAIL
+            || rig_get_mode(rig, RIG_VFO_MEM, &mode, &width) != -RIG_ENAVAIL
+            || peer->mode_writes || peer->freq_writes || peer->memory[0]
+            || peer->freq[0][0] != 145100000 || peer->mode[0][0] != S_USB
+            || peer->memory_selections != 2)
+    {
+        fprintf(stderr, "Explicit memory accessed a VFO after memory exit\n");
+        return 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_MEM)) { return 1; }
+
+    peer->fault = DUAL_BAD_BAND;
+
+    if (rig_set_freq(rig, RIG_VFO_MEM, 145300000) != -RIG_EPROTO) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+
+    return rig_get_freq(rig, RIG_VFO_MEM, &freq) != -RIG_ENAVAIL
+           || peer->freq_writes || peer->memory_selections != 3;
+}
+
+static int check_exchange(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_B) != RIG_OK
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000)
+            || rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG) != RIG_OK
+            || expect_frequency(rig, RIG_VFO_CURR, 435200000)
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 435200000)
+            || expect_frequency(rig, RIG_VFO_CURR, 435200000)
+            || !peer->letter[0] || peer->letter[1])
+    {
+        fprintf(stderr, "Exchange retained pre-exchange data or selection\n");
+        return 1;
+    }
+
+    if (rig_set_freq(rig, RIG_VFO_MAIN_B, 145300000) != -RIG_ERJCTED
+            || peer->exchanges != 1
+            || rig_set_freq(rig, RIG_VFO_CURR, 145300000) != RIG_OK
+            || peer->exchanges != 2 || peer->letter[0]
+            || expect_frequency(rig, RIG_VFO_CURR, 145300000)
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000))
+    {
+        fprintf(stderr, "Cross-band retry did not respect current VFO\n");
+        return 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A) != RIG_OK) { return 1; }
+
+    peer->fault = DUAL_REFUSE_FREQ;
+
+    if (rig_set_freq(rig, RIG_VFO_CURR, 145400000) != -RIG_ERJCTED
+            || peer->exchanges != 2
+            || rig_set_freq(rig, RIG_VFO_CURR, 435400000) != -RIG_ERJCTED
+            || peer->exchanges != 4 || peer->letter[0]
+            || expect_frequency(rig, RIG_VFO_CURR, 145300000))
+    {
+        fprintf(stderr, "Rejected tuning left the bands exchanged\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_DROP_EXCHANGE_ACK;
+    RIGPORT(rig)->retry = 1;
+
+    if (rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG) != -RIG_ETIMEOUT
+            || peer->exchanges != 5 || expect_frequency(rig, RIG_VFO_CURR, 435200000))
+    {
+        fprintf(stderr, "Lost exchange ACK caused a replay or stale read\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_dual_rig(rig_model_t model,
+                          int (*check)(RIG *, struct dual_peer *))
+{
+    struct dual_peer peer = { 0 };
+    pthread_t thread;
+    int sockets[2];
+    int failed = 1;
+    RIG *rig = rig_init(model);
+
+    if (!rig) { return 1; }
+
+    if (open_test_connection(sockets) != 0) { goto cleanup; }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_dual_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        goto cleanup;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 250;
+    RIGPORT(rig)->retry = 0;
+    ((struct icom_priv_data *) STATE(rig)->priv)->serial_USB_echo_off = 1;
+    STATE(rig)->comm_state = 1;
+
+    failed = check(rig, &peer);
+    stop_test_peer(sockets, thread);
+    RIGPORT(rig)->fd = -1;
+    STATE(rig)->comm_state = 0;
+    failed |= peer.invalid_target;
+
+cleanup:
+
+    if (failed) { fprintf(stderr, "%s CI-V routing failed\n", rig->caps->model_name); }
+
+    rig_cleanup(rig);
+    return failed;
+}
+
+static int check_open(int memory)
+{
+    struct dual_peer peer =
+    {
+        .letter = { 1, 1 }, .memory = { memory, 0 }, .scanning = !memory
+    };
+    char info[1024] = { 0 };
+    RIG *rig = rig_init(RIG_MODEL_IC9700);
+    pthread_t thread;
+    int failed = 1;
+    int port;
+    freq_t freq;
+    powerstat_t power;
+
+    if (!rig) { return 1; }
+
+    port = dual_listen(&peer);
+
+    if (port < 0) { goto cleanup; }
+
+    if (pthread_create(&thread, NULL, run_dual_peer, &peer) != 0)
+    {
+        close_test_socket(peer.listener);
+        goto cleanup;
+    }
+
+    snprintf(RIGPORT(rig)->pathname, sizeof(RIGPORT(rig)->pathname),
+             "127.0.0.1:%d", port);
+    RIGPORT(rig)->timeout = 250;
+    RIGPORT(rig)->retry = 0;
+
+    if (rig_open(rig) != RIG_OK) { goto stop; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_get_rig_info(rig, info, sizeof(info)) != RIG_OK
+            || !strstr(info, memory ? "Freq=145450000" : "Freq=145200000")
+            || (memory && rig_get_freq(rig, RIG_VFO_MAIN_B, &freq) != -RIG_ENAVAIL)
+            || peer.letter_selections || peer.band_selections || peer.exchanges
+            || peer.memory[0] != memory || peer.scanning != !memory
+            || peer.freq_writes || peer.mode_writes || peer.invalid_target)
+    {
+        fprintf(stderr, "Open or poll disturbed the panel (memory %d): %s\n",
+                memory, info);
+        goto close;
+    }
+
+    if (!memory)
+    {
+        if (rig_set_split_freq(rig, RIG_VFO_CURR, 145310000) != RIG_OK
+                || peer.freq[0][0] != 145310000 || peer.freq[0][1] != 145200000
+                || !peer.letter[0] || !peer.split || !peer.scanning
+                || peer.letter_selections || peer.band_selections)
+        {
+            fprintf(stderr, "Fresh split changed the receiving VFO\n");
+            goto close;
+        }
+    }
+
+    if (memory)
+    {
+        peer.fault = DUAL_BLANK_MEMORY;
+
+        if (expect_frequency(rig, RIG_VFO_CURR, RIG_FREQ_NONE)
+                || rig_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON)
+        {
+            fprintf(stderr, "Blank memory treated as a missing radio\n");
+            goto close;
+        }
+
+        peer.fault = DUAL_NORMAL;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (expect_frequency(rig, RIG_VFO_CURR, memory ? 145450000 : 145200000))
+    {
+        goto close;
+    }
+
+    peer.fault = DUAL_UNPLUGGED;
+
+    if (rig_get_powerstat(rig, &power) != -RIG_ETIMEOUT || power != RIG_POWER_OFF)
+    {
+        fprintf(stderr, "Power probe reused cached frequency\n");
+        goto close;
+    }
+
+    failed = 0;
+close:
+    peer.fault = DUAL_NORMAL;
+    rig_close(rig);
+stop:
+    pthread_join(thread, NULL);
+    close_test_socket(peer.listener);
+cleanup:
+    rig_cleanup(rig);
+    return failed;
+}
+
 int main(void)
 {
     static const struct
@@ -132,6 +867,7 @@ int main(void)
     unsigned char span_read[] = { 0x27, 0x15, 0x00 };
     size_t set_mark[4], read_mark[4];
     static const unsigned char select_vfo_b[] = { 0x07, 0x01 };
+    static const unsigned char read_satmode[] = { 0x16, 0x5a };
     static const unsigned char read_band[] = { 0x07, 0xd2 };
     static const unsigned char read_frequency[] = { 0x03 };
     size_t vfo_b_mark, split_set_mark, split_read_mark;
@@ -170,6 +906,23 @@ int main(void)
 #endif
 
     rig_register(&ic9700_caps);
+    ic9700net_init_caps();
+    rig_register(&ic9700net_caps);
+    failed |= check_open(0);
+    failed |= check_open(1);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_routing);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_routing);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_mode_target);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_relative);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_relative);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_errors);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_errors);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_recovery);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_memory);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_memory);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_exchange);
     rig = rig_init(RIG_MODEL_IC9700);
 
     if (rig == NULL)
@@ -215,8 +968,8 @@ int main(void)
     }
 
     /*
-     * With split on, selecting VFO B through the public API sends 07 01
-     * alone and records a bare RIG_VFO_B: VFO B of whichever band the rig
+     * With ordinary split on, selecting VFO B checks SATMODE, sends 07 01
+     * and records a bare RIG_VFO_B: VFO B of whichever band the rig
      * has selected, which only the rig knows.  The scope byte has to come
      * from 07 D2 then: Main at first, Sub once SUB_B has been selected.
      */
@@ -265,7 +1018,8 @@ int main(void)
      * return value says nothing here; the selection frame and the VFO it
      * recorded do.
      */
-    if (!frame_is(&test, vfo_b_mark, select_vfo_b, sizeof(select_vfo_b))
+    if (!frame_is(&test, vfo_b_mark, read_satmode, sizeof(read_satmode))
+            || !frame_is(&test, vfo_b_mark + 1, select_vfo_b, sizeof(select_vfo_b))
             || vfo_after_b != RIG_VFO_B)
     {
         size_t f, b;

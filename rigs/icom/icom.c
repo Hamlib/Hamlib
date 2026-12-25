@@ -686,6 +686,8 @@ int icom_init(RIG *rig)
     // Reset 0x25/0x26 command detection for the rigs that may support it
     icom_set_x25x26_ability(rig, -1);
 
+    if (RIG_IS_IC9700) { ic9700_init_vfos(rig); }
+
     RETURNFUNC(RIG_OK);
 }
 
@@ -1042,6 +1044,13 @@ static void icom_satmode_fix(RIG *rig, int satmode)
 {
     if (RIG_IS_IC9700)
     {
+        bool was_satmode = !(STATE(rig)->targetable_vfo & RIG_TARGETABLE_FREQ);
+
+        if (satmode != was_satmode)
+        {
+            ic9700_forget_selection(rig);
+        }
+
         rig_debug(RIG_DEBUG_VERBOSE, "%s: toggling IC-9700 targetable for satmode=%d\n",
                   __func__, satmode);
 
@@ -1049,6 +1058,8 @@ static void icom_satmode_fix(RIG *rig, int satmode)
         if (satmode)
         {
             STATE(rig)->targetable_vfo = 0;
+            rig_set_split_routing_state(rig, RIG_SPLIT_ON,
+                                        RIG_VFO_MAIN, RIG_VFO_SUB);
         }
         else
         {
@@ -1076,6 +1087,8 @@ int icom_rig_open(RIG *rig)
     rp->retry = 0;
 
     priv->no_1a_03_cmd = ENUM_1A_03_UNK;
+
+    if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s v%s\n", __func__, rig->caps->model_name,
               rig->caps->version);
@@ -1473,6 +1486,8 @@ static int icom_get_tx_freq(RIG *rig, int *ack_len, unsigned char *ackbuf,
  */
 int icom_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
+    if (RIG_IS_IC9700) { return ic9700_set_freq(rig, vfo, freq); }
+
     struct rig_state *rs = STATE(rig);
     struct icom_priv_data *priv = (struct icom_priv_data *) rs->priv;
     unsigned char freqbuf[MAXFRAMELEN], ackbuf[MAXFRAMELEN];
@@ -1677,6 +1692,8 @@ int icom_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     {
         icom_get_usb_echo_off(rig);
     }
+
+    if (RIG_IS_IC9700) { return ic9700_get_freq(rig, vfo, freq); }
 
     if (vfo == RIG_VFO_MEM && (priv->civ_731_mode || RIG_IS_IC706))
     {
@@ -1996,7 +2013,8 @@ pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode)
     retval = icom_transaction(rig, C_CTL_MEM, fw_sub_cmd, 0, 0,
                               resbuf, &res_len);
 
-    if (-RIG_ERJCTED == retval && !RIG_IS_IC7300 && !RIG_IS_IC7300MK2)
+    if (-RIG_ERJCTED == retval && !RIG_IS_IC7300 && !RIG_IS_IC7300MK2
+            && !RIG_IS_IC9700)
     {
         if (priv->no_1a_03_cmd == ENUM_1A_03_UNK)
         {
@@ -2019,6 +2037,12 @@ pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode)
 
     if (res_len == 3 && resbuf[0] == C_CTL_MEM)
     {
+        if (RIG_IS_IC9700 && (resbuf[1] != fw_sub_cmd
+                              || (resbuf[2] & 15) > 9 || resbuf[2] > 0x99))
+        {
+            return -RIG_EPROTO;
+        }
+
         int i;
         i = (int) from_bcd(resbuf + 2, 2);
         rig_debug(RIG_DEBUG_TRACE, "%s: i=%d, [0]=%02x, [1]=%02x, [2]=%02x, [3]=%02x\n",
@@ -2041,7 +2065,12 @@ pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode)
         {
             rig_debug(RIG_DEBUG_TRACE, "%s: using filtericom width=%d\n", __func__, i);
 
-            if (i > sizeof(filtericom) / sizeof(int)) { i = 40; }
+            if ((size_t)i >= sizeof(filtericom) / sizeof(filtericom[0]))
+            {
+                if (RIG_IS_IC9700) { RETURNFUNC2(-RIG_EPROTO); }
+
+                i = 40;
+            }
 
             RETURNFUNC2(filtericom[i]);
         }
@@ -2127,6 +2156,13 @@ int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     retval = icom_transaction(rig, C_CTL_MEM, fw_sub_cmd, &flt_ext, 1,
                               ackbuf, &ack_len);
+
+    if (RIG_IS_IC9700)
+    {
+        if (retval != RIG_OK) { RETURNFUNC(retval); }
+
+        RETURNFUNC(icom_check_ack(ack_len, ackbuf));
+    }
 
     if (-RIG_ERJCTED == retval)
     {
@@ -2422,6 +2458,8 @@ static int icom_set_mode_x26(RIG *rig, vfo_t vfo, rmode_t mode,
  */
 int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
+    if (RIG_IS_IC9700) { return ic9700_set_mode(rig, vfo, mode, width); }
+
     struct rig_state *rs = STATE(rig);
     const struct icom_priv_data *priv = rs->priv;
     const struct icom_priv_caps *priv_caps = rig->caps->priv;
@@ -2849,6 +2887,8 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
  */
 int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
+    if (RIG_IS_IC9700) { return ic9700_get_mode(rig, vfo, mode, width); }
+
     struct rig_state *rs = STATE(rig);
     struct icom_priv_data *priv = rs->priv;
     const struct icom_priv_caps *priv_caps = rig->caps->priv;
@@ -3029,6 +3069,8 @@ int icom_get_vfo(RIG *rig, vfo_t *vfo)
        one answering 03 and refusing 07 D2 again lacks it (IC-7800 < 3.10) */
     if (retval == -RIG_ERJCTED)
     {
+        if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
+
         ack_len = sizeof(ackbuf);
 
         if (icom_transaction(rig, C_RD_FREQ, -1, NULL, 0, ackbuf,
@@ -3047,10 +3089,16 @@ int icom_get_vfo(RIG *rig, vfo_t *vfo)
         }
     }
 
+    if (retval == RIG_OK && (ack_len != 3 || ackbuf[0] != C_SET_VFO
+                             || ackbuf[1] != S_BAND_SEL || ackbuf[2] > 1))
+    {
+        retval = -RIG_EPROTO;
+    }
+
     if (retval != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: error reading receiver/band selection: %s\n",
-                  __func__, rigerror(retval));
+        if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
+
         RETURNFUNC(retval);
     }
 
@@ -7036,28 +7084,18 @@ int icom_set_split_vfo(RIG *rig, vfo_t rx_vfo, split_t split, vfo_t tx_vfo)
     RETURNFUNC2(RIG_OK);
 }
 
-/*
- * icom_get_split_vfo
- * Assumes rig!=NULL, STATE(rig)->priv!=NULL, split!=NULL
- *
- * Does not appear to be supported by any mode?
- * \sa icom_mem_get_split_vfo()
- */
-int icom_get_split_vfo(RIG *rig, vfo_t rx_vfo, split_t *split, vfo_t *tx_vfo)
+int icom_read_split(RIG *rig, split_t *split, int reject_duplex)
 {
     unsigned char splitbuf[MAXFRAMELEN];
-    int split_len, retval, satmode = 0;
-    vfo_t computed_rx_vfo;
-    struct rig_cache_routing_snapshot routing;
+    int split_len = sizeof(splitbuf), retval;
 
-    ENTERFUNC;
     retval = icom_transaction(rig, C_CTL_SPLT, -1, NULL, 0,
                               splitbuf, &split_len);
 
     if (retval != RIG_OK)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: CTL_SPLT failed?\n", __func__);
-        RETURNFUNC(retval);
+        return retval;
     }
 
     /*
@@ -7065,11 +7103,11 @@ int icom_get_split_vfo(RIG *rig, vfo_t rx_vfo, split_t *split, vfo_t *tx_vfo)
      */
     split_len--;
 
-    if (split_len != 1)
+    if (split_len != 1 || (RIG_IS_IC9700 && splitbuf[0] != C_CTL_SPLT))
     {
         rig_debug(RIG_DEBUG_ERR, "%s: wrong frame len=%d\n",
                   __func__, split_len);
-        RETURNFUNC(-RIG_ERJCTED);
+        return RIG_IS_IC9700 ? -RIG_EPROTO : -RIG_ERJCTED;
     }
 
     switch (splitbuf[1])
@@ -7087,14 +7125,46 @@ int icom_get_split_vfo(RIG *rig, vfo_t rx_vfo, split_t *split, vfo_t *tx_vfo)
     case S_DUP_M:
     case S_DUP_P:
     case S_DUP_DD_RPS:
+
+        /* Disabling split cannot restore a repeater shift. */
+        if (reject_duplex && splitbuf[1] != S_DUP_OFF) { return -RIG_ENAVAIL; }
+
         *split = RIG_SPLIT_OFF;
         break;
 
     default:
         rig_debug(RIG_DEBUG_ERR, "%s: unsupported split %d", __func__,
                   splitbuf[1]);
-        RETURNFUNC(-RIG_EPROTO);
+        return -RIG_EPROTO;
     }
+
+    return RIG_OK;
+}
+
+/*
+ * icom_get_split_vfo
+ * Assumes rig!=NULL, STATE(rig)->priv!=NULL, split!=NULL
+ *
+ * Does not appear to be supported by any mode?
+ * \sa icom_mem_get_split_vfo()
+ */
+int icom_get_split_vfo(RIG *rig, vfo_t rx_vfo, split_t *split, vfo_t *tx_vfo)
+{
+    int retval, satmode = 0;
+    vfo_t computed_rx_vfo;
+    struct rig_cache_routing_snapshot routing;
+
+    ENTERFUNC;
+
+    if (RIG_IS_IC9700)
+    {
+        vfo_t active;
+        RETURNFUNC(ic9700_read_split(rig, &active, split, tx_vfo, 0));
+    }
+
+    retval = icom_read_split(rig, split, 0);
+
+    if (retval != RIG_OK) { RETURNFUNC(retval); }
 
     if (rig->caps->has_get_func & RIG_FUNC_SATMODE)
     {
@@ -7545,6 +7615,16 @@ int icom_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     retval = icom_transaction(rig, fct_cn, fct_sc, fctbuf, fct_len, ackbuf,
                               &ack_len);
 
+    if (RIG_IS_IC9700 && func == RIG_FUNC_SATMODE)
+    {
+        if (retval == RIG_OK && (ack_len != 1 || ackbuf[0] != ACK))
+        {
+            retval = -RIG_EPROTO;
+        }
+
+        if (retval != -RIG_ERJCTED) { ic9700_forget_selection(rig); }
+    }
+
     if (retval != RIG_OK)
     {
         RETURNFUNC(retval);
@@ -7592,6 +7672,11 @@ int icom_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
             if (retval != RIG_OK)
             {
                 RETURNFUNC(retval);
+            }
+
+            if (RIG_IS_IC9700 && satmode != rig_get_cache_satmode(rig))
+            {
+                RETURNFUNC(-RIG_ERJCTED);
             }
         }
     }
@@ -7834,6 +7919,12 @@ int icom_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         struct rig_state *rs = STATE(rig);
         struct icom_priv_data *priv = rs->priv;
         int satmode = ackbuf[2 + fct_len];
+
+        if (RIG_IS_IC9700 && (ackbuf[0] != fct_cn || ackbuf[1] != fct_sc
+                              || satmode > 1))
+        {
+            RETURNFUNC(-RIG_EPROTO);
+        }
 
         *status = satmode;
 
@@ -8532,7 +8623,8 @@ int icom_set_powerstat(RIG *rig, powerstat_t status)
             }
 
             // Use get_freq as all rigs should respond to this
-            retval = rig_get_freq(rig, RIG_VFO_CURR, &freq);
+            retval = RIG_IS_IC9700 ? ic9700_get_freq(rig, RIG_VFO_CURR, &freq)
+                     : rig_get_freq(rig, RIG_VFO_CURR, &freq);
 
             if (retval == RIG_OK)
             {
@@ -8544,7 +8636,8 @@ int icom_set_powerstat(RIG *rig, powerstat_t status)
                     rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
                 }
 
-                rig_set_current_vfo_state(rig, icom_current_vfo(rig));
+                rig_set_current_vfo_state(rig, RIG_IS_IC9700 ? RIG_VFO_CURR
+                                          : icom_current_vfo(rig));
                 rp->retry = retry_save;
                 rp->timeout_retry = timeout_retry_save;
                 RETURNFUNC2(retval);
@@ -8640,7 +8733,8 @@ int icom_get_powerstat(RIG *rig, powerstat_t *status)
         rp->retry = 0;
         rp->timeout_retry = 0;
 
-        retval = rig_get_freq(rig, RIG_VFO_A, &freq);
+        retval = RIG_IS_IC9700 ? ic9700_get_freq(rig, RIG_VFO_CURR, &freq)
+                 : rig_get_freq(rig, RIG_VFO_A, &freq);
 
         if (retval != RIG_OK)
         {
@@ -8701,6 +8795,8 @@ int icom_set_mem(RIG *rig, vfo_t vfo, int ch)
     to_bcd_be(membuf, ch, chan_len * 2);
     retval = icom_transaction(rig, C_SET_MEM, -1, membuf, chan_len,
                               ackbuf, &ack_len);
+
+    if (RIG_IS_IC9700) { rig_invalidate_cache(rig); }
 
     if (retval != RIG_OK)
     {
@@ -9023,6 +9119,12 @@ int icom_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
 
     retval =
         icom_transaction(rig, mv_cn, mv_sc, mvbuf, mv_len, ackbuf, &ack_len);
+
+    if (RIG_IS_IC9700 && (op == RIG_OP_XCHG || op == RIG_OP_TOGGLE))
+    {
+        ic9700_forget_selection(rig);
+    }
+    else if (RIG_IS_IC9700) { rig_invalidate_cache(rig); }
 
     if (retval != RIG_OK)
     {
@@ -9728,6 +9830,16 @@ int icom_process_async_frame(RIG *rig, size_t frame_length,
         RETURNFUNC(RIG_OK);
     }
 
+    /* A temporary target can produce unsolicited frames inline or on the
+     * network reader. No receiver or register is identified in 00/01. */
+    if (RIG_IS_IC9700 && __atomic_load_n(&priv->selecting_vfo, __ATOMIC_ACQUIRE)
+            && (frame[4] == C_RD_FREQ || frame[4] == C_SND_FREQ
+                || frame[4] == C_SND_MODE))
+    {
+        rig_invalidate_cache(rig);
+        RETURNFUNC(RIG_OK);
+    }
+
     switch (frame[4])
     {
     case C_RD_FREQ:
@@ -9756,7 +9868,12 @@ int icom_process_async_frame(RIG *rig, size_t frame_length,
     case C_SND_MODE:
         // TODO: Disable cache timeout for frequency after first transceive packet once we figure out how to get active VFO reliably with transceive updates
         // TODO: rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_MODE, HAMLIB_CACHE_ALWAYS);
+        width = frame[6];
         icom2rig_mode(rig, frame[5], frame[6], &mode, &width);
+
+        /* Transceive mode reports omit DATA and programmable DSP width. */
+        if (RIG_IS_IC9700) { width = RIG_PASSBAND_NORMAL; }
+
         rig_fire_mode_event(rig, RIG_VFO_CURR, mode, width);
 
         if (rs->use_cached_mode != 1)

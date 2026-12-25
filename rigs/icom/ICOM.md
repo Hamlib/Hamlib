@@ -63,6 +63,61 @@ rigstreamtest -m 3095 -r 192.168.1.50 \
 `tests/rigstreamtest-hw.sh` drives every advertised stream mode in one go and
 records each one; see `HAMLIB_STREAMING.md` §12 for worked examples.
 
+### IC-9700 Main and Sub
+
+On a direct serial or network connection, `Main` and `Sub` refer to the
+selected VFO on each receiver. In ordinary VFO mode, `VFOA` and `VFOB` refer
+to A and B on the active receiver. Use `MainA`, `MainB`, `SubA` or `SubB` to
+specify both. The radio can reject a Sub selection with Dualwatch off.
+
+CI-V can identify the active receiver but cannot report its A/B letter.
+Even a read of a specific letter can stop a scan. Hamlib switches back to
+the original receiver and restores the last letter it selected there if
+known. A front-panel change can make that letter stale. With no selection
+history, the requested letter stays selected. Hamlib checks for a readable
+alternate Main VFO before accessing a Main letter. Sub has no equivalent
+check, so a letter request there can also leave memory mode.
+
+#### Split and mode changes
+
+Ordinary split transmits on Main's unselected register. A split frequency
+or mode write on Main can enable split directly, even just after open.
+`otherVFO` on Main accesses the same register without enabling split.
+Changing A/B on the panel changes the target of the next relative command.
+Use `S MainA 1 MainB` to deliberately select Main A for receive.
+
+With Sub active, the radio reports Sub's own split flag. Hamlib can keep
+using a Main split established earlier in the session. If it has no such
+evidence, a split write returns `RIG_ENAVAIL`. Select Main to refresh split
+after a panel change. Bare A/B split selection on Sub and implicit split
+activation over a repeater shift are also refused.
+
+For relative mode writes, use width 1, 2 or 3 for FIL1, FIL2 or FIL3.
+FM and PKTFM also accept 15000, 10000 and 7000 Hz respectively.
+`RIG_PASSBAND_NOCHANGE` keeps the preset number. The default uses the
+configured `filter_usb`, `filter_usbd` or `filter_cw` preference where
+applicable, FIL1 for FM and PKTFM, and otherwise the current preset.
+A programmable preset can have a different bandwidth for each mode.
+CI-V cannot report or program its DSP width through a relative command.
+Hamlib rejects such a width before starting a combined split write.
+
+Frequency and mode travel in separate commands. Avoid changing the panel
+between them. After an error, read back both values and split before
+retrying. A frequency change can survive a mode failure. Hamlib tries to
+undo split activation if it enabled split for the failed operation.
+
+#### Memory access
+
+`V MEM` puts the active receiver in memory mode and can undo a panel
+change back to VFO mode. Use `currVFO` to observe the active channel.
+Hamlib cannot reconstruct an unobserved memory channel. A live `MEM`
+read requires the receiver selected at `V MEM` to remain active. On Main,
+Hamlib also checks that the radio rejects a read of the alternate VFO.
+That rules out ordinary VFO operation, but Call and DR modes can give
+the same rejection as memory. Sub has no equivalent check. Live Sub
+`MEM` reads and explicit `MEM` frequency and mode writes on either
+receiver return `RIG_ENAVAIL` because the destination cannot be verified.
+
 ## 3. Configuration
 
 All tokens are set with `-C name=value`. `rigctl -m MODEL -L` lists them with
@@ -119,8 +174,8 @@ rigctl -m 3096 -r ADDR -C ... --vfo
 
 Two model notes learned the hard way:
 
-- On an IC-9700, `MainA` and `SubA` address the two receivers independently;
-  plain `Main`/`Sub` and `VFOA`/`VFOB` both land on the primary receiver.
+- On an IC-9700, `Main` and `Sub` address the two receivers independently.
+  Use `MainA` and `SubA` to explicitly select A in ordinary mode.
 - A closed squelch makes a receiver send **exact digital silence**, which in a
   recording is indistinguishable from a channel that has stopped working.
 

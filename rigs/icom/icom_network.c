@@ -34,6 +34,7 @@
 #include "hamlib/port.h"
 #include "icom.h"
 #include "rig_internal.h"
+#include "cache.h"
 #include "icom_defs.h"
 #include "network_session.h"
 #include "network_proto.h"
@@ -106,6 +107,14 @@ static void icom_network_session_state_changed(void *ctx, unsigned reason)
     rig_comm_status_store(STATE(rig), reason == RIG_COMM_REASON_NONE
                           ? RIG_COMM_STATUS_OK : RIG_COMM_STATUS_DISCONNECTED);
     STATE(rig)->comm_reason = reason;
+
+    if (RIG_IS_IC9700)
+    {
+        struct icom_priv_data *priv = STATE(rig)->priv;
+        /* Never take the API mutex on the session thread. */
+        __atomic_store_n(&priv->selection_lost, 1, __ATOMIC_RELEASE);
+        rig_invalidate_cache(rig);
+    }
 }
 
 static int icom_network_open(RIG *rig)
