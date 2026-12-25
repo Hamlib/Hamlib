@@ -18,12 +18,33 @@
 struct rig_vfo_scope
 {
     vfo_t saved_vfo;
+    vfo_t target_receiver;
+    vfo_t saved_letter;
 };
 
-/* Settings and tones restore after every successful selection, even on
- * failure, but report only the result of the operation. */
+/* RX/TX identify rows (CURR or OTHER), or NONE if unobservable. */
+struct rig_passive_status
+{
+    vfo_t rx, tx;
+    split_t split;
+    int satmode;
+    freq_t other_freq;
+    rmode_t other_mode;
+    pbwidth_t other_width;
+};
+
+typedef int (*rig_passive_status_t)(RIG *, struct rig_passive_status *);
+void rig_set_passive_status_hook(RIG *rig, rig_passive_status_t observe);
+
+typedef int (*rig_vfo_prepare_t)(RIG *, vfo_t, struct rig_vfo_scope *);
+typedef int (*rig_vfo_finish_t)(RIG *, const struct rig_vfo_scope *, int);
+void rig_set_vfo_hooks(RIG *rig, rig_vfo_prepare_t prepare,
+                       rig_vfo_finish_t finish, setting_t global_funcs);
+int rig_func_is_global(RIG *rig, setting_t func);
+int rig_vfo_is_current(RIG *rig, vfo_t vfo);
+
 int rig_prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope);
-int rig_restore_vfo(RIG *rig, const struct rig_vfo_scope *scope);
+int rig_finish_setting(RIG *rig, const struct rig_vfo_scope *scope, int result);
 
 static inline rig_comm_status_t rig_comm_status_load(const struct rig_state *rs)
 {

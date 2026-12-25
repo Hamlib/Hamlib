@@ -72,6 +72,9 @@ struct rig_cache
     struct timespec time_ptt;
     struct timespec time_split;
     int satmode;
+    struct rig_passive_status passive;
+    struct timespec time_passive;
+    bool passive_valid;
 };
 
 struct rig_cache *rig_cache_create(void)
@@ -198,6 +201,13 @@ static int route_independent_cache(struct rig_cache *cache, vfo_t vfo,
 
     if (vfo == RIG_VFO_TX) { vfo = cache->tx_vfo; }
 
+    if (cache->satmode)
+    {
+        if (vfo == RIG_VFO_A) { vfo = RIG_VFO_MAIN; }
+
+        if (vfo == RIG_VFO_B) { vfo = RIG_VFO_SUB; }
+    }
+
     /* A cached lookup can use the last receiver. A live result for a bare
      * letter cannot establish which receiver supplied it. */
     if (vfo == RIG_VFO_A || vfo == RIG_VFO_B)
@@ -231,6 +241,8 @@ static int route_independent_cache(struct rig_cache *cache, vfo_t vfo,
 
     if (fields)
     {
+        cache->passive_valid = false;
+
         for (i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
         {
             if ((!target || slots[i].entry != entry)
@@ -458,7 +470,7 @@ int rig_set_cache_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     }
     else
     {
-        if (width == RIG_PASSBAND_NORMAL)
+        if (width == RIG_PASSBAND_NORMAL && !rig_has_independent_main_sub_vfos(rig))
         {
             width = rig_passband_normal(rig, mode);
         }
@@ -1071,6 +1083,11 @@ static void rig_publish_routing_state_locked(
 {
     struct rig_cache *cachep = CACHE(rig);
 
+    if (fields & (ROUTING_CURRENT | ROUTING_SPLIT))
+    {
+        cachep->passive_valid = false;
+    }
+
     if (fields & ROUTING_CURRENT)
     {
         if (rig_has_independent_main_sub_vfos(rig))
@@ -1181,6 +1198,35 @@ void rig_get_cached_vfo(RIG *rig, vfo_t *vfo, int *cache_ms,
     *vfo = cachep->observed_vfo;
     *cache_ms = elapsed_ms(&cachep->time_vfo, HAMLIB_ELAPSED_GET);
     *timeout_ms = cachep->timeout_ms;
+    rig_cache_unlock(rig);
+}
+
+/* A passive alternate is meaningful only alongside the current observation.
+ * It cannot satisfy a targeted read of a named register or receiver. */
+int rig_get_cached_status(RIG *rig, struct rig_passive_status *status)
+{
+    struct rig_cache *cache = CACHE(rig);
+    rig_cache_lock(rig);
+    int timeout = cache->timeout_ms;
+    bool fresh = cache->passive_valid
+                 && (timeout == HAMLIB_CACHE_ALWAYS
+                     || (elapsed_ms(&cache->time_passive, HAMLIB_ELAPSED_GET) < timeout
+                         && elapsed_ms(&cache->current.time_freq, HAMLIB_ELAPSED_GET) < timeout
+                         && elapsed_ms(&cache->current.time_mode, HAMLIB_ELAPSED_GET) < timeout));
+
+    if (fresh) { *status = cache->passive; }
+
+    rig_cache_unlock(rig);
+    return fresh;
+}
+
+void rig_set_cached_status(RIG *rig, const struct rig_passive_status *status)
+{
+    struct rig_cache *cache = CACHE(rig);
+    rig_cache_lock(rig);
+    cache->passive = *status;
+    cache->passive_valid = cache->current.valid == VALID_ALL;
+    elapsed_ms(&cache->time_passive, HAMLIB_ELAPSED_SET);
     rig_cache_unlock(rig);
 }
 
