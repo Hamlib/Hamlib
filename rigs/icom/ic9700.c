@@ -890,7 +890,10 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
     if (vfo == RIG_VFO_CURR) { return RIG_OK; }
 
-    if (vfo != RIG_VFO_MAIN && vfo != RIG_VFO_SUB)
+    /* In satellite mode A/B name receivers. Recheck before interpreting
+     * letters and before using a previous satellite observation for reads. */
+    if ((vfo != RIG_VFO_MAIN && vfo != RIG_VFO_SUB)
+            || (relative && rig_get_cache_satmode(rig)))
     {
         int satmode;
         ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
@@ -1086,6 +1089,19 @@ void ic9700_init_vfos(RIG *rig)
     rig_set_vfo_hooks(rig, prepare_setting, finish_target, RIG_FUNC_SATMODE);
 }
 
+/* A NAK alone cannot distinguish satellite mode from a memory restriction. */
+static int prepare_satellite_main(RIG *rig, struct rig_vfo_scope *target)
+{
+    int satmode;
+    int ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+
+    if (ret != RIG_OK) { return ret; }
+
+    if (!satmode) { return -RIG_ERJCTED; }
+
+    return prepare_target(rig, RIG_VFO_MAIN, NULL, target);
+}
+
 int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 {
     int relative;
@@ -1103,6 +1119,13 @@ int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     {
         ret = read_frequency(rig, relative < 0 ? C_RD_FREQ : C_SEND_SEL_FREQ,
                              relative, freq);
+
+        if (ret == -RIG_ERJCTED && relative == 0)
+        {
+            ret = prepare_satellite_main(rig, &target);
+
+            if (ret == RIG_OK) { ret = read_frequency(rig, C_RD_FREQ, -1, freq); }
+        }
     }
 
     return finish_target(rig, &target, ret);
@@ -1279,6 +1302,13 @@ int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     if (ret == RIG_OK)
     {
         ret = read_mode(rig, relative, mode, width, &filter);
+
+        if (ret == -RIG_ERJCTED && relative == 0)
+        {
+            ret = prepare_satellite_main(rig, &target);
+
+            if (ret == RIG_OK) { ret = read_mode(rig, -1, mode, width, &filter); }
+        }
     }
 
     return finish_target(rig, &target, ret);

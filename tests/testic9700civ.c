@@ -482,6 +482,126 @@ static int check_split(RIG *rig, struct dual_peer *peer)
            || peer->freq_writes != 5 || peer->freq[1][1] != 435310000 || peer->band;
 }
 
+/* Satellite startup and panel changes adapted from DL2CC's PR #2431. */
+static int check_satellite_open(RIG *rig, struct dual_peer *peer)
+{
+    powerstat_t power;
+    peer->band = 1;
+    peer->satmode = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON
+            || rig->caps->rig_open(rig) != RIG_OK || peer->band != 1
+            || peer->band_selections || peer->letter_selections
+            || expect_frequency(rig, RIG_VFO_MAIN, 145100000)
+            || expect_frequency(rig, RIG_VFO_SUB, 435100000)
+            || rig_set_freq(rig, RIG_VFO_SUB, 435300000) != RIG_OK
+            || expect_frequency(rig, RIG_VFO_SUB, 435300000)
+            || expect_frequency(rig, RIG_VFO_MAIN, 145100000)
+            || peer->band != 1 || peer->sat_rejections || peer->freq_writes != 1)
+    {
+        fprintf(stderr, "Satellite startup or Sub tuning failed\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_satellite(RIG *rig, struct dual_peer *peer)
+{
+    int satmode, selections;
+    rmode_t mode;
+    pbwidth_t width;
+    freq_t freq;
+    peer->band = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (expect_frequency(rig, RIG_VFO_MAIN, 145100000)) { return 1; }
+
+    peer->satmode = 1;
+
+    if (expect_frequency(rig, RIG_VFO_MAIN, 145100000)
+            || rig_set_freq(rig, RIG_VFO_MAIN, 145300000) != RIG_OK
+            || expect_frequency(rig, RIG_VFO_MAIN, 145300000)
+            || expect_frequency(rig, RIG_VFO_SUB, 435100000)
+            || peer->sat_rejections != 1 || peer->freq_writes != 1
+            || peer->band != 1 || peer->letter_selections)
+    {
+        fprintf(stderr, "Main frequency lost on satellite entry\n");
+        return 1;
+    }
+
+    peer->satmode = 0;
+    selections = peer->band_selections;
+
+    if (rig_get_mode(rig, RIG_VFO_MAIN, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_USB || width != RIG_PASSBAND_NORMAL
+            || peer->band_selections != selections)
+    {
+        fprintf(stderr, "Main mode switched receivers after satellite exit\n");
+        return 1;
+    }
+
+    peer->satmode = 1;
+
+    if (rig_get_mode(rig, RIG_VFO_MAIN, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_USB || width <= 0 || peer->band != 1
+            || peer->sat_rejections != 2)
+    {
+        fprintf(stderr, "Main mode lost on satellite entry\n");
+        return 1;
+    }
+
+    peer->satmode = 0;
+
+    if (rig_set_freq(rig, RIG_VFO_B, 435300000) != RIG_OK
+            || peer->freq[1][0] != 435100000 || peer->freq[1][1] != 435300000)
+    {
+        fprintf(stderr, "Bare B still addressed Sub after satellite exit\n");
+        return 1;
+    }
+
+    selections = peer->band_selections + peer->letter_selections;
+
+    if (rig_get_func(rig, RIG_VFO_MAIN_B, RIG_FUNC_SATMODE, &satmode) != RIG_OK
+            || satmode || rig_set_func(rig, RIG_VFO_MAIN_B, RIG_FUNC_SATMODE, 1)
+            != RIG_OK || !peer->satmode
+            || rig_get_func(rig, RIG_VFO_MAIN_B, RIG_FUNC_SATMODE, &satmode)
+            != RIG_OK || !satmode
+            || rig_set_func(rig, RIG_VFO_MAIN_B, RIG_FUNC_SATMODE, 0) != RIG_OK
+            || peer->satmode
+            || selections != peer->band_selections + peer->letter_selections)
+    {
+        fprintf(stderr, "Global SATMODE selected a VFO or failed\n");
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60000);
+    peer->satmode = 1;
+
+    if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+            || freq != 435300000) { return 1; }
+
+    peer->satmode = 0;
+
+    if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+            || freq != RIG_FREQ_NONE) { return 1; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->satmode = 1;
+    peer->fault = DUAL_BAD_SAT;
+
+    if (rig_get_freq(rig, RIG_VFO_MAIN, &freq) != -RIG_EPROTO
+            || peer->sat_rejections != 3
+            || selections != peer->band_selections + peer->letter_selections)
+    {
+        fprintf(stderr, "Malformed SATMODE reply authorized a retry\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 static int count_mode_event(RIG *rig, vfo_t vfo, rmode_t mode,
                             pbwidth_t width, rig_ptr_t arg)
 {
@@ -923,6 +1043,9 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_memory);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_memory);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_exchange);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_satellite_open);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_satellite);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_satellite);
     rig = rig_init(RIG_MODEL_IC9700);
 
     if (rig == NULL)

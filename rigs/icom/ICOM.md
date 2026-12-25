@@ -106,6 +106,9 @@ between them. After an error, read back both values and split before
 retrying. A frequency change can survive a mode failure. Hamlib tries to
 undo split activation if it enabled split for the failed operation.
 
+Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
+on the whole radio regardless of the supplied VFO.
+
 #### Memory access
 
 `V MEM` puts the active receiver in memory mode and can undo a panel
