@@ -198,6 +198,13 @@ static int route_independent_cache(struct rig_cache *cache, vfo_t vfo,
 
     if (vfo == RIG_VFO_TX) { vfo = cache->tx_vfo; }
 
+    if (cache->satmode)
+    {
+        if (vfo == RIG_VFO_A) { vfo = RIG_VFO_MAIN; }
+
+        if (vfo == RIG_VFO_B) { vfo = RIG_VFO_SUB; }
+    }
+
     /* A cached lookup can use the last receiver. A live result for a bare
      * letter cannot establish which receiver supplied it. */
     if (vfo == RIG_VFO_A || vfo == RIG_VFO_B)
@@ -458,7 +465,7 @@ int rig_set_cache_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     }
     else
     {
-        if (width == RIG_PASSBAND_NORMAL)
+        if (width == RIG_PASSBAND_NORMAL && !rig_has_independent_main_sub_vfos(rig))
         {
             width = rig_passband_normal(rig, mode);
         }

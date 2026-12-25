@@ -18,12 +18,19 @@
 struct rig_vfo_scope
 {
     vfo_t saved_vfo;
+    vfo_t target_receiver;
+    vfo_t saved_letter;
 };
 
-/* Settings and tones restore after every successful selection, even on
- * failure, but report only the result of the operation. */
+typedef int (*rig_vfo_prepare_t)(RIG *, vfo_t, struct rig_vfo_scope *);
+typedef int (*rig_vfo_finish_t)(RIG *, const struct rig_vfo_scope *, int);
+void rig_set_vfo_hooks(RIG *rig, rig_vfo_prepare_t prepare,
+                       rig_vfo_finish_t finish, setting_t global_funcs);
+int rig_func_is_global(RIG *rig, setting_t func);
+int rig_vfo_is_current(RIG *rig, vfo_t vfo);
+
 int rig_prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope);
-int rig_restore_vfo(RIG *rig, const struct rig_vfo_scope *scope);
+int rig_finish_setting(RIG *rig, const struct rig_vfo_scope *scope, int result);
 
 static inline rig_comm_status_t rig_comm_status_load(const struct rig_state *rs)
 {

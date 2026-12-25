@@ -119,8 +119,7 @@ int HAMLIB_API rig_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->set_ctcss_tone(rig, vfo, tone);
@@ -134,7 +133,7 @@ int HAMLIB_API rig_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone)
     }
 
     retcode = caps->set_ctcss_tone(rig, vfo, tone);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -180,8 +179,7 @@ int HAMLIB_API rig_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->get_ctcss_tone(rig, vfo, tone);
@@ -195,7 +193,7 @@ int HAMLIB_API rig_get_ctcss_tone(RIG *rig, vfo_t vfo, tone_t *tone)
     }
 
     retcode = caps->get_ctcss_tone(rig, vfo, tone);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -237,8 +235,7 @@ int HAMLIB_API rig_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->set_dcs_code(rig, vfo, code);
@@ -252,7 +249,7 @@ int HAMLIB_API rig_set_dcs_code(RIG *rig, vfo_t vfo, tone_t code)
     }
 
     retcode = caps->set_dcs_code(rig, vfo, code);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -293,8 +290,7 @@ int HAMLIB_API rig_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->get_dcs_code(rig, vfo, code);
@@ -308,7 +304,7 @@ int HAMLIB_API rig_get_dcs_code(RIG *rig, vfo_t vfo, tone_t *code)
     }
 
     retcode = caps->get_dcs_code(rig, vfo, code);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -357,8 +353,7 @@ int HAMLIB_API rig_set_ctcss_sql(RIG *rig, vfo_t vfo, tone_t tone)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->set_ctcss_sql(rig, vfo, tone);
@@ -372,7 +367,7 @@ int HAMLIB_API rig_set_ctcss_sql(RIG *rig, vfo_t vfo, tone_t tone)
     }
 
     retcode = caps->set_ctcss_sql(rig, vfo, tone);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -418,8 +413,7 @@ int HAMLIB_API rig_get_ctcss_sql(RIG *rig, vfo_t vfo, tone_t *tone)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->get_ctcss_sql(rig, vfo, tone);
@@ -433,7 +427,7 @@ int HAMLIB_API rig_get_ctcss_sql(RIG *rig, vfo_t vfo, tone_t *tone)
     }
 
     retcode = caps->get_ctcss_sql(rig, vfo, tone);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -474,8 +468,7 @@ int HAMLIB_API rig_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->set_dcs_sql(rig, vfo, code);
@@ -489,7 +482,7 @@ int HAMLIB_API rig_set_dcs_sql(RIG *rig, vfo_t vfo, tone_t code)
     }
 
     retcode = caps->set_dcs_sql(rig, vfo, code);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
@@ -530,8 +523,7 @@ int HAMLIB_API rig_get_dcs_sql(RIG *rig, vfo_t vfo, tone_t *code)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_TONE)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
 
         return caps->get_dcs_sql(rig, vfo, code);
@@ -545,7 +537,7 @@ int HAMLIB_API rig_get_dcs_sql(RIG *rig, vfo_t vfo, tone_t *code)
     }
 
     retcode = caps->get_dcs_sql(rig, vfo, code);
-    rig_restore_vfo(rig, &scope);
+    retcode = rig_finish_setting(rig, &scope, retcode);
 
     return retcode;
 }
