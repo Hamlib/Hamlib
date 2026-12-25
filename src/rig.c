@@ -211,6 +211,7 @@ struct rig_private
     int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
     /* Main and Sub each have a VFO A and a VFO B; set by rig_init only */
     int independent_main_sub_vfos;
+    rig_passive_status_t passive_status;
     rig_vfo_prepare_t vfo_prepare;
     rig_vfo_finish_t vfo_finish;
     setting_t global_funcs;
@@ -566,6 +567,11 @@ int rig_finish_setting(RIG *rig, const struct rig_vfo_scope *scope, int result)
 void rig_set_independent_main_sub_vfos(RIG *rig)
 {
     rig->private_addr->independent_main_sub_vfos = 1;
+}
+
+void rig_set_passive_status_hook(RIG *rig, rig_passive_status_t observe)
+{
+    rig->private_addr->passive_status = observe;
 }
 
 int rig_has_independent_main_sub_vfos(const RIG *rig)
@@ -3155,6 +3161,12 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 }
 
 
+static freq_t compensate_frequency(const struct rig_state *rs, freq_t freq)
+{
+    return rs->vfo_comp == 0.0 ? freq :
+           (freq_t)(freq / (1.0 + (double)rs->vfo_comp));
+}
+
 /**
  * \brief get the frequency of the target VFO
  * \param rig   The rig handle
@@ -3440,11 +3452,7 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         RETURNFUNC(retcode);
     }
 
-    /* VFO compensation */
-    if (rs->vfo_comp != 0.0)
-    {
-        *freq = (freq_t)(*freq / (1.0 + (double)rs->vfo_comp));
-    }
+    *freq = compensate_frequency(rs, *freq);
 
     if (retcode == RIG_OK
             && (vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig)))
@@ -9027,9 +9035,47 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
     ELAPSED1;
     ENTERFUNC2;
 
-    vfoA = vfo_fixup_current(rig, RIG_VFO_A);
-    vfoB = vfo_fixup_current(rig, RIG_VFO_B);
-    ret = rig_get_vfo_info(rig, vfoA, &freqA, &modeA, &widthA, &split, &satmode);
+    struct rig_passive_status status = { 0 };
+    bool independent = rig_has_independent_main_sub_vfos(rig);
+    vfoA = independent ? RIG_VFO_CURR : vfo_fixup_current(rig, RIG_VFO_A);
+    vfoB = independent ? RIG_VFO_OTHER : vfo_fixup_current(rig, RIG_VFO_B);
+
+    if (independent)
+    {
+        LOCK(1);
+        bool cached = rig_get_cached_status(rig, &status);
+        bool observed = false;
+
+        if (!cached && rig->private_addr->passive_status
+                && !morse_busy_load(STATE(rig)))
+        {
+            /* A fresh receiver identity cannot label an older current sample. */
+            rig_invalidate_cache_current_freq(rig);
+            rig_invalidate_cache_mode(rig, RIG_VFO_CURR);
+            observed = rig->private_addr->passive_status(rig, &status) == RIG_OK;
+        }
+
+        ret = rig_get_freq(rig, vfoA, &freqA);
+
+        if (ret == RIG_OK && rig_get_mode(rig, vfoA, &modeA, &widthA) != RIG_OK)
+        {
+            modeA = RIG_MODE_NONE;
+            widthA = 0;
+        }
+
+        if (observed && ret == RIG_OK && modeA != RIG_MODE_NONE)
+        {
+            rig_set_cached_status(rig, &status);
+        }
+
+        split = status.split;
+        satmode = status.satmode;
+        LOCK(0);
+    }
+    else
+    {
+        ret = rig_get_vfo_info(rig, vfoA, &freqA, &modeA, &widthA, &split, &satmode);
+    }
 
     if (ret != RIG_OK)
     {
@@ -9038,7 +9084,19 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
     }
 
     // we need both vfo and mode targetable to avoid vfo swapping
-    if ((rig->caps->targetable_vfo & RIG_TARGETABLE_FREQ)
+    if (independent)
+    {
+        freqB = status.other_freq;
+
+        if (freqB)
+        {
+            freqB = compensate_frequency(STATE(rig), freqB) + STATE(rig)->lo_freq;
+        }
+
+        modeB = status.other_mode;
+        widthB = status.other_width;
+    }
+    else if ((rig->caps->targetable_vfo & RIG_TARGETABLE_FREQ)
             && (rig->caps->targetable_vfo & RIG_TARGETABLE_MODE))
     {
         ret = rig_get_vfo_info(rig, vfoB, &freqB, &modeB, &widthB, &split, &satmode);
@@ -9065,10 +9123,10 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
 
     if (modeBstr[0] == 0) { modeBstr = "None"; }
 
-    rxa = 1;
-    txa = split == 0;
-    rxb = !rxa;
-    txb = split == 1;
+    rxa = independent ? status.rx == vfoA : 1;
+    txa = independent ? status.tx == vfoA : split == 0;
+    rxb = independent ? status.rx == vfoB : 0;
+    txb = independent ? status.tx == vfoB : split == 1;
     SNPRINTF(response, max_response_len - strlen("CRC=0x00000000\n"),
              "VFO=%s Freq=%.0f Mode=%s Width=%d RX=%d TX=%d\nVFO=%s Freq=%.0f Mode=%s Width=%d RX=%d TX=%d\nSplit=%d SatMode=%d\nRig=%s\nApp=%s\nVersion=20241103 1.1.0\nModel=%u\n",
              rig_strvfo(vfoA), freqA, modeAstr, (int)widthA, rxa, txa, rig_strvfo(vfoB),
