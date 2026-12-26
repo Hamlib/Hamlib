@@ -69,6 +69,7 @@ struct rig_cache
     split_t split;
     vfo_t split_vfo;
     struct timespec time_vfo;
+    bool ptt_pending;
     struct timespec time_ptt;
     struct timespec time_split;
     int satmode;
@@ -140,6 +141,7 @@ static void rig_get_cache_routing_snapshot_locked(
     snapshot->split_vfo = cachep->split_vfo;
     snapshot->satmode = cachep->satmode;
     snapshot->ptt = cachep->ptt;
+    snapshot->ptt_pending = cachep->ptt_pending;
 }
 
 /**
@@ -1203,6 +1205,7 @@ void rig_set_cache_ptt(RIG *rig, ptt_t ptt)
 
     rig_cache_lock(rig);
     cachep->ptt = ptt;
+    cachep->ptt_pending = false;
     elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_SET);
     rig_cache_unlock(rig);
 }
@@ -1212,6 +1215,7 @@ void rig_invalidate_cache_ptt(RIG *rig)
     struct rig_cache *cachep = CACHE(rig);
 
     rig_cache_lock(rig);
+    cachep->ptt_pending = rig->caps->rig_model == RIG_MODEL_K4;
     elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
 }
@@ -1256,7 +1260,8 @@ void rig_get_cache_ptt(RIG *rig, ptt_t *ptt, int *cache_ms,
 
     rig_cache_lock(rig);
     *ptt = cachep->ptt;
-    *cache_ms = elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_GET);
+    *cache_ms = cachep->ptt_pending ? INT_MAX
+                : elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_GET);
     *timeout_ms = cachep->timeout_ms;
     rig_cache_unlock(rig);
 }
