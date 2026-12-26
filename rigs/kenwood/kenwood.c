@@ -1815,12 +1815,13 @@ int kenwood_get_split_vfo_if(RIG *rig, vfo_t rxvfo, split_t *split,
 
     /* find where is the txvfo.. */
     /* Elecraft info[30] does not track split VFO when transmitting */
-    transmitting = '1' == priv->info[28] && !RIG_IS_K2 && !RIG_IS_K3;
+    transmitting = '1' == priv->info[28] && !RIG_IS_K2 && !RIG_IS_K3 && !RIG_IS_K4;
 
     switch (priv->info[30])
     {
     case '0':
-        rs->rx_vfo = STATE(rig)->current_vfo;
+        /* K4 IF always reports 0 here, even while B is active for TX. */
+        rs->rx_vfo = RIG_IS_K4 ? RIG_VFO_A : rs->current_vfo;
 
         if (rs->rx_vfo == RIG_VFO_A)
         {

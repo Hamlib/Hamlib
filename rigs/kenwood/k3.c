@@ -3151,6 +3151,8 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     {
         CACHE(rig)->ptt_pending = true;
         elapsed_ms(&CACHE(rig)->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
+        CACHE(rig)->vfo = RIG_VFO_NONE;
+        elapsed_ms(&CACHE(rig)->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
     }
 
     retval = kenwood_transaction(rig, cmd, NULL, 0);
