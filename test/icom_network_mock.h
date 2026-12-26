@@ -190,10 +190,16 @@ struct mock_server
     HAMLIB_ATOMIC int audio_tx_bytes;
     HAMLIB_ATOMIC int audio_tx_packets;
     HAMLIB_ATOMIC int audio_tx_sequences[16];
+    /* Full packets in arrival order, including replays. */
+    uint8_t tx_datagram[8][ICOM_NETWORK_AUDIO_MAX_PAYLOAD + 0x18];
+    size_t tx_datagram_length[8];
     HAMLIB_ATOMIC int audio_idle_count;
     HAMLIB_ATOMIC int audio_idle_sequence;
     HAMLIB_ATOMIC int ask_audio_retransmit;
     HAMLIB_ATOMIC int audio_retransmit_sequence;
+    /* A higher sequence ends a range, a lower nonzero one requests a
+     * separate packet in the same datagram. */
+    HAMLIB_ATOMIC int audio_retransmit_last;
 
     /* First four client TX packets, indexed by their audio send sequence. */
     uint8_t tx_audio[4][ICOM_NETWORK_AUDIO_MAX_PAYLOAD];
