@@ -3772,11 +3772,24 @@ rig_stream_read(RIG *rig,
  * \a timeout_ms follows the same < 0 / 0 / > 0 convention as
  * rig_stream_read(). \a *bytes_written is set to the accepted byte count. \a
  * info, when non-NULL, carries a timed-burst target (seconds/picoseconds) and
- * SOB/EOB flags. A muted stream accepts the write for pacing but discards the
- * samples (nothing is transmitted).
+ * SOB/EOB flags. For PCM, EOB ends the burst after the accepted samples,
+ * including when a zero-length write ends a previous block. A muted write
+ * is accepted for pacing and its samples are discarded.
  *
- * \return RIG_OK, or a negative error (-RIG_EINVAL on bad args, -RIG_ENAVAIL
- *         if timed TX is requested but unsupported).
+ * SOB and scheduled starts refer to the next native output sample. For a
+ * distinct rate-converted burst, first end any previous segment with EOB
+ * or a successful local drain. A start marker alone does not flush the
+ * previous filter tail. EOB binds after the tail.
+ *
+ * A local resampler drain fences unmuted writes from the time drain is
+ * requested, even if it times out waiting for converter access. Retry
+ * drain to completion before writing again, or close the stream.
+ *
+ * \return RIG_OK on success, -RIG_EINVAL on bad arguments or a write
+ *         during an unfinished local resampler drain, -RIG_ETIMEOUT
+ *         when converter admission or codec space times out (zero bytes
+ *         accepted), -RIG_ENAVAIL for unsupported timed TX or a closing
+ *         stream, -RIG_EIO for stream failure, or a backend error.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_write(RIG *rig,
@@ -3790,12 +3803,22 @@ rig_stream_write(RIG *rig,
 /*!
  * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 checks immediately. A backend
- * may provide its own drain operation. Completion need not include radio playout.
+ * For a local TX rate converter, calling drain ends the current segment,
+ * including when \a timeout_ms is zero. Hamlib submits the filter tail to
+ * the native TX ring before waiting for the ring or backend to drain.
+ * After a timeout, retry drain or close the stream. A write after a
+ * successful drain starts a fresh segment. For burst callers, setting
+ * RIG_STREAM_TIME_FLAG_EOB on the final write (or a zero-length PCM write)
+ * also finishes the segment in sample order, including over netrigctl UDP.
+ *
+ * For local resampler and default ring drains, a positive timeout bounds
+ * the wait in milliseconds, zero polls, and a negative value waits
+ * indefinitely. With netrigctl, the daemon applies its own timeout and
+ * drains the backend while keeping the segment open for incoming UDP audio.
+ * Completion need not include radio playout.
  *
  * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
- *         when TX is closing, -RIG_EIO on a reported TX delivery failure,
- *         or -RIG_EINVAL on bad arguments.
+ *         when closing, -RIG_EIO on a failed stream, or -RIG_EINVAL on bad args.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,

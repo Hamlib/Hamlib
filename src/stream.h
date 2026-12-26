@@ -88,6 +88,11 @@ struct rig_stream
                                      * and the ring, NULL on a native stream.
                                      * The ring always holds the CONSUMER's
                                      * format: requested for RX, native for TX. */
+    /* Protected by ringbuf.lock. A conversion owner works outside the mutex;
+     * a timed-out drain keeps the segment fenced until a retry succeeds. */
+    int conv_busy;
+    int tx_draining;
+    uint64_t drained_segments;      /* Identifies the segment joined by a drain */
     struct rig_stream_ringbuf ringbuf;
     HAMLIB_ATOMIC int active;          /* 1 = running, 0 = closed */
     HAMLIB_ATOMIC int paused;          /* 1 = backend I/O stopped */
@@ -166,6 +171,7 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
      * Bounded, drop-oldest; consumers block on write_event_available. */
@@ -242,6 +248,9 @@ int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
  * on completion or a delivery error. NULL waits for the ring alone. */
 int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
                       const int *dispatch_status);
+
+/* rigctld's TCP drain request has no ordered end marker for its UDP samples. */
+int stream_drain_passive(RIG *rig, rig_stream_t *stream, int timeout_ms);
 
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring
