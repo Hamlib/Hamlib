@@ -5,6 +5,9 @@ Running this script directly will use the installed bindings.
 For an in-tree run use "make check", or set PYTHONPATH to point to
 the directories containing Hamlib.py and _Hamlib.so.
 """
+import gc
+import weakref
+
 import pytest
 
 import Hamlib
@@ -207,6 +210,9 @@ class TestClass:
         assert rig.send_raw(test_bytes_1, "s") == b"tes"
         assert rig.send_raw(test_bytes_2, b"\x02") == test_bytes_1
 
+        test_bytes_3 = bytes(range(255))
+        assert rig.send_raw(test_bytes_3) == test_bytes_3
+
 
     def test_with_open(self, model, rig_file, serial_speed):
         """Call all the methods that depend on open()"""
@@ -355,6 +361,28 @@ class TestClass:
         assert rig.token_lookup("") is None
         assert rig.vfo_op(0, 0) is None
 
+
+    @pytest.mark.parametrize("caps_model", [Hamlib.RIG_MODEL_NETRIGCTL,
+                                            Hamlib.RIG_MODEL_QUISK])
+    def test_caps_keep_their_rig_alive(self, caps_model):
+        """netrigctl and quisk give each Rig its own caps, which
+        rig_cleanup() frees, so the caps must keep their Rig alive"""
+        rig = Hamlib.Rig(caps_model)
+        model_name = rig.caps.model_name
+        rig_ref = weakref.ref(rig)
+        caps = rig.caps
+        del rig
+        gc.collect()
+        assert rig_ref() is not None, "the Rig was freed under its caps"
+        assert caps.model_name == model_name
+        calibration = caps.str_cal
+        del caps
+        gc.collect()
+        assert rig_ref() is not None, "the Rig was freed under a caps member"
+        assert calibration.size >= 0
+        del calibration
+        gc.collect()
+        assert rig_ref() is None, "the caps kept the Rig alive for good"
 
     @pytest.mark.skipif('config.getoption("model") != Hamlib.RIG_MODEL_DUMMY')
     def test_object_creation(self, model):

@@ -83,6 +83,9 @@ struct rig_cache_snapshot
     split_t split;
     vfo_t split_vfo;
     int satmode;
+    freq_t freqMain, freqSub;
+    rmode_t modeMain, modeSub;
+    pbwidth_t widthMain, widthSub;
 };
 
 /*

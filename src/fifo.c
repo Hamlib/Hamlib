@@ -32,66 +32,98 @@ void initFIFO(FIFO_RIG *fifo)
 {
     fifo->head = 0;
     fifo->tail = 0;
-    static pthread_mutex_t t = PTHREAD_MUTEX_INITIALIZER;
-    fifo->mutex = t;
+    pthread_mutex_init(&fifo->mutex, NULL);
+}
+
+void destroyFIFO(FIFO_RIG *fifo)
+{
+    if (fifo == NULL)
+    {
+        return;
+    }
+
+    pthread_mutex_destroy(&fifo->mutex);
 }
 
 void resetFIFO(FIFO_RIG *fifo)
 {
     rig_debug(RIG_DEBUG_TRACE, "%s: fifo flushed\n", __func__);
+    pthread_mutex_lock(&fifo->mutex);
     fifo->head = fifo->tail;
-    fifo->flush = 1;
+    pthread_mutex_unlock(&fifo->mutex);
 }
 
-// returns RIG_OK if added
-// return -RIG error if overflow
-int hl_push(FIFO_RIG *fifo, const char *msg)
+// Whether c belongs in Morse text: CR, LF and characters with the high
+// bit set don't work with CW and are dropped.
+int hl_morse_char(char c)
 {
-    pthread_mutex_lock(&fifo->mutex);
+    return !(c & 0x80) && c != 0x0d && c != 0x0a;
+}
+
+// Like hl_push(), for a caller that holds fifo->mutex.
+// returns RIG_OK if added
+// returns -RIG_EDOM, adding nothing, if the text does not fit
+int hl_push_locked(FIFO_RIG *fifo, const char *msg)
+{
     int len = strlen(msg);
+    // Readers see the text only once fifo->tail is stored
+    int tail = fifo->tail;
 
     for (int i = 0; i < len; ++i)
     {
         // FIFO is meant for CW use only
-        // So we skip some chars that don't work with CW
-        if (msg[i] & 0x80) { continue; } // drop any chars that have high bit set
+        if (!hl_morse_char(msg[i])) { continue; }
 
-        switch (msg[i])
+        int next = (tail + 1) % HAMLIB_FIFO_SIZE;
+
+        if (next == fifo->head)
         {
-        case 0x0d:
-        case 0x0a:
-            continue;
+            return -RIG_EDOM;
         }
 
-        fifo->data[fifo->tail] = msg[i];
+        fifo->data[tail] = msg[i];
 
         if (isalnum(msg[i]))
             rig_debug(RIG_DEBUG_VERBOSE, "%s: push %c (%d,%d)\n", __func__, msg[i],
-                      fifo->head, fifo->tail);
+                      fifo->head, tail);
         else
             rig_debug(RIG_DEBUG_VERBOSE, "%s: push 0x%02x (%d,%d)\n", __func__, msg[i],
-                      fifo->head, fifo->tail);
+                      fifo->head, tail);
 
-        if (fifo->tail + 1 == fifo->head) { return -RIG_EDOM; }
-
-        fifo->tail = (fifo->tail + 1) % HAMLIB_FIFO_SIZE;
+        tail = next;
     }
 
-    pthread_mutex_unlock(&fifo->mutex);
+    fifo->tail = tail;
     return RIG_OK;
+}
+
+// returns RIG_OK if added
+// returns -RIG_EDOM, adding nothing, if the text does not fit
+int hl_push(FIFO_RIG *fifo, const char *msg)
+{
+    int retval;
+
+    pthread_mutex_lock(&fifo->mutex);
+    retval = hl_push_locked(fifo, msg);
+    pthread_mutex_unlock(&fifo->mutex);
+    return retval;
 }
 
 int hl_peek(FIFO_RIG *fifo)
 {
     if (fifo == NULL) { return -1; }
 
-    if (fifo->tail < 0 || fifo->head < 0) { return -1; }
-
-    if (fifo->tail > 1023 || fifo->head > 1023) { return -1; }
-
-    if (fifo->tail == fifo->head) { return -1; }
-
     pthread_mutex_lock(&fifo->mutex);
+
+    if (fifo->tail < 0 || fifo->head < 0
+            || fifo->tail >= HAMLIB_FIFO_SIZE
+            || fifo->head >= HAMLIB_FIFO_SIZE
+            || fifo->tail == fifo->head)
+    {
+        pthread_mutex_unlock(&fifo->mutex);
+        return -1;
+    }
+
     char c = fifo->data[fifo->head];
 
 #if 0
@@ -111,9 +143,14 @@ int hl_peek(FIFO_RIG *fifo)
 
 int hl_pop(FIFO_RIG *fifo)
 {
-    if (fifo->tail == fifo->head) { return -1; }
-
     pthread_mutex_lock(&fifo->mutex);
+
+    if (fifo->tail == fifo->head)
+    {
+        pthread_mutex_unlock(&fifo->mutex);
+        return -1;
+    }
+
     char c = fifo->data[fifo->head];
 #if 0
 

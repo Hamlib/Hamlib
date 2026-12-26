@@ -20,3 +20,14 @@ test "$(./rigctl -m 1 -t -1 w 'x00 xff')" = "$binary_reply"
 test "$(./rigctl -m 1 -t -1 w '\0x00\0xff')" = "$binary_reply"
 test "$(./rigctl -m 1 -t -1 w 'x00ff')" = "$binary_reply"
 test "$(./rigctl -m 1 -t -1 w 'x00xff')" = "$binary_reply"
+
+# Antenna and input numbers are 1-based bits of ant_t. Out-of-range numbers,
+# numbers that do not fit an int, and trailing text are rejected before the
+# number is narrowed and shifted.
+test -z "$(./ampctl -m 1 Y 1 2>/dev/null)"
+test -z "$(./ampctl -m 1 I 32 2>/dev/null)"
+
+for bad in 0 33 2147483648 99999999999999999999 1x x; do
+    ./ampctl -m 1 Y "$bad" 2>/dev/null | grep -q '^error = '
+    ./ampctl -m 1 I "$bad" 2>/dev/null | grep -q '^error = '
+done

@@ -152,6 +152,17 @@ static int create_sync_data_pipe(hamlib_port_t *p)
     int flags;
 
     status = pipe(sync_pipe_fds);
+
+    if (status != 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: synchronous data pipe open status=%d, err=%s\n",
+                  __func__, status, strerror(errno));
+        close_sync_data_pipe(p);
+        return (-RIG_EINTERNAL);
+    }
+
+    p->fd_sync_read = sync_pipe_fds[0];
+    p->fd_sync_write = sync_pipe_fds[1];
     flags = fcntl(sync_pipe_fds[0], F_GETFL);
     flags |= O_NONBLOCK;
 
@@ -170,19 +181,19 @@ static int create_sync_data_pipe(hamlib_port_t *p)
                   __func__, strerror(errno));
     }
 
+    status = pipe(sync_pipe_fds);
+
     if (status != 0)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: synchronous data pipe open status=%d, err=%s\n",
-                  __func__,
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: synchronous data error code pipe open status=%d, err=%s\n", __func__,
                   status, strerror(errno));
         close_sync_data_pipe(p);
         return (-RIG_EINTERNAL);
     }
 
-    p->fd_sync_read = sync_pipe_fds[0];
-    p->fd_sync_write = sync_pipe_fds[1];
-
-    status = pipe(sync_pipe_fds);
+    p->fd_sync_error_read = sync_pipe_fds[0];
+    p->fd_sync_error_write = sync_pipe_fds[1];
     flags = fcntl(sync_pipe_fds[0], F_GETFL);
     flags |= O_NONBLOCK;
 
@@ -201,18 +212,6 @@ static int create_sync_data_pipe(hamlib_port_t *p)
                   __func__, strerror(errno));
     }
 
-    if (status != 0)
-    {
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: synchronous data error code pipe open status=%d, err=%s\n", __func__,
-                  status, strerror(errno));
-        close_sync_data_pipe(p);
-        return (-RIG_EINTERNAL);
-    }
-
-    p->fd_sync_error_read = sync_pipe_fds[0];
-    p->fd_sync_error_write = sync_pipe_fds[1];
-
     rig_debug(RIG_DEBUG_VERBOSE,
               "%s: created data pipe for synchronous transactions\n", __func__);
 
@@ -220,6 +219,31 @@ static int create_sync_data_pipe(hamlib_port_t *p)
 }
 
 #endif
+
+/* Meaningful only after port_open() has run init_sync_data_pipe(): the
+   POSIX fds compare against its -1 sentinel, so on a zeroed port they
+   read as 0 and the port would wrongly look prepared. */
+int HAMLIB_API port_async_is_prepared(const hamlib_port_t *p)
+{
+#if defined(WIN32) && defined(HAVE_WINDOWS_H)
+    return p->sync_data_pipe != NULL && p->sync_data_error_pipe != NULL;
+#else
+    return p->fd_sync_read != -1 && p->fd_sync_write != -1
+           && p->fd_sync_error_read != -1 && p->fd_sync_error_write != -1;
+#endif
+}
+
+/* Called once per reader start, on a port that port_open() set up. */
+int HAMLIB_API port_prepare_async(hamlib_port_t *p)
+{
+    return create_sync_data_pipe(p);
+}
+
+void HAMLIB_API port_cleanup_async(hamlib_port_t *p)
+{
+    port_set_async_io(p, 0);
+    close_sync_data_pipe(p);
+}
 
 /**
  * \brief Open a hamlib_port based on its rig port type
@@ -233,16 +257,7 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
     p->fd = -1;
     init_sync_data_pipe(p);
-
-    if (p->asyncio)
-    {
-        status = create_sync_data_pipe(p);
-
-        if (status < 0)
-        {
-            return (status);
-        }
-    }
+    port_set_async_io(p, 0);
 
     switch (p->type.rig)
     {
@@ -258,7 +273,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
             rig_debug(RIG_DEBUG_ERR, "%s: serial_open(%s) status=%d, err=%s\n", __func__,
                       p->pathname, status, strerror(errno));
 #endif
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -272,7 +286,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status != 0)
         {
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -286,7 +299,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
         if (status != 0)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: set_dtr status=%d\n", __func__, status);
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -306,7 +318,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status < 0)
         {
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -317,7 +328,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status < 0)
         {
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -328,7 +338,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status < 0)
         {
-            close_sync_data_pipe(p);
             return (-RIG_EIO);
         }
 
@@ -342,7 +351,6 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status < 0)
         {
-            close_sync_data_pipe(p);
             return (status);
         }
 
@@ -361,14 +369,12 @@ int HAMLIB_API port_open(hamlib_port_t *p)
 
         if (status < 0)
         {
-            close_sync_data_pipe(p);
             return (status);
         }
 
         break;
 
     default:
-        close_sync_data_pipe(p);
         return (-RIG_EINVAL);
     }
 
@@ -381,6 +387,9 @@ int HAMLIB_API port_open(hamlib_port_t *p)
  * \param p rig port descriptor
  * \param port_type equivalent rig port type
  * \return status
+ *
+ * The reader's start and stop create and close the asynchronous pipes; a
+ * port opened by ser_open() or network_open() has none, only zeroed fields.
  */
 int HAMLIB_API port_close(hamlib_port_t *p, rig_port_t port_type)
 {
@@ -417,8 +426,6 @@ int HAMLIB_API port_close(hamlib_port_t *p, rig_port_t port_type)
 
         p->fd = -1;
     }
-
-    close_sync_data_pipe(p);
 
     return (ret);
 }
@@ -962,16 +969,7 @@ static int port_wait_for_data(hamlib_port_t *p, int direct)
 int HAMLIB_API write_block_sync(hamlib_port_t *p, const unsigned char *txbuffer,
                                 size_t count)
 {
-    int retval = RIG_OK;
-
-    if (p->asyncio)
-    {
-        retval = write(p->fd_sync_write, txbuffer, count);
-    }
-    else
-    {
-        retval = write(p->fd, txbuffer, count);
-    }
+    int retval = write(p->fd_sync_write, txbuffer, count);
 
     if (retval != count)
     {
@@ -985,11 +983,6 @@ int HAMLIB_API write_block_sync(hamlib_port_t *p, const unsigned char *txbuffer,
 int HAMLIB_API write_block_sync_error(hamlib_port_t *p,
                                       const unsigned char *txbuffer, size_t count)
 {
-    if (!p->asyncio)
-    {
-        return -RIG_EINTERNAL;
-    }
-
     return (int) write(p->fd_sync_error_write, txbuffer, count);
 }
 
@@ -999,7 +992,7 @@ int HAMLIB_API port_flush_sync_pipes(hamlib_port_t *p)
     int n;
     int nbytes;
 
-    if (!p->asyncio)
+    if (!port_uses_async_io(p))
     {
         return RIG_OK;
     }
@@ -1060,8 +1053,9 @@ int HAMLIB_API port_flush_sync_pipes(hamlib_port_t *p)
  * it could work very well also with any file handle, like a socket.
  */
 
-int HAMLIB_API write_block(hamlib_port_t *p, const unsigned char *txbuffer,
-                           size_t count)
+static int write_block_internal(hamlib_port_t *p,
+                                const unsigned char *txbuffer,
+                                size_t count, int sensitive)
 {
     int ret;
 
@@ -1135,9 +1129,13 @@ int HAMLIB_API write_block(hamlib_port_t *p, const unsigned char *txbuffer,
         }
     }
 
-    rig_debug(RIG_DEBUG_TRACE, "%s(): TX %d bytes\n", __func__,
-              (int)count);
-    dump_hex((unsigned char *) txbuffer, count);
+    rig_debug(RIG_DEBUG_TRACE, "write_block(): TX %d bytes%s\n", (int)count,
+              sensitive ? " (sensitive data redacted)" : "");
+
+    if (!sensitive)
+    {
+        dump_hex((unsigned char *) txbuffer, count);
+    }
 
     if (p->post_write_delay > 0)
     {
@@ -1164,6 +1162,19 @@ int HAMLIB_API write_block(hamlib_port_t *p, const unsigned char *txbuffer,
     return RIG_OK;
 }
 
+int HAMLIB_API write_block(hamlib_port_t *p, const unsigned char *txbuffer,
+                           size_t count)
+{
+    return write_block_internal(p, txbuffer, count, 0);
+}
+
+int HAMLIB_API write_block_sensitive(hamlib_port_t *p,
+                                     const unsigned char *txbuffer,
+                                     size_t count)
+{
+    return write_block_internal(p, txbuffer, count, 1);
+}
+
 static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
                               size_t count, int direct)
 {
@@ -1172,7 +1183,7 @@ static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called, direct=%d\n", __func__, direct);
 
-    if (!p->asyncio && !direct)
+    if (!port_uses_async_io(p) && !direct)
     {
         return -RIG_EINTERNAL;
     }
@@ -1282,7 +1293,7 @@ static int read_block_generic(hamlib_port_t *p, unsigned char *rxbuffer,
 int HAMLIB_API read_block(hamlib_port_t *p, unsigned char *rxbuffer,
                           size_t count)
 {
-    return read_block_generic(p, rxbuffer, count, !p->asyncio);
+    return read_block_generic(p, rxbuffer, count, !port_uses_async_io(p));
 }
 
 /**
@@ -1318,12 +1329,13 @@ static int read_string_generic(hamlib_port_t *p,
                                int expected_len,
                                int direct)
 {
+    static const char flrig_terminator[] = "</methodResponse>";
     struct timeval start_time, end_time, elapsed_time;
     int total_count = 0;
     int i = 0;
     static int minlen = 1; // dynamic minimum length of rig response data
 
-    if (p != NULL && !p->asyncio && !direct)
+    if (p != NULL && !port_uses_async_io(p) && !direct)
     {
         return -RIG_EINTERNAL;
     }
@@ -1439,9 +1451,12 @@ shortcut:
             }
 
             // special read for FLRig
-            if (stopset != NULL && strcmp(stopset, "</methodResponse>") == 0)
+            if (stopset != NULL
+                    && stopset_len == sizeof(flrig_terminator) - 1
+                    && memcmp(stopset, flrig_terminator,
+                              sizeof(flrig_terminator) - 1) == 0)
             {
-                if (strstr((char *)rxbuffer, stopset))
+                if (strstr((char *)rxbuffer, flrig_terminator))
                 {
                     HAMLIB_TRACE2;
                 }
@@ -1555,7 +1570,7 @@ int HAMLIB_API read_string(hamlib_port_t *p,
                            int expected_len)
 {
     return read_string_generic(p, rxbuffer, rxmax, stopset, stopset_len, flush_flag,
-                               expected_len, !p->asyncio);
+                               expected_len, !port_uses_async_io(p));
 }
 
 

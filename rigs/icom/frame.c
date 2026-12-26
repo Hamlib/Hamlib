@@ -34,6 +34,32 @@
 #include "icom.h"
 #include "icom_defs.h"
 #include "frame.h"
+#include "network_session.h"
+
+/*
+ * Put the subcommand bytes on the wire as the rigs expect them.
+ * The DSP rigs (pro models) use multi-byte subcommands for their extra
+ * parameters and levels: 0x501 goes out as 05 01, 0x1a0501 as 1a 05 01.
+ * Returns the number of bytes written to out[] (1 to 3).
+ */
+static int icom_encode_subcmd(int subcmd, unsigned char out[])
+{
+    int n = 0;
+
+    if (subcmd & 0xff0000)
+    {
+        out[n++] = (subcmd >> 16) & 0xff;
+        out[n++] = (subcmd >> 8) & 0xff;
+    }
+    else if (subcmd & 0xff00)
+    {
+        out[n++] = (subcmd >> 8) & 0xff;
+    }
+
+    out[n++] = subcmd & 0xff;
+
+    return n;
+}
 
 /*
  * Build a CI-V frame.
@@ -67,18 +93,7 @@ int make_cmd_frame(unsigned char frame[], unsigned char re_id,
 
     if (subcmd != -1)
     {
-#ifdef MULTIB_SUBCMD
-        register int j;
-
-        if ((j = subcmd & 0xff0000))    /* allows multi-byte subcmd for dsp rigs */
-        {
-            frame[i++] = j >> 16;
-            frame[i++] = (subcmd & 0xff00) >> 8;
-        }
-        else if ((j = subcmd & 0xff00)) { frame[i++] = j >> 8; }
-
-#endif
-        frame[i++] = subcmd & 0xff;
+        i += icom_encode_subcmd(subcmd, frame + i);
     }
 
     if (data_len != 0)
@@ -92,25 +107,132 @@ int make_cmd_frame(unsigned char frame[], unsigned char re_id,
     return (i);
 }
 
-int icom_frame_fix_preamble(int frame_len, unsigned char *frame)
+/*
+ * Does a received frame answer the command we sent?
+ *
+ * A reply to a get echoes the command byte and the subcommand bytes exactly
+ * as make_cmd_frame() put them on the wire. For the DSP rigs' multi-byte
+ * subcommands that is more than one byte -- 0x501 goes out as 05 01 -- so
+ * comparing the subcommand number with buf[5] alone never matched those and
+ * every such getter (IC-746, IC-756PROII S_MEM_*) read on until it timed out.
+ * The subcommand bytes are compared only as far as the frame carries them.
+ *
+ * "subcmd" is -1 when the command has none; then only "cmd" is checked.
+ *
+ * Returns 1 when the frame matches, 0 when it is some other frame.
+ */
+int icom_frame_matches_cmd(unsigned char cmd, int subcmd,
+                           const unsigned char *frame, int frame_len)
 {
-    if (frame[0] == PR)
+    unsigned char sub[3];
+    int sub_len, i;
+
+    if (frame_len < 5 || frame[4] != cmd)
     {
-        // Sometimes the second preamble byte is missing -> TODO: Find out why!
-        if (frame[1] != PR)
+        return 0;
+    }
+
+    if (subcmd == -1)
+    {
+        return 1;
+    }
+
+    sub_len = icom_encode_subcmd(subcmd, sub);
+
+    for (i = 0; i < sub_len && 5 + i < frame_len; i++)
+    {
+        if (frame[5 + i] != sub[i])
         {
-            memmove(frame + 1, frame, frame_len);
-            frame_len++;
+            return 0;
         }
     }
-    else
+
+    return 1;
+}
+
+int icom_frame_fix_preamble(int frame_len, unsigned char *frame,
+                            size_t frame_size)
+{
+    if (frame_len < 2 || (size_t)frame_len > frame_size || frame[0] != PR)
     {
-        rig_debug(RIG_DEBUG_WARN, "%s: invalid Icom CI-V frame, no preamble found\n",
-                  __func__);
-        return (-RIG_EPROTO);
+        rig_debug(RIG_DEBUG_WARN, "%s: invalid CI-V preamble or length %d\n",
+                  __func__, frame_len);
+        return -RIG_EPROTO;
+    }
+
+    if (frame[1] != PR)
+    {
+        if ((size_t)frame_len == frame_size)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: no room for CI-V preamble\n", __func__);
+            return -RIG_EPROTO;
+        }
+
+        memmove(frame + 1, frame, frame_len);
+        frame_len++;
     }
 
     return frame_len;
+}
+
+static unsigned char icom_controller_id(const RIG *rig)
+{
+    const struct icom_priv_caps *caps = rig->caps->priv;
+    return caps->serial_full_duplex ? 0x80 : CTRLID;
+}
+
+/* Preserve command echoes for USB echo detection and standalone collision
+ * bytes for bus arbitration. Incoming frames need canonical address offsets
+ * before either the transaction or the async reader classifies them. */
+static int icom_normalize_incoming(RIG *rig, unsigned char *buf,
+                                   size_t capacity, int length)
+{
+    if (length >= 2 && buf[0] == PR
+            && (buf[1] == icom_controller_id(rig) || buf[1] == BCASTID))
+    {
+        return icom_frame_fix_preamble(length, buf, capacity);
+    }
+
+    return length;
+}
+
+/*
+ * Transport seam for CI-V frames. When a network session is present (Icom LAN
+ * models), frames are tunneled over it; otherwise the standard serial/network
+ * port is used. For all serial models priv->netsession is NULL, so these are
+ * identical to a direct write_block()/read_icom_frame() on the rig port.
+ */
+static int icom_send_frame(RIG *rig, const unsigned char *frame, int len)
+{
+    struct icom_priv_data *priv = (struct icom_priv_data *)STATE(rig)->priv;
+
+    if (priv->netsession)
+    {
+        /* civ_send returns the byte count on success; the caller expects
+         * RIG_OK like write_block(), so translate. */
+        int ret = icom_network_civ_send(priv->netsession, frame, len);
+        return ret > 0 ? RIG_OK : ret;
+    }
+
+    return write_block(RIGPORT(rig), frame, len);
+}
+
+static int icom_recv_frame(RIG *rig, unsigned char *buf, size_t buflen)
+{
+    struct icom_priv_data *priv = (struct icom_priv_data *)STATE(rig)->priv;
+    int length;
+
+    if (priv->netsession)
+    {
+        length = icom_network_civ_recv(priv->netsession, buf, buflen,
+                                       RIGPORT(rig)->timeout);
+    }
+    else
+    {
+        length = read_icom_frame(RIGPORT(rig), buf, buflen);
+    }
+
+    return icom_normalize_incoming(rig, buf, buflen, length);
 }
 
 /*
@@ -148,7 +270,7 @@ static int icom_one_transaction(RIG *rig, unsigned char cmd, int subcmd,
     priv = (struct icom_priv_data *)rs->priv;
     priv_caps = (struct icom_priv_caps *)rig->caps->priv;
 
-    ctrl_id = priv_caps->serial_full_duplex == 0 ? CTRLID : 0x80;
+    ctrl_id = icom_controller_id(rig);
 
     // Should check return code and that write wrote cmd_len chars!
 
@@ -170,7 +292,7 @@ collision_retry:
 
     if (data_len) { *data_len = 0; }
 
-    retval = write_block(rp, sendbuf, frm_len);
+    retval = icom_send_frame(rig, sendbuf, frm_len);
 
     if (retval != RIG_OK)
     {
@@ -191,7 +313,7 @@ collision_retry:
          */
 
 again1:
-        retval = read_icom_frame(rp, buf, sizeof(buf));
+        retval = icom_recv_frame(rig, buf, sizeof(buf));
 
         if (retval == -RIG_ETIMEOUT || retval == 0)
         {
@@ -213,25 +335,25 @@ again1:
             RETURNFUNC(-RIG_EPROTO);
         }
 
-        if (icom_is_async_frame(rig, frm_len, buf))
+        /* A missing first preamble byte shifts every field in the echo. */
+        if (retval == frm_len - 1 && memcmp(buf, sendbuf + 1, retval) == 0)
         {
-            icom_process_async_frame(rig, frm_len, buf);
+            goto echo_received;
+        }
+
+        if (icom_is_async_frame(rig, retval, buf))
+        {
+            icom_process_async_frame(rig, retval, buf);
             goto again1;
         }
 
         // if we get a reply that is not our cmd/subcmd we should just ignore it and retry the read.
         // this should somewhat allow splitting the COM port between two controllers
-        if (cmd != buf[4])
+        if (!icom_frame_matches_cmd(cmd, subcmd, buf, retval))
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: cmd x%02x != buf x%02x so retry read\n",
-                      __func__, cmd, buf[4]);
-            goto again1;
-        }
-
-        if (subcmd != -1 && subcmd != buf[5])
-        {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: subcmd x%02x != buf x%02x so retry read\n",
-                      __func__, subcmd, buf[5]);
+            rig_debug(RIG_DEBUG_VERBOSE,
+                      "%s: cmd x%02x subcmd x%x != buf x%02x x%02x so retry read\n",
+                      __func__, cmd, subcmd, buf[4], buf[5]);
             goto again1;
         }
 
@@ -302,6 +424,7 @@ again1:
         }
     }
 
+echo_received:
     /*
      * expect an answer?
      */
@@ -322,7 +445,7 @@ read_another_frame:
     priv->serial_USB_echo_off = 1;
 again2:
     buf[0] = 0;
-    frm_len = read_icom_frame(rp, buf, sizeof(buf));
+    frm_len = icom_recv_frame(rig, buf, sizeof(buf));
 
     if (frm_len <= 0)
     {
@@ -348,6 +471,22 @@ again2:
     // IC-PW2 was sending fe fe 94 aa 1c 03
     if (buf[3] == 0xaa || buf[2] == 0xaa)
     {
+        goto again2;
+    }
+
+    // The frame must be the response to the command we sent: a set replies
+    // ACK/NAK/COL, a get echoes our cmd (and subcmd). A data frame carrying
+    // some other cmd is an unsolicited or interleaved reply (e.g. on a shared
+    // or echoing CI-V bus), so skip it and read the next frame. A frame no
+    // longer than an ACK is not skipped: it is a garbled ACK and is rejected
+    // below as a protocol error.
+    if (frm_len > ACKFRMLEN
+            && buf[4] != ACK && buf[4] != NAK && buf[4] != COL
+            && !icom_frame_matches_cmd(cmd, subcmd, buf, frm_len))
+    {
+        rig_debug(RIG_DEBUG_VERBOSE,
+                  "%s: cmd x%02x subcmd x%x != buf x%02x x%02x so retry read\n",
+                  __func__, cmd, subcmd, buf[4], buf[5]);
         goto again2;
     }
 
@@ -400,7 +539,7 @@ again2:
         RETURNFUNC(-RIG_EPROTO);
     }
 
-    retval = icom_frame_fix_preamble(frm_len, buf);
+    retval = icom_frame_fix_preamble(frm_len, buf, sizeof(buf));
 
     if (retval < 0)
     {
@@ -581,19 +720,22 @@ static int read_icom_frame_generic(hamlib_port_t *p,
      * OK, now sometimes we may time out, e.g. the IC7000 can time out
      * during a PTT operation. So, we will ensure that the last thing we
      * read was a proper end marker - if not, we will try again.
+     *
+     * read_string() keeps the last byte of what it is given for a NUL, so
+     * reading stops when only that byte is left.
      */
-    do
+    while (rxbuffer_len - (size_t) read > 1)
     {
         int i;
 
         if (direct)
         {
-            i = read_string_direct(p, rx_ptr, MAXFRAMELEN - read,
+            i = read_string_direct(p, rx_ptr, rxbuffer_len - read,
                                    icom_block_end, icom_block_end_length, 0, 1);
         }
         else
         {
-            i = read_string(p, rx_ptr, MAXFRAMELEN - read,
+            i = read_string(p, rx_ptr, rxbuffer_len - read,
                             icom_block_end, icom_block_end_length, 0, 1);
         }
 
@@ -615,10 +757,18 @@ static int read_icom_frame_generic(hamlib_port_t *p,
         {
             read   += i;
             rx_ptr += i;
+
+            if (rxbuffer[read - 1] == FI || rxbuffer[read - 1] == COL)
+            {
+                break;
+            }
         }
     }
-    while ((read < rxbuffer_len) && (rxbuffer[read - 1] != FI)
-            && (rxbuffer[read - 1] != COL));
+
+    if (read == 0) /* a buffer of 0 or 1 byte holds no frame */
+    {
+        return (read);
+    }
 
     // Check that we have a valid frame preamble (which might be just a single preamble character)
     // Or an error code
@@ -640,6 +790,14 @@ int read_icom_frame_direct(hamlib_port_t *p, const unsigned char rxbuffer[],
                            size_t rxbuffer_len)
 {
     return read_icom_frame_generic(p, rxbuffer, rxbuffer_len, 1);
+}
+
+int icom_read_frame_direct(RIG *rig, size_t buffer_length,
+                           const unsigned char *buffer)
+{
+    int length = read_icom_frame_direct(RIGPORT(rig), buffer, buffer_length);
+    return icom_normalize_incoming(rig, (unsigned char *)buffer, buffer_length,
+                                   length);
 }
 
 /*

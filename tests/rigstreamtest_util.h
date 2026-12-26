@@ -28,9 +28,16 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <hamlib/rig.h>
+
+/* Submit a PCM buffer within one timeout, reporting all accepted bytes. */
+int write_pcm_buffer(RIG *rig, rig_stream_t *stream, const void *buffer,
+                     size_t size, size_t *written, int timeout_ms,
+                     const struct rig_stream_write_info *info);
 
 /* Per-direction backend problem counters accumulated over a run. gaps_unknown
- * is a subset of gaps, and dropped_* are sample totals of the same events. */
+ * is a subset of gaps, and dropped_* and concealed_* are sample totals of the
+ * same events. */
 struct dir_stats
 {
     uint64_t phases;
@@ -39,6 +46,7 @@ struct dir_stats
     uint64_t gaps, gaps_unknown, overruns, underruns, link_loss;
     uint64_t tx_late, remote_overruns, remote_underruns, write_events_dropped;
     uint64_t dropped_gap, dropped_overrun, dropped_link;
+    uint64_t concealed_gap, concealed_overrun;
 };
 
 /* Categorised tool-level issue counters (separate from backend stats). */

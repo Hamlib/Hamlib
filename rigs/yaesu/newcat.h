@@ -145,17 +145,16 @@ struct newcat_priv_data
     bool question_mark_response_means_rejected; /* the question mark response has multiple meanings */
     int band_index;
     /* FTX-1 specific fields - per-rig instance storage */
-    int ftx1_head_type;          /* FTX1_HEAD_FIELD_BATTERY/12V/SPA1/UNKNOWN */
+    int ftx1_head_type;          /* FTX1_HEAD_* */
     int ftx1_spa1_detected;      /* 1 if SPA-1 confirmed via VE4 command */
     int ftx1_detection_done;     /* 1 if auto-detection has been performed */
     int ftx1_virtual_split;      /* Virtual split state (0=off, 1=on) */
     vfo_t ftx1_tx_vfo;           /* TX VFO for virtual split */
     int ftx1_cache_fix_needed;   /* 1 if Main cache needs restoration */
     freq_t ftx1_cache_fix_freq;  /* Saved Main freq for cache restoration */
-    int ftx1_clar_cached;        /* 1 if RX/TX CLAR states have been cached */
-    char ftx1_rx_clar_on;        /* Cached RX CLAR enable: '0' or '1' */
-    char ftx1_tx_clar_on;        /* Cached TX CLAR enable: '0' or '1' */
     int ftx1_in_memory_mode;     /* 1 if driver knows the Main-side is in Memory mode (VM011) */
+    int ftx1_ex_unfinished;      /* 1 if an EX or PC exchange stopped before its last reply */
+    unsigned int ftx1_ex_resyncs; /* count of resyncs, to pick each one's marker */
 };
 
 /*

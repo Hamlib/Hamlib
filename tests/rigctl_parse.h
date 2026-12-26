@@ -32,12 +32,8 @@
 #define RIGCTL_PARSE_END 1
 #define RIGCTL_PARSE_ERROR 2
 
-/*
- * Temporary disable of rigctld/rigctltcp passwords and their help text, so no expctations
- *   of them working
- * Set this to 1 when they are repaired
- */
-#define RIGCTLD_PASSWORDS 1
+struct rigctld_client_pool;
+struct rigctld_reply;
 
 /* Data that ties each thread to a connection
  * Serves as the initial thread data, then as the state info for individual
@@ -52,7 +48,26 @@ struct handle_data
     int vfo_mode;
     int use_password;
     int is_passwordOK;
+    unsigned int auth_failures;
+    struct rigctld_client_pool *client_pool;
+    int client_slot;
     int client_id;      /* Identifies the connection owning a stream */
+    /* Set by rigctl_parse() when the last command's error came from the
+     * request or from the daemon's own setup, not from the rig. The daemon
+     * reports such an error without reopening the rig. */
+    int request_failed;
+    /* The reply rigctl_parse() is writing, while it runs; lets a command
+     * that prompts the client for more input deliver the reply so far. */
+    struct rigctld_reply *reply;
+#ifdef __MINGW32__
+    int sock_osfhandle; /* CRT fd from _open_osfhandle(sock, ...), opened once by
+                          * get_fsockin() in rigctld.c and reused by get_fsockout() --
+                          * opening a second one there used to let handle_exit's two
+                          * fclose() calls each independently close the same
+                          * underlying Windows handle, fatal on the second call
+                          * (CloseHandle() on an already-closed handle, unlike
+                          * POSIX's harmless EBADF on a redundant close()). */
+#endif
 };
 
 extern pthread_key_t thread_data_key;
@@ -78,9 +93,14 @@ int print_conf_list2(const struct confparams *cfp, rig_ptr_t data);
 int set_conf(RIG *my_rig, char *conf_parms);
 
 void rigctl_parse_init(void);
+int rigctld_password_configure(const char *password,
+                               char secret[HAMLIB_SECRET_LENGTH + 1]);
+int rigctld_password_is_enabled(void);
+int rigctl_refresh_powerstat(RIG *rig);
 typedef void (*sync_cb_t)(int);
-int rigctl_parse(RIG *my_rig, FILE *fin, FILE *fout, char *argv[], int argc, sync_cb_t sync_cb,
-                 int interactive, int prompt, int * vfo_mode, char send_cmd_term,
-                 int * ext_resp_ptr, char * resp_sep_ptr, int use_password);
+int rigctl_parse(RIG *my_rig, FILE *fin, FILE *fout, char *argv[], int argc,
+                 sync_cb_t sync_cb,
+                 int interactive, int prompt, int *vfo_mode, char send_cmd_term,
+                 int *ext_resp_ptr, char *resp_sep_ptr, int use_password);
 
 #endif  /* RIGCTL_PARSE_H */

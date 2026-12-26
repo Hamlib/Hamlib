@@ -152,7 +152,38 @@ struct quisk_priv_data
     int rigctld_vfo_mode;
     vfo_t rx_vfo;
     vfo_t tx_vfo;
+    /* This handle's view of the caps: the model's caps with the tone lists
+     * the server advertised.  rig->caps points here while the handle lives;
+     * the model's caps are shared between handles and never written. */
+    struct rig_caps caps;
+    struct rig_caps *model_caps;
+    /* The server rig's tones, with room for the 0 terminator. */
+    tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
+    tone_t dcs_list[DCS_LIST_SIZE + 1];
 };
+
+static int parse_rprt_status(const char *response)
+{
+    const char *token = response + strlen(NETRIGCTL_RET);
+    char *end;
+    long status;
+
+    errno = 0;
+    status = strtol(token, &end, 10);
+
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+    {
+        ++end;
+    }
+
+    if (errno == ERANGE || end == token || *end != '\0'
+            || status > 0 || status < INT_MIN || status > INT_MAX)
+    {
+        return -RIG_EPROTO;
+    }
+
+    return (int)status;
+}
 
 
 #if 0
@@ -167,7 +198,8 @@ int quisk_get_vfo_mode(RIG *rig)
 /*
  * Helper function with protocol return code parsing
  */
-static int quisk_transaction(RIG *rig, char *cmd, int len, char *buf)
+static int quisk_transaction_internal(RIG *rig, char *cmd, int len, char *buf,
+                                      int sensitive)
 {
     int ret;
     hamlib_port_t *rp = RIGPORT(rig);
@@ -177,7 +209,8 @@ static int quisk_transaction(RIG *rig, char *cmd, int len, char *buf)
     /* flush anything in the read buffer before command is sent */
     rig_flush(rp);
 
-    ret = write_block(rp, (unsigned char *) cmd, len);
+    ret = sensitive ? write_block_sensitive(rp, (unsigned char *) cmd, len)
+          : write_block(rp, (unsigned char *) cmd, len);
 
     if (ret != RIG_OK)
     {
@@ -194,10 +227,15 @@ static int quisk_transaction(RIG *rig, char *cmd, int len, char *buf)
 
     if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
     {
-        return atoi(buf + strlen(NETRIGCTL_RET));
+        return parse_rprt_status(buf);
     }
 
     return ret;
+}
+
+static int quisk_transaction(RIG *rig, char *cmd, int len, char *buf)
+{
+    return quisk_transaction_internal(rig, cmd, len, buf, 0);
 }
 
 /* this will fill vfostr with the vfo value if the vfo mode is enabled
@@ -297,12 +335,22 @@ static int quisk_init(RIG *rig)
     priv->vfo_curr = RIG_VFO_A;
     priv->rigctld_vfo_mode = 0;
 
+    priv->model_caps = rig->caps;
+    priv->caps = *rig->caps;
+    rig->caps = &priv->caps;
+
     return RIG_OK;
 }
 
 static int quisk_cleanup(RIG *rig)
 {
-    if (STATE(rig)->priv) { free(STATE(rig)->priv); }
+    struct quisk_priv_data *priv = STATE(rig)->priv;
+
+    if (priv)
+    {
+        rig->caps = priv->model_caps;
+        free(priv);
+    }
 
     STATE(rig)->priv = NULL;
     return RIG_OK;
@@ -328,6 +376,12 @@ static int quisk_open(RIG *rig)
     priv = (struct quisk_priv_data *)rs->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_A;
+    /* Start from the model's caps: dump_state below takes out what the
+     * server lacks, and a reopen must not keep what an earlier server
+     * took out. */
+    priv->caps = *priv->model_caps;
+    rs->ctcss_list = priv->caps.ctcss_list;
+    rs->dcs_list = priv->caps.dcs_list;
 
     SNPRINTF(cmd, sizeof(cmd), "\\dump_state\n");
 
@@ -819,9 +873,8 @@ static int quisk_open(RIG *rig)
             }
             else if (strcmp(setting, "ctcss_list") == 0)
             {
-                tone_t parsed_tones[CTCSS_LIST_SIZE] = { 0 };
+                tone_t parsed_tones[CTCSS_LIST_SIZE + 1] = { 0 };
                 double ctcss[CTCSS_LIST_SIZE];
-                tone_t *tones;
                 int n;
 
                 n = dummy_parse_rigctl_double_list(value, " \t\n\r", ctcss,
@@ -853,27 +906,27 @@ static int quisk_open(RIG *rig)
                     continue;
                 }
 
-                tones = calloc(CTCSS_LIST_SIZE, sizeof(*tones));
-
-                if (tones == NULL)
-                {
-                    RETURNFUNC(-RIG_ENOMEM);
-                }
-
-                memcpy(tones, parsed_tones, sizeof(parsed_tones));
-                free(rig->caps->ctcss_list);
-                rig->caps->ctcss_list = tones;
+                memcpy(priv->ctcss_list, parsed_tones, sizeof(priv->ctcss_list));
+                priv->caps.ctcss_list = priv->ctcss_list;
+                rs->ctcss_list = priv->ctcss_list;
             }
             else if (strcmp(setting, "dcs_list") == 0)
             {
                 int n;
-                int dcs[DCS_LIST_SIZE + 1];
-                rig->caps->dcs_list = calloc(DCS_LIST_SIZE, sizeof(tone_t));
+                int dcs[DCS_LIST_SIZE];
+
                 n = parse_array_int(value, " \n\r", dcs, DCS_LIST_SIZE);
 
-                for (i = 0; i < DCS_LIST_SIZE && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+                if (n < 0)
+                {
+                    RETURNFUNC(-RIG_EPROTO);
+                }
 
-                if (n < DCS_LIST_SIZE) { rig->caps->dcs_list[n] = 0; }
+                for (i = 0; i < n && dcs[i] != 0; i++) { priv->dcs_list[i] = dcs[i]; }
+
+                priv->dcs_list[i] = 0;
+                priv->caps.dcs_list = priv->dcs_list;
+                rs->dcs_list = priv->dcs_list;
             }
             else if (strcmp(setting, "agc_levels") == 0)
             {
@@ -2870,11 +2923,11 @@ int quisk_password(RIG *rig, const char *key1)
     int retval;
 
     ENTERFUNC;
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: key1=%s\n", __func__, key1);
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: submitting password\n", __func__);
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "\\password %s\n", key1);
-    retval = quisk_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
+    retval = quisk_transaction_internal(rig, cmdbuf, strlen(cmdbuf), buf, 1);
 
-    if (retval != RIG_OK) { retval = -RIG_EPROTO; }
+    if (retval > RIG_OK) { retval = -RIG_EPROTO; }
 
     RETURNFUNC(retval);
 }

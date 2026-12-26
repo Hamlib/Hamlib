@@ -359,11 +359,11 @@ pcr_send(RIG *rig, const char *cmd)
     /* XXX not required in auto update mode? (should not harm) */
     priv->cmd_buf[len + 0] = 0x0a;
 
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
     err = write_block(RIGPORT(rig), (unsigned char *) priv->cmd_buf, len + 1);
 
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
 
     return err;
 }

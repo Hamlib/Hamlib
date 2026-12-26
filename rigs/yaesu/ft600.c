@@ -42,6 +42,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <assert.h>
 
 #ifndef SYSTEM600_CODEC_ONLY
 #include <stdlib.h>     /* calloc/free for the priv data */
@@ -50,18 +51,61 @@
 #include "hamlib/rig_state.h"  /* STATE(rig)->priv */
 #include "iofunc.h"
 #include "misc.h"
-#include "cal.h"        /* rig_raw2val for the STRENGTH mapping */
-#endif
+#include "bandplan.h"
 
-/*
- * Wire frame:
- * Every command sent to the radio is exactly five bytes on the wire:
- *
- *     [ P4 ][ P3 ][ P2 ][ P1 ][ OPCODE ]
- *
- * Padding ("dummy") bytes may be any value but must be present.
- */
-#define FT600_FRAME_LEN            5
+#define FT600_FLAG_CW_NARROW  0x10
+#define FT600_FLAG_J2B_NARROW 0x08
+#define FT600_FLAG_J2B_USB    0x20
+#define FT600_NARROW_WIDTH   Hz(500)
+
+enum ft600_native_cmd_e
+{
+
+    FT600_NATIVE_CAT_LOCK_ON = 0,
+    FT600_NATIVE_CAT_LOCK_OFF,
+    FT600_NATIVE_CAT_PTT_ON,
+    FT600_NATIVE_CAT_PTT_OFF,
+    FT600_NATIVE_CAT_SET_FREQ,
+    FT600_NATIVE_CAT_SET_MODE_LSB,
+    FT600_NATIVE_CAT_SET_MODE_USB,
+    FT600_NATIVE_CAT_SET_MODE_DIG,
+    FT600_NATIVE_CAT_SET_MODE_CW,
+    FT600_NATIVE_CAT_SET_MODE_AM,
+    FT600_NATIVE_CAT_CLAR_ON,
+    FT600_NATIVE_CAT_CLAR_OFF,
+    FT600_NATIVE_CAT_SET_CLAR_FREQ,
+    FT600_NATIVE_CAT_SET_VFOAB,
+    FT600_NATIVE_CAT_SET_VFOA,
+    FT600_NATIVE_CAT_SET_VFOB,
+    FT600_NATIVE_CAT_SPLIT_ON,
+    FT600_NATIVE_CAT_SPLIT_OFF,
+    FT600_NATIVE_CAT_SET_RPT_SHIFT_MINUS,
+    FT600_NATIVE_CAT_SET_RPT_SHIFT_PLUS,
+    FT600_NATIVE_CAT_SET_RPT_SHIFT_SIMPLEX,
+    FT600_NATIVE_CAT_SET_RPT_OFFSET,
+    /* fix me */
+    FT600_NATIVE_CAT_SET_DCS_ON,
+    FT600_NATIVE_CAT_SET_CTCSS_ENC_ON,
+    FT600_NATIVE_CAT_SET_CTCSS_ENC_DEC_ON,
+    FT600_NATIVE_CAT_SET_CTCSS_DCS_OFF,
+    /* em xif */
+    FT600_NATIVE_CAT_SET_CTCSS_FREQ,
+    FT600_NATIVE_CAT_SET_DCS_CODE,
+    FT600_NATIVE_CAT_GET_RX_STATUS,
+    FT600_NATIVE_CAT_GET_TX_STATUS,
+    FT600_NATIVE_CAT_GET_FREQ_MODE_STATUS,
+    FT600_NATIVE_CAT_PWR_WAKE,
+    FT600_NATIVE_CAT_PWR_ON,
+    FT600_NATIVE_CAT_PWR_OFF,
+    FT600_NATIVE_CAT_READ_STATUS,
+    FT600_NATIVE_CAT_READ_METERS,
+    FT600_NATIVE_CAT_READ_FLAGS,
+    FT600_NATIVE_CAT_SET_MODE_CW_N,
+    FT600_NATIVE_CAT_SET_MODE_DIG_N,
+    FT600_NATIVE_CAT_SET_MODE_DIG_LSB,
+    FT600_NATIVE_CAT_SET_MODE_DIG_LSB_N,
+    FT600_NATIVE_SIZE   /* must be last */
+};
 
 /*
  * Opcodes (the last byte of every frame sent to the radio).
@@ -227,18 +271,9 @@
 #define FT600_PASSBAND_J2B_N_HZ   500
 
 
-/*
- * Some codec helpers are called only from the Hamlib glue below
- * (flag/meter decoding and the command->status mode translator), so they
- * are unused when this file is compiled as codec alone.  Mark them to
- * silence -Wunused-function; helpers needed only by the codec tests are
- * guarded with SYSTEM600_CODEC_ONLY instead.
- */
-#if defined(__GNUC__) || defined(__clang__)
-#define FT600_UNUSED_FN __attribute__((unused))
-#else
-#define FT600_UNUSED_FN
-#endif
+/* prototypes */
+static int ft600_send_priv_cmd(RIG *rig, unsigned char cmd_index);
+static int ft600_read_flag2(RIG *rig, unsigned char *flag2);
 
 /*
  * Build the 5-byte wire frame [P4][P3][P2][P1][OPCODE].  All arguments
@@ -265,11 +300,11 @@ static uint32_t sys600_freq_units10(uint32_t hz)
 {
     uint32_t units = hz / 10u;
 
-    if (hz % 10u >= 5u) {
-        units++;
-    }
-    return units;
-}
+    { 1, { 0x00, 0x00, 0x00, 0x00, 0x0c } }, /* mode set main LSB */
+    { 1, { 0x00, 0x00, 0x00, 0x01, 0x0c } }, /* mode set main USB */
+    { 1, { 0x00, 0x00, 0x00, 0x09, 0x0c } }, /* mode set main DIG */
+    { 1, { 0x00, 0x00, 0x00, 0x02, 0x0c } }, /* mode set main CW (A1A-W) */
+    { 1, { 0x00, 0x00, 0x00, 0x04, 0x0c } }, /* mode set main AM */
 
 /*
  * Convert Hz to the four BCD parameter bytes F1..F4 for SET Freq 0Ah/8Ah.
@@ -371,57 +406,49 @@ static void sys600_decode_record(const uint8_t rec[FT600_REC_LEN],
 #define FT600_F3_TUNER        0x20
 #define FT600_F3_TX           0x80
 
-/*
- * Decoded Read Flags reply.  Bit fields are 0 or 1; f1/f2/f3 keep the raw
- * bytes for diagnostics.
- */
-struct sys600_flags {
-    uint8_t lock;
-    uint8_t mem;
-    uint8_t vfo;
-    uint8_t ptt_by_cat;
-    uint8_t scan_paused;
-    uint8_t scan;
-    uint8_t j2b_narrow;
-    uint8_t a1a_narrow;
-    uint8_t j2b;
-    uint8_t tx_10w;
-    uint8_t tuner;
-    uint8_t transmitting;
-    uint8_t f1;
-    uint8_t f2;
-    uint8_t f3;
+    { 1, { 0x00, 0x00, 0x00, 0x02, 0x10 } }, /* read status block */
+    { 1, { 0x00, 0x00, 0x00, 0x00, 0xf7 } }, /* read meter block */
+    { 1, { 0x00, 0x00, 0x00, 0x00, 0xfa } }, /* read flags block */
+    { 1, { 0x00, 0x00, 0x00, 0x03, 0x0c } }, /* mode set main CW narrow (A1A-N) */
+    { 1, { 0x00, 0x00, 0x00, 0x0f, 0x0c } }, /* mode set main DIG narrow (J2B-USB-N) */
+    { 1, { 0x00, 0x00, 0x00, 0x08, 0x0c } }, /* mode set main DIG LSB (J2B-LSB-W) */
+    { 1, { 0x00, 0x00, 0x00, 0x0e, 0x0c } }  /* mode set main DIG LSB narrow (J2B-LSB-N) */
 };
 
-/*
- * Decode the 5-byte Read Flags (FAh) reply [F1][F2][F3][0x06][0x04].
- * Returns 0, or -1 if the fixed 06 04 tail does not match.
- */
-static FT600_UNUSED_FN int sys600_decode_flags(const uint8_t reply[FT600_FLAGS_REPLY_LEN],
-                               struct sys600_flags *out)
-{
-    if (reply[3] != FT600_FLAGS_REPLY_TAIL0 ||
-        reply[4] != FT600_FLAGS_REPLY_TAIL1) {
-        return -1;
-    }
-    memset(out, 0, sizeof(*out));
-    out->f1 = reply[0];
-    out->f2 = reply[1];
-    out->f3 = reply[2];
-    out->lock = (reply[0] & FT600_F1_LOCK) ? 1u : 0u;
-    out->mem = (reply[0] & FT600_F1_MEM) ? 1u : 0u;
-    out->vfo = (reply[0] & FT600_F1_VFO) ? 1u : 0u;
-    out->ptt_by_cat = (reply[1] & FT600_F2_PTT_CAT) ? 1u : 0u;
-    out->scan_paused = (reply[1] & FT600_F2_SCAN_PAUSED) ? 1u : 0u;
-    out->scan = (reply[1] & FT600_F2_SCAN) ? 1u : 0u;
-    out->j2b_narrow = (reply[1] & FT600_F2_J2B_NARROW) ? 1u : 0u;
-    out->a1a_narrow = (reply[1] & FT600_F2_A1A_NARROW) ? 1u : 0u;
-    out->j2b = (reply[1] & FT600_F2_J2B) ? 1u : 0u;
-    out->tx_10w = (reply[2] & FT600_F3_TX_10W) ? 1u : 0u;
-    out->tuner = (reply[2] & FT600_F3_TUNER) ? 1u : 0u;
-    out->transmitting = (reply[2] & FT600_F3_TX) ? 1u : 0u;
-    return 0;
-}
+static_assert(sizeof(ncmd) / sizeof(ncmd[0]) == FT600_NATIVE_SIZE,
+              "ncmd[] and ft600_native_cmd_e out of sync");
+
+#define FT600_GET_RIG_LEVELS (RIG_LEVEL_RAWSTR)
+#define FT600_PACKET_MODES (RIG_MODE_PKTUSB|RIG_MODE_PKTLSB)
+#define FT600_NARROW_MODES (RIG_MODE_CW|FT600_PACKET_MODES)
+#define FT600_OTHER_TX_MODES (RIG_MODE_LSB|RIG_MODE_USB|FT600_NARROW_MODES)
+#define FT600_AM_TX_MODES (RIG_MODE_AM)
+#define FT600_ALL_RX_MODES (FT600_OTHER_TX_MODES|FT600_AM_TX_MODES)
+
+#define FT600_VFO_ALL (RIG_VFO_A)
+#define FT600_ANT (RIG_ANT_1)
+
+#define FT600_DUMMY_S_METER_VALUE 0; //FOR TESTS
+/* S-meter calibration, ascending order of RAW values */
+#define FT600_STR_CAL { 16, \
+            { \
+            {   0, -54 }, /* S0 */ \
+            {  11, -48 }, \
+            {  21, -42 }, \
+            {  34, -36 }, \
+            {  50, -30 }, \
+            {  59, -24 }, \
+            {  75, -18 }, \
+            {  93, -12 }, \
+            { 103,  -6 }, \
+            { 124,   0 }, /* S9 */ \
+            { 145,  10 }, \
+            { 160,  20 }, \
+            { 183,  30 }, \
+            { 204,  40 }, \
+            { 222,  50 }, \
+            { 246,  60 } /* S9+60dB */  \
+}}
 
 /*
  * Decode the 5-byte Read Meter (F7h) reply [M][M][M][M][0xF7]: returns the
@@ -429,11 +456,69 @@ static FT600_UNUSED_FN int sys600_decode_flags(const uint8_t reply[FT600_FLAGS_R
  */
 static FT600_UNUSED_FN int sys600_decode_meter(const uint8_t reply[FT600_METER_REPLY_LEN])
 {
-    if (reply[4] != FT600_METER_REPLY_TAIL) {
-        return -1;
-    }
-    return (int)reply[0];
-}
+    RIG_MODEL(RIG_MODEL_FT600),
+    .model_name =     "FT-600",
+    .mfg_name =       "Yaesu",
+    .version =        "20231001.0",
+    .copyright =      "LGPL",
+    .status =         RIG_STATUS_STABLE,
+    .rig_type =       RIG_TYPE_TRANSCEIVER,
+    .ptt_type =       RIG_PTT_RIG,
+    .dcd_type =       RIG_DCD_NONE,
+    .port_type =      RIG_PORT_SERIAL,
+    .serial_rate_min =    4800,
+    .serial_rate_max =    4800,
+    .serial_data_bits =   8,
+    .serial_stop_bits =   2,
+    .serial_parity =  RIG_PARITY_NONE,
+    .serial_handshake =   RIG_HANDSHAKE_NONE,
+    .write_delay =    FT600_WRITE_DELAY,
+    .post_write_delay =   FT600_POST_WRITE_DELAY,
+    .timeout =        100,
+    .retry =      0,
+    .has_get_func =   RIG_FUNC_NONE,
+    .has_set_func =   RIG_FUNC_NONE,
+    .has_get_level =  FT600_GET_RIG_LEVELS,
+    .has_set_level =  RIG_LEVEL_BAND_SELECT,
+    .has_get_parm =   RIG_PARM_NONE,
+    .has_set_parm =   RIG_PARM_NONE,  /* FIXME: parms */
+    .level_gran =
+    {
+#include "level_gran_yaesu.h"
+    },
+    .parm_gran =      {},
+    .ctcss_list =     RIG_FUNC_NONE,
+    .dcs_list =       RIG_FUNC_NONE,
+    .preamp =         { RIG_DBLST_END, },
+    .attenuator =     { RIG_DBLST_END, },
+    .max_rit =        Hz(0),
+    .max_xit =        Hz(0),
+    .max_ifshift =    Hz(0),
+    .targetable_vfo =     RIG_TARGETABLE_NONE,
+    .transceive =     RIG_TRN_OFF,
+    .bank_qty =       0,
+    .chan_desc_sz =   0,
+    .chan_list =  { RIG_CHAN_END, },  /* FIXME: memory chan .list =  78 */
+    .rx_range_list1 =  {
+        {kHz(50), kHz(29999), FT600_ALL_RX_MODES, -1, -1, FT600_VFO_ALL},
+        RIG_FRNG_END,
+    },
+    .tx_range_list1 =  {
+        FRQ_RNG_HF(1, FT600_OTHER_TX_MODES, W(40), W(100), FT600_VFO_ALL, FT600_ANT),
+        FRQ_RNG_HF(1, FT600_AM_TX_MODES,    W(25), W(25),  FT600_VFO_ALL, FT600_ANT),
+    },
+    .tuning_steps =  {
+        {FT600_ALL_RX_MODES, 10},
+        {FT600_ALL_RX_MODES, 100},
+        {FT600_ALL_RX_MODES, 1000},
+        RIG_TS_END,
+    },
+    .filters =  {
+        {FT600_OTHER_TX_MODES, Hz(2200)},
+        {FT600_NARROW_MODES, FT600_NARROW_WIDTH},
+        {RIG_MODE_AM, Hz(6000)},
+        RIG_FLT_END
+    },
 
 /*
  * MODE (0Ch) command code -> status-data mode byte.  NOTE: two different
@@ -829,6 +914,13 @@ static int ft600_open(RIG *rig)
         return ret;
     }
 
+    f = ((((priv->status.freq[2] << 8) + priv->status.freq[3]) << 8) +
+         priv->status.freq[4]) * 10;
+
+    rig_debug(RIG_DEBUG_TRACE, "%s: freq = %"PRIfreq" Hz\n", __func__, f);
+
+    *freq = f;
+
     return RIG_OK;
 }
 
@@ -959,111 +1051,18 @@ static int sys600_narrow(pbwidth_t width, pbwidth_t wide_hz, pbwidth_t narrow_hz
  */
 static int sys600_rmode_to_cmd(rmode_t mode, pbwidth_t width, uint8_t *cmd)
 {
-    /* The CAT MODE command carries a *filter position*, not a passband: CW is
-     * 2200 Hz (A1A-W) or 500 Hz (A1A-N), J2B is 2200 Hz (wide) or 500 Hz
-     * (narrow) - the user manual's Selectivity table.  Pick the closer of
-     * the two so that asking for 500 Hz CW selects the A1A-N position
-     * instead of silently landing on A1A-W.  width <= 0
-     * (RIG_PASSBAND_NORMAL) keeps the radio default = wide. */
-    switch (mode)
-    {
-    case RIG_MODE_LSB:
-        *cmd = FT600_MODE_CMD_LSB;
-        return 0;
-
-    case RIG_MODE_USB:
-        *cmd = FT600_MODE_CMD_USB;
-        return 0;
-
-    case RIG_MODE_CW:
-        *cmd = sys600_narrow(width, FT600_PASSBAND_CW_W_HZ,
-                             FT600_PASSBAND_CW_N_HZ) ?
-               FT600_MODE_CMD_CW_N : FT600_MODE_CMD_CW_W;
-        return 0;
-
-    case RIG_MODE_AM:
-        *cmd = FT600_MODE_CMD_AM;
-        return 0;
-
-    case RIG_MODE_PKTLSB:
-        *cmd = sys600_narrow(width, FT600_PASSBAND_J2B_W_HZ,
-                             FT600_PASSBAND_J2B_N_HZ) ?
-               FT600_MODE_CMD_J2B_LSB_N : FT600_MODE_CMD_J2B_LSB_W;
-        return 0;
-
-    case RIG_MODE_PKTUSB:
-        *cmd = sys600_narrow(width, FT600_PASSBAND_J2B_W_HZ,
-                             FT600_PASSBAND_J2B_N_HZ) ?
-               FT600_MODE_CMD_J2B_USB_N : FT600_MODE_CMD_J2B_USB_W;
-        return 0;
-
-    default:
-        return -1;
-    }
-}
-
-/*
- * Set operating mode (0Ch) with read-back verification: the radio silently
- * ignores out-of-range commands, so a set that does not stick is reported
- * as -RIG_EPROTO.  The status byte cannot encode the J2B sideband, so the
- * verify compares mode-family status codes (all four J2B command codes
- * collapse to status 05) and confirms width/sideband from the flags below.
- */
-static int ft600_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
-{
-    uint8_t frame[FT600_FRAME_LEN];
-    uint8_t cmd, want_status, rec[FT600_REC_LEN];
-    struct sys600_flags flags;
+    struct ft600_priv_data *priv = (struct ft600_priv_data *)STATE(rig)->priv;
+    unsigned char flag2;
     int ret;
 
-    (void)vfo; /* 0Ch always targets the current operating mode */
-
-    if (sys600_rmode_to_cmd(mode, width, &cmd) != 0)
+    if (!mode || !width)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: unsupported mode 0x%x\n", __func__,
                   (unsigned)mode);
         return -RIG_EINVAL;
     }
 
-    sys600_frame(FT600_OP_MODE, cmd, 0, 0, 0, frame);
-    ret = write_block(RIGPORT(rig), frame, FT600_FRAME_LEN);
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
-
-    ret = sys600_read_status(rig, rec);
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
-
-    /* cmd is always table-valid here; belt and braces. */
-    if (sys600_mode_cmd_to_status(cmd, &want_status) != 0)
-    {
-        return -RIG_EINVAL;
-    }
-
-    /* The status byte must match the requested mode GROUP: the radio
-     * answers 02h for BOTH CW widths - A1A-N switches the narrow filter but
-     * leaves the mode byte at 02h - so EITHER CW byte is accepted for
-     * EITHER CW request and the width is confirmed from Flag2 below.  (The
-     * manual documents a separate "03h = A1A-N" status code this radio
-     * never reports; rejecting it here would fail a successful narrow-CW
-     * set - and abort the memory write that goes through this path.)  All
-     * four J2B command codes report the single status byte 05h. */
-    if (rec[FT600_REC_RX_MODE] != want_status &&
-            !((want_status == FT600_MODE_ST_CW_W ||
-               want_status == FT600_MODE_ST_CW_N) &&
-              (rec[FT600_REC_RX_MODE] == FT600_MODE_ST_CW_W ||
-               rec[FT600_REC_RX_MODE] == FT600_MODE_ST_CW_N)))
-    {
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: set did not stick: asked status mode 0x%x, radio reports 0x%x\n",
-                  __func__, (unsigned)want_status,
-                  (unsigned)rec[FT600_REC_RX_MODE]);
-        return -RIG_EPROTO;
-    }
+    ret = ft600_read_status(rig);
 
     /* Width/sideband are not in the status byte for the modes that have
      * variants: CW wide/narrow is Flag2 bit4, J2B width is bit3 and J2B
@@ -1146,162 +1145,96 @@ static int ft600_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         return ret;
     }
 
-    st = rec[FT600_REC_RX_MODE];
+    *width = RIG_PASSBAND_NORMAL;
 
-    switch (st)
+    switch (priv->status.freq[7])
     {
     case FT600_MODE_ST_LSB:
         *mode = RIG_MODE_LSB;
-        *width = FT600_PASSBAND_LSB_HZ;
-        return RIG_OK;
+        break;
 
     case FT600_MODE_ST_USB:
         *mode = RIG_MODE_USB;
-        *width = FT600_PASSBAND_USB_HZ;
-        return RIG_OK;
-
-    case FT600_MODE_ST_AM:
-        *mode = RIG_MODE_AM;
-        *width = FT600_PASSBAND_AM_HZ;
-        return RIG_OK;
-
-    case FT600_MODE_ST_CW_W:
-    case FT600_MODE_ST_CW_N:
-        *mode = RIG_MODE_CW;
         break;
 
-    case FT600_MODE_ST_J2B:
-        /* The status mode byte says only "J2B"; the sideband is Flag2 bit5
-         * (bits 3 and 5 carry the data-mode width/sideband): 1 = USB
-         * (PKTUSB), 0 = LSB (PKTLSB).  The manual labels bit5 "J2B
-         * operation selected", but the radio clears it in J2B-LSB - it is
-         * really the sideband.  If the flags read fails the sideband is
-         * unknown -> PKTUSB default. */
-        if (sys600_read_flags(rig, &flags) != RIG_OK)
-        {
-            *mode = RIG_MODE_PKTUSB;
-            *width = FT600_PASSBAND_J2B_W_HZ;
-            return RIG_OK;
-        }
+    case 0x02:
+    case 0x03:
+        ret = ft600_read_flag2(rig, &flag2);
 
-        *mode = flags.j2b ? RIG_MODE_PKTUSB : RIG_MODE_PKTLSB;
-        *width = flags.j2b_narrow ? FT600_PASSBAND_J2B_N_HZ
-                                  : FT600_PASSBAND_J2B_W_HZ;
-        return RIG_OK;
+        if (ret != RIG_OK) { return ret; }
+
+        *mode = RIG_MODE_CW;
+        *width = (flag2 & FT600_FLAG_CW_NARROW) ? FT600_NARROW_WIDTH
+                 : RIG_PASSBAND_NORMAL;
+        break;
+
+    case 0x04:
+        *mode = RIG_MODE_AM;
+        break;
+
+    case 0x05:
+        ret = ft600_read_flag2(rig, &flag2);
+
+        if (ret != RIG_OK) { return ret; }
+
+        *mode = (flag2 & FT600_FLAG_J2B_USB) ? RIG_MODE_PKTUSB : RIG_MODE_PKTLSB;
+        *width = (flag2 & FT600_FLAG_J2B_NARROW) ? FT600_NARROW_WIDTH
+                 : RIG_PASSBAND_NORMAL;
+        break;
 
     default:
-        /* Unknown status mode byte: report USB rather than fail the
-         * decode, and log it. */
-        rig_debug(RIG_DEBUG_ERR, "%s: unknown status mode byte 0x%x, "
-                  "reporting USB\n", __func__, (unsigned)st);
-        *mode = RIG_MODE_USB;
-        *width = FT600_PASSBAND_USB_HZ;
-        return RIG_OK;
+        *mode = RIG_MODE_NONE;
     }
-
-    /* Only CW falls through to here (J2B returns above; LSB/USB/AM return
-     * in their own cases).  Passband from Flag2 bit4. */
-    have_flags = (sys600_read_flags(rig, &flags) == RIG_OK);
-    *width = (have_flags && flags.a1a_narrow) ?
-             FT600_PASSBAND_CW_N_HZ : FT600_PASSBAND_CW_W_HZ;
 
     return RIG_OK;
 }
 
-/*
- * Map a *stored* mode byte (a memory record's Rx/Tx sub-record offset 6) to
- * a Hamlib mode + passband.  Unlike the live operating record, a memory
- * channel cannot carry filter variants: A1A-N stores 02h (same as A1A-W),
- * every J2B code stores 05h and bytes 4/5/7/8 are always zero.  So CW
- * reports the wide position, J2B reports the wide PKTUSB default (the
- * fallback get_mode uses when the sideband flag cannot be read), and no
- * width is invented for anything else.  An unknown byte is reported as USB
- * and logged; the function always returns 0.
- */
-static int sys600_record_mode(uint8_t st, rmode_t *mode, pbwidth_t *width)
+static int ft600_read_flag2(RIG *rig, unsigned char *flag2)
 {
-    switch (st)
-    {
-    case FT600_MODE_ST_LSB:
-        *mode = RIG_MODE_LSB;
-        *width = FT600_PASSBAND_LSB_HZ;
-        return 0;
-
-    case FT600_MODE_ST_USB:
-        *mode = RIG_MODE_USB;
-        *width = FT600_PASSBAND_USB_HZ;
-        return 0;
-
-    case FT600_MODE_ST_CW_W:
-        *mode = RIG_MODE_CW;
-        *width = FT600_PASSBAND_CW_W_HZ;
-        return 0;
-
-    case FT600_MODE_ST_CW_N:
-        /* The manual documents a separate A1A-N status code; the radio
-         * never reports it and stores 02h instead.  Honour it if it
-         * appears. */
-        *mode = RIG_MODE_CW;
-        *width = FT600_PASSBAND_CW_N_HZ;
-        return 0;
-
-    case FT600_MODE_ST_AM:
-        *mode = RIG_MODE_AM;
-        *width = FT600_PASSBAND_AM_HZ;
-        return 0;
-
-    case FT600_MODE_ST_J2B:
-        /* Sideband/width are not stored (see above) -> wide USB default, the
-         * same choice get_mode makes when the flags read fails. */
-        *mode = RIG_MODE_PKTUSB;
-        *width = FT600_PASSBAND_J2B_W_HZ;
-        return 0;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR, "%s: unknown record mode byte 0x%x, "
-                  "reporting USB\n", __func__, (unsigned)st);
-        *mode = RIG_MODE_USB;
-        *width = FT600_PASSBAND_USB_HZ;
-        return 0;
-    }
-}
-
-/*
- * Set VFO: the protocol has a single operating VFO.
- *
- *   RIG_VFO_A   -> Recall VFO (05h), then wait out the deaf window: right
- *                  after a VFO<->memory transition the radio ignores every
- *                  command for ~150 ms (see ft600_set_mem), so without the
- *                  settle the next client command is dropped.
- *   RIG_VFO_MEM -> Recall Memory (02h) on the last-selected channel (U=1).
- *                  This exists because the frontend saves the current VFO
- *                  and restores it after a non-targetable operation
- *                  (src/rig.c, rig_set_mode): an operation targeting A while
- *                  the radio is in memory mode switches away with 05h and
- *                  must be able to switch back, otherwise the radio is left
- *                  changed.  Rejecting MEM here would break that restore.
- *   anything else (VFO B, ...) -> -RIG_ENIMPL: single-VFO radio.
- */
-static int ft600_set_vfo(RIG *rig, vfo_t vfo)
-{
-    uint8_t frame[FT600_FRAME_LEN];
+    hamlib_port_t *rp = RIGPORT(rig);
+    unsigned char flags[5];
     int ret;
 
-    if (vfo == RIG_VFO_A)
-    {
-        /* Recall VFO (05h): return to the last-used VFO */
-        sys600_frame(FT600_OP_RECALL_VFO, 0, 0, 0, 0, frame);
-        ret = write_block(RIGPORT(rig), frame, FT600_FRAME_LEN);
-        if (ret != RIG_OK)
-        {
-            return ret;
-        }
+    rig_flush(rp);
 
-        hl_usleep(FT600_MEM_RECALL_SETTLE_MS * 1000);
-        return RIG_OK;
+    ret = ft600_send_priv_cmd(rig, FT600_NATIVE_CAT_READ_FLAGS);
+
+    if (ret != RIG_OK) { return ret; }
+
+    ret = read_block(rp, flags, sizeof(flags));
+
+    if (ret < 0) { return ret; }
+
+    if (ret != sizeof(flags) || flags[3] != 0x06 || flags[4] != 0x04)
+    {
+        return -RIG_EPROTO;
     }
 
-    if (vfo == RIG_VFO_MEM)
+    *flag2 = flags[1];
+    return RIG_OK;
+}
+
+static int ft600_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    unsigned char cmd_index;
+    unsigned char flag2;
+    int narrow = width > 0 && width <= FT600_NARROW_WIDTH;
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: generic mode = %s, width %d\n", __func__,
+              rig_strrmode(mode), (int)width);
+
+    if (width == RIG_PASSBAND_NOCHANGE
+            && (mode == RIG_MODE_CW || mode == RIG_MODE_PKTUSB || mode == RIG_MODE_PKTLSB))
+    {
+        int ret = ft600_read_flag2(rig, &flag2);
+
+        if (ret != RIG_OK) { return ret; }
+
+        narrow = flag2 & (mode == RIG_MODE_CW ? FT600_FLAG_CW_NARROW
+                          : FT600_FLAG_J2B_NARROW);
+    }
+
+    switch (mode)
     {
         uint8_t num;
 
@@ -1314,71 +1247,9 @@ static int ft600_set_vfo(RIG *rig, vfo_t vfo)
             return ret;
         }
 
-        if (num > FT600_MAX_MEM_CH - 1)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: out-of-range memory index %u\n",
-                      __func__, (unsigned)num);
-            return -RIG_EPROTO;
-        }
-
-        sys600_frame(FT600_OP_RECALL_MEM, (uint8_t)(num + 1), 0, 0, 0, frame);
-        ret = write_block(RIGPORT(rig), frame, FT600_FRAME_LEN);
-        if (ret != RIG_OK)
-        {
-            return ret;
-        }
-
-        hl_usleep(FT600_MEM_RECALL_SETTLE_MS * 1000);
-        return RIG_OK;
-    }
-
-    return -RIG_ENIMPL;
-}
-
-/*
- * Get VFO: Read Flags (FAh), Flag1 memory bit -> RIG_VFO_MEM,
- * else RIG_VFO_A.
- */
-static int ft600_get_vfo(RIG *rig, vfo_t *vfo)
-{
-    struct sys600_flags flags;
-    int ret;
-
-    ret = sys600_read_flags(rig, &flags);
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
-
-    *vfo = flags.mem ? RIG_VFO_MEM : RIG_VFO_A;
-    return RIG_OK;
-}
-
-/*
- * Set PTT (0Fh, P1=T: 1 = on / 0 = off).
- *
- *   PTT on  -> 00 00 00 01 0F
- *   PTT off -> 00 00 00 00 0F
- *
- * The radio returns no reply to 0Fh, so this function must never read back:
- * a read would block for the whole FT600_READ_TIMEOUT_MS with the
- * transmitter still keyed.  If a keying write fails, one PTT-off frame is
- * sent before the original error is reported, so an error leaves the rig
- * unkeyed; ft600_close always sends PTT-off as well.
- */
-static int ft600_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
-{
-    uint8_t frame[FT600_FRAME_LEN];
-    uint8_t off[FT600_FRAME_LEN];
-    uint8_t t;
-    int ret;
-
-    (void)vfo; /* 0F always targets the current operating state */
-
-    switch (ptt)
-    {
-    case RIG_PTT_OFF:
-        t = 0;
+    case RIG_MODE_CW:
+        cmd_index = narrow ? FT600_NATIVE_CAT_SET_MODE_CW_N
+                    : FT600_NATIVE_CAT_SET_MODE_CW;
         break;
 
     case RIG_PTT_ON:
@@ -1387,82 +1258,21 @@ static int ft600_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
         t = 1;
         break;
 
+    case RIG_MODE_PKTUSB:
+        cmd_index = narrow ? FT600_NATIVE_CAT_SET_MODE_DIG_N
+                    : FT600_NATIVE_CAT_SET_MODE_DIG;
+        break;
+
+    case RIG_MODE_PKTLSB:
+        cmd_index = narrow ? FT600_NATIVE_CAT_SET_MODE_DIG_LSB_N
+                    : FT600_NATIVE_CAT_SET_MODE_DIG_LSB;
+        break;
+
     default:
         return -RIG_EINVAL;
     }
 
-    /* Wire order is P4 P3 P2 P1 OPCODE, so P1=T lands just before the opcode:
-     * sys600_frame(OP_PTT, t, 0, 0, 0) == 00 00 00 t 0F. */
-    sys600_frame(FT600_OP_PTT, t, 0, 0, 0, frame);
-    ret = write_block(RIGPORT(rig), frame, FT600_FRAME_LEN);
-
-    /* Fail-safe: if keying failed, make one attempt to drop PTT and report
-     * the original error. */
-    if (ret != RIG_OK && t != 0)
-    {
-        sys600_frame(FT600_OP_PTT, 0, 0, 0, 0, off);
-        (void)write_block(RIGPORT(rig), off, FT600_FRAME_LEN);
-    }
-
-    return ret;
-}
-
-/*
- * Set Split VFO: RIG_SPLIT_OFF -> Rx->Tx copy (85h). RIG_SPLIT_ON -> accept
- * no-op (tx freq set separately). tx_vfo is ignored for this radio.
- */
-static int ft600_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t tx_vfo)
-{
-    uint8_t frame[FT600_FRAME_LEN];
-
-    (void)vfo;
-    (void)tx_vfo;
-
-    if (split == RIG_SPLIT_OFF)
-    {
-        sys600_frame(FT600_OP_RX_TO_TX, 0, 0, 0, 0, frame);
-        return write_block(RIGPORT(rig), frame, FT600_FRAME_LEN);
-    }
-    else if (split == RIG_SPLIT_ON)
-    {
-        return RIG_OK;
-    }
-
-    return -RIG_EINVAL;
-}
-
-/*
- * Get Split VFO: infer split if Tx freq differs from Rx freq.
- * Returns RIG_SPLIT_ON if tx_hz != rx_hz, else RIG_SPLIT_OFF.
- * tx_vfo returned as RIG_VFO_A (single operating VFO).
- */
-static int ft600_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split, vfo_t *tx_vfo)
-{
-    uint8_t rec[FT600_REC_LEN];
-    uint32_t rx_hz, tx_hz;
-    int ret;
-
-    (void)vfo;
-
-    ret = sys600_read_status(rig, rec);
-    if (ret != RIG_OK)
-    {
-        return ret;
-    }
-
-    sys600_decode_record(rec, &rx_hz, &tx_hz);
-
-    if (tx_hz != rx_hz)
-    {
-        *split = RIG_SPLIT_ON;
-    }
-    else
-    {
-        *split = RIG_SPLIT_OFF;
-    }
-    *tx_vfo = RIG_VFO_A;
-
-    return RIG_OK;
+    return ft600_send_priv_cmd(rig, cmd_index);
 }
 
 /*

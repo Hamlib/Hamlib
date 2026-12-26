@@ -505,6 +505,10 @@ int dumpcaps(RIG *rig, FILE *fout)
         fprintf(fout, "None\n");
         break;
 
+    case RIG_PORT_CUSTOM:
+        fprintf(fout, "Backend-managed\n");
+        break;
+
     default:
         fprintf(fout, "Unknown\n");
         strcat(warnbuf, " PORT_TYPE");
@@ -634,11 +638,11 @@ int dumpcaps(RIG *rig, FILE *fout)
 
     fprintf(fout, "CTCSS:");
 
-    for (i = 0; caps->ctcss_list && i < 60 && caps->ctcss_list[i] != 0; i++)
+    for (i = 0; rs->ctcss_list && i < 60 && rs->ctcss_list[i] != 0; i++)
     {
         fprintf(fout,
                 " %u.%1u",
-                caps->ctcss_list[i] / 10, caps->ctcss_list[i] % 10);
+                rs->ctcss_list[i] / 10, rs->ctcss_list[i] % 10);
     }
 
     if (i == 0)
@@ -654,9 +658,9 @@ int dumpcaps(RIG *rig, FILE *fout)
 
     fprintf(fout, "DCS:");
 
-    for (i = 0; caps->dcs_list && i < 128 && caps->dcs_list[i] != 0; i++)
+    for (i = 0; rs->dcs_list && i < 128 && rs->dcs_list[i] != 0; i++)
     {
-        fprintf(fout, " %u", caps->dcs_list[i]);
+        fprintf(fout, " %u", rs->dcs_list[i]);
     }
 
     if (i == 0)
@@ -1015,9 +1019,9 @@ int dumpcaps(RIG *rig, FILE *fout)
 
     fprintf(fout, "Bandwidths:");
 
-    for (i = 1; i < RIG_MODE_TESTS_MAX; i <<= 1)
+    for (rmode_t mode = 1; mode < RIG_MODE_TESTS_MAX; mode <<= 1)
     {
-        pbwidth_t pbnorm = rig_passband_normal(rig, i);
+        pbwidth_t pbnorm = rig_passband_normal(rig, mode);
 
         if (pbnorm == 0)
         {
@@ -1025,12 +1029,12 @@ int dumpcaps(RIG *rig, FILE *fout)
         }
 
         sprintf_freq(freqbuf, sizeof(freqbuf), pbnorm);
-        fprintf(fout, "\n\t%s\tNormal: %s,\t", rig_strrmode(i), freqbuf);
+        fprintf(fout, "\n\t%s\tNormal: %s,\t", rig_strrmode(mode), freqbuf);
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, i));
+        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_narrow(rig, mode));
         fprintf(fout, "Narrow: %s,\t", freqbuf);
 
-        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, i));
+        sprintf_freq(freqbuf, sizeof(freqbuf), rig_passband_wide(rig, mode));
         fprintf(fout, "Wide: %s", freqbuf);
     }
 

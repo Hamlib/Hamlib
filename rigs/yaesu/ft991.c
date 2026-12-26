@@ -245,7 +245,7 @@ struct rig_caps ft991_caps =
         [LVL_ID_METER] = { .min = { .f = 0.0f }, .max = { .f = 25.5f }, .step = { .f = 0.1f } },
     },
     .parm_gran =  {
-        [PARM_BANDSELECT] = {.step = {.s = "BAND160M,BAND80M,BANDUNUSED,BAND40M,BAND30M,BAND20M,BAND17M,BAND15M,BAND12M,BAND10M,BAND6M,BANDGEN,BANDMW,BANDUNUSED,BANDAIR,BAND70CM,BAND33CM"}}
+        [PARM_BANDSELECT] = {.step = {.s = "BAND160M,BAND80M,BANDUNUSED,BAND40M,BAND30M,BAND20M,BAND17M,BAND15M,BAND12M,BAND10M,BAND6M,BANDGEN,BANDMW,BANDUNUSED,BANDAIR,BAND2M,BAND70CM"}}
     },
 
     .ctcss_list =         common_ctcss_list,
@@ -486,7 +486,6 @@ ft991_get_tx_split(RIG *rig, split_t *in_split)
 int
 ft991_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 {
-    freq_t cached_tx_freq;
     int rval;
     split_t is_split;
 
@@ -497,14 +496,6 @@ ft991_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     if (rval != RIG_OK)
     {
         return (rval);
-    }
-
-    if (rig_get_cache_freq(rig, RIG_VFO_B, &cached_tx_freq, NULL) == RIG_OK
-            && cached_tx_freq == tx_freq)
-    {
-        rig_debug(RIG_DEBUG_TRACE, "%s: freq %.0f already set on VFOB\n", __func__,
-                  tx_freq);
-        return RIG_OK;
     }
 
     if (is_split == RIG_SPLIT_OFF)

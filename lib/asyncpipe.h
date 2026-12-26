@@ -22,6 +22,10 @@ void async_pipe_close(hamlib_async_pipe_t *pipe);
 ssize_t async_pipe_read(hamlib_async_pipe_t *pipe, void *buf, size_t count, int timeout);
 int async_pipe_wait_for_data(hamlib_async_pipe_t *pipe, int timeout);
 ssize_t async_pipe_write(hamlib_async_pipe_t *pipe, const unsigned char *buf, size_t count, int timeout);
+/* Return the Windows error without calling a debug callback under a lock. */
+ssize_t async_pipe_write_quiet(hamlib_async_pipe_t *pipe,
+                               const unsigned char *buf, size_t count,
+                               int timeout, int *error);
 
 #endif
 

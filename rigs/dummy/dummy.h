@@ -77,6 +77,10 @@ struct dummy_priv_data
     char *magic_conf;
     int static_data;
 
+    /* Burst PTT claims are serialized by rig_lock(). */
+    unsigned int stream_ptt_users;
+    int stream_ptt_owned;
+
     /* Streaming parameters (set via conf tokens, read at stream open) */
     int stream_mode;            /* DUMMY_STREAM_TONE/SILENCE/LOOPBACK */
     float stream_tone_freq;     /* Audio tone frequency in Hz */
@@ -103,5 +107,11 @@ extern struct rig_caps quisk_caps;
 extern struct rig_caps gqrx_caps;
 
 int netrigctl_get_vfo_mode(RIG *);
+int netrigctl_format_parm_command(char *cmd, size_t cmd_size,
+                                  setting_t parm, value_t val);
+int netrigctl_decode_parm_response(setting_t parm, value_t *val,
+                                   const char *response, size_t response_len,
+                                   char *string_value,
+                                   size_t string_value_size);
 
 #endif /* _DUMMY_H */

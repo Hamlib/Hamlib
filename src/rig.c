@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 
 #include "mutex.h"
 #include "serial.h"
@@ -74,6 +75,8 @@
 #include "hamlibdatetime.h"
 #include "cache.h"
 #include "stream.h"
+#include "rig_internal.h"
+#include "iofunc.h"
 
 /**
  * \brief Hamlib short license name
@@ -181,7 +184,9 @@ const char hamlib_copyright[231] = /* hamlib 1.2 ABI specifies 231 bytes */
 
 #define DEFAULT_GPIO_PORT "0"
 
-#define CHECK_RIG_ARG(r) (!(r) || !(r)->caps || !STATE((r))->comm_state)
+#define CHECK_RIG_ARG(r) (!(r) || !(r)->caps \
+                          || !__atomic_load_n(&STATE((r))->comm_state, \
+                                              __ATOMIC_ACQUIRE))
 #define CHECK_RIG_CAPS(r) (!(r) || !(r)->caps)
 
 #define ICOM_EXCEPTIONS (rig->caps->rig_model == RIG_MODEL_IC9700 || rig->caps->rig_model == RIG_MODEL_IC9100 || rig->caps->rig_model == RIG_MODEL_IC910)
@@ -198,6 +203,347 @@ static void morse_busy_store(struct rig_state *rs, bool busy)
 {
     // The busy hint does not publish any other state, so relaxed ordering is sufficient.
     __atomic_store_n(&rs->morse_busy, busy, __ATOMIC_RELAXED);
+}
+
+/* Per-rig bookkeeping of the core, kept out of the installed headers */
+struct rig_private
+{
+    int no_get_vfo;     /* the backend found that this rig lacks get_vfo */
+    /* Main and Sub each have a VFO A and a VFO B; set by rig_init only */
+    int independent_main_sub_vfos;
+    rig_raw_prepare_t raw_prepare;
+    rig_raw_complete_t raw_complete;
+    /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
+     * takes the count when it is issued, before it waits for the rig lock
+     * (the Morse thread: together with the text it takes from the queue),
+     * and stores it in morse_send_seq once it holds the lock.  A send
+     * whose count is behind has been stopped, whether the stop came while
+     * it waited for the lock or while it talks to the radio, and a later
+     * send cannot hide that stop: it stores its own count only once the
+     * stopped send has released the lock. */
+    int morse_stop_seq;
+    int morse_send_seq;
+    /* Stops and closes waiting for exclusive access to the backend.
+     * A send yields the API lock while a stop or close is pending. */
+    int morse_stop_pending;
+    /* How long rig_close() lets the Morse thread hand queued text to the
+     * radio before it tells a send to give up; see morse_data_handler_stop(). */
+    int morse_close_drain_ms;
+    /* How many times the thread that holds the rig lock has taken it:
+     * rig_lock() is recursive.  Changed and read only by that thread. */
+    int api_lock_depth;
+    /* Guards publication, admission, and destruction of STATE(rig)->fifo_morse.
+     * Lock order: api_mutex (rig_lock) -> morse_fifo_mutex -> fifo->mutex. */
+    pthread_mutex_t morse_fifo_mutex;
+    int morse_fifo_accepting;
+    int morse_closing;
+    morse_checkpoint_fn morse_checkpoint;
+    void *morse_checkpoint_arg;
+};
+
+static int morse_is_closing(const RIG *rig)
+{
+    return __atomic_load_n(&rig->private_addr->morse_closing, __ATOMIC_ACQUIRE);
+}
+
+void rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg)
+{
+    rig->private_addr->morse_checkpoint = callback;
+    rig->private_addr->morse_checkpoint_arg = arg;
+}
+
+static void morse_checkpoint(RIG *rig, enum morse_checkpoint checkpoint)
+{
+    struct rig_private *priv = rig->private_addr;
+
+    if (priv->morse_checkpoint)
+    {
+        priv->morse_checkpoint(checkpoint, priv->morse_checkpoint_arg);
+    }
+}
+
+static void morse_stop_request(RIG *rig)
+{
+    __atomic_add_fetch(&rig->private_addr->morse_stop_seq, 1, __ATOMIC_RELEASE);
+}
+
+/* The stop count a send is issued under; see struct rig_private. */
+static int morse_send_issued(const RIG *rig)
+{
+    return __atomic_load_n(&rig->private_addr->morse_stop_seq, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Takes the rig lock for a send issued under stop count seq, once no
+ * stop or close is pending.  A caller that already holds the rig lock
+ * (rig_lock() is recursive) cannot let a pending stop have it, so then
+ * returns -RIG_BUSBUSY without the lock: the caller can let go and retry.
+ */
+static int morse_send_lock(RIG *rig, int seq)
+{
+    struct rig_private *priv = rig->private_addr;
+
+    rig_lock(rig, 1);
+
+    while (__atomic_load_n(&priv->morse_stop_pending, __ATOMIC_ACQUIRE) > 0)
+    {
+        if (priv->api_lock_depth > 1)
+        {
+            rig_lock(rig, 0);
+            rig_debug(RIG_DEBUG_WARN, "%s: a stop waits for the rig lock the "
+                      "caller holds; not sending\n", __func__);
+            return -RIG_BUSBUSY;
+        }
+
+        rig_lock(rig, 0);
+        morse_checkpoint(rig, MORSE_SEND_WAITING_FOR_STOP);
+        hl_usleep(10 * 1000);
+        rig_lock(rig, 1);
+    }
+
+    if (!STATE(rig)->comm_state)
+    {
+        rig_lock(rig, 0);
+        return -RIG_EINVAL;
+    }
+
+    __atomic_store_n(&priv->morse_send_seq, seq, __ATOMIC_RELAXED);
+    return RIG_OK;
+}
+
+/*
+ * Counts up a stop and empties the Morse queue in one step under the
+ * queue's mutex, the one morse_take_queued() takes text under: text taken
+ * before the stop carries the old count and is dropped, text queued after
+ * it is taken with the new one.
+ */
+static void morse_stop_and_empty_queue(RIG *rig)
+{
+    struct rig_private *priv = rig->private_addr;
+    FIFO_RIG *fifo;
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = STATE(rig)->fifo_morse;
+
+    if (fifo == NULL)
+    {
+        morse_stop_request(rig);
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+        return;
+    }
+
+    pthread_mutex_lock(&fifo->mutex);
+    morse_stop_request(rig);
+    fifo->head = fifo->tail;
+    pthread_mutex_unlock(&fifo->mutex);
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+    rig_debug(RIG_DEBUG_TRACE, "%s: Morse queue emptied\n", __func__);
+}
+
+/*
+ * Empties the Morse queue after a hard send failure of text taken under
+ * stop count seq, unless a stop has come since: that stop already emptied
+ * the queue, and what is queued now was issued after it.  Checked and
+ * emptied in one step under the queue's mutex, as a stop does.
+ */
+static void morse_empty_queue_unless_stopped(RIG *rig, int seq)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+
+    pthread_mutex_lock(&fifo->mutex);
+
+    if (morse_send_issued(rig) == seq)
+    {
+        fifo->head = fifo->tail;
+    }
+
+    pthread_mutex_unlock(&fifo->mutex);
+}
+
+enum morse_queue_result
+{
+    MORSE_QUEUE_HANDLED,
+    MORSE_QUEUE_CLOSING,
+    MORSE_QUEUE_NONE,
+};
+
+/*
+ * Queues text issued under stop count seq, in one step under the queue's
+ * mutex, the one morse_stop_and_empty_queue() counts up a stop under: text
+ * issued before a stop that has already emptied the queue is dropped, not
+ * queued after it.  Serialized with FIFO publication and teardown under
+ * morse_fifo_mutex so external callers cannot race close.
+ */
+static enum morse_queue_result morse_try_queue_issued(RIG *rig,
+        const char *msg,
+        int seq,
+        int *retcode)
+{
+    struct rig_private *priv = rig->private_addr;
+    FIFO_RIG *fifo;
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = STATE(rig)->fifo_morse;
+
+    if (priv->morse_fifo_accepting && fifo != NULL)
+    {
+        *retcode = RIG_OK;
+        pthread_mutex_lock(&fifo->mutex);
+
+        if (morse_send_issued(rig) == seq)
+        {
+            *retcode = hl_push_locked(fifo, msg);
+        }
+        else
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: text issued before a stop dropped\n",
+                      __func__);
+        }
+
+        pthread_mutex_unlock(&fifo->mutex);
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+        return MORSE_QUEUE_HANDLED;
+    }
+
+    if (morse_is_closing(rig))
+    {
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+        return MORSE_QUEUE_CLOSING;
+    }
+
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+    return MORSE_QUEUE_NONE;
+}
+
+/*
+ * How many of the len characters still to send go in the next call, at
+ * most chunk.  A text of one character means a stored message on several
+ * rigs (newcat and the FTX-1 play keyer memory "1".."5", and refuse other
+ * single characters), so a longer text never leaves one character for a
+ * call of its own: with 50 a call, 51 characters go as 49 and 2.
+ * Never returns 0 for a non-empty text, so callers always make progress.
+ */
+static int morse_next_chunk(int len, int chunk)
+{
+    if (len <= chunk)
+    {
+        return len;
+    }
+
+    // A rig that takes one character a call has no choice.
+    return len - chunk == 1 && chunk > 1 ? chunk - 1 : chunk;
+}
+
+/*
+ * Takes the next piece of the Morse queue, up to max characters, into buf
+ * (NUL terminated), and the stop count it was taken under, in one step
+ * under the queue's mutex.  The piece is cut as morse_next_chunk() cuts
+ * direct text.  Returns the number of characters taken.
+ */
+static int morse_take_queued(RIG *rig, char *buf, int max, int *seq)
+{
+    FIFO_RIG *fifo = STATE(rig)->fifo_morse;
+    int queued;
+    int n;
+
+    pthread_mutex_lock(&fifo->mutex);
+    *seq = morse_send_issued(rig);
+    queued = (fifo->tail - fifo->head + HAMLIB_FIFO_SIZE) % HAMLIB_FIFO_SIZE;
+    max = morse_next_chunk(queued, max);
+
+    for (n = 0; n < max && fifo->head != fifo->tail; n++)
+    {
+        buf[n] = fifo->data[fifo->head];
+        fifo->head = (fifo->head + 1) % HAMLIB_FIFO_SIZE;
+    }
+
+    pthread_mutex_unlock(&fifo->mutex);
+    buf[n] = '\0';
+    return n;
+}
+
+/* Keep new sends out while the stop or close waits for the API lock. */
+static void morse_stop_begin(RIG *rig)
+{
+    __atomic_add_fetch(&rig->private_addr->morse_stop_pending, 1,
+                       __ATOMIC_ACQ_REL);
+}
+
+static void morse_stop_end(RIG *rig)
+{
+    __atomic_sub_fetch(&rig->private_addr->morse_stop_pending, 1,
+                       __ATOMIC_ACQ_REL);
+}
+
+int rig_morse_abort_requested(RIG *rig)
+{
+    struct rig_private *priv = rig->private_addr;
+
+    return __atomic_load_n(&priv->morse_stop_seq, __ATOMIC_ACQUIRE)
+           != __atomic_load_n(&priv->morse_send_seq, __ATOMIC_RELAXED);
+}
+
+void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
+                       rig_raw_complete_t complete)
+{
+    rig->private_addr->raw_prepare = prepare;
+    rig->private_addr->raw_complete = complete;
+}
+
+int rig_prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope)
+{
+    if (!rig->caps->set_vfo)
+    {
+        return -RIG_ENTARGET;
+    }
+
+    scope->saved_vfo = rig_get_current_vfo_state(rig);
+    return rig->caps->set_vfo(rig, vfo);
+}
+
+static int prepare_vfo(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope)
+{
+    if (!rig->caps->set_vfo)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    scope->saved_vfo = rig_get_current_vfo_state(rig);
+    HAMLIB_TRACE;
+    return rig->caps->set_vfo(rig, vfo);
+}
+
+int rig_restore_vfo(RIG *rig, const struct rig_vfo_scope *scope)
+{
+    return rig->caps->set_vfo(rig, scope->saved_vfo);
+}
+
+static int finish_vfo(RIG *rig, const struct rig_vfo_scope *scope, int result)
+{
+    int restore = rig_restore_vfo(rig, scope);
+    return result == RIG_OK ? restore : result;
+}
+
+void rig_set_independent_main_sub_vfos(RIG *rig)
+{
+    rig->private_addr->independent_main_sub_vfos = 1;
+}
+
+int rig_has_independent_main_sub_vfos(const RIG *rig)
+{
+    return rig->private_addr && rig->private_addr->independent_main_sub_vfos;
+}
+
+static void no_get_vfo_set(RIG *rig)
+{
+    // Set under the API mutex but read outside it; it publishes no other state.
+    __atomic_store_n(&rig->private_addr->no_get_vfo, 1, __ATOMIC_RELAXED);
+}
+
+int HAMLIB_API rig_has_get_vfo(RIG *rig)
+{
+    return rig->caps->get_vfo != NULL
+           && !__atomic_load_n(&rig->private_addr->no_get_vfo, __ATOMIC_RELAXED);
 }
 
 /*
@@ -277,11 +623,46 @@ typedef struct async_data_handler_priv_data_s
 {
     pthread_t thread_id;
     async_data_handler_args args;
+    pthread_t reader;   /* set by the thread itself, under async_reader_lock */
+    int reader_known;
 } async_data_handler_priv_data;
 
-static int async_data_handler_start(RIG *rig);
+static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg);
 static int async_data_handler_stop(RIG *rig);
 static void *async_data_handler(void *arg);
+
+/* The reader stores its own thread ID: pthread_create() can store thread_id
+ * after the thread has started (macOS does).  No thread-local variable or
+ * pthread key, as making one can fail or abort (emulated TLS). */
+static pthread_mutex_t async_reader_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Whether the caller is the rig's own async reader, which runs the
+ * application's callbacks.  rig_open(), rig_close() and rig_cleanup()
+ * refuse it: stopping the reader from the reader would cancel the caller. */
+static int called_by_own_reader(const RIG *rig)
+{
+    const async_data_handler_priv_data *priv;
+    int own;
+
+    if (rig == NULL || STATE(rig) == NULL)
+    {
+        return 0;
+    }
+
+    priv = (const async_data_handler_priv_data *)
+           STATE(rig)->async_data_handler_priv_data;
+
+    if (priv == NULL)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&async_reader_lock);
+    own = priv->reader_known && pthread_equal(pthread_self(), priv->reader);
+    pthread_mutex_unlock(&async_reader_lock);
+
+    return own;
+}
 
 typedef struct morse_data_handler_args_s
 {
@@ -293,9 +674,14 @@ typedef struct morse_data_handler_priv_data_s
     pthread_t thread_id;
     morse_data_handler_args args;
     int keyspd;
+    int give_up;    /* close has stopped waiting for the queue to drain */
+    int exited;     /* the thread is leaving */
 } morse_data_handler_priv_data;
 
-static int morse_data_handler_start(RIG *rig);
+/* The default for rig_private.morse_close_drain_ms.  An explicit
+ * rig_stop_morse() does not wait. */
+#define MORSE_CLOSE_DRAIN_MS 10000
+
 static int morse_data_handler_stop(RIG *rig);
 int morse_data_handler_set_keyspd(RIG *rig, int keyspd);
 static void *morse_data_handler(void *arg);
@@ -579,21 +965,39 @@ static void vaporize(RIG *rig)
         free(RIGPORT(rig));
         RIGPORT(rig) = NULL;
     }
+
     if (PTTPORT(rig))
     {
         free(PTTPORT(rig));
         PTTPORT(rig) = NULL;
     }
+
     if (DCDPORT(rig))
     {
         free(DCDPORT(rig));
         DCDPORT(rig) = NULL;
     }
+
     if (STATE(rig))
     {
+        if (STATE(rig)->fifo_morse)
+        {
+            destroyFIFO(STATE(rig)->fifo_morse);
+            free(STATE(rig)->fifo_morse);
+            STATE(rig)->fifo_morse = NULL;
+        }
+
         free(STATE(rig));
         STATE(rig) = NULL;
     }
+
+    if (rig->private_addr)
+    {
+        pthread_mutex_destroy(&rig->private_addr->morse_fifo_mutex);
+        free(rig->private_addr);
+        rig->private_addr = NULL;
+    }
+
     /* Other buffers go here, as they are converted
      *  to pointers/calloc - WIP
      */
@@ -727,12 +1131,23 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
         return NULL;
     }
 
+    rig->private_addr = calloc(1, sizeof(struct rig_private));
+
+    if (!rig->private_addr)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: Private data allocation failed\n", __func__);
+        vaporize(rig);
+        return NULL;
+    }
+
+    pthread_mutex_init(&rig->private_addr->morse_fifo_mutex, NULL);
+    rig->private_addr->morse_close_drain_ms = MORSE_CLOSE_DRAIN_MS;
     rs->rig_model = caps->rig_model;
     rs->priv = NULL;
     rs->async_data_enabled = 0;
     //    rs->depth = 1;
     rs->comm_state = 0;
-    rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_DISCONNECTED);
     rs->tuner_control_pathname = DEFAULT_TUNER_CONTROL_PATHNAME;
     rs->stream_source_id = -1;
     strncpy(rs->client_version, "Hamlib", sizeof(rs->client_version));
@@ -877,6 +1292,11 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
     {
         memcpy(rs->level_gran, rig->caps->level_gran, sizeof(rs->level_gran));
     }
+
+    /* A backend that learns its tones when it opens (netrigctl, quisk)
+     * points these at its own storage; the caps are shared between rigs. */
+    rs->ctcss_list = rig->caps->ctcss_list;
+    rs->dcs_list = rig->caps->dcs_list;
 
 #if 0 // this is no longer applicable -- replace it with something?
 
@@ -1026,23 +1446,228 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
 }
 
 
-/**
- * \brief open the communication to the rig
- * \param rig   The #RIG handle of the radio to be opened
- *
- * Opens communication to a radio which \a RIG handle has been passed
- * by argument.
- *
- * \return RIG_OK if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- *
- * \retval -RIG_EINVAL   \a rig is NULL or inconsistent.
- * \retval -RIG_ENIMPL   port type communication is not implemented yet.
- *
- * \sa rig_init(), rig_close()
+/*
+ * Closes the PTT, DCD and rig ports, in that order; a PTT or DCD port
+ * that shares the rig port's descriptor is left to the rig port, and one
+ * whose open failed (fd still -1 or an error code) is not touched.  The
+ * tail of rig_close(), also used when rig_open() fails after opening them.
  */
-int HAMLIB_API rig_open(RIG *rig)
+static void rig_close_ports(RIG *rig)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    hamlib_port_t *pttp = PTTPORT(rig);
+    hamlib_port_t *dcdp = DCDPORT(rig);
+
+    /*
+     * FIXME: what happens if PTT and rig ports are the same?
+     *          (eg. ptt_type = RIG_PTT_SERIAL)
+     *
+     * A PTT or DCD serial port of its own is closed with ser_close(), not
+     * port_close(): only the rig port goes through port_open(), which sets
+     * the async pipe descriptors to -1, so port_close() on the others would
+     * take their zeroed descriptors for open pipes and close stdin.
+     */
+    switch (pttp->type.ptt)
+    {
+    case RIG_PTT_NONE:
+    case RIG_PTT_RIG:
+    case RIG_PTT_RIG_MICDATA:
+        break;
+
+    case RIG_PTT_SERIAL_RTS:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_rts(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_SERIAL_DTR:
+
+        // If port is already closed, do nothing
+        if (pttp->fd > -1)
+        {
+            ser_set_dtr(pttp, 0);
+
+            if (pttp->fd != rp->fd)
+            {
+                ser_close(pttp);
+            }
+        }
+
+        break;
+
+    case RIG_PTT_PARALLEL:
+        if (pttp->fd > -1)
+        {
+            par_ptt_set(pttp, RIG_PTT_OFF);
+            par_close(pttp);
+        }
+
+        break;
+
+    case RIG_PTT_CM108:
+        if (pttp->fd > -1)
+        {
+            cm108_ptt_set(pttp, RIG_PTT_OFF);
+            cm108_close(pttp);
+        }
+
+        break;
+
+    case RIG_PTT_GPIO:
+    case RIG_PTT_GPION:
+        if (pttp->fd > -1)
+        {
+            gpio_ptt_set(pttp, RIG_PTT_OFF);
+            gpio_close(pttp);
+        }
+
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported PTT type %d\n",
+                  __func__,
+                  pttp->type.ptt);
+    }
+
+    switch (dcdp->type.dcd)
+    {
+    case RIG_DCD_NONE:
+    case RIG_DCD_RIG:
+        break;
+
+    case RIG_DCD_SERIAL_DSR:
+    case RIG_DCD_SERIAL_CTS:
+    case RIG_DCD_SERIAL_CAR:
+        if (dcdp->fd > -1 && dcdp->fd != rp->fd)
+        {
+            ser_close(dcdp);
+        }
+
+        break;
+
+    case RIG_DCD_PARALLEL:
+        if (dcdp->fd > -1)
+        {
+            par_close(dcdp);
+        }
+
+        break;
+
+    case RIG_DCD_GPIO:
+    case RIG_DCD_GPION:
+        if (dcdp->fd > -1)
+        {
+            gpio_close(dcdp);
+        }
+
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: unsupported DCD type %d\n",
+                  __func__,
+                  dcdp->type.dcd);
+    }
+
+    dcdp->fd = pttp->fd = -1;
+
+    port_close(rp, rp->type.rig);
+}
+
+/* Report the rig's power state during open and clear auto_power_on when it is
+ * already on. Split out of rig_open() because the probe has to run at
+ * different points depending on who owns the transport: for an ordinary port
+ * the core has already opened it, but a RIG_PORT_CUSTOM backend only opens its
+ * own transport inside caps->rig_open(), so probing before that would talk to
+ * a closed port. */
+static void rig_open_check_powerstat(RIG *rig, int skip_init)
+{
+    struct rig_state *rs = STATE(rig);
+    powerstat_t powerflag;
+    int status;
+
+    if (rig->caps->get_powerstat == NULL || skip_init)
+    {
+        return;
+    }
+
+    status = rig_get_powerstat(rig, &powerflag);
+
+    if (status == RIG_OK && (powerflag == RIG_POWER_OFF
+                             || powerflag == RIG_POWER_STANDBY)
+            && rs->auto_power_on == 0)
+    {
+        // rig_open() should succeed even if the rig is powered off, so simply log power status
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: rig power is off, use --set-conf=auto_power_on=1 or set_powerstat if power on is wanted\n",
+                  __func__);
+    }
+
+    // don't need auto_power_on if power is already on
+    if (status == RIG_OK && powerflag == RIG_POWER_ON) { rs->auto_power_on = 0; }
+
+    if (status == -RIG_ETIMEOUT)
+    {
+        // rig_open() should succeed even if get_powerstat() fails,
+        // as many rigs cannot get power status while powered off
+        rig_debug(RIG_DEBUG_ERR, "%s: Some rigs cannot get_powerstat while off\n",
+                  __func__);
+        rig_debug(RIG_DEBUG_ERR, "%s: Known rigs: K3, K3S\n", __func__);
+    }
+}
+
+/*
+ * Undo an open that failed after the ports came up, so the caller may
+ * retry rig_open() on the same handle.  Everything acquired so far goes
+ * through the normal teardown: once the backend has opened, that is
+ * rig_close() itself, which also stops any handler thread that did start
+ * and drops the backend's stream state.  The CAT retry count rig_open()
+ * lowers for the backend's initialization is restored.
+ */
+static void rig_open_unwind(RIG *rig, int status, int retry_save,
+                            int backend_opened)
+{
+    struct rig_state *rs = STATE(rig);
+
+    rig_debug(RIG_DEBUG_ERR, "%s: open failed after the ports were opened: %s\n",
+              __func__, rigerror2(status));
+
+    RIGPORT(rig)->retry = retry_save;
+
+    if (backend_opened)
+    {
+        rig_close(rig);
+    }
+    else
+    {
+        if (rs->stream_state)
+        {
+            rig_stream_state_cleanup(rs->stream_state);
+            rs->stream_state = NULL;
+        }
+
+        rig_close_ports(rig);
+        __atomic_store_n(&rs->comm_state, 0, __ATOMIC_RELEASE);
+    }
+
+    rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
+}
+
+/*
+ * rig_open(), starting the handler threads with thread_start: a test can
+ * make a late startup step fail with a starter that refuses.
+ */
+int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 {
     struct rig_caps *caps;
     struct rig_cache_routing_snapshot routing;
@@ -1055,18 +1680,32 @@ int HAMLIB_API rig_open(RIG *rig)
     int is_network = 0;
     int retval = 0;
 
-    ENTERFUNC2;
-
-    if (!rig || !rig->caps)
+    /* Before any logging: the application's debug callback runs under the
+     * debug lock and can call this from the reader too */
+    if (!rig || !rig->caps || called_by_own_reader(rig))
     {
-        RETURNFUNC2(-RIG_EINVAL);
+        return -RIG_EINVAL;
     }
 
-    caps = rig->caps;
     rs = STATE(rig);
+
+    if (rs->comm_state)
+    {
+        int auto_power_off = rs->auto_power_off;
+
+        rs->auto_power_off = 0;
+        rig_close(rig);
+        rs->auto_power_off = auto_power_off;
+        return -RIG_EINVAL;
+    }
+
+    ENTERFUNC2;
+
+    caps = rig->caps;
     rp = RIGPORT(rig);
     pttp = PTTPORT(rig);
     dcdp = DCDPORT(rig);
+
     rp->rig = rig;
 
     if (strcmp(rp->pathname, "USB") == 0)
@@ -1087,30 +1726,42 @@ int HAMLIB_API rig_open(RIG *rig)
     else
     {
         //rig_debug(RIG_DEBUG_VERBOSE, "%s: cwd=%s\n", __func__, cwd);
-        char *path = calloc(1, 8192);
+        const size_t path_size = 8192;
+        char *path = calloc(1, path_size);
         extern char settings_file[4096];
         const char *xdgpath = getenv("XDG_CONFIG_HOME");
 
         strcpy(settings_file, "hamlib_settings");
 
-        if (xdgpath)
+        int len = -1;
+
+        if (path == NULL)
         {
-            sprintf(path, "%s/%s/%s", xdgpath, cwd, settings_file);
+            rig_debug(RIG_DEBUG_ERR, "%s: out of memory for settings path\n", __func__);
+        }
+        else if (xdgpath)
+        {
+            len = snprintf(path, path_size, "%s/%s/%s", xdgpath, cwd, settings_file);
         }
         else
         {
-            sprintf(path, "%s/%s", cwd, settings_file);
+            len = snprintf(path, path_size, "%s/%s", cwd, settings_file);
         }
 
-        const FILE *fp = fopen(path, "r");
-
-        if (fp == NULL)
+        if (len < 0 || (size_t) len >= path_size)
         {
-            //rig_debug(RIG_DEBUG_VERBOSE, "%s: %s %s\n", __func__, path, strerror(errno));
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: no usable settings path\n", __func__);
         }
         else
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: reading settings from %s\n", __func__, path);
+            FILE *fp = fopen(path, "r");
+
+            if (fp != NULL)
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: reading settings from %s\n", __func__,
+                          path);
+                fclose(fp);
+            }
         }
 
         free(path);
@@ -1123,7 +1774,6 @@ int HAMLIB_API rig_open(RIG *rig)
               "%s: async_data_enable=%d, async_data_supported=%d\n", __func__,
               rs->async_data_enabled, caps->async_data_supported);
     rs->async_data_enabled = rs->async_data_enabled && caps->async_data_supported;
-    rp->asyncio = rs->async_data_enabled;
 
     if (strlen(rp->pathname) > 0)
     {
@@ -1208,17 +1858,7 @@ int HAMLIB_API rig_open(RIG *rig)
         }
     }
 
-    if (rs->comm_state)
-    {
-        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==1?=%d\n", __func__,
-                  __LINE__, &rs->comm_state,
-                  rs->comm_state);
-        port_close(rp, rp->type.rig);
-        rs->comm_state = 0;
-        RETURNFUNC2(-RIG_EINVAL);
-    }
-
-    rs->comm_status = RIG_COMM_STATUS_CONNECTING;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_CONNECTING);
 
     rp->fd = -1;
 
@@ -1266,7 +1906,7 @@ int HAMLIB_API rig_open(RIG *rig)
     {
         //rig_debug(RIG_DEBUG_VERBOSE, "%s: rs->comm_state==0?=%d\n", __func__, rs->comm_state);
         rs->comm_state = 0;
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
         RETURNFUNC2(status);
     }
 
@@ -1483,17 +2123,25 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_close_ports(rig);
+        rig_comm_status_store(rs, RIG_COMM_STATUS_ERROR);
         RETURNFUNC2(status);
     }
 
-    rs->comm_state = 1;
+    pthread_mutex_lock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rig->private_addr->morse_closing, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rs->comm_state, 1, __ATOMIC_RELEASE);
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %p rs->comm_state==1?=%d\n", __func__,
               &rs->comm_state,
               rs->comm_state);
-    hl_usleep(100 *
-              1000); // wait a bit after opening to give some serial ports time
+
+    // The wait is for the rig port, which port_open() does not open for RIG_PORT_NONE
+    if (rp->type.rig != RIG_PORT_NONE)
+    {
+        hl_usleep(100 *
+                  1000); // wait a bit after opening to give some serial ports time
+    }
 
 
     /*
@@ -1505,43 +2153,27 @@ int HAMLIB_API rig_open(RIG *rig)
 
     if (caps->rig_open != NULL)
     {
-        if (caps->get_powerstat != NULL && !skip_init)
+        /* Custom transports open in the backend; K4 restores stream accounting
+         * there before any query on a reopened connection. */
+        int probe_after_open = rp->type.rig == RIG_PORT_CUSTOM
+                               || caps->rig_model == RIG_MODEL_K4;
+
+        if (!probe_after_open)
         {
-            powerstat_t powerflag;
-            status = rig_get_powerstat(rig, &powerflag);
-
-            if (status == RIG_OK && (powerflag == RIG_POWER_OFF
-                                     || powerflag == RIG_POWER_STANDBY)
-                    && rs->auto_power_on == 0)
-            {
-                // rig_open() should succeed even if the rig is powered off, so simply log power status
-                rig_debug(RIG_DEBUG_ERR,
-                          "%s: rig power is off, use --set-conf=auto_power_on=1 or set_powerstat if power on is wanted\n",
-                          __func__);
-            }
-
-            // don't need auto_power_on if power is already on
-            if (status == RIG_OK && powerflag == RIG_POWER_ON) { STATE(rig)->auto_power_on = 0; }
-
-            if (status == -RIG_ETIMEOUT)
-            {
-                // rig_open() should succeed even if get_powerstat() fails,
-                // as many rigs cannot get power status while powered off
-                rig_debug(RIG_DEBUG_ERR, "%s: Some rigs cannot get_powerstat while off\n",
-                          __func__);
-                rig_debug(RIG_DEBUG_ERR, "%s: Known rigs: K3, K3S\n", __func__);
-            }
+            rig_open_check_powerstat(rig, skip_init);
         }
 
         status = caps->rig_open(rig);
 
         if (status != RIG_OK)
         {
-            remove_opened_rig(rig);
-            port_close(rp, rp->type.rig);
-            rs->comm_state = 0;
-            rs->comm_status = RIG_COMM_STATUS_ERROR;
+            rig_open_unwind(rig, status, retry_save, 0);
             RETURNFUNC2(status);
+        }
+
+        if (probe_after_open)
+        {
+            rig_open_check_powerstat(rig, skip_init);
         }
     }
 
@@ -1591,25 +2223,22 @@ int HAMLIB_API rig_open(RIG *rig)
         RETURNFUNC2(RIG_OK);
     }
 
-    status = async_data_handler_start(rig);
+    status = rig_async_data_handler_start(rig, thread_start);
 
     if (status < 0)
     {
-        port_close(rp, rp->type.rig);
-        rs->comm_status = RIG_COMM_STATUS_ERROR;
+        rig_open_unwind(rig, status, retry_save, 1);
         RETURNFUNC2(status);
     }
 
     // Some models don't support CW so don't need morse handler
     if (rig->caps->send_morse)
     {
-        status = morse_data_handler_start(rig);
+        status = rig_morse_data_handler_start(rig, thread_start);
 
         if (status < 0)
         {
-            rig_debug(RIG_DEBUG_ERR, "%s: cw_data_handler_start failed: %.23000s\n", __func__,
-                      rigerror(status));
-            port_close(rp, rp->type.rig);
+            rig_open_unwind(rig, status, retry_save, 1);
             RETURNFUNC2(status);
         }
     }
@@ -1715,7 +2344,7 @@ int HAMLIB_API rig_open(RIG *rig)
         // we will consider this non-fatal for now
     }
 
-    rs->comm_status = RIG_COMM_STATUS_OK;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_OK);
 
     /* Initialize streaming subsystem state — unless the backend already
      * created it from its rig_open hook by publishing session caps
@@ -1733,6 +2362,34 @@ int HAMLIB_API rig_open(RIG *rig)
     RETURNFUNC2(RIG_OK);
 }
 
+/**
+ * \brief open the communication to the rig
+ * \param rig   The #RIG handle of the radio to be opened
+ *
+ * Opens communication to a radio which \a RIG handle has been passed
+ * by argument.  On a rig that is already open it stops the asynchronous
+ * reader and the Morse thread, closes the ports and returns -RIG_EINVAL, so
+ * that the next rig_open() starts over.  It waits for that reader to stop,
+ * also while the reader runs a callback, so the caller must not hold a lock
+ * that the callback needs to finish (on Android, where Hamlib cannot cancel
+ * a thread, the callback has to return).
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ * \retval -RIG_EINVAL   \a rig is NULL or inconsistent, or the call comes from
+ * a callback run by the reader thread that rig_open() starts for asynchronous
+ * data (nothing changes then).
+ * \retval -RIG_ENIMPL   port type communication is not implemented yet.
+ *
+ * \sa rig_init(), rig_close()
+ */
+int HAMLIB_API rig_open(RIG *rig)
+{
+    return rig_open_with_thread_start(rig, start_pthread);
+}
+
 
 /**
  * \brief close the communication to the rig
@@ -1740,6 +2397,12 @@ int HAMLIB_API rig_open(RIG *rig)
  *
  * Closes communication to a radio which \a RIG handle has been passed
  * by argument that was previously open with rig_open().
+ *
+ * Called from a callback run by the reader thread that rig_open() starts for
+ * asynchronous data, it returns -RIG_EINVAL and changes nothing.  Otherwise it
+ * waits for that reader to stop, also while the reader runs a callback, so
+ * the caller must not hold a lock that the callback needs to finish (on
+ * Android, where Hamlib cannot cancel a thread, the callback has to return).
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -1750,7 +2413,6 @@ int HAMLIB_API rig_open(RIG *rig)
 int HAMLIB_API rig_close(RIG *rig)
 {
     const struct rig_caps *caps;
-    hamlib_port_t *rp, *pttp, *dcdp;
     struct rig_state *rs;
 
     if (!rig || !rig->caps)
@@ -1759,32 +2421,59 @@ int HAMLIB_API rig_close(RIG *rig)
         return -RIG_EINVAL;
     }
 
-    ENTERFUNC;
-
+    /* Before any logging, as in rig_open() */
+    if (called_by_own_reader(rig))
+    {
+        return -RIG_EINVAL;
+    }
 
     caps = rig->caps;
     rs = STATE(rig);
-    rp = RIGPORT(rig);
-    pttp = PTTPORT(rig);
-    dcdp = DCDPORT(rig);
 
     if (!rs->comm_state)
     {
-        RETURNFUNC(-RIG_EINVAL);
+        return -RIG_EINVAL;
     }
 
     remove_opened_rig(rig);
 
-    rs->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(rs, RIG_COMM_STATUS_DISCONNECTED);
 
-    if (!skip_init)
+    /* The reader may hold the debug lock. Cancel it before logging or
+     * waiting for any other worker that might log. */
+    async_data_handler_stop(rig);
+    ENTERFUNC;
+
+    pthread_mutex_lock(&rig->private_addr->morse_fifo_mutex);
+    __atomic_store_n(&rig->private_addr->morse_closing, 1, __ATOMIC_RELEASE);
+    rig->private_addr->morse_fifo_accepting = 0;
+    pthread_mutex_unlock(&rig->private_addr->morse_fifo_mutex);
+
+    if (rs->morse_data_handler_priv_data)
     {
         morse_data_handler_stop(rig);
-        async_data_handler_stop(rig);
-        rig_poll_routine_stop(rig);
-        network_multicast_receiver_stop(rig);
-        network_multicast_publisher_stop(rig);
     }
+
+    morse_stop_begin(rig);
+    morse_stop_request(rig);
+
+    rig_poll_routine_stop(rig);
+    network_multicast_receiver_stop(rig);
+    network_multicast_publisher_stop(rig);
+
+    /* Streams go first, before the backend closes and before the ports do.
+     * Their threads run on backend resources, so a backend that releases
+     * anything in rig_close would be pulling it out from under a thread that
+     * is still reading it; and a stream_close that has to tell the radio to
+     * stop needs the link it is told over to still be open. */
+    if (rs->stream_state)
+    {
+        rig_stream_state_cleanup(rs->stream_state);
+        rs->stream_state = NULL;
+    }
+
+    LOCK(1);
+    port_cleanup_async(RIGPORT(rig));
 
     // Let the backend say 73 to the rig.
     // and ignore the return code.
@@ -1794,119 +2483,13 @@ int HAMLIB_API rig_close(RIG *rig)
     }
 
 
-    /*
-     * FIXME: what happens if PTT and rig ports are the same?
-     *          (eg. ptt_type = RIG_PTT_SERIAL)
-     */
-    switch (pttp->type.ptt)
-    {
-    case RIG_PTT_NONE:
-    case RIG_PTT_RIG:
-    case RIG_PTT_RIG_MICDATA:
-        break;
-
-    case RIG_PTT_SERIAL_RTS:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_rts(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                port_close(pttp, RIG_PORT_SERIAL);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_SERIAL_DTR:
-
-        // If port is already closed, do nothing
-        if (pttp->fd > -1)
-        {
-            ser_set_dtr(pttp, 0);
-
-            if (pttp->fd != rp->fd)
-            {
-                port_close(pttp, RIG_PORT_SERIAL);
-            }
-        }
-
-        break;
-
-    case RIG_PTT_PARALLEL:
-        par_ptt_set(pttp, RIG_PTT_OFF);
-        par_close(pttp);
-        break;
-
-    case RIG_PTT_CM108:
-        cm108_ptt_set(pttp, RIG_PTT_OFF);
-        cm108_close(pttp);
-        break;
-
-    case RIG_PTT_GPIO:
-    case RIG_PTT_GPION:
-        gpio_ptt_set(pttp, RIG_PTT_OFF);
-        gpio_close(pttp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported PTT type %d\n",
-                  __func__,
-                  pttp->type.ptt);
-    }
-
-    switch (dcdp->type.dcd)
-    {
-    case RIG_DCD_NONE:
-    case RIG_DCD_RIG:
-        break;
-
-    case RIG_DCD_SERIAL_DSR:
-    case RIG_DCD_SERIAL_CTS:
-    case RIG_DCD_SERIAL_CAR:
-        if (dcdp->fd != rp->fd)
-        {
-            port_close(dcdp, RIG_PORT_SERIAL);
-        }
-
-        break;
-
-    case RIG_DCD_PARALLEL:
-        par_close(dcdp);
-        break;
-
-    case RIG_DCD_GPIO:
-    case RIG_DCD_GPION:
-        gpio_close(dcdp);
-        break;
-
-    default:
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: unsupported DCD type %d\n",
-                  __func__,
-                  dcdp->type.dcd);
-    }
-
-    dcdp->fd = pttp->fd = -1;
-
-    port_close(rp, rp->type.rig);
-
-    /* Clean up streaming subsystem state */
-    if (rs->stream_state)
-    {
-        rig_stream_state_cleanup(rs->stream_state);
-        rs->stream_state = NULL;
-    }
+    rig_close_ports(rig);
 
     // zero split so it will allow it to be set again on open for rigctld
     rig_set_cache_split(rig, RIG_SPLIT_OFF, RIG_VFO_NONE);
-    rs->comm_state = 0;
-    rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): %p rs->comm_state==0?=%d\n", __func__,
-              __LINE__, &rs->comm_state,
-              rs->comm_state);
+    __atomic_store_n(&rs->comm_state, 0, __ATOMIC_RELEASE);
+    morse_stop_end(rig);
+    LOCK(0);
 
     RETURNFUNC(RIG_OK);
 }
@@ -1917,7 +2500,9 @@ int HAMLIB_API rig_close(RIG *rig)
  * \param rig   The #RIG handle of the radio to be closed
  *
  * Releases a rig struct which port has eventually been closed already
- * with rig_close().
+ * with rig_close().  Called from a callback run by the reader thread that
+ * rig_open() starts for asynchronous data, it returns -RIG_EINVAL and frees
+ * nothing.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -1930,6 +2515,11 @@ int HAMLIB_API rig_cleanup(RIG *rig)
     if (!rig || !rig->caps)
     {
         return (-RIG_EINVAL);
+    }
+
+    if (called_by_own_reader(rig))
+    {
+        return -RIG_EINVAL;
     }
 
     /*
@@ -2134,6 +2724,11 @@ static int skip_freq(RIG *rig, vfo_t vfo)
 }
 
 
+static double freq_last_two_digits(freq_t freq)
+{
+    return fmod(trunc(freq), 100.0);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2173,6 +2768,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         return -RIG_EINVAL;
     }
 
+    if (!isfinite(freq)) { return -RIG_EINVAL; }
+
     rs = STATE(rig);
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2210,13 +2807,15 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (rs->doppler == 0)
     {
+        int last_two_digits = (int)freq_last_two_digits(freq);
+
         if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN || (vfo == RIG_VFO_CURR
                 && routing.current_vfo == RIG_VFO_A))
         {
             rig_get_cache_freq(rig, RIG_VFO_A, &cached_freq, NULL);
 
-            if (cached_freq != freq && (((int)freq % 10) != 0)
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2231,8 +2830,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         {
             rig_get_cache_freq(rig, RIG_VFO_B, &cached_freq, NULL);
 
-            if (cached_freq != freq && ((int)freq % 10) != 0
-                    && (((int)freq % 100) != 55))
+            if (cached_freq != freq && last_two_digits % 10 != 0
+                    && last_two_digits != 55)
             {
                 rs->doppler = 1;
                 rig_debug(RIG_DEBUG_VERBOSE,
@@ -2278,7 +2877,9 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     vfo_save = rig_get_current_vfo_state(rig);
     vfo = vfo_fixup_current(rig, vfo);
 
-    if (vfo == RIG_VFO_CURR)
+    bool independent = rig_has_independent_main_sub_vfos(rig);
+
+    if (vfo == RIG_VFO_CURR && !independent)
     {
         vfo = vfo_save;
     }
@@ -2298,7 +2899,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+            if (!independent && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
                 rig_set_vfo(rig, vfo_save);
@@ -2330,7 +2931,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
             // some rig will return -RIG_ENTARGET if cannot set ptt while transmitting
             // we will just return RIG_OK and the frequency set will be ignored
-            if (retcode == -RIG_ENTARGET) { LOCK(0); RETURNFUNC(RIG_OK); }
+            if (!independent && retcode == -RIG_ENTARGET) { LOCK(0); RETURNFUNC(RIG_OK); }
 
             if (retcode != RIG_OK) { LOCK(0); RETURNFUNC(retcode); }
 
@@ -2401,6 +3002,12 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: set_vfo failed: %.23000s\n", __func__,
                       rigerror(retcode));
+            if (independent)
+            {
+                ELAPSED2;
+                LOCK(0);
+                RETURNFUNC(retcode);
+            }
         }
 
 
@@ -2434,8 +3041,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         // verify our freq to ensure HZ mods are seen
         // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
         // we'll try this all the time and if it works out OK eliminate the #else
-        if (((unsigned long long)freq % 100 != 0 // only need to do if < 100Hz interval
-                || freq > 100e6))  // or if we are in the VHF and up range
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
@@ -2447,7 +3053,11 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             }
 
             // Unidirectional rigs do not reset cache
-            if (rig->caps->rig_model != RIG_MODEL_FT736R)
+            if (independent)
+            {
+                rig_set_cache_freq(rig, vfo, 0);
+            }
+            else if (rig->caps->rig_model != RIG_MODEL_FT736R)
             {
                 rig_set_cache_freq(rig, RIG_VFO_ALL, (freq_t)0);
             }
@@ -2476,10 +3086,14 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     // update our current freq too
     if (vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig)) { rs->current_freq = freq_new; }
 
-    rig_set_cache_freq(rig, vfo, freq_new);
+    if (retcode == RIG_OK || !independent)
+    {
+        rig_set_cache_freq(rig, vfo, freq_new);
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s, save=%s\n", __func__, rig_strvfo(vfo), rig_strvfo(vfo_save));
-    if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+    if (vfo != vfo_save && vfo != RIG_VFO_CURR
+            && !(independent && (caps->targetable_vfo & RIG_TARGETABLE_FREQ)))
     {
         HAMLIB_TRACE;
         rig_set_vfo(rig, vfo_save);
@@ -2574,7 +3188,9 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
      */
     use_cache = morse_busy_load(rs);
 
-    if (vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
+    bool independent = rig_has_independent_main_sub_vfos(rig);
+
+    if (vfo == RIG_VFO_CURR && !independent) { vfo = curr_vfo; }
 
     // we ignore get_freq for the uplink VFO for gpredict to behave better
     if ((rs->uplink == 1 && vfo == RIG_VFO_SUB)
@@ -2592,6 +3208,7 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         rig_get_cache(rig, vfo, freq, &cache_ms_freq, &mode, &cache_ms_mode, &width,
                       &cache_ms_width);
         ELAPSED2;
+        if (independent && !*freq) { RETURNFUNC(-RIG_ENAVAIL); }
         RETURNFUNC(RIG_OK);
     }
 
@@ -2599,7 +3216,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     LOCK(1);
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    rig_debug(RIG_DEBUG_CACHE, "%s: depth=%d\n", __func__, rs->depth);
+    rig_debug(RIG_DEBUG_CACHE, "%s: depth=%d\n", __func__,
+              HAMLIB_DEPTH_LOAD(rig));
 
     // there are some rigs that can't get VFOA freq while VFOB is transmitting
     // so we'll return the cached VFOA freq for them
@@ -2642,7 +3260,8 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     // WSJT-X senses rig precision with 55 and 56 Hz values
     // We do not want to allow cache response with these values
-    int wsjtx_special = ((long) * freq % 100) == 55 || ((long) * freq % 100) == 56;
+    double last_two_digits = freq_last_two_digits(*freq);
+    int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
     int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
     if (!rig_special && !wsjtx_special && *freq != 0 && (cache_ms_freq < cache_timeout_ms
@@ -2685,7 +3304,7 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
                 && rs->doppler == 0))
     {
         // If rig does not have set_vfo we need to change vfo
-        if (vfo == RIG_VFO_CURR && caps->set_vfo == NULL)
+        if (vfo == RIG_VFO_CURR && caps->set_vfo == NULL && !independent)
         {
             vfo = vfo_fixup_current(rig, RIG_VFO_A);
             rig_debug(RIG_DEBUG_TRACE, "%s: no set_vfo so vfo=%s\n", __func__,
@@ -2698,13 +3317,13 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
         // sometimes a network rig like FLRig will return freq=0
         // so we'll just reuse the cache for that condition
-        if (*freq == 0)
+        if (*freq == 0 && !independent)
         {
             int freq_ms, mode_ms, width_ms;
             rig_get_cache(rig, vfo, freq, &freq_ms, &mode, &mode_ms, &width, &width_ms);
         }
 
-        if (retcode == RIG_OK)
+        if (retcode == RIG_OK && !independent)
         {
             rig_set_cache_freq(rig, vfo, *freq);
             rig_cache_show(rig, __func__, __LINE__);
@@ -2755,11 +3374,19 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         if (RIG_OK == retcode)
         {
             rig_cache_show(rig, __func__, __LINE__);
-            rig_set_cache_freq(rig, vfo, *freq);
+            if (!independent) { rig_set_cache_freq(rig, vfo, *freq); }
             rig_cache_show(rig, __func__, __LINE__);
             /* Return the first error code */
             retcode = rc2;
         }
+    }
+
+    if (independent && retcode != RIG_OK)
+    {
+        rig_set_cache_freq(rig, vfo, 0);
+        ELAPSED2;
+        LOCK(0);
+        RETURNFUNC(retcode);
     }
 
     /* VFO compensation */
@@ -2929,7 +3556,9 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR)
+    bool independent = rig_has_independent_main_sub_vfos(rig);
+
+    if (vfo == RIG_VFO_CURR && !independent)
     {
         vfo = routing.current_vfo;
     }
@@ -2938,7 +3567,14 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     {
         // Use the current mode to set width
         pbwidth_t twidth;
-        rig_get_mode(rig, vfo, &mode, &twidth);
+        retcode = rig_get_mode(rig, vfo, &mode, &twidth);
+
+        if (independent && retcode != RIG_OK)
+        {
+            ELAPSED2;
+            LOCK(0);
+            RETURNFUNC(retcode);
+        }
     }
 
     vfo = vfo_fixup_current(rig, vfo);
@@ -2947,6 +3583,7 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     if (caps->get_mode && (width == RIG_PASSBAND_NOCHANGE
                            || mode == RIG_MODE_PKTUSB || mode == RIG_MODE_PKTLSB)
             && ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
+                || (independent && vfo == RIG_VFO_CURR)
                 || vfo == rig_get_current_vfo_state(rig)))
     {
         rmode_t mode_curr;
@@ -2971,6 +3608,7 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
+            || (independent && vfo == RIG_VFO_CURR)
             || vfo == rig_get_current_vfo_state(rig))
     {
         HAMLIB_TRACE;
@@ -3078,7 +3716,15 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RETURNFUNC(retcode);
     }
 
-    rig_set_cache_mode(rig, vfo, mode, width);
+    if (caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S)
+    {
+        /* The radio can quantize a width or recall one with the new mode. */
+        rig_invalidate_cache_mode(rig, vfo);
+    }
+    else
+    {
+        rig_set_cache_mode(rig, vfo, mode, width);
+    }
 
     ELAPSED2;
     LOCK(0);
@@ -3147,7 +3793,9 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     curr_vfo = rig_get_current_vfo_state(rig);
     vfo = vfo_fixup_current(rig, vfo);
 
-    if (vfo == RIG_VFO_CURR) { vfo = curr_vfo; }
+    bool independent = rig_has_independent_main_sub_vfos(rig);
+
+    if (vfo == RIG_VFO_CURR && !independent) { vfo = curr_vfo; }
 
     *mode = RIG_MODE_NONE;
     rig_cache_show(rig, __func__, __LINE__);
@@ -3161,9 +3809,18 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     rig_cache_show(rig, __func__, __LINE__);
 
     // See comments in rig_get_freq
-    use_cache = morse_busy_load(rs) || (rs->use_cached_mode != 0);
+    use_cache = morse_busy_load(rs);
 
-    if (cache_timeout_ms == HAMLIB_CACHE_ALWAYS || use_cache)
+    bool complete = !independent || (*mode != RIG_MODE_NONE && *width > 0);
+
+    if (use_cache && !complete)
+    {
+        ELAPSED2;
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    if ((cache_timeout_ms == HAMLIB_CACHE_ALWAYS || use_cache
+            || rs->use_cached_mode) && complete)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age mode=%dms, width=%dms\n",
                   __func__, cache_ms_mode, cache_ms_width);
@@ -3188,6 +3845,13 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     }
 
     LOCK(1); // we let the caching work before we lock things
+
+    if (!rs->comm_state)
+    {
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(-RIG_EINVAL);
+    }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_MODE)
             || vfo == RIG_VFO_CURR
@@ -3477,7 +4141,7 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
         RETURNFUNC(RIG_OK);
     }
 
-    if (rig->caps->get_vfo)
+    if (rig_has_get_vfo(rig))
     {
         retcode = rig_get_vfo(rig, &curr_vfo);
 
@@ -3540,7 +4204,10 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
         rig_debug(RIG_DEBUG_TRACE, "%s: retcode from rig_get_freq = %d\n",
                   __func__,
                   retcode);
-        rig_set_cache_freq(rig, vfo, curr_freq);
+        if (retcode == RIG_OK || !rig_has_independent_main_sub_vfos(rig))
+        {
+            rig_set_cache_freq(rig, vfo, curr_freq);
+        }
     }
     else
     {
@@ -3582,7 +4249,6 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
  */
 int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
 {
-    const struct rig_caps *caps;
     struct rig_state *rs;
     int retcode = -RIG_EINTERNAL;
     int cache_ms;
@@ -3599,11 +4265,10 @@ int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
     ENTERFUNC;
     ELAPSED1;
 
-    caps = rig->caps;
     rs = STATE(rig);
 
 //    if (caps->get_vfo == NULL && RIG_ICOM != RIG_BACKEND_NUM(rig->caps->rig_model))
-    if (caps->get_vfo == NULL)
+    if (!rig_has_get_vfo(rig))
     {
         rig_debug(RIG_DEBUG_WARN, "%s: no get_vfo\n", __func__);
         ELAPSED2;
@@ -3632,7 +4297,12 @@ int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
     HAMLIB_TRACE;
     LOCK(1);
 
-    if (rig->caps->get_vfo)
+    if (!rig_has_get_vfo(rig))
+    {
+        // The refusal came in while this caller waited for the lock
+        retcode = -RIG_ENAVAIL;
+    }
+    else
     {
         retcode = rig->caps->get_vfo(rig, &result_vfo);
 
@@ -3641,15 +4311,17 @@ int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
             rig_observe_current_vfo(rig, result_vfo);
             *vfo = result_vfo;
         }
-        else
+        else if (retcode == -RIG_ENAVAIL
+                 && RIG_ICOM == RIG_BACKEND_NUM(rig->caps->rig_model))
         {
-            if (RIG_ICOM == RIG_BACKEND_NUM(rig->caps->rig_model))
-            {
-                rig->caps->get_vfo = NULL;
-                *vfo = RIG_VFO_A;
-                LOCK(0);
-                RETURNFUNC(RIG_OK);
-            }
+            /* icom_get_vfo() found the rig lacks 07 D2; a refusal in standby
+               or a timeout goes to the caller.  rig_caps is one static per
+               model, shared by every rig opened from it, so remember this
+               on the handle */
+            no_get_vfo_set(rig);
+            *vfo = RIG_VFO_A;
+            LOCK(0);
+            RETURNFUNC(RIG_OK);
         }
     }
 
@@ -4329,8 +5001,8 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 {
     const struct rig_caps *caps;
     hamlib_port_t *dcdp;
-    int retcode, rc2, status;
-    vfo_t curr_vfo;
+    int retcode, status;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -4368,15 +5040,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
             RETURNFUNC(retcode);
         }
 
-        if (!caps->set_vfo)
-        {
-            ELAPSED2;
-            RETURNFUNC(-RIG_ENAVAIL);
-        }
-
-        curr_vfo = rig_get_current_vfo_state(rig);
-        HAMLIB_TRACE;
-        retcode = caps->set_vfo(rig, vfo);
+        retcode = prepare_vfo(rig, vfo, &scope);
 
         if (retcode != RIG_OK)
         {
@@ -4386,14 +5050,7 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 
         HAMLIB_TRACE;
         retcode = caps->get_dcd(rig, vfo, dcd);
-        /* try and revert even if we had an error above */
-        rc2 = caps->set_vfo(rig, curr_vfo);
-
-        if (RIG_OK == retcode)
-        {
-            /* Return the first error code */
-            retcode = rc2;
-        }
+        retcode = finish_vfo(rig, &scope, retcode);
 
         ELAPSED2;
         RETURNFUNC(retcode);
@@ -4461,8 +5118,8 @@ int HAMLIB_API rig_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
 int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -4490,15 +5147,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        ELAPSED2;
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -4508,14 +5157,7 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 
     HAMLIB_TRACE;
     retcode = caps->set_rptr_shift(rig, vfo, rptr_shift);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -4539,8 +5181,8 @@ int HAMLIB_API rig_set_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t rptr_shift)
 int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -4574,15 +5216,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        ELAPSED2;
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -4592,14 +5226,7 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 
     HAMLIB_TRACE;
     retcode =  caps->get_rptr_shift(rig, vfo, rptr_shift);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -4623,8 +5250,8 @@ int HAMLIB_API rig_get_rptr_shift(RIG *rig, vfo_t vfo, rptr_shift_t *rptr_shift)
 int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -4652,15 +5279,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        ELAPSED2;
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -4669,14 +5288,7 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
     }
 
     retcode = caps->set_rptr_offs(rig, vfo, rptr_offs);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
@@ -4700,8 +5312,8 @@ int HAMLIB_API rig_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t rptr_offs)
 int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -4735,15 +5347,7 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        ELAPSED2;
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -4752,19 +5356,17 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
     }
 
     retcode = caps->get_rptr_offs(rig, vfo, rptr_offs);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     ELAPSED2;
     RETURNFUNC(retcode);
 }
 
+
+static bool rig_has_fixed_k3_split(const struct rig_caps *caps)
+{
+    return caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S;
+}
 
 /**
  * \brief set the split frequencies
@@ -4804,6 +5406,15 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
               __func__,
               rig_strvfo(vfo), rig_strvfo(routing.current_vfo), tx_freq);
 
+    if (rig_has_fixed_k3_split(caps) && caps->set_split_freq_mode
+            && routing.ptt == RIG_PTT_OFF)
+    {
+        retcode = caps->set_split_freq_mode(rig, RIG_VFO_B, tx_freq,
+                                             RIG_MODE_NONE, RIG_PASSBAND_NOCHANGE);
+        ELAPSED2;
+        RETURNFUNC2(retcode);
+    }
+
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
@@ -4827,11 +5438,14 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     rig_get_cache_routing_snapshot(rig, &routing);
     tx_vfo = routing.tx_vfo;
 
-    rig_get_freq(rig, tx_vfo, &tfreq);
-
-    if (tfreq == tx_freq)
+    // While transmitting, setting the TX frequency again can drop PTT on the
+    // band check in rig_set_freq() or stall on rigs that refuse it during TX
+    if (routing.ptt != RIG_PTT_OFF
+            && rig_get_freq(rig, tx_vfo, &tfreq) == RIG_OK
+            && tfreq == tx_freq)
     {
-        rig_debug(RIG_DEBUG_TRACE, "%s: freq set not needed\n", __func__);
+        rig_debug(RIG_DEBUG_TRACE, "%s: TX freq already set while transmitting\n",
+                  __func__);
         ELAPSED2;
         RETURNFUNC2(RIG_OK);
     }
@@ -4955,6 +5569,26 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 }
 
 
+static bool rig_has_k3_split_readback(const RIG *rig)
+{
+    return rig->caps->rig_model == RIG_MODEL_K3
+           || rig->caps->rig_model == RIG_MODEL_K3S;
+}
+
+static int rig_get_split_read_routing(
+    RIG *rig, vfo_t vfo, struct rig_cache_routing_snapshot *routing)
+{
+    rig_get_cache_routing_snapshot(rig, routing);
+
+    if (rig_has_k3_split_readback(rig))
+    {
+        return rig_get_split_vfo(rig, vfo, &routing->split, &routing->tx_vfo);
+    }
+
+    return RIG_OK;
+}
+
+
 /**
  * \brief get the current split frequencies
  * \param rig   The rig handle
@@ -4992,7 +5626,13 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5136,7 +5776,8 @@ int HAMLIB_API rig_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
  * from the current value or default for the mode determined by the
  * rig.
  *
- *  Sets the split(TX) mode.
+ *  Sets the split(TX) mode. On the Elecraft K4, this sets VFO B's mode
+ *  without changing the split enable state.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -5169,6 +5810,35 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
 
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
+
+    if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
+    {
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (rig_has_fixed_k3_split(caps) && caps->set_split_mode
+            && routing.ptt == RIG_PTT_OFF)
+    {
+        if (tx_mode == RIG_MODE_NONE)
+        {
+            retcode = caps->get_split_mode(rig, RIG_VFO_B, &tx_mode, &cache_width);
+
+            if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+        }
+
+        retcode = caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_ON, RIG_VFO_B);
+        }
+
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5399,7 +6069,13 @@ int HAMLIB_API rig_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5560,6 +6236,22 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
+    if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4) && caps->set_split_freq_mode)
+    {
+        /* These rigs can address B directly before split is possible. */
+        if (routing.ptt == RIG_PTT_OFF)
+        {
+            retcode = caps->set_split_freq_mode(rig, RIG_VFO_B, tx_freq,
+                                                 tx_mode, tx_width);
+        }
+        else
+        {
+            retcode = rig_set_split_freq(rig, vfo, tx_freq);
+        }
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
 
@@ -5705,7 +6397,13 @@ int HAMLIB_API rig_get_split_freq_mode(RIG *rig,
     }
 
     caps = rig->caps;
-    rig_get_cache_routing_snapshot(rig, &routing);
+    retcode = rig_get_split_read_routing(rig, vfo, &routing);
+
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
 
     // Always use the previously selected TX VFO for split. The targeted VFO will have no effect.
     tx_vfo = routing.tx_vfo;
@@ -5808,6 +6506,36 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         RETURNFUNC(-RIG_EINVAL);
     }
 
+    if (rig_has_fixed_k3_split(caps))
+    {
+        /* The backend checks FT and publishes the actual fixed A/B routing. */
+        if (tx_vfo == RIG_VFO_CURR || tx_vfo == RIG_VFO_TX
+                || tx_vfo == RIG_VFO_OTHER)
+        {
+            tx_vfo = split == RIG_SPLIT_ON ? RIG_VFO_B : RIG_VFO_A;
+        }
+        else if (tx_vfo == RIG_VFO_SUB)
+        {
+            tx_vfo = RIG_VFO_B;
+        }
+
+        retcode = caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (caps->rig_model == RIG_MODEL_K4)
+    {
+        /* K4 verifies fixed physical routing independently of its emulated VFO. */
+        LOCK(1);
+        rig_get_cache_routing_snapshot(rig, &routing);
+        retcode = routing.ptt ? RIG_OK
+                  : caps->set_split_vfo(rig, rx_vfo, split, tx_vfo);
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     // We fix up vfos for non-satmode rigs only
     if (caps->has_get_func & RIG_FUNC_SATMODE)
     {
@@ -5899,7 +6627,6 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
     // Check if RX VFO is the currently active VFO and we don't need to change the VFO
     if (rx_vfo == RIG_VFO_CURR || rx_vfo == routing.current_vfo)
     {
-        // for non-targetable VFOs we will not set split again
         if (routing.split == split && routing.split_vfo == tx_vfo)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split already on, ignoring\n", __func__,
@@ -5992,6 +6719,9 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
 }
 
 
+static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
+                                       vfo_t *tx_vfo);
+
 /**
  * \brief get the current split mode
  * \param rig   The rig handle
@@ -6011,6 +6741,25 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
                                  vfo_t vfo,
                                  split_t *split,
                                  vfo_t *tx_vfo)
+{
+    int retcode;
+    int lock_k4;
+
+    if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
+
+    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4;
+
+    if (lock_k4) { rig_lock(rig, 1); }
+
+    retcode = rig_get_split_vfo_unlocked(rig, vfo, split, tx_vfo);
+
+    if (lock_k4) { rig_lock(rig, 0); }
+
+    return retcode;
+}
+
+static int rig_get_split_vfo_unlocked(RIG *rig, vfo_t vfo, split_t *split,
+                                      vfo_t *tx_vfo)
 {
     const struct rig_caps *caps;
     struct rig_state *rs;
@@ -6054,7 +6803,10 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
 
     rig_debug(RIG_DEBUG_TRACE, "%s: cache check age=%dms\n", __func__, cache_ms);
 
-    if (cache_ms < cache_timeout_ms)
+    /* A newly initialized or reopened K3 has no known split routing. */
+    if (cache_ms < cache_timeout_ms
+            && (!rig_has_k3_split_readback(rig)
+                || (*tx_vfo != RIG_VFO_NONE && *tx_vfo != RIG_VFO_CURR)))
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age=%dms, split=%d, tx_vfo=%s\n",
                   __func__, cache_ms, *split, rig_strvfo(*tx_vfo));
@@ -6091,7 +6843,9 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
  * \param vfo   The target VFO
  * \param rit   The RIT offset to adjust to
  *
- *  Sets the current RIT offset. A value of 0 for \a rit disables RIT.
+ *  Sets the RIT offset in Hz. Zero clears the offset. The effect on
+ *  RIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_RIT to enable or disable RIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -6102,8 +6856,8 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
 int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6129,14 +6883,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6144,14 +6891,7 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
     }
 
     retcode = caps->set_rit(rig, vfo, rit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6174,8 +6914,8 @@ int HAMLIB_API rig_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
 int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6206,14 +6946,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6222,14 +6955,7 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 
     HAMLIB_TRACE;
     retcode = caps->get_rit(rig, vfo, rit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6241,7 +6967,9 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
  * \param vfo   The target VFO
  * \param xit   The XIT offset to adjust to
  *
- *  Sets the current XIT offset. A value of 0 for \a xit disables XIT.
+ *  Sets the XIT offset in Hz. Zero clears the offset. The effect on
+ *  XIT activation depends on the rig. Where supported, use rig_set_func()
+ *  with RIG_FUNC_XIT to enable or disable XIT explicitly.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -6252,8 +6980,8 @@ int HAMLIB_API rig_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6279,14 +7007,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6294,14 +7015,7 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
     }
 
     retcode = caps->set_xit(rig, vfo, xit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6324,8 +7038,8 @@ int HAMLIB_API rig_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
 int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6356,14 +7070,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6372,14 +7079,7 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 
     HAMLIB_TRACE;
     retcode = caps->get_xit(rig, vfo, xit);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6402,8 +7102,8 @@ int HAMLIB_API rig_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6428,14 +7128,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6444,14 +7137,7 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 
     HAMLIB_TRACE;
     retcode = caps->set_ts(rig, vfo, ts);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6474,8 +7160,8 @@ int HAMLIB_API rig_set_ts(RIG *rig, vfo_t vfo, shortfreq_t ts)
 int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6505,14 +7191,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6521,14 +7200,7 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 
     HAMLIB_TRACE;
     retcode = caps->get_ts(rig, vfo, ts);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6556,8 +7228,8 @@ int HAMLIB_API rig_get_ts(RIG *rig, vfo_t vfo, shortfreq_t *ts)
 int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6583,14 +7255,7 @@ int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6599,14 +7264,7 @@ int HAMLIB_API rig_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 
     HAMLIB_TRACE;
     retcode = caps->set_ant(rig, vfo, ant, option);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -6637,8 +7295,8 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
                            ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -6677,14 +7335,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -6693,14 +7344,7 @@ int HAMLIB_API rig_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
 
     HAMLIB_TRACE;
     retcode = caps->get_ant(rig, vfo, ant, option, ant_curr, ant_tx, ant_rx);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = finish_vfo(rig, &scope, retcode);
 
     RETURNFUNC(retcode);
 }
@@ -7170,6 +7814,15 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
+    if ((caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S)
+            && (op == RIG_OP_UP || op == RIG_OP_DOWN))
+    {
+        // K3 steps address A or B directly, without changing the active VFO.
+        retcode = caps->vfo_op(rig, vfo_fixup_current(rig, vfo), op);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -7483,6 +8136,148 @@ int HAMLIB_API rig_recv_dtmf(RIG *rig, vfo_t vfo, char *digits, int *length)
 }
 
 
+/* The most text a backend takes in one send_morse() call. */
+static int morse_chunk_size(const RIG *rig)
+{
+    // 20 is the shortest length any rig's CW command accepts
+    return rig->caps->morse_qsize > 0 ? rig->caps->morse_qsize : 20;
+}
+
+/*
+ * Hands msg to the backend in pieces it can take, under the rig lock.
+ * A backend sends at most morse_chunk_size() characters per call and
+ * reports success for them, so a longer text would lose its tail.
+ * The text is filtered as the queue filters it (hl_morse_char()) first:
+ * on the FTX-1, "2\n" must play memory 2 here too, not be stored as text.
+ * A send to another VFO switches to it and back under the same lock, so
+ * no other call sees the rig on the wrong VFO in between; text for the
+ * current VFO goes to the Morse queue if there is one.  seq is the stop
+ * count rig_send_morse() was called under: a stop since then drops msg.
+ */
+static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
+{
+    const struct rig_caps *caps = rig->caps;
+    const int chunk = morse_chunk_size(rig);
+    int len = 0;
+    int retcode = RIG_OK;
+    int switch_vfo;
+    vfo_t curr_vfo = RIG_VFO_NONE;
+    char *text = malloc(strlen(msg) + 1);
+    char *piece;
+
+    if (text == NULL)
+    {
+        return -RIG_ENOMEM;
+    }
+
+    for (; *msg != '\0'; msg++)
+    {
+        if (hl_morse_char(*msg))
+        {
+            text[len++] = *msg;
+        }
+    }
+
+    text[len] = '\0';
+    piece = text;
+
+    // Nothing left to send: no reason to touch the rig or its VFO.
+    if (len == 0)
+    {
+        free(text);
+        return RIG_OK;
+    }
+
+    morse_checkpoint(rig, MORSE_BEFORE_SEND_LOCK);
+    retcode = morse_send_lock(rig, seq);
+
+    if (retcode != RIG_OK)
+    {
+        free(text);
+        return retcode;
+    }
+
+    // A stop that came while this send waited for the lock: nothing will be
+    // sent, so leave the VFO alone too.
+    if (rig_morse_abort_requested(rig))
+    {
+        LOCK(0);
+        free(text);
+        return RIG_OK;
+    }
+
+    if (morse_is_closing(rig))
+    {
+        LOCK(0);
+        free(text);
+        return -RIG_EINVAL;
+    }
+
+    curr_vfo = rig_get_current_vfo_state(rig);
+    switch_vfo = vfo != RIG_VFO_CURR && vfo != curr_vfo;
+
+    // The rig is on that VFO and no other send can move it now: the Morse
+    // thread sends there, after the text already queued.
+    if (!switch_vfo)
+    {
+        enum morse_queue_result queue_res =
+            morse_try_queue_issued(rig, text, seq, &retcode);
+
+        if (queue_res == MORSE_QUEUE_HANDLED)
+        {
+            LOCK(0);
+            free(text);
+            return retcode;
+        }
+
+        if (queue_res == MORSE_QUEUE_CLOSING)
+        {
+            LOCK(0);
+            free(text);
+            return -RIG_EINVAL;
+        }
+    }
+
+    if (switch_vfo && caps->set_vfo == NULL)
+    {
+        retcode = -RIG_ENAVAIL;
+    }
+    else if (switch_vfo)
+    {
+        retcode = caps->set_vfo(rig, vfo);
+    }
+
+    // Switch back only from a VFO the rig is known to be on.
+    switch_vfo = switch_vfo && retcode == RIG_OK;
+
+    while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
+    {
+        int n = morse_next_chunk(len, chunk);
+        char next = piece[n];
+
+        piece[n] = '\0';
+        retcode = caps->send_morse(rig, vfo, piece);
+        piece[n] = next;
+        piece += n;
+        len -= n;
+    }
+
+    if (switch_vfo)
+    {
+        /* try and revert even if sending failed */
+        int rc2 = caps->set_vfo(rig, curr_vfo);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = rc2;
+        }
+    }
+
+    LOCK(0);
+    free(text);
+    return retcode;
+}
+
 /**
  * \brief send morse code
  * \param rig   The rig handle
@@ -7496,13 +8291,15 @@ int HAMLIB_API rig_recv_dtmf(RIG *rig, vfo_t vfo, char *digits, int *length)
  * a negative value if an error occurred (in which case, cause is
  * set appropriately).
  *
+ * \retval -RIG_BUSBUSY  a text that goes to the radio directly (no Morse
+ * thread, or another VFO) while rig_stop_morse() waits for the rig lock the
+ * caller holds with rig_lock(): nothing was sent; release the lock and retry.
+ *
  */
 int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
     const struct rig_caps *caps;
-    struct rig_state *rs;
-    int retcode = -RIG_EINTERNAL, rc2;
-    vfo_t curr_vfo;
+    int retcode = -RIG_EINTERNAL;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -7511,7 +8308,6 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     }
 
     ENTERFUNC;
-    rs = STATE(rig);
 
     if (!msg)
     {
@@ -7531,7 +8327,10 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    rmode_t mode;
+    // Taken before the mode query, which may wait for the rig lock and the
+    // radio: a stop that comes meanwhile drops this text.
+    int seq = morse_send_issued(rig);
+    rmode_t mode = RIG_MODE_NONE;
     pbwidth_t width;
     rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
 
@@ -7542,96 +8341,50 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    // The Morse thread sends to the current VFO.  Without one (rig opened
+    // with skip_init) there is no queue, so the text goes directly; so does
+    // text for a named VFO, which morse_send_direct() queues only if that
+    // VFO is current once it holds the rig lock: before, another send may
+    // have switched the rig to it for a moment.
+    if (vfo == RIG_VFO_CURR)
     {
-#if 0
-        LOCK(1);
-        retcode = caps->send_morse(rig, vfo, msg);
-        LOCK(0);
-#else
-        retcode = hl_push(rs->fifo_morse, msg);
-#endif
-        RETURNFUNC(retcode);
+        enum morse_queue_result queue_res;
+
+        morse_checkpoint(rig, MORSE_BEFORE_QUEUE_PUSH);
+        queue_res = morse_try_queue_issued(rig, msg, seq, &retcode);
+
+        if (queue_res == MORSE_QUEUE_HANDLED)
+        {
+            RETURNFUNC(retcode);
+        }
+
+        if (queue_res == MORSE_QUEUE_CLOSING)
+        {
+            RETURNFUNC(-RIG_EINVAL);
+        }
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        RETURNFUNC(retcode);
-    }
-
-    HAMLIB_TRACE;
-    retcode = caps->send_morse(rig, vfo, msg);
-    /* try and revert even if we had an error above */
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
+    retcode = morse_send_direct(rig, vfo, msg, seq);
 
     RETURNFUNC(retcode);
 }
 
-/**
- * \brief stop morse code
- * \param rig   The rig handle
- * \param vfo   The target VFO
- *
- *  Stops the send morse message.
- *
- * \return RIG_OK if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- *
- */
-int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
+/* Runs the backend's stop_morse() on vfo, under the rig lock. */
+static int morse_stop_backend(RIG *rig, vfo_t vfo)
 {
-    const struct rig_caps *caps;
-    struct rig_state *rs;
+    const struct rig_caps *caps = rig->caps;
     int retcode, rc2;
     vfo_t curr_vfo;
 
-    if (CHECK_RIG_ARG(rig))
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
-        return -RIG_EINVAL;
-    }
-
-    ENTERFUNC;
-
-    caps = rig->caps;
-    rs = STATE(rig);
-
-    if (caps->stop_morse == NULL)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    resetFIFO(rs->fifo_morse); // clear out the CW queue
-
-    LOCK(1);
     if (vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
-        retcode = caps->stop_morse(rig, vfo);
-        LOCK(0); 
-        RETURNFUNC(retcode);
+        return caps->stop_morse(rig, vfo);
     }
 
     if (!caps->set_vfo)
     {
-        LOCK(0);
-        RETURNFUNC(-RIG_ENAVAIL);
+        return -RIG_ENAVAIL;
     }
 
     curr_vfo = rig_get_current_vfo_state(rig);
@@ -7640,8 +8393,7 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
 
     if (retcode != RIG_OK)
     {
-        LOCK(0);
-        RETURNFUNC(retcode);
+        return retcode;
     }
 
     retcode = caps->stop_morse(rig, vfo);
@@ -7655,15 +8407,162 @@ int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
         retcode = rc2;
     }
 
+    return retcode;
+}
+
+/**
+ * \brief stop morse code
+ * \param rig   The rig handle
+ * \param vfo   The target VFO
+ *
+ *  Stops the send morse message.  Text still queued is discarded and a
+ *  send in progress gives up, even on a rig that has no stop command of
+ *  its own; -RIG_ENAVAIL then reports that the radio was not told to stop.
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ */
+int HAMLIB_API rig_stop_morse(RIG *rig, vfo_t vfo)
+{
+    const struct rig_caps *caps;
+    int retcode;
+
+    if (CHECK_RIG_ARG(rig))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
+        return -RIG_EINVAL;
+    }
+
+    ENTERFUNC;
+
+    caps = rig->caps;
+
+    // A send in progress holds the rig lock, maybe while it waits for the
+    // radio; this tells it to give up so the stop can get through.  Text
+    // the Morse thread has already taken from the queue is dropped too,
+    // and no send enters the backend until the backend stop has run.
+    // A rig without a backend stop (TS-480, TS-2000) still gets this, and
+    // waits for the lock only so the send it stopped has let go of it.
+    morse_stop_begin(rig);
+    morse_checkpoint(rig, MORSE_STOP_PENDING);
+    morse_stop_and_empty_queue(rig);
+
+    LOCK(1);
+
+    if (!STATE(rig)->comm_state)
+    {
+        retcode = -RIG_EINVAL;
+    }
+    else
+    {
+        retcode = caps->stop_morse ? morse_stop_backend(rig, vfo) : -RIG_ENAVAIL;
+    }
+
+    morse_stop_end(rig);
     LOCK(0);
     RETURNFUNC(retcode);
+}
+
+/* Sleeps up to ms without holding the API lock, aborting early on close. */
+static int wait_morse_sleep(RIG *rig, int ms)
+{
+    int elapsed;
+
+    for (elapsed = 0; elapsed < ms; elapsed += 10)
+    {
+        if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+                || morse_is_closing(rig))
+        {
+            return -RIG_EINVAL;
+        }
+
+        hl_usleep(10 * 1000);
+    }
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
+    {
+        return -RIG_EINVAL;
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * Polls PTT once under the API lock.  When targeting an alternate VFO on a
+ * rig without RIG_TARGETABLE_PTT, switches to that VFO and restores the
+ * previous VFO inside the same lock hold so competing commands never observe
+ * the rig left on the wrong VFO.
+ */
+static int wait_morse_poll_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
+{
+    const struct rig_caps *caps = rig->caps;
+    vfo_t curr_vfo;
+    int need_switch;
+    int retcode;
+
+    LOCK(1);
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
+    {
+        LOCK(0);
+        return -RIG_EINVAL;
+    }
+
+    curr_vfo = rig_get_current_vfo_state(rig);
+    need_switch = !(caps->targetable_vfo & RIG_TARGETABLE_PTT)
+                  && vfo != RIG_VFO_CURR
+                  && vfo != curr_vfo;
+
+    if (need_switch)
+    {
+        if (!caps->set_vfo)
+        {
+            LOCK(0);
+            return -RIG_ENAVAIL;
+        }
+
+        HAMLIB_TRACE;
+        retcode = caps->set_vfo(rig, vfo);
+
+        if (retcode != RIG_OK)
+        {
+            LOCK(0);
+            return retcode;
+        }
+    }
+
+    rig_invalidate_cache_ptt(rig);
+    HAMLIB_TRACE;
+    retcode = rig_get_ptt(rig, need_switch ? RIG_VFO_CURR : vfo, ptt);
+
+    if (need_switch)
+    {
+        int rc2;
+
+        /* try and revert even if we had an error above */
+        HAMLIB_TRACE;
+        rc2 = caps->set_vfo(rig, curr_vfo);
+
+        if (RIG_OK == retcode)
+        {
+            /* Return the first error code */
+            retcode = rc2;
+        }
+    }
+
+    LOCK(0);
+    return retcode;
 }
 
 /*
  * wait_morse_ptt
  * generic routine to wait for ptt=0
  * should work on any full break-in CW morse send
- * Assumes rig!=NULL, msg!=NULL
+ * Assumes rig!=NULL
  */
 static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 {
@@ -7672,27 +8571,38 @@ static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 
     ENTERFUNC;
 
-    hl_usleep(200 * 1000); // give little time for CW to start PTT
+    /* Give a little time for CW to start PTT without holding the API lock. */
+    if (wait_morse_sleep(rig, 200) != RIG_OK)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
 
-    do
+    for (;;)
     {
         int retval;
+
         rig_debug(RIG_DEBUG_TRACE, "%s: loop#%d until ptt=0, ptt=%d\n", __func__, loops,
                   pttStatus);
-        rig_invalidate_cache_ptt(rig);
-        HAMLIB_TRACE;
-        retval = rig_get_ptt(rig, vfo, &pttStatus);
+        retval = wait_morse_poll_ptt(rig, vfo, &pttStatus);
 
         if (retval != RIG_OK)
         {
             RETURNFUNC(retval);
         }
 
-        // every 25ms should be short enough
-        hl_usleep(50 * 1000);
+        if (pttStatus != RIG_PTT_ON || loops >= 600)
+        {
+            break;
+        }
+
+        /* Release the API lock between polls so competing calls can run. */
+        if (wait_morse_sleep(rig, 50) != RIG_OK)
+        {
+            RETURNFUNC(-RIG_EINVAL);
+        }
+
         ++loops;
     }
-    while (pttStatus == RIG_PTT_ON && loops <= 600);
 
     RETURNFUNC(RIG_OK);
 }
@@ -7712,8 +8622,7 @@ static int wait_morse_ptt(RIG *rig, vfo_t vfo)
 int HAMLIB_API rig_wait_morse(RIG *rig, vfo_t vfo)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -7726,42 +8635,26 @@ int HAMLIB_API rig_wait_morse(RIG *rig, vfo_t vfo)
     caps = rig->caps;
 
     LOCK(1);
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+
+    if (!__atomic_load_n(&STATE(rig)->comm_state, __ATOMIC_ACQUIRE)
+            || morse_is_closing(rig))
     {
-        retcode = wait_morse_ptt(rig, vfo);
         LOCK(0);
-        RETURNFUNC(retcode);
+        RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (!caps->set_vfo)
+    if (!(caps->targetable_vfo & RIG_TARGETABLE_PTT)
+            && vfo != RIG_VFO_CURR
+            && vfo != rig_get_current_vfo_state(rig)
+            && !caps->set_vfo)
     {
         LOCK(0);
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        LOCK(0);
-        RETURNFUNC(retcode);
-    }
+    LOCK(0);
 
     retcode = wait_morse_ptt(rig, vfo);
-    /* try and revert even if we had an error above */
-    HAMLIB_TRACE;
-    rc2 = caps->set_vfo(rig, curr_vfo);
-
-    if (RIG_OK == retcode)
-    {
-        /* Return the first error code */
-        retcode = rc2;
-    }
-
-    LOCK(0);
     RETURNFUNC(retcode);
 }
 
@@ -8471,14 +9364,23 @@ void rig_lock(RIG *rig, int lock)
 
     struct rig_state *rs = STATE(rig);
 
+    struct rig_private *priv = rig->private_addr;
+
     if (lock)
     {
         pthread_mutex_lock(&rs->api_mutex);
+        priv->api_lock_depth++;
         rig_debug(RIG_DEBUG_VERBOSE, "%s: client lock engaged\n", __func__);
     }
     else
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: client lock disengaged\n", __func__);
+
+        if (priv->api_lock_depth > 0)
+        {
+            priv->api_lock_depth--;
+        }
+
         pthread_mutex_unlock(&rs->api_mutex);
     }
 
@@ -8490,10 +9392,23 @@ void rig_lock(RIG *rig, int lock)
 
 #define MAX_FRAME_LENGTH 1024
 
-static int async_data_handler_start(RIG *rig)
+static int start_pthread(pthread_t *thread, void *(*routine)(void *), void *arg)
+{
+    return pthread_create(thread, NULL, routine, arg);
+}
+
+void rig_set_morse_close_drain(RIG *rig, int ms)
+{
+    rig->private_addr->morse_close_drain_ms = ms >= 0 ? ms
+            : MORSE_CLOSE_DRAIN_MS;
+}
+
+int rig_async_data_handler_start(RIG *rig,
+                                 hamlib_thread_start_t thread_start)
 {
     struct rig_state *rs = STATE(rig);
     async_data_handler_priv_data *async_data_handler_priv;
+    int status;
 
     ENTERFUNC;
 
@@ -8505,41 +9420,64 @@ static int async_data_handler_start(RIG *rig)
         RETURNFUNC(RIG_OK);
     }
 
+    /* A backend without read_frame_direct() takes the frames the rig sends on
+     * its own itself (e.g. the Icom network session). */
+    if (rig->caps->read_frame_direct == NULL)
+    {
+        RETURNFUNC(RIG_OK);
+    }
+
     sleep(2);  // give other things a chance to finish opening up the rig
 
-    rs->async_data_handler_thread_run = 1;
+    status = port_prepare_async(RIGPORT(rig));
+
+    if (status < 0)
+    {
+        RETURNFUNC(status);
+    }
+
     rs->async_data_handler_priv_data = calloc(1,
                                        sizeof(async_data_handler_priv_data));
 
     if (rs->async_data_handler_priv_data == NULL)
     {
+        port_cleanup_async(RIGPORT(rig));
         RETURNFUNC(-RIG_ENOMEM);
     }
 
     async_data_handler_priv = (async_data_handler_priv_data *)
                               rs->async_data_handler_priv_data;
     async_data_handler_priv->args.rig = rig;
-    int err = pthread_create(&async_data_handler_priv->thread_id, NULL,
-                             async_data_handler, &async_data_handler_priv->args);
+    // Raised before the thread exists, so this write does not race the thread
+    port_set_async_io(RIGPORT(rig), 1);
+    async_handler_set_running(rs, 1);
+    int err = thread_start(&async_data_handler_priv->thread_id,
+                           async_data_handler, &async_data_handler_priv->args);
 
     if (err)
     {
+        async_handler_set_running(rs, 0);
+        free(rs->async_data_handler_priv_data);
+        rs->async_data_handler_priv_data = NULL;
+        port_cleanup_async(RIGPORT(rig));
         rig_debug(RIG_DEBUG_ERR, "%s: pthread_create error: %s\n", __func__,
-                  strerror(errno));
+                  strerror(err));
         RETURNFUNC(-RIG_EINTERNAL);
     }
 
     RETURNFUNC(RIG_OK);
 }
 
-static int morse_data_handler_start(RIG *rig)
+int rig_morse_data_handler_start(RIG *rig,
+                                 hamlib_thread_start_t thread_start)
 {
     struct rig_state *rs = STATE(rig);
+    struct rig_private *priv = rig->private_addr;
     morse_data_handler_priv_data *morse_data_handler_priv;
+    FIFO_RIG *fifo;
 
     ENTERFUNC;
 
-    rs->morse_data_handler_thread_run = 1;
     rs->morse_data_handler_priv_data = calloc(1,
                                        sizeof(morse_data_handler_priv_data));
 
@@ -8547,6 +9485,18 @@ static int morse_data_handler_start(RIG *rig)
     {
         RETURNFUNC(-RIG_ENOMEM);
     }
+
+    // Created here, not in the thread, as rig_open() may return before the thread runs
+    fifo = calloc(1, sizeof(FIFO_RIG));
+
+    if (fifo == NULL)
+    {
+        free(rs->morse_data_handler_priv_data);
+        rs->morse_data_handler_priv_data = NULL;
+        RETURNFUNC(-RIG_ENOMEM);
+    }
+
+    initFIFO(fifo);
 
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
@@ -8557,13 +9507,53 @@ static int morse_data_handler_start(RIG *rig)
     morse_data_handler_priv->keyspd = keyspd.i;
     rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
               keyspd.i);
-    int err = pthread_create(&morse_data_handler_priv->thread_id, NULL,
-                             morse_data_handler, &morse_data_handler_priv->args);
+
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+
+    if (rs->fifo_morse == NULL)
+    {
+        rs->fifo_morse = fifo;
+        fifo = NULL;
+    }
+    else
+    {
+        resetFIFO(rs->fifo_morse);
+    }
+
+    priv->morse_fifo_accepting = 1;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+    if (fifo != NULL)
+    {
+        destroyFIFO(fifo);
+        free(fifo);
+    }
+
+    morse_handler_set_running(rs, 1);
+    int err = thread_start(&morse_data_handler_priv->thread_id,
+                           morse_data_handler, &morse_data_handler_priv->args);
 
     if (err)
     {
+        FIFO_RIG *old_fifo;
+
+        morse_handler_set_running(rs, 0);
+        pthread_mutex_lock(&priv->morse_fifo_mutex);
+        priv->morse_fifo_accepting = 0;
+        old_fifo = rs->fifo_morse;
+        rs->fifo_morse = NULL;
+        pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+        if (old_fifo != NULL)
+        {
+            destroyFIFO(old_fifo);
+            free(old_fifo);
+        }
+
+        free(rs->morse_data_handler_priv_data);
+        rs->morse_data_handler_priv_data = NULL;
         rig_debug(RIG_DEBUG_ERR, "%s: pthread_create error: %s\n", __func__,
-                  strerror(errno));
+                  strerror(err));
         RETURNFUNC(-RIG_EINTERNAL);
     }
 
@@ -8576,9 +9566,7 @@ static int async_data_handler_stop(RIG *rig)
     struct rig_state *rs = STATE(rig);
     async_data_handler_priv_data *async_data_handler_priv;
 
-    ENTERFUNC;
-
-    rs->async_data_handler_thread_run = 0;
+    async_handler_set_running(rs, 0);
 
     async_data_handler_priv = (async_data_handler_priv_data *)
                               rs->async_data_handler_priv_data;
@@ -8595,7 +9583,7 @@ static int async_data_handler_stop(RIG *rig)
             if (err)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: pthread_join error: %s\n", __func__,
-                          strerror(errno));
+                          strerror(err));
                 // just ignore the error
             }
 
@@ -8606,51 +9594,75 @@ static int async_data_handler_stop(RIG *rig)
         rs->async_data_handler_priv_data = NULL;
     }
 
+    /* Queued Morse can drain via direct I/O after the reader joins.
+     * An in-flight command may still be using the reply pipes. */
+    port_set_async_io(RIGPORT(rig), 0);
 
-    RETURNFUNC(RIG_OK);
+    return RIG_OK;
 }
 
 static int morse_data_handler_stop(RIG *rig)
 {
     struct rig_state *rs = STATE(rig);
+    struct rig_private *priv = rig->private_addr;
     morse_data_handler_priv_data *morse_data_handler_priv;
+    FIFO_RIG *fifo;
 
     ENTERFUNC;
 
-    rs->morse_data_handler_thread_run = 0;
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    __atomic_store_n(&priv->morse_closing, 1, __ATOMIC_RELEASE);
+    priv->morse_fifo_accepting = 0;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+    morse_handler_set_running(rs, 0);
 
     morse_data_handler_priv = (morse_data_handler_priv_data *)
                               rs->morse_data_handler_priv_data;
 
-    // wait until fifo queue is flushed
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
-    while (hl_peek(rs->fifo_morse) >= 0)
-    {
-        HAMLIB_TRACE;
-        rig_debug(RIG_DEBUG_TRACE, "%s: waiting for fifo queue to flush\n", __func__);
-        hl_usleep(100 * 1000);
-    }
-
-    //HAMLIB_TRACE;
-    hl_usleep(100 * 1000);
-
-    //HAMLIB_TRACE;
     if (morse_data_handler_priv != NULL)
     {
         if (morse_data_handler_priv->thread_id != 0)
         {
-            // all cleanup is done in this function so we can kill thread
-            // Windows was taking 30 seconds to stop without this
-            pthread_cancel(morse_data_handler_priv->thread_id);
+            int drain_ms = rig->private_addr->morse_close_drain_ms;
+            int waited;
+
+            // The thread sends what the radio still accepts and exits;
+            // the closer frees the queue only after join and under
+            // morse_fifo_mutex.  It must not be cancelled: it may be inside
+            // send_morse() holding the rig lock, which would then never be
+            // released.  Text queued just before the close gets a bounded
+            // time to reach the radio; after that the stop request makes a
+            // backend that is waiting for the radio return instead, so the
+            // join cannot hang on a radio that never takes more text.
+            for (waited = 0; waited < drain_ms; waited += 10)
+            {
+                if (__atomic_load_n(&morse_data_handler_priv->exited,
+                                    __ATOMIC_ACQUIRE))
+                {
+                    break;
+                }
+
+                hl_usleep(10 * 1000);
+            }
+
+            if (!__atomic_load_n(&morse_data_handler_priv->exited,
+                                 __ATOMIC_ACQUIRE))
+            {
+                rig_debug(RIG_DEBUG_WARN,
+                          "%s: queued Morse not sent within %d ms, giving up\n",
+                          __func__, drain_ms);
+                __atomic_store_n(&morse_data_handler_priv->give_up, 1,
+                                 __ATOMIC_RELEASE);
+                morse_stop_request(rig);
+            }
+
             int err = pthread_join(morse_data_handler_priv->thread_id, NULL);
 
             if (err)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: pthread_join error: %s\n", __func__,
-                          strerror(errno));
+                          strerror(err));
                 // just ignore the error
             }
 
@@ -8661,16 +9673,34 @@ static int morse_data_handler_stop(RIG *rig)
         rs->morse_data_handler_priv_data = NULL;
     }
 
+    pthread_mutex_lock(&priv->morse_fifo_mutex);
+    fifo = rs->fifo_morse;
+    rs->fifo_morse = NULL;
+    pthread_mutex_unlock(&priv->morse_fifo_mutex);
+
+    if (fifo != NULL)
+    {
+        destroyFIFO(fifo);
+        free(fifo);
+    }
+
     RETURNFUNC(RIG_OK);
 }
 
 static void *async_data_handler(void *arg)
 {
     struct async_data_handler_args_s *args = (struct async_data_handler_args_s *)
-            arg;
+        arg;
     RIG *rig = args->rig;
     unsigned char frame[MAX_FRAME_LENGTH];
     struct rig_state *rs = STATE(rig);
+    async_data_handler_priv_data *priv = rs->async_data_handler_priv_data;
+
+    /* First, as already this log line can reach an application's callback */
+    pthread_mutex_lock(&async_reader_lock);
+    priv->reader = pthread_self();
+    priv->reader_known = 1;
+    pthread_mutex_unlock(&async_reader_lock);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: Starting async data handler thread\n",
               __func__);
@@ -8679,7 +9709,7 @@ static void *async_data_handler(void *arg)
     // TODO: add initial support for async in Kenwood kenwood_transaction (+one) functions -> add transaction_active flag usage
     // TODO: add initial support for async in Yaesu newcat_get_cmd/set_cmd (+validate) functions -> add transaction_active flag usage
 
-    while (rs->async_data_handler_thread_run)
+    while (async_handler_is_running(rs))
     {
         int frame_length;
         int async_frame;
@@ -8692,8 +9722,7 @@ static void *async_data_handler(void *arg)
             // Timeouts occur always if there is nothing to receive, so they are not really errors in this case
             if (result != -RIG_ETIMEOUT)
             {
-                // TODO: it may be necessary to have mutex locking on transaction_active flag
-                if (rs->transaction_active)
+                if (rig_transaction_active(rs))
                 {
                     unsigned char data = (unsigned char) result;
                     write_block_sync_error(RIGPORT(rig), &data, 1);
@@ -8764,110 +9793,117 @@ static void *morse_data_handler(void *arg)
         (struct morse_data_handler_args_s *) arg;
     RIG *rig = args->rig;
     struct rig_state *rs = STATE(rig);
+    morse_data_handler_priv_data *priv = rs->morse_data_handler_priv_data;
     int result;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: Starting morse data handler thread\n",
               __func__);
 
-    if (rs->fifo_morse == NULL)
-    {
-        rs->fifo_morse = calloc(1, sizeof(FIFO_RIG));
-    }
-
-    initFIFO(rs->fifo_morse);
-
     char *c;
-    int qsize = rig->caps->morse_qsize; // if backend overrides qsize
-
-    if (qsize == 0) { qsize = 20; } // shortest length of any rig's CW morse capability
+    int qsize = morse_chunk_size(rig);
 
     c = calloc(1, qsize + 1);
 
-    while (rs->morse_data_handler_thread_run || (hl_peek(rs->fifo_morse) >= 0))
+    while (!__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE))
     {
-        int n = 0;
-        memset(c, 0, qsize);
+        /* Read before the queue: text queued before rig_close() cleared
+         * the flag is still taken, and then sent or dropped below. */
+        int running = morse_handler_is_running(rs);
+        int seq = 0;
+        int n = morse_take_queued(rig, c, qsize, &seq);
 
-        for (n = 0; n < qsize; n++)
+        if (n == 0)
         {
-            int d = hl_peek(rs->fifo_morse);
-
-            if (d < 0)
+            if (!running)
             {
                 break;
             }
 
-            d = hl_pop(rs->fifo_morse);
-            c[n] = (char) d;
+            hl_usleep(100 * 1000);
+            continue;
         }
 
-        if (n > 0)
-        {
 #if 0
 // this does not work well at all -- rigs do not queue keyspd so any change is immediate
 // don't know if we can ever implement this
-            char *p;
-            // if we have + or - we will adjust speed and send before/speed/after which hopefully works
-            // I suspect some rigs will change speed immediately and not wait for queued character to flush
-            morse_data_handler_priv_data *morse_data_handler_priv =
-                (morse_data_handler_priv_data *) rs->morse_data_handler_priv_data;
-            value_t keyspd;
-            keyspd.i = morse_data_handler_priv->keyspd;
+        char *p;
+        // if we have + or - we will adjust speed and send before/speed/after which hopefully works
+        // I suspect some rigs will change speed immediately and not wait for queued character to flush
+        morse_data_handler_priv_data *morse_data_handler_priv =
+            (morse_data_handler_priv_data *) rs->morse_data_handler_priv_data;
+        value_t keyspd;
+        keyspd.i = morse_data_handler_priv->keyspd;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                  keyspd.i);
+
+        if ((p = strchr(c, '+')) || (p = strchr(c, '-')))
+        {
+            HAMLIB_TRACE;
+            char spdchg = *p;
+            *p = 0;
+
+            if (strlen(c) > 0) { rig->caps->send_morse(rig, RIG_VFO_CURR, c); }
+
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                      keyspd.i);
+            keyspd.i += spdchg == '+' ? 5 : -5;
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
                       keyspd.i);
 
-            if ((p = strchr(c, '+')) || (p = strchr(c, '-')))
+            while (p[1] == '+' || p[1] == '-')
             {
                 HAMLIB_TRACE;
-                char spdchg = *p;
-                *p = 0;
-
-                if (strlen(c) > 0) { rig->caps->send_morse(rig, RIG_VFO_CURR, c); }
-
+                keyspd.i += p[1] == '+' ? 5 : -5;
                 rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
                           keyspd.i);
-                keyspd.i += spdchg == '+' ? 5 : -5;
-                rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                          keyspd.i);
-
-                while (p[1] == '+' || p[1] == '-')
-                {
-                    HAMLIB_TRACE;
-                    keyspd.i += p[1] == '+' ? 5 : -5;
-                    rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                              keyspd.i);
-                    p++;
-                }
-
                 p++;
-                rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
-                          keyspd.i);
-                rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD,  keyspd);
-                morse_data_handler_priv->keyspd = keyspd.i;
-                memmove(c, p, p - c + 1);
             }
+
+            p++;
+            rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): keyspd=%d\n", __func__, __LINE__,
+                      keyspd.i);
+            rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD,  keyspd);
+            morse_data_handler_priv->keyspd = keyspd.i;
+            memmove(c, p, p - c + 1);
+        }
 
 #endif
 
-            if (strlen(c) > 0)
+        if (strlen(c) > 0)
+        {
+            int nloops = 10;
+
+            morse_busy_store(rs, true);
+
+            if (morse_send_lock(rig, seq) != RIG_OK)
             {
-                int nloops = 10;
+                morse_busy_store(rs, false);
+                break;
+            }
 
-                morse_busy_store(rs, true);
-                rig_lock(rig, 1);        // Do the actual lockout
-
+            /* A stop, or a close that gave up on the queue, may have
+             * come while this text waited for the lock. */
+            if (__atomic_load_n(&priv->give_up, __ATOMIC_ACQUIRE)
+                    || rig_morse_abort_requested(rig))
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: dropped %d characters "
+                          "taken before a stop\n", __func__, n);
+            }
+            else
+            {
                 do
                 {
                     result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
 
                     if (result != RIG_OK)
                     {
-                        rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__, rigerror(result));
+                        rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__,
+                                  rigerror(result));
 
                         if (result == -RIG_EINVAL)
                         {
                             // severe error -- so flush it and stop
-                            resetFIFO(rs->fifo_morse);
+                            morse_empty_queue_unless_stopped(rig, seq);
                             nloops = 0;
                         }
 
@@ -8877,25 +9913,26 @@ static void *morse_data_handler(void *arg)
                     //wait_morse_ptt(rig, RIG_VFO_CURR);
 
                 }
-                while (result != RIG_OK && rs->fifo_morse->flush == 0 && --nloops > 0);
+                while (result != RIG_OK && !rig_morse_abort_requested(rig)
+                       && --nloops > 0);
+            }
 
-                rig_lock(rig, 0);
-                morse_busy_store(rs, false);
+            rig_lock(rig, 0);
+            morse_busy_store(rs, false);
 
-                if (nloops == 0)
-                {
-                    rig_debug(RIG_DEBUG_ERR, "%s: send_morse failed\n", __func__);
-                }
+            if (nloops == 0)
+            {
+                rig_debug(RIG_DEBUG_ERR, "%s: send_morse failed\n", __func__);
             }
         }
 
-        rs->fifo_morse->flush = 0; // reset flush flag
         hl_usleep(100 * 1000);
     }
 
     free(rs->fifo_morse);
     rs->fifo_morse = NULL;
     free(c);
+    __atomic_store_n(&priv->exited, 1, __ATOMIC_RELEASE);
 
     pthread_exit(NULL);
     return NULL;             // May get a warning if pthread_exit() has [[noreturn]]
@@ -8920,25 +9957,9 @@ extern int read_icom_frame(hamlib_port_t *p, const unsigned char rxbuffer[],
                            size_t rxbuffer_len);
 
 
-/**
- * \brief Send verbatim data
- *
- * \a reply_len should be max bytes expected + 1
- *
- * If \a term is NULL then will read \a reply_len bytes exactly and reply will not be '\0' terminated.
- * \param rig The rig handle
- * \param send The buffer containing the data to be sent
- * \param send_len The length of send buffer
- * \param reply The buffer that will contain the data to be received
- * \param reply_len The length of the reply buffer
- * \param term The optional 1-char string that will terminate the read
- *
- * \return the number of bytes read if the operation has been successful, otherwise
- * a negative value if an error occurred (in which case, cause is
- * set appropriately).
- */
-HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
-                                int send_len, unsigned char *reply, int reply_len, unsigned char *term)
+static int rig_send_raw_unlocked(RIG *rig, const unsigned char *send,
+                                 int send_len, unsigned char *reply, int reply_len, unsigned char *term,
+                                 int *write_result)
 {
     int nbytes;
     int retval;
@@ -8949,6 +9970,11 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
     ENTERFUNC;
 
     ELAPSED1;
+
+    if (reply != NULL && reply_len < 1)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: writing %d bytes\n", __func__, send_len);
 
@@ -8963,6 +9989,7 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
     else
     {
         retval = write_block(rp, send, send_len);
+        *write_result = retval;
 
         if (retval < 0)
         {
@@ -8974,7 +10001,26 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
 
     if (reply)
     {
-        unsigned char buf[200];
+        unsigned char stack_buf[200];
+        unsigned char *buf = stack_buf;
+        /* Detect terminated replies that fill the caller's buffer. */
+        size_t buf_len = (size_t)reply_len + 1;
+        int buffer_allocated = 0;
+
+        if (buf_len > sizeof(stack_buf))
+        {
+            buf = malloc(buf_len);
+
+            if (buf == NULL)
+            {
+                rig_flush_force(rp, 1);
+                set_transaction_inactive(rig);
+                ELAPSED2;
+                RETURNFUNC(-RIG_ENOMEM);
+            }
+
+            buffer_allocated = 1;
+        }
 
         if (simulate)
         {
@@ -9002,13 +10048,16 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
             else if (*term == 0xfd) // then we want an Icom frame
             {
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: reading icom frame\n", __func__);
-                retval = read_icom_frame(rp, buf, sizeof(buf));
+                /* all of the scratch buffer, so a frame too long for reply
+                 * is read to its end if it has at most 199 bytes */
+                retval = read_icom_frame(rp, buf,
+                                         buffer_allocated ? buf_len : sizeof(stack_buf));
             }
             else // we'll assume the provided terminator works
             {
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: reading frame terminated by 0x%x\n", __func__,
                           *term);
-                retval = read_string(rp, buf, sizeof(buf), (const char *)term,
+                retval = read_string(rp, buf, buf_len, (const char *)term,
                                      1, 0, 1);
             }
 
@@ -9017,6 +10066,8 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
                 rig_debug(RIG_DEBUG_ERR, "%s: read_string, result=%d\n", __func__, retval);
                 rig_flush_force(rp, 1);
                 set_transaction_inactive(rig);
+
+                if (buffer_allocated) { free(buf); }
                 ELAPSED2;
                 RETURNFUNC(retval);
             }
@@ -9029,12 +10080,16 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
                           __func__, reply_len, nbytes);
                 rig_flush_force(rp, 1);
                 set_transaction_inactive(rig);
+
+                if (buffer_allocated) { free(buf); }
                 ELAPSED2;
                 RETURNFUNC(-RIG_EINVAL);
             }
         }
 
         memcpy(reply, buf, nbytes);
+
+        if (buffer_allocated) { free(buf); }
     }
     else
     {
@@ -9050,6 +10105,54 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
     ELAPSED2;
 
     RETURNFUNC(nbytes >= 0 ? nbytes : -RIG_EPROTO);
+}
+
+/**
+ * \brief Send verbatim data
+ *
+ * \a reply_len should be max bytes expected + 1
+ *
+ * If \a term is NULL then will read \a reply_len bytes exactly and reply will not be '\0' terminated.
+ * \param rig The rig handle
+ * \param send The buffer containing the data to be sent
+ * \param send_len The length of send buffer
+ * \param reply The buffer that will contain the data to be received
+ * \param reply_len The length of the reply buffer
+ * \param term The optional 1-char string that will terminate the read
+ *
+ * \return the number of bytes read if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ */
+HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
+                                int send_len, unsigned char *reply, int reply_len,
+                                unsigned char *term)
+{
+    int retval = RIG_OK;
+    int write_result = RIG_OK;
+    rig_raw_complete_t complete = rig->private_addr->raw_complete;
+    rig_raw_prepare_t prepare = rig->private_addr->raw_prepare;
+
+    if (reply != NULL && reply_len < 1) { return -RIG_EINVAL; }
+
+    if (prepare || complete) { rig_lock(rig, 1); }
+
+    if (prepare) { retval = prepare(rig, send, send_len); }
+
+    if (retval == RIG_OK)
+    {
+        retval = rig_send_raw_unlocked(rig, send, send_len, reply, reply_len,
+                                       term, &write_result);
+
+        if (complete)
+        {
+            complete(rig, write_result);
+        }
+    }
+
+    if (prepare || complete) { rig_lock(rig, 0); }
+
+    return retval;
 }
 
 HAMLIB_EXPORT(int) rig_set_lock_mode(RIG *rig, int mode)

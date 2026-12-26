@@ -31,10 +31,15 @@
 #endif
 
 #include "stream_convert.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef HAVE_SAMPLERATE
+#include <samplerate.h>
+#endif
 
 /* The sample converters dereference multi-byte samples in host byte order and
  * perform no byte swapping, so the little-endian wire payload is only correct
@@ -118,12 +123,11 @@ static inline long scale_round_clamp(float v, float scale, long lo, long hi)
     return r;
 }
 
-
 /* ------------------------------------------------------------------ */
 /* Direct integer converters (fast path)                               */
 /* ------------------------------------------------------------------ */
 
-/* S8 -> S16: sign-extend and shift left 8 */
+/* S8 -> S16: sign-extend and scale by 256 */
 static void convert_s8_to_s16(const void *src, void *dst, size_t n)
 {
     const int8_t *s = src;
@@ -131,11 +135,11 @@ static void convert_s8_to_s16(const void *src, void *dst, size_t n)
 
     for (size_t i = 0; i < n; i++)
     {
-        d[i] = (int16_t)s[i] << 8;
+        d[i] = (int16_t)((int)s[i] * 256);
     }
 }
 
-/* U8 -> S16: subtract 128 offset, shift left 8 */
+/* U8 -> S16: subtract 128 offset, scale by 256 */
 static void convert_u8_to_s16(const void *src, void *dst, size_t n)
 {
     const uint8_t *s = src;
@@ -143,7 +147,7 @@ static void convert_u8_to_s16(const void *src, void *dst, size_t n)
 
     for (size_t i = 0; i < n; i++)
     {
-        d[i] = (int16_t)((int)s[i] - 128) << 8;
+        d[i] = (int16_t)(((int)s[i] - 128) * 256);
     }
 }
 
@@ -195,7 +199,7 @@ static void convert_cs8_to_cu8(const void *src, void *dst, size_t n)
     }
 }
 
-/* CU8 -> CS16: subtract 128, shift left 8 per component */
+/* CU8 -> CS16: subtract 128, scale by 256 per component */
 static void convert_cu8_to_cs16(const void *src, void *dst, size_t n)
 {
     const uint8_t *s = src;
@@ -203,11 +207,11 @@ static void convert_cu8_to_cs16(const void *src, void *dst, size_t n)
 
     for (size_t i = 0; i < 2 * n; i++)
     {
-        d[i] = (int16_t)((int)s[i] - 128) << 8;
+        d[i] = (int16_t)(((int)s[i] - 128) * 256);
     }
 }
 
-/* CS8 -> CS16: sign-extend and shift left 8 per component */
+/* CS8 -> CS16: sign-extend and scale by 256 per component */
 static void convert_cs8_to_cs16(const void *src, void *dst, size_t n)
 {
     const int8_t *s = src;
@@ -215,7 +219,7 @@ static void convert_cs8_to_cs16(const void *src, void *dst, size_t n)
 
     for (size_t i = 0; i < 2 * n; i++)
     {
-        d[i] = (int16_t)s[i] << 8;
+        d[i] = (int16_t)((int)s[i] * 256);
     }
 }
 
@@ -734,8 +738,26 @@ int rig_stream_convert_channels(const void *src, int src_channels,
 /* rig_stream_resample — sample rate conversion (requires libsamplerate) */
 /* ------------------------------------------------------------------ */
 
+int stream_conv_rate_supported(int src_rate, int dst_rate)
+{
+    if (src_rate <= 0 || dst_rate <= 0)
+    {
+        return 0;
+    }
+
+    if (src_rate == dst_rate)
+    {
+        return 1;
+    }
+
 #ifdef HAVE_SAMPLERATE
-#include <samplerate.h>
+    return src_is_valid_ratio((double)dst_rate / (double)src_rate);
+#else
+    return 0;
+#endif
+}
+
+#ifdef HAVE_SAMPLERATE
 
 /* Map Hamlib quality constants to libsamplerate converter types. */
 static int resample_converter_type(int quality)
@@ -803,9 +825,7 @@ int rig_stream_resample(const float *src, int src_rate,
 /* Persistent per-stream conversion context (stream_conv)              */
 /* ------------------------------------------------------------------ */
 
-/* Frames processed per pipeline pass; bounds the scratch buffers while
- * arbitrarily large writes stream through in slices. */
-#define STREAM_CONV_CHUNK_FRAMES 1024
+#define STREAM_CONV_MAX_SCRATCH_BYTES (16U * 1024U * 1024U)
 
 struct stream_conv
 {
@@ -820,6 +840,14 @@ struct stream_conv
     unsigned char *buf_a;           /* ping-pong scratch */
     unsigned char *buf_b;
     size_t buf_bytes;
+    const unsigned char *pending;   /* unaccepted bounded output in buf_a/buf_b */
+    size_t pending_bytes;
+    enum
+    {
+        STREAM_CONV_RUNNING,
+        STREAM_CONV_FINISHING,
+        STREAM_CONV_FINISHED
+    } state;
 #ifdef HAVE_SAMPLERATE
     SRC_STATE *src_state;           /* stateful resampler, NULL if no rate conv */
 #endif
@@ -875,9 +903,16 @@ int stream_conv_init(struct stream_conv **out,
                      rig_stream_format_t dst_fmt, int dst_rate, int dst_ch,
                      int is_iq, int quality)
 {
-    if (!out || src_rate <= 0 || dst_rate <= 0 || src_ch <= 0 || dst_ch <= 0)
+    if (!out)
     {
-        return -1;
+        return -RIG_EINVAL;
+    }
+
+    *out = NULL;
+
+    if (src_rate <= 0 || dst_rate <= 0 || src_ch <= 0 || dst_ch <= 0)
+    {
+        return -RIG_EINVAL;
     }
 
     int src_ss = rig_stream_format_sample_size(src_fmt);
@@ -885,23 +920,25 @@ int stream_conv_init(struct stream_conv **out,
 
     if (src_ss <= 0 || dst_ss <= 0)
     {
-        return -1;  /* compressed/unknown formats are not convertible */
+        return -RIG_EINVAL;
     }
 
-#ifndef HAVE_SAMPLERATE
-
-    if (src_rate != dst_rate)
+    if (!stream_conv_rate_supported(src_rate, dst_rate))
     {
-        return -1;  /* rate conversion requires libsamplerate */
+        return -RIG_EINVAL;
     }
 
-#endif
+    if (src_ch > INT_MAX / src_ss || dst_ch > INT_MAX / dst_ss
+            || (is_iq && src_rate != dst_rate && dst_ch > INT_MAX / 2))
+    {
+        return -RIG_EINVAL;
+    }
 
     struct stream_conv *c = calloc(1, sizeof(*c));
 
     if (!c)
     {
-        return -1;
+        return -RIG_ENOMEM;
     }
 
     c->src_fmt = src_fmt;
@@ -916,14 +953,10 @@ int stream_conv_init(struct stream_conv **out,
     c->pivot_fmt = is_iq ? RIG_STREAM_FORMAT_IQ_CF32
                    : RIG_STREAM_FORMAT_PCM_F32;
 
-    /* Output frames a full input chunk can produce (+margin for the
-     * resampler's internal state). Source selection keeps dst <= src rate,
-     * but size for either direction to stay safe. */
     double ratio = (double)dst_rate / (double)src_rate;
     c->out_cap_frames = (size_t)((double)STREAM_CONV_CHUNK_FRAMES
                                  * (ratio > 1.0 ? ratio : 1.0)) + 64;
 
-    /* Scratch sized for the widest stage across the whole pipeline. */
     int pivot_ss = rig_stream_format_sample_size(c->pivot_fmt);
     size_t worst_frame = (size_t)src_ch * src_ss;
 
@@ -942,16 +975,23 @@ int stream_conv_init(struct stream_conv **out,
         worst_frame = c->dst_frame_bytes;
     }
 
-    size_t worst_frames = STREAM_CONV_CHUNK_FRAMES > c->out_cap_frames
-                          ? STREAM_CONV_CHUNK_FRAMES : c->out_cap_frames;
-    c->buf_bytes = worst_frames * worst_frame;
+    size_t scratch_frames = STREAM_CONV_CHUNK_FRAMES > c->out_cap_frames
+                            ? STREAM_CONV_CHUNK_FRAMES : c->out_cap_frames;
+
+    if (worst_frame > STREAM_CONV_MAX_SCRATCH_BYTES / scratch_frames)
+    {
+        free(c);
+        return -RIG_EINVAL;
+    }
+
+    c->buf_bytes = scratch_frames * worst_frame;
     c->buf_a = malloc(c->buf_bytes);
     c->buf_b = malloc(c->buf_bytes);
 
     if (!c->buf_a || !c->buf_b)
     {
         stream_conv_free(c);
-        return -1;
+        return -RIG_ENOMEM;
     }
 
 #ifdef HAVE_SAMPLERATE
@@ -970,14 +1010,14 @@ int stream_conv_init(struct stream_conv **out,
         if (!c->src_state)
         {
             stream_conv_free(c);
-            return -1;
+            return -RIG_EINVAL;
         }
     }
 
 #endif
 
     *out = c;
-    return 0;
+    return RIG_OK;
 }
 
 void stream_conv_free(struct stream_conv *c)
@@ -1002,11 +1042,14 @@ void stream_conv_free(struct stream_conv *c)
 
 /* Convert one slice of in_frames source frames and deliver the result to
  * sink. Returns output bytes accepted by the sink, sets *out_bytes_total
- * to the bytes offered, or returns (size_t)-1 on conversion error. */
+ * to the bytes offered and *in_frames_used to the source frames consumed,
+ * or returns (size_t)-1 on conversion error. */
 static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
                              size_t in_frames, stream_conv_sink_fn sink,
-                             void *ctx, size_t *out_bytes_total)
+                             void *ctx, size_t *out_bytes_total,
+                             size_t *in_frames_used, int retain_suffix)
 {
+    *in_frames_used = in_frames;
     /* Ping-pong: each stage reads cur and writes other, then swaps. The
      * external input is never written, so the first stage lands in buf_a. */
     const unsigned char *cur = in;
@@ -1020,7 +1063,7 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
     {
         if (conv_channel_map(c, cur, other, frames) != 0)
         {
-            return (size_t)-1;
+            return (size_t) -1;
         }
 
         cur = other;
@@ -1042,7 +1085,7 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
         if (rig_stream_convert(cur, cur_fmt, other, target,
                                nsamp, conv_ch) != 0)
         {
-            return (size_t)-1;
+            return (size_t) -1;
         }
 
         cur = other;
@@ -1067,9 +1110,10 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
 
         if (src_process(c->src_state, &data) != 0)
         {
-            return (size_t)-1;
+            return (size_t) -1;
         }
 
+        *in_frames_used = (size_t)data.input_frames_used;
         cur = other;
         other = (other == c->buf_a) ? c->buf_b : c->buf_a;
         frames = (size_t)data.output_frames_gen;
@@ -1083,7 +1127,7 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
             if (rig_stream_convert(cur, cur_fmt, other, c->dst_fmt,
                                    nsamp, conv_ch) != 0)
             {
-                return (size_t)-1;
+                return (size_t) -1;
             }
 
             cur = other;
@@ -1100,15 +1144,88 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
         return 0;  /* resampler primed but produced nothing yet */
     }
 
-    return sink(ctx, cur, out_bytes);
+    size_t accepted = sink(ctx, cur, out_bytes);
+
+    if (retain_suffix && accepted < out_bytes)
+    {
+        if (cur != c->buf_a && cur != c->buf_b)
+        {
+            memcpy(c->buf_a, cur, out_bytes);
+            cur = c->buf_a;
+        }
+
+        c->pending = cur + accepted;
+        c->pending_bytes = out_bytes - accepted;
+    }
+
+    return accepted;
 }
 
-ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
-                            size_t len, stream_conv_sink_fn sink, void *ctx)
+int stream_conv_is_finishing(const struct stream_conv *c)
 {
-    if (!c || !buf || !sink || len % c->src_frame_bytes != 0)
+    return c && c->state == STREAM_CONV_FINISHING;
+}
+
+size_t stream_conv_pending_frames(const struct stream_conv *c)
+{
+    return c ? c->pending_bytes / (size_t)c->dst_frame_bytes : 0;
+}
+
+int stream_conv_flush_pending(struct stream_conv *c, stream_conv_sink_fn sink,
+                              void *ctx)
+{
+    if (!c || !sink)
+    {
+        return 0;
+    }
+
+    if (c->pending_bytes > 0)
+    {
+        size_t n = sink(ctx, c->pending, c->pending_bytes);
+
+        if (n > c->pending_bytes)
+        {
+            n = c->pending_bytes;
+        }
+
+        c->pending += n;
+        c->pending_bytes -= n;
+    }
+
+    return c->pending_bytes != 0;
+}
+
+static ssize_t conv_process(struct stream_conv *c, const void *buf, size_t len,
+                            stream_conv_sink_fn sink, void *ctx,
+                            int retain_suffix)
+{
+    if (!c || !buf || !sink || stream_conv_is_finishing(c)
+            || len % c->src_frame_bytes != 0)
     {
         return -1;
+    }
+
+    if (len == 0)
+    {
+        return 0;
+    }
+
+    if (c->state == STREAM_CONV_FINISHED)
+    {
+#ifdef HAVE_SAMPLERATE
+
+        if (c->src_state && src_reset(c->src_state) != 0)
+        {
+            return -1;
+        }
+
+#endif
+        c->state = STREAM_CONV_RUNNING;
+    }
+
+    if (retain_suffix && stream_conv_flush_pending(c, sink, ctx))
+    {
+        return 0;
     }
 
     const unsigned char *in = buf;
@@ -1120,28 +1237,123 @@ ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
         size_t slice = frames_left > STREAM_CONV_CHUNK_FRAMES
                        ? STREAM_CONV_CHUNK_FRAMES : frames_left;
         size_t offered = 0;
-        size_t accepted = conv_run_slice(c, in, slice, sink, ctx, &offered);
+        size_t used = 0;
+        size_t accepted = conv_run_slice(c, in, slice, sink, ctx, &offered,
+                                         &used, retain_suffix);
 
-        if (accepted == (size_t)-1)
+        if (accepted == (size_t) -1)
         {
             return -1;
         }
 
         if (accepted < offered)
         {
-            /* Sink stopped early (ring full / timeout): credit the input
-             * proportionally so the caller can report partial progress. */
-            consumed_frames += offered != 0
-                               ? slice * accepted / offered : 0;
+            consumed_frames += retain_suffix ? used
+                               : (uint64_t)used * accepted / offered;
             return (ssize_t)(consumed_frames * c->src_frame_bytes);
         }
 
-        consumed_frames += slice;
-        in += slice * c->src_frame_bytes;
-        frames_left -= slice;
+        consumed_frames += used;
+        in += used * c->src_frame_bytes;
+        frames_left -= used;
+
+        if (used == 0 && offered == 0)
+        {
+            break;
+        }
     }
 
     return (ssize_t)(consumed_frames * c->src_frame_bytes);
 }
 
+ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
+                            size_t len, stream_conv_sink_fn sink, void *ctx)
+{
+    return conv_process(c, buf, len, sink, ctx, 0);
+}
 
+ssize_t stream_conv_process_bounded(struct stream_conv *c, const void *buf,
+                                    size_t len, stream_conv_sink_fn sink,
+                                    void *ctx)
+{
+    return conv_process(c, buf, len, sink, ctx, 1);
+}
+
+int stream_conv_finish(struct stream_conv *c,
+                       stream_conv_sink_fn sink, void *ctx)
+{
+    if (!c || !sink)
+    {
+        return -1;
+    }
+
+    if (c->state == STREAM_CONV_FINISHED)
+    {
+        return 0;
+    }
+
+    c->state = STREAM_CONV_FINISHING;
+
+    if (stream_conv_flush_pending(c, sink, ctx))
+    {
+        return 1;
+    }
+
+#ifdef HAVE_SAMPLERATE
+
+    if (c->src_state)
+    {
+        for (;;)
+        {
+            SRC_DATA data = { 0 };
+            data.data_in = (float *)c->buf_b;
+            data.data_out = (float *)c->buf_a;
+            data.output_frames = (long)c->out_cap_frames;
+            data.src_ratio = (double)c->dst_rate / (double)c->src_rate;
+            data.end_of_input = 1;
+
+            if (src_process(c->src_state, &data) != 0)
+            {
+                return -1;
+            }
+
+            if (data.output_frames_gen == 0)
+            {
+                break;
+            }
+
+            size_t frames = (size_t)data.output_frames_gen;
+            const unsigned char *output = c->buf_a;
+
+            if (c->dst_fmt != c->pivot_fmt)
+            {
+                size_t nsamp = c->is_iq ? frames * c->dst_ch : frames;
+                int conv_ch = c->is_iq ? 1 : c->dst_ch;
+
+                if (rig_stream_convert(c->buf_a, c->pivot_fmt,
+                                       c->buf_b, c->dst_fmt,
+                                       nsamp, conv_ch) != 0)
+                {
+                    return -1;
+                }
+
+                output = c->buf_b;
+            }
+
+            c->pending = output;
+            c->pending_bytes = frames * c->dst_frame_bytes;
+
+            if (stream_conv_flush_pending(c, sink, ctx))
+            {
+                return 1;
+            }
+        }
+    }
+
+#else
+    (void)ctx;
+#endif /* HAVE_SAMPLERATE */
+
+    c->state = STREAM_CONV_FINISHED;
+    return 0;
+}

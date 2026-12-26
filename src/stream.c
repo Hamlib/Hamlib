@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <errno.h>
 #include <math.h>
 #include <time.h>
@@ -65,22 +66,38 @@ int rig_stream_state_init(struct rig_stream_state **state)
 }
 
 
+/* Caller holds stream->ringbuf.lock. Invoke the backend's cooperative
+ * cancellation hook at most once on the first terminal transition so late
+ * failures cannot touch backend_priv while stream_close() tears it down. */
+static void stream_cancel_locked(struct rig_stream *stream)
+{
+    void (*cancel)(struct rig_stream *) = stream->cancel;
+    stream->cancel = NULL;
+
+    if (cancel)
+    {
+        cancel(stream);
+    }
+}
+
 /* Quiescent teardown of a single stream that the caller has already removed
- * from the registry. Marks it closing, wakes and waits out any blocked
- * rig_stream_read()/rig_stream_wait_write_status() caller, runs the backend
- * close hook (which joins the backend I/O thread), then destroys the ring and
- * condvars and frees the stream. The backend hook runs with no lock held. */
-static void stream_teardown(struct rig_stream_state *ss,
-                            struct rig_stream *stream)
+ * from the registry. Marks it closing, runs any backend cancel hook, wakes
+ * and waits out any blocked rig_stream_read()/rig_stream_wait_write_status()
+ * caller, runs the backend close hook (which joins the backend I/O thread),
+ * then destroys the ring and condvars and frees the stream. The backend close
+ * hook runs with no lock held. */
+static int stream_teardown(struct rig_stream_state *ss,
+                           struct rig_stream *stream)
 {
     if (!stream)
     {
-        return;
+        return RIG_OK;
     }
 
     pthread_mutex_lock(&stream->ringbuf.lock);
     stream->active = 0;
     stream->ringbuf.closing = 1;
+    stream_cancel_locked(stream);
     stream->write_event_closing = 1;
     pthread_cond_broadcast(&stream->ringbuf.data_available);
     pthread_cond_broadcast(&stream->write_event_available);
@@ -105,15 +122,18 @@ static void stream_teardown(struct rig_stream_state *ss,
 
     pthread_mutex_unlock(&ss->stream_mutex);
 
+    int ret = RIG_OK;
+
     if (stream->rig && stream->rig->caps->stream_close)
     {
-        stream->rig->caps->stream_close(stream->rig, stream);
+        ret = stream->rig->caps->stream_close(stream->rig, stream);
     }
 
     stream_ringbuf_destroy(&stream->ringbuf);
     stream_write_event_destroy(stream);
     stream_conv_free(stream->conv);
     free(stream);
+    return ret;
 }
 
 
@@ -135,7 +155,13 @@ void rig_stream_state_cleanup(struct rig_stream_state *state)
 
             if (s)
             {
-                stream_teardown(state, s);
+                int ret = stream_teardown(state, s);
+
+                if (ret != RIG_OK)
+                {
+                    rig_debug(RIG_DEBUG_WARN, "%s: stream close failed: %s\n",
+                              __func__, rigerror(ret));
+                }
             }
         }
     }
@@ -169,23 +195,30 @@ static size_t default_buffer_size(rig_stream_type_t type)
 }
 
 
-/* Bytes per frame (all channels) for buffer_duration_ms sizing. Compressed
- * formats have no fixed sample size, so they fall back to a generous 4-byte
- * estimate to keep the duration-based ring comfortably sized. */
-static int stream_format_bytes_per_frame(rig_stream_format_t fmt, int channels)
+/* Resolve fixed-width frame sizing and distinguish opaque codec payloads. */
+static int stream_frame_geometry(rig_stream_format_t format, int channels,
+                                 int *frame_bytes, int *is_codec)
 {
-    if (channels <= 0)
+    if (!frame_bytes || !is_codec || channels <= 0)
     {
-        return 0;
+        return -RIG_EINVAL;
     }
 
-    int sample_size = rig_stream_format_sample_size(fmt);
+    int sample_size = rig_stream_format_sample_size(format);
 
-    return sample_size > 0 ? sample_size * channels : 4 * channels;
+    if (sample_size > 0 && channels > INT_MAX / sample_size)
+    {
+        return -RIG_EINVAL;
+    }
+
+    *frame_bytes = sample_size > 0 ? sample_size * channels : 0;
+    *is_codec = format != 0 && sample_size == 0;
+    return RIG_OK;
 }
 
 
-static size_t buffer_size_from_config(const struct rig_stream_config *config)
+static int buffer_size_from_config(const struct rig_stream_config *config,
+                                   int frame_bytes, size_t *result)
 {
     size_t buf_size = config->buffer_bytes;
     unsigned int duration_ms = config->buffer_duration_ms;
@@ -203,10 +236,15 @@ static size_t buffer_size_from_config(const struct rig_stream_config *config)
 
     if (buf_size == 0 && duration_ms > 0)
     {
-        int bpf = stream_format_bytes_per_frame(config->format,
-                                                config->channels);
-        uint64_t bytes = (uint64_t)config->sample_rate * (uint64_t)bpf
-                         * (uint64_t)duration_ms / 1000ULL;
+        uint64_t bytes_per_second = (uint64_t)config->sample_rate
+                                    * (uint64_t)frame_bytes;
+
+        if (bytes_per_second > UINT64_MAX / (uint64_t)duration_ms)
+        {
+            return -RIG_EINVAL;
+        }
+
+        uint64_t bytes = bytes_per_second * (uint64_t)duration_ms / 1000ULL;
 
         if (bytes == 0)
         {
@@ -215,7 +253,7 @@ static size_t buffer_size_from_config(const struct rig_stream_config *config)
 
         if (bytes > (uint64_t)SIZE_MAX)
         {
-            bytes = SIZE_MAX;
+            return -RIG_EINVAL;
         }
 
         buf_size = (size_t)bytes;
@@ -226,7 +264,8 @@ static size_t buffer_size_from_config(const struct rig_stream_config *config)
         buf_size = default_buffer_size(config->type);
     }
 
-    return buf_size;
+    *result = buf_size;
+    return RIG_OK;
 }
 
 
@@ -331,11 +370,6 @@ static const int stream_curated_rates[] =
 #define STREAM_MAX_DECIM_FACTOR 10
 #endif
 
-static int stream_type_is_iq_type(rig_stream_type_t type)
-{
-    return type == RIG_STREAM_TYPE_IQ_RX || type == RIG_STREAM_TYPE_IQ_TX;
-}
-
 #ifdef HAVE_SAMPLERATE
 /* Append rate to a 0-terminated list if absent and there is room; the
  * caller adds in priority order, so on overflow the least useful entries
@@ -373,6 +407,9 @@ static int stream_rate_list_max(const int *rates)
 
     return max;
 }
+
+static int stream_rate_source(const int *native_rates, int requested_rate,
+                              int is_rx);
 
 #endif /* HAVE_SAMPLERATE */
 
@@ -425,7 +462,7 @@ static void chan_list_add(int *list, int count)
 static void stream_derive_caps(struct rig_stream_caps *dst,
                                const struct rig_stream_caps *src)
 {
-    int is_iq = stream_type_is_iq_type(src->type);
+    int is_iq = stream_type_is_iq(src->type);
 
     *dst = *src;
 
@@ -493,22 +530,25 @@ static void stream_derive_caps(struct rig_stream_caps *dst,
     }
 
 #ifdef HAVE_SAMPLERATE
-    /* Rates (resampler built): native, then curated standards, then
-     * integer divisions of each native rate (factors 2..10, exact results
-     * only) — in that priority order, deduplicated, ascending. This list
-     * is discoverability; acceptance at open is rule-based. Audio may go
-     * up to the largest native rate, I/Q only strictly below it
-     * (downward-only: the I/Q sample rate is the represented bandwidth).
+    /* Rates (resampler built): native, then reachable curated standards,
+     * then integer divisions of each native rate (factors 2..10, exact
+     * results only) — in that priority order, deduplicated, ascending. This
+     * list is discoverability; acceptance at open is rule-based. RX stays
+     * bounded by native bandwidth; TX may downsample a higher app rate.
      * Without the resampler the effective rates equal the native rates. */
     {
         int native_max = stream_rate_list_max(src->sample_rates);
+        int is_rx = stream_type_is_rx(src->type);
         int n;
 
         for (int i = 0; stream_curated_rates[i] != 0; i++)
         {
             int r = stream_curated_rates[i];
+            int native_rate = stream_rate_source(src->sample_rates, r, is_rx);
 
-            if ((is_iq && r < native_max) || (!is_iq && r <= native_max))
+            if ((!is_rx || (is_iq ? r < native_max : r <= native_max))
+                    && native_rate > 0
+                    && stream_conv_rate_supported(native_rate, r))
             {
                 stream_rate_list_add(dst->sample_rates, r);
             }
@@ -815,29 +855,32 @@ static int caps_rate_native(const struct rig_stream_caps *caps, int rate)
     return rate_in_list(caps->sample_rates, rate);
 }
 
-
 #ifdef HAVE_SAMPLERATE
-/* Smallest native rate >= rate (the cheapest downconversion source), or 0
- * when the request exceeds every native rate — the effective set is
- * bounded by the largest native rate for audio and I/Q alike. */
-static int caps_rate_source(const struct rig_stream_caps *caps, int rate)
+/* Prefer the smallest native rate at or above the request. TX may instead
+ * use the largest native rate below it, preserving the most bandwidth. */
+static int stream_rate_source(const int *native_rates, int requested_rate,
+                              int is_rx)
 {
     int best = 0;
+    int largest = 0;
 
     for (int i = 0; i < HAMLIB_MAX_STREAM_RATES
-            && caps->sample_rates[i] != 0; i++)
+            && native_rates[i] != 0; i++)
     {
-        int r = caps->sample_rates[i];
+        int rate = native_rates[i];
 
-        if (r >= rate && (best == 0 || r < best))
+        if (rate > largest) { largest = rate; }
+
+        if (rate >= requested_rate && (best == 0 || rate < best))
         {
-            best = r;
+            best = rate;
         }
     }
 
-    return best;
+    return best ? best : is_rx ? 0 : largest;
 }
 #endif
+
 
 /* Resolution for a pre-derived caps entry (native_formats set — a relaying
  * backend such as netrigctl): conversion happens on the far side of the
@@ -938,8 +981,7 @@ static int resolve_stream_source(const struct rig_stream_config *config,
                                  struct rig_stream_config *backend_cfg,
                                  int *conversions)
 {
-    int is_iq = config->type == RIG_STREAM_TYPE_IQ_RX
-                || config->type == RIG_STREAM_TYPE_IQ_TX;
+    int is_iq = stream_type_is_iq(config->type);
     rig_stream_format_t family = is_iq ? STREAM_IQ_FORMAT_MASK
                                  : STREAM_PCM_FORMAT_MASK;
     int conv = RIG_STREAM_CONV_NONE;
@@ -1046,19 +1088,29 @@ static int resolve_stream_source(const struct rig_stream_config *config,
         return RIG_OK;    /* conv stays RIG_STREAM_CONV_NONE */
     }
 
-    /* Rate: native, or (resampler built) any rate up to the largest
-     * native rate — audio and I/Q alike; I/Q upsampling beyond the
-     * hardware is impossible by this bound (sample rate = bandwidth). */
+    /* RX cannot acquire bandwidth above the native ceiling. TX can submit
+     * a higher-rate waveform for downsampling to the backend's rate. */
     if (!caps_rate_native(caps, config->sample_rate))
     {
 #ifdef HAVE_SAMPLERATE
-        int src_rate = caps_rate_source(caps, config->sample_rate);
+        int src_rate = stream_rate_source(caps->sample_rates,
+                                          config->sample_rate,
+                                          stream_type_is_rx(config->type));
 
         if (src_rate <= 0)
         {
             rig_debug(RIG_DEBUG_ERR,
                       "%s: rate %d exceeds the largest native rate\n",
                       __func__, config->sample_rate);
+            return -RIG_EINVAL;
+        }
+
+        if (!stream_conv_rate_supported(src_rate, config->sample_rate))
+        {
+            rig_debug(RIG_DEBUG_ERR,
+                      "%s: rate conversion %d <-> %d exceeds the "
+                      "resampler ratio limit\n",
+                      __func__, config->sample_rate, src_rate);
             return -RIG_EINVAL;
         }
 
@@ -1218,6 +1270,71 @@ int HAMLIB_API rig_stream_open(RIG *rig,
         }
     }
 
+    /* The ring buffer holds the consumer's format: the client's request on
+     * RX, the backend-native side on TX. Validate all derived sizes before
+     * allocating conversion state or consuming a stream ID. */
+    int is_rx = stream_type_is_rx(config->type);
+    const struct rig_stream_config *ring_cfg = is_rx ? config : &backend_cfg;
+    int frame_bytes;
+    int is_codec;
+    int geometry_ret = stream_frame_geometry(ring_cfg->format,
+        ring_cfg->channels, &frame_bytes, &is_codec);
+
+    if (geometry_ret != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: stream frame geometry exceeds supported limits\n",
+                  __func__);
+        return geometry_ret;
+    }
+
+    int max_payload = stream_max_payload_from_mtu(config->mtu, frame_bytes);
+    size_t buf_size;
+
+    /* Codec rings hold framed records: budget one maximum-size record per
+     * 10 ms, the shortest assumed codec cadence, rather than PCM bytes. */
+    if (is_codec && ring_cfg->buffer_bytes == 0)
+    {
+        unsigned int dur_ms = ring_cfg->buffer_duration_ms > 0
+                              ? ring_cfg->buffer_duration_ms
+                              : RIG_STREAM_AUDIO_BUF_DEFAULT_MS;
+        uint64_t slots = ((uint64_t)dur_ms + 9ULL) / 10ULL;
+        size_t slot_bytes = (size_t)max_payload + STREAM_CODEC_REC_HDR_SIZE;
+
+        if (slots > SIZE_MAX / slot_bytes)
+        {
+            return -RIG_EINVAL;
+        }
+
+        buf_size = (size_t)slots * slot_bytes;
+
+        if (buf_size < 4096)
+        {
+            buf_size = 4096;
+        }
+    }
+    else
+    {
+        int size_ret = buffer_size_from_config(ring_cfg, frame_bytes,
+                                               &buf_size);
+
+        if (size_ret != RIG_OK)
+        {
+            return size_ret;
+        }
+    }
+
+    if (!is_codec && frame_bytes > 0 && buf_size < (size_t)frame_bytes)
+    {
+        /* A raw-sample ring must hold at least one complete frame. */
+        buf_size = (size_t)frame_bytes;
+    }
+
+    if (buf_size > STREAM_RINGBUF_MAX_CAPACITY)
+    {
+        return -RIG_EINVAL;
+    }
+
     struct rig_stream_state *ss = get_stream_state(rig);
 
     if (!ss)
@@ -1304,26 +1421,15 @@ int HAMLIB_API rig_stream_open(RIG *rig,
     s->backend_config = backend_cfg;
     s->conversions = conversions;
 
-    /* The ring buffer holds the CONSUMER's format: the client's request on
-     * RX, the backend-native side on TX. */
-    int is_rx = config->type == RIG_STREAM_TYPE_AUDIO_RX
-                || config->type == RIG_STREAM_TYPE_IQ_RX;
-    const struct rig_stream_config *ring_cfg = is_rx ? config
-                                               : &s->backend_config;
-
     /* Bytes per frame for producer-index accounting; 0 for compressed
      * formats. A codec (compressed) stream's ring carries length-prefixed
      * codec-frame records instead of raw bytes; its producer index is the
      * decoded-sample position accumulated from frame durations. */
-    {
-        int sample_size = rig_stream_format_sample_size(ring_cfg->format);
-        int channels = ring_cfg->channels > 0 ? ring_cfg->channels : 1;
-        s->frame_bytes = sample_size > 0 ? sample_size * channels : 0;
-        s->is_codec = ring_cfg->format != 0 && sample_size == 0;
-    }
+    s->frame_bytes = frame_bytes;
+    s->is_codec = is_codec;
 
     /* Effective sender payload budget from the configured (clamped) MTU. */
-    s->max_payload = stream_max_payload_from_mtu(config->mtu, s->frame_bytes);
+    s->max_payload = max_payload;
 
     s->caps_flags = found_caps->caps_flags;
     s->tx_horizon_ms = found_caps->tx_schedule_horizon_ms;
@@ -1336,75 +1442,30 @@ int HAMLIB_API rig_stream_open(RIG *rig,
      * reported), so no local pipeline is installed for it. */
     if (conversions != RIG_STREAM_CONV_NONE && found_caps->native_formats == 0)
     {
-        int is_iq = config->type == RIG_STREAM_TYPE_IQ_RX
-                    || config->type == RIG_STREAM_TYPE_IQ_TX;
+        int is_iq = stream_type_is_iq(config->type);
         int quality = stream_resample_quality(rig);
-        int conv_ret;
+        const struct rig_stream_config *src_cfg = is_rx ? &backend_cfg
+                : config;
+        const struct rig_stream_config *dst_cfg = is_rx ? config
+                : &backend_cfg;
+        int conv_ret = stream_conv_init(&s->conv,
+                                        src_cfg->format,
+                                        src_cfg->sample_rate,
+                                        src_cfg->channels,
+                                        dst_cfg->format,
+                                        dst_cfg->sample_rate,
+                                        dst_cfg->channels, is_iq, quality);
 
-        if (is_rx)
-        {
-            conv_ret = stream_conv_init(&s->conv,
-                                        backend_cfg.format,
-                                        backend_cfg.sample_rate,
-                                        backend_cfg.channels,
-                                        config->format,
-                                        config->sample_rate,
-                                        config->channels, is_iq, quality);
-        }
-        else
-        {
-            conv_ret = stream_conv_init(&s->conv,
-                                        config->format,
-                                        config->sample_rate,
-                                        config->channels,
-                                        backend_cfg.format,
-                                        backend_cfg.sample_rate,
-                                        backend_cfg.channels, is_iq, quality);
-        }
-
-        if (conv_ret != 0)
+        if (conv_ret != RIG_OK)
         {
             rig_debug(RIG_DEBUG_ERR,
                       "%s: conversion pipeline init failed (0x%x)\n",
                       __func__, conversions);
             free(s);
             pthread_mutex_unlock(&ss->stream_mutex);
-            return -RIG_ENOMEM;
+            return conv_ret;
         }
     }
-
-    /* Initialize ring buffer. A codec ring is sized from the buffer
-     * duration as a worst case — one max_payload frame per 10 ms (the
-     * assumed shortest codec cadence) plus record headers — because the
-     * sample-rate math of buffer_size_from_config() has no meaning for
-     * compressed payloads. buffer_bytes still wins verbatim. */
-    size_t buf_size;
-
-    if (s->is_codec && ring_cfg->buffer_bytes == 0)
-    {
-        unsigned int dur_ms = ring_cfg->buffer_duration_ms > 0
-                              ? ring_cfg->buffer_duration_ms
-                              : RIG_STREAM_AUDIO_BUF_DEFAULT_MS;
-        size_t slots = (dur_ms + 9) / 10;
-
-        if (slots < 1)
-        {
-            slots = 1;
-        }
-
-        buf_size = slots * ((size_t)s->max_payload
-                            + STREAM_CODEC_REC_HDR_SIZE);
-
-        if (buf_size < 4096)
-        {
-            buf_size = 4096;
-        }
-    }
-    else
-    {
-        buf_size = buffer_size_from_config(ring_cfg);
-    }
-
 
     if (stream_ringbuf_init(&s->ringbuf, buf_size) != 0)
     {
@@ -1456,7 +1517,19 @@ static size_t conv_ring_sink(void *ctx, const void *buf, size_t len)
 {
     struct rig_stream *s = ctx;
 
-    return stream_ringbuf_write(&s->ringbuf, buf, len);
+    stream_ringbuf_write(&s->ringbuf, buf, len);
+
+    /* The overwrite ring consumes the full producer span even when only its
+     * last capacity bytes remain readable. */
+    return len;
+}
+
+static size_t conv_tx_ring_sink_locked(void *ctx, const void *buf, size_t len)
+{
+    struct rig_stream *s = ctx;
+
+    return stream_ringbuf_write_bounded_locked(&s->ringbuf, buf, len,
+            (size_t)s->frame_bytes);
 }
 
 size_t stream_backend_write(struct rig_stream *stream, const void *buf,
@@ -1472,6 +1545,14 @@ size_t stream_backend_write(struct rig_stream *stream, const void *buf,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: codec stream requires stream_backend_write_frame()\n",
                   __func__);
+        return 0;
+    }
+
+    /* A failed stream's source is gone by definition: nothing produced after
+     * the failure is accepted, so readers can drain to the end and see
+     * -RIG_EIO even from a producer that has not stopped yet. */
+    if (stream_is_failed(stream))
+    {
         return 0;
     }
 
@@ -1517,7 +1598,8 @@ static void codec_rec_unpack(const uint8_t *hdr, uint16_t *len,
 static ssize_t codec_produce(struct rig_stream *stream, const void *buf,
                              size_t len, uint32_t duration_samples,
                              int have_index, uint64_t start_index,
-                             int account_drop)
+                             int account_drop,
+                             struct rig_stream_tx_target *target)
 {
     if (!stream || !buf)
     {
@@ -1540,13 +1622,27 @@ static ssize_t codec_produce(struct rig_stream *stream, const void *buf,
         return -RIG_EINVAL;
     }
 
+    pthread_mutex_lock(&stream->ringbuf.lock);
+
+    if (stream->ringbuf.closing)
+    {
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+        return account_drop ? 0 : -RIG_ENAVAIL;
+    }
+
+    if (!account_drop && stream->ringbuf.failed)
+    {
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+        return -RIG_EIO;
+    }
+
+    uint64_t idx = have_index ? start_index : stream->codec_pos;
+
     /* Muted RX producer: discard, but keep the index advancing so the
      * position stays truthful when unmuted. */
     if (stream->muted)
     {
-        pthread_mutex_lock(&stream->ringbuf.lock);
-        stream->codec_pos = (have_index ? start_index : stream->codec_pos)
-                            + duration_samples;
+        stream->codec_pos = idx + duration_samples;
         pthread_mutex_unlock(&stream->ringbuf.lock);
         return (ssize_t)len;
     }
@@ -1554,16 +1650,11 @@ static ssize_t codec_produce(struct rig_stream *stream, const void *buf,
     uint8_t hdr[STREAM_CODEC_REC_HDR_SIZE];
     size_t stored;
 
-    pthread_mutex_lock(&stream->ringbuf.lock);
-    uint64_t idx = have_index ? start_index : stream->codec_pos;
-    pthread_mutex_unlock(&stream->ringbuf.lock);
-
     codec_rec_pack(hdr, (uint16_t)len, (uint16_t)duration_samples, idx);
 
-    stored = stream_ringbuf_write_record(&stream->ringbuf,
-                                         hdr, sizeof(hdr), buf, len);
-
-    pthread_mutex_lock(&stream->ringbuf.lock);
+    /* Readers must observe the frame and its accounting together. */
+    stored = stream_ringbuf_write_record_locked(&stream->ringbuf,
+        hdr, sizeof(hdr), buf, len);
 
     if (stored == 0 && !account_drop)
     {
@@ -1589,6 +1680,12 @@ static ssize_t codec_produce(struct rig_stream *stream, const void *buf,
     if (stored != 0)
     {
         stream->codec_frames++;
+
+        if (target)
+        {
+            target->sample_index = idx;
+            stream_push_tx_target_locked(stream, target);
+        }
     }
 
     stream->codec_pos = idx + duration_samples;
@@ -1601,7 +1698,13 @@ ssize_t stream_backend_write_frame(struct rig_stream *stream,
                                    const void *buf, size_t len,
                                    uint32_t duration_samples)
 {
-    return codec_produce(stream, buf, len, duration_samples, 0, 0, 1);
+    /* As stream_backend_write(): nothing enters a failed stream. */
+    if (stream && stream_is_failed(stream))
+    {
+        return 0;
+    }
+
+    return codec_produce(stream, buf, len, duration_samples, 0, 0, 1, NULL);
 }
 
 ssize_t stream_backend_write_frame_indexed(struct rig_stream *stream,
@@ -1609,8 +1712,13 @@ ssize_t stream_backend_write_frame_indexed(struct rig_stream *stream,
                                            uint32_t duration_samples,
                                            uint64_t start_index)
 {
+    if (stream && stream_is_failed(stream))
+    {
+        return 0;
+    }
+
     return codec_produce(stream, buf, len, duration_samples, 1, start_index,
-                         1);
+                         1, NULL);
 }
 
 /* Dequeue one whole codec-frame record under a single lock hold. cap too
@@ -1678,8 +1786,11 @@ int stream_backend_read_frame(struct rig_stream *stream, void *buf,
 
     if (stream_ringbuf_wait_data_locked(rb, timeout_ms) < 0)
     {
+        /* A dead application-side producer is not a late one. */
+        int ret = (rb->failed && !rb->closing) ? -RIG_EIO : -RIG_ETIMEOUT;
+
         pthread_mutex_unlock(&rb->lock);
-        return -RIG_ETIMEOUT;
+        return ret;
     }
 
     int ret = codec_consume_locked(stream, buf, cap, len,
@@ -1771,14 +1882,33 @@ int HAMLIB_API rig_stream_close(RIG *rig, rig_stream_t *stream)
         return -RIG_EINVAL;
     }
 
-    stream_teardown(ss, stream);
-    return RIG_OK;
+    return stream_teardown(ss, stream);
 }
 
 
 /* ------------------------------------------------------------------ */
 /* rig_stream_read                                                     */
 /* ------------------------------------------------------------------ */
+
+/* The one mapping from ring state to a read's terminal result, used before
+ * and after the wait so the two can never disagree. A deliberate close wins:
+ * it is the application's own action and must not turn into an I/O error
+ * report. A failed ring keeps handing out what it holds and reports -RIG_EIO
+ * only once empty. RIG_OK means neither applies. Caller holds rb->lock. */
+static int stream_read_terminal_locked(const struct rig_stream_ringbuf *rb)
+{
+    if (rb->closing)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    if (rb->failed && rb->count == 0)
+    {
+        return -RIG_EIO;
+    }
+
+    return RIG_OK;
+}
 
 int HAMLIB_API rig_stream_read(RIG *rig,
                                rig_stream_t *stream,
@@ -1814,17 +1944,17 @@ int HAMLIB_API rig_stream_read(RIG *rig,
     uint64_t first_index;
     int ret;
 
-    /* Paused: don't deliver data, leave ring buffer intact */
-    if (stream->paused)
-    {
-        *bytes_read = 0;
-        ret = -RIG_ETIMEOUT;
-        goto out;
-    }
-
     /* Use backend hook if available */
     if (rig->caps->stream_read)
     {
+        /* Paused: don't deliver data, leave stream intact */
+        if (stream->paused)
+        {
+            *bytes_read = 0;
+            ret = -RIG_ETIMEOUT;
+            goto out;
+        }
+
         ret = rig->caps->stream_read(rig, stream, buffer, buffer_size,
                                      bytes_read, timeout_ms, info);
 
@@ -1839,28 +1969,42 @@ int HAMLIB_API rig_stream_read(RIG *rig,
 
     pthread_mutex_lock(&rb->lock);
 
-    if (rb->closing)
+    ret = stream_read_terminal_locked(rb);
+
+    if (ret != RIG_OK)
     {
         pthread_mutex_unlock(&rb->lock);
         *bytes_read = 0;
-        ret = -RIG_ENAVAIL;
+        goto out;
+    }
+
+    /* Paused: don't deliver data, leave ring buffer intact */
+    if (stream->paused)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        *bytes_read = 0;
+        ret = -RIG_ETIMEOUT;
         goto out;
     }
 
     stream->blocked_waiters++;
 
-    if (stream_ringbuf_wait_data_locked(rb, timeout_ms) < 0)
+    if (stream_ringbuf_wait_data_locked(rb, timeout_ms) < 0 || stream->paused)
     {
-        int closing = rb->closing;
+        ret = stream_read_terminal_locked(rb);
 
-        if (--stream->blocked_waiters == 0 && closing)
+        if (ret == RIG_OK)
+        {
+            ret = -RIG_ETIMEOUT;
+        }
+
+        if (--stream->blocked_waiters == 0 && rb->closing)
         {
             pthread_cond_signal(&stream->quiesced);
         }
 
         pthread_mutex_unlock(&rb->lock);
         *bytes_read = 0;
-        ret = closing ? -RIG_ENAVAIL : -RIG_ETIMEOUT;
         goto out;
     }
 
@@ -1968,11 +2112,29 @@ out:
 /* rig_stream_write                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Bind a burst target (scheduled time and/or SOB/EOB) to the producer index of
- * the next sample to be written. Returns RIG_OK, or an error if a timed target
- * is requested on a backend that lacks timed TX or lands beyond the horizon. */
-static int stream_bind_tx_target(rig_stream_t *stream,
-                                 const struct rig_stream_write_info *info)
+/* Producer sample index; caller must hold stream->ringbuf.lock. */
+static uint64_t stream_samples_written_locked(const struct rig_stream *stream)
+{
+    if (stream->is_codec)
+    {
+        return stream->codec_pos;
+    }
+
+    return (stream->frame_bytes > 0
+            ? stream->ringbuf.write_total / (uint64_t)stream->frame_bytes
+            : 0)
+           + stream->skipped_samples;
+}
+
+
+/* Validate a burst target before accepting its samples or publishing metadata.
+ * EOB is left out here: it ends the burst after this write's accepted samples,
+ * so it is placed once the write completes. Returns RIG_OK,
+ * or an error if a timed target is requested on a backend that lacks timed TX
+ * or lands beyond the horizon. */
+static int stream_prepare_tx_target(rig_stream_t *stream,
+                                    const struct rig_stream_write_info *info,
+                                    struct rig_stream_tx_target *target)
 {
     if (info->time_valid)
     {
@@ -2005,23 +2167,375 @@ static int stream_bind_tx_target(rig_stream_t *stream,
         }
     }
 
-    struct rig_stream_tx_target target;
-
-    memset(&target, 0, sizeof(target));
-    target.sample_index = rig_stream_get_samples_written(stream);
-    target.flags = info->flags;
+    memset(target, 0, sizeof(*target));
+    target->flags = info->flags & ~RIG_STREAM_TIME_FLAG_EOB;
 
     if (info->time_valid)
     {
-        target.flags |= RIG_STREAM_TIME_FLAG_TX_TIMED;
-        target.seconds = info->seconds;
-        target.picoseconds = info->picoseconds;
+        target->flags |= RIG_STREAM_TIME_FLAG_TX_TIMED;
+        target->seconds = info->seconds;
+        target->picoseconds = info->picoseconds;
     }
 
-    stream_push_tx_target(stream, &target);
     return RIG_OK;
 }
 
+
+/* Remaining time on the original call budget, including converter contention. */
+static int stream_remaining_ms(const struct timespec *start, int timeout_ms)
+{
+    if (timeout_ms <= 0)
+    {
+        return timeout_ms;
+    }
+
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t elapsed = ((int64_t)(now.tv_sec - start->tv_sec) * 1000000000LL
+                       + now.tv_nsec - start->tv_nsec) / 1000000LL;
+    return elapsed < timeout_ms ? timeout_ms - (int)elapsed : 0;
+}
+
+static int stream_stop_status_locked(const struct rig_stream_ringbuf *rb)
+{
+    return rb->closing ? -RIG_ENAVAIL : rb->failed ? -RIG_EIO : RIG_OK;
+}
+
+static void stream_mark_failed_locked(struct rig_stream *stream,
+                                      unsigned int reason)
+{
+    if (!stream->ringbuf.failed)
+    {
+        stream->ringbuf.failed = 1;
+        stream->fail_reason = reason;
+        stream_cancel_locked(stream);
+    }
+
+    pthread_cond_broadcast(&stream->ringbuf.data_available);
+    pthread_cond_broadcast(&stream->write_event_available);
+}
+
+static size_t discard_tx_tail(void *ctx, const void *buf, size_t len)
+{
+    (void)ctx;
+    (void)buf;
+    return len;
+}
+
+/* Consumer reads can deliver retained output between application calls.
+ * Only a sealed resampling segment can release audio still in the filter. */
+static void stream_refill_conversion(void *ctx, int discard)
+{
+    struct rig_stream *stream = ctx;
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    discard = discard || stream_stop_status_locked(rb) != RIG_OK;
+    stream_conv_sink_fn sink = discard ? discard_tx_tail : conv_tx_ring_sink_locked;
+    int finish_rate = stream->conv_sealed
+                      && (stream->conversions & RIG_STREAM_CONV_RATE);
+
+    if (!finish_rate && discard)
+    {
+        /* Published targets already include these retained frames. */
+        stream->skipped_samples += stream_conv_pending_frames(stream->conv);
+    }
+
+    int pending = finish_rate ? stream_conv_finish(stream->conv, sink, stream)
+                  : stream_conv_flush_pending(stream->conv, sink, stream);
+
+    if (pending > 0)
+    {
+        return;
+    }
+
+    if (pending < 0)
+    {
+        stream_mark_failed_locked(stream, RIG_COMM_REASON_NONE);
+    }
+
+    uint64_t end = stream_samples_written_locked(stream);
+
+    for (int i = 1; i <= stream->unbound_tx_targets; i++)
+    {
+        int idx = (stream->tx_target_head + RIG_STREAM_TX_TARGET_DEPTH - i)
+                  % RIG_STREAM_TX_TARGET_DEPTH;
+        stream->tx_targets[idx].sample_index = end;
+    }
+
+    rb->refill = NULL;
+    rb->refill_ctx = NULL;
+    stream->conv_sealed = 0;
+    stream->unbound_tx_targets = 0;
+    pthread_cond_broadcast(&rb->data_available);
+}
+
+static void stream_arm_refill_locked(rig_stream_t *stream, int sealed)
+{
+    stream->conv_sealed = sealed;
+    stream->ringbuf.refill = stream_refill_conversion;
+    stream->ringbuf.refill_ctx = stream;
+}
+
+/* A resampled EOB remains unbound until all filter output has been queued. */
+static void stream_bind_eob_target_locked(rig_stream_t *stream)
+{
+    size_t retained = stream_conv_pending_frames(stream->conv);
+    struct rig_stream_tx_target target =
+    {
+        .flags = RIG_STREAM_TIME_FLAG_EOB,
+        .sample_index = stream_samples_written_locked(stream) + retained,
+    };
+
+    stream->tx_burst_open = 0;
+    stream->tx_eob_pending = 0;
+
+    if (retained || (stream->conv && (stream->conversions & RIG_STREAM_CONV_RATE)))
+    {
+        stream_arm_refill_locked(stream, 1);
+    }
+
+    stream_push_tx_target_locked(stream, &target);
+
+    if (stream->ringbuf.refill)
+    {
+        stream_refill_conversion(stream, 0);
+    }
+}
+
+static int stream_write_pcm(struct rig_stream *stream, const void *buffer,
+                            size_t buffer_size, size_t frame_bytes,
+                            size_t *bytes_written, const struct timespec *start,
+                            int timeout_ms, struct rig_stream_tx_target *target,
+                            int have_target, int end_burst)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+
+    if (buffer_size == 0)
+    {
+        pthread_mutex_lock(&rb->lock);
+        int ret = stream_stop_status_locked(rb);
+
+        if (ret == RIG_OK)
+        {
+            if (have_target)
+            {
+                target->sample_index = stream_samples_written_locked(stream)
+                                       + stream_conv_pending_frames(stream->conv);
+                stream_push_tx_target_locked(stream, target);
+                stream->tx_burst_open = 1;
+            }
+
+            if (end_burst)
+            {
+                stream_bind_eob_target_locked(stream);
+                ret = stream_stop_status_locked(rb);
+            }
+        }
+
+        pthread_mutex_unlock(&rb->lock);
+        return ret;
+    }
+
+    for (;;)
+    {
+        const unsigned char *next = (const unsigned char *)buffer
+                                    + *bytes_written;
+        size_t remaining = buffer_size - *bytes_written;
+
+        if (stream->conv && remaining / frame_bytes > STREAM_CONV_CHUNK_FRAMES)
+        {
+            remaining = STREAM_CONV_CHUNK_FRAMES * frame_bytes;
+        }
+
+        pthread_mutex_lock(&rb->lock);
+        int ret = stream_stop_status_locked(rb);
+
+        if (ret != RIG_OK)
+        {
+            pthread_mutex_unlock(&rb->lock);
+            return ret;
+        }
+
+        uint64_t position = have_target
+                            ? stream_samples_written_locked(stream)
+                            + stream_conv_pending_frames(stream->conv)
+                            : 0;
+        ssize_t consumed = stream->conv
+                           ? stream_conv_process_bounded(stream->conv, next,
+                               remaining,
+                               conv_tx_ring_sink_locked,
+                               stream)
+                           : (ssize_t)stream_ringbuf_write_bounded_locked(
+                               rb, next, remaining, frame_bytes);
+
+        if (consumed < 0)
+        {
+            pthread_mutex_unlock(&rb->lock);
+            return -RIG_EINVAL;
+        }
+
+        if (consumed > 0)
+        {
+            if (have_target)
+            {
+                target->sample_index = position;
+                stream_push_tx_target_locked(stream, target);
+                stream->tx_burst_open = 1;
+                have_target = 0;
+            }
+
+            *bytes_written += (size_t)consumed;
+
+            if (end_burst && *bytes_written == buffer_size)
+            {
+                stream_bind_eob_target_locked(stream);
+            }
+            else if (end_burst)
+            {
+                stream->tx_burst_open = 1;
+                stream->tx_eob_pending = 1;
+            }
+        }
+
+        if (stream->conv && !stream->conv_sealed)
+        {
+            if (stream_conv_pending_frames(stream->conv))
+            {
+                stream_arm_refill_locked(stream, 0);
+            }
+            else if (rb->refill)
+            {
+                stream_refill_conversion(stream, 0);
+            }
+        }
+
+        ret = stream_stop_status_locked(rb);
+        pthread_mutex_unlock(&rb->lock);
+
+        if (ret != RIG_OK || *bytes_written == buffer_size)
+        {
+            return ret;
+        }
+
+        if ((consumed == 0 || (size_t)consumed < remaining)
+                && stream_remaining_ms(start, timeout_ms) == 0)
+        {
+            return *bytes_written ? RIG_OK : -RIG_ETIMEOUT;
+        }
+
+        if (consumed == 0)
+        {
+            usleep(1000);
+        }
+    }
+}
+
+enum stream_pcm_operation
+{
+    STREAM_PCM_WRITE, STREAM_PCM_MARKER, STREAM_PCM_END
+};
+
+enum stream_pcm_owner
+{
+    STREAM_PCM_NONE, STREAM_PCM_ACTIVE, STREAM_PCM_MUTED_END
+};
+
+/* A concurrent drain joins the current segment even if the caller is
+ * descheduled until another write has already started the next one. */
+static int stream_begin_pcm(struct rig_stream *stream,
+                            enum stream_pcm_operation operation, int end_burst,
+                            const struct timespec *start, int timeout_ms,
+                            enum stream_pcm_owner *owner)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    int ret;
+    int waited = 0;
+    int muted = 0;
+
+    pthread_mutex_lock(&rb->lock);
+    uint64_t segment = stream->drained_segments;
+
+    for (;;)
+    {
+        ret = stream_stop_status_locked(rb);
+
+        if (ret != RIG_OK
+                || (operation == STREAM_PCM_END
+                    && segment != stream->drained_segments))
+        {
+            break;
+        }
+
+        /* Unmuting while a closing marker waits must not restore its audio. */
+        if (operation != STREAM_PCM_END && stream->muted)
+        {
+            muted = 1;
+        }
+
+        /* Only a muted end of an existing burst needs a producer slot. */
+        if (muted && (!end_burst || !stream->tx_burst_open))
+        {
+            break;
+        }
+
+        if (operation == STREAM_PCM_END)
+        {
+            if (stream->conv && (stream->conversions & RIG_STREAM_CONV_RATE))
+            {
+                stream->tx_draining = 1;
+            }
+        }
+        else if (stream->tx_draining && !muted)
+        {
+            ret = -RIG_EINVAL;
+            break;
+        }
+
+        if (!stream->pcm_busy
+                && (!stream->conv_sealed || muted
+                    || operation == STREAM_PCM_MARKER))
+        {
+            stream->pcm_busy = 1;
+            *owner = muted ? STREAM_PCM_MUTED_END : STREAM_PCM_ACTIVE;
+            break;
+        }
+
+        if (stream_remaining_ms(start, timeout_ms) == 0)
+        {
+            ret = -RIG_ETIMEOUT;
+            break;
+        }
+
+        pthread_mutex_unlock(&rb->lock);
+
+        if (!waited)
+        {
+            rig_debug(RIG_DEBUG_TRACE, "%s: waiting for PCM admission\n",
+                      __func__);
+            waited = 1;
+        }
+
+        usleep(1000);
+        pthread_mutex_lock(&rb->lock);
+    }
+
+    pthread_mutex_unlock(&rb->lock);
+    return ret;
+}
+
+static void stream_end_pcm(struct rig_stream *stream, int finished)
+{
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    stream->pcm_busy = 0;
+
+    if (finished)
+    {
+        stream->tx_draining = 0;
+        stream->drained_segments++;
+    }
+
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+}
 
 int HAMLIB_API rig_stream_write(RIG *rig,
                                 rig_stream_t *stream,
@@ -2038,6 +2552,8 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         return -RIG_EINVAL;
     }
 
+    *bytes_written = 0;
+
     /* Hold a reference so a concurrent close waits for this write to finish
      * before it destroys the ring and frees the stream. */
     if (stream_guard_enter(rig, stream) != RIG_OK)
@@ -2046,28 +2562,38 @@ int HAMLIB_API rig_stream_write(RIG *rig,
     }
 
     int ret = RIG_OK;
+    enum stream_pcm_owner owner = STREAM_PCM_NONE;
+    int bind_eob = info && (info->flags & RIG_STREAM_TIME_FLAG_EOB);
+    const struct rig_stream_write_info end = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    size_t offered = buffer_size;
+    size_t frame_bytes = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
 
-    /* Muted: accept the write for the caller's pacing but discard it so
-     * nothing is transmitted (neither the backend nor the ring sees it). */
-    if (stream->muted)
+    /* The source is gone: nothing written now can ever reach the radio, and
+     * accepting it would only fill the ring and report overruns for a dead
+     * stream. */
+    if (stream_is_failed(stream))
     {
-        *bytes_written = buffer_size;
+        *bytes_written = 0;
+        ret = -RIG_EIO;
         goto out;
     }
 
-    /* Use backend hook if available */
-    if (rig->caps->stream_write)
+    if (!stream->is_codec)
     {
-        ret = rig->caps->stream_write(rig, stream, buffer, buffer_size,
-                                      bytes_written, timeout_ms, info);
-        goto out;
-    }
+        frame_bytes = (size_t)rig_stream_format_sample_size(stream->config.format)
+                      * stream->config.channels;
 
-    /* A burst target (scheduled time and/or SOB/EOB) binds to the producer
-     * index of the first sample of this write. */
-    if (info && (info->time_valid || info->flags))
-    {
-        ret = stream_bind_tx_target(stream, info);
+        if (!frame_bytes || buffer_size % frame_bytes)
+        {
+            ret = -RIG_EINVAL;
+            goto out;
+        }
+
+        ret = stream_begin_pcm(stream, buffer_size ? STREAM_PCM_WRITE
+                               : STREAM_PCM_MARKER, bind_eob,
+                               &start, timeout_ms, &owner);
 
         if (ret != RIG_OK)
         {
@@ -2075,22 +2601,101 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         }
     }
 
+    if (stream->is_codec ? stream->muted : owner == STREAM_PCM_NONE)
+    {
+        *bytes_written = buffer_size;
+        goto out;
+    }
+
+    /* End the audible prefix through the normal marker path. */
+    if (owner == STREAM_PCM_MUTED_END)
+    {
+        buffer_size = 0;
+        info = &end;
+    }
+
+    if (rig->caps->stream_write)
+    {
+        ret = rig->caps->stream_write(rig, stream, buffer, buffer_size,
+                                      bytes_written, timeout_ms, info);
+
+        if (owner && info && (*bytes_written || (!buffer_size && ret == RIG_OK)))
+        {
+            pthread_mutex_lock(&stream->ringbuf.lock);
+
+            if (bind_eob)
+            {
+                stream->tx_burst_open = *bytes_written < buffer_size;
+            }
+            else if (info->time_valid || (info->flags & RIG_STREAM_TIME_FLAG_SOB))
+            {
+                stream->tx_burst_open = 1;
+            }
+
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+        }
+
+        goto out;
+    }
+
+    struct rig_stream_tx_target target;
+
+    int have_target = 0;
+
+    /* A burst binds to producer indices: the scheduled time and SOB to the
+     * first sample of this write, EOB to the sample after its last. One write
+     * carrying both keys before its first sample and unkeys after its last. */
+    if (info && (info->time_valid || info->flags))
+    {
+        ret = stream_prepare_tx_target(stream, info, &target);
+
+        if (ret != RIG_OK)
+        {
+            goto out;
+        }
+
+        have_target = info->time_valid
+                      || ((info->flags & ~RIG_STREAM_TIME_FLAG_EOB) != 0);
+    }
+
     if (stream->is_codec)
     {
+        if (buffer_size == 0 && (have_target || bind_eob)
+                && info->codec_frame_samples == 0)
+        {
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            ret = stream_stop_status_locked(&stream->ringbuf);
+
+            if (ret == RIG_OK && have_target)
+            {
+                target.sample_index = stream->codec_pos;
+                stream_push_tx_target_locked(stream, &target);
+                pthread_cond_broadcast(&stream->ringbuf.data_available);
+            }
+
+            if (ret == RIG_OK && bind_eob)
+            {
+                stream_bind_eob_target_locked(stream);
+            }
+
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+            goto out;
+        }
+
         /* Codec stream: exactly ONE whole codec frame per call, duration
          * declared via write_info. Never dropped and never overwritten:
          * on a full ring the call polls for space up to timeout_ms. */
         uint32_t dur = info ? info->codec_frame_samples : 0;
-        struct timespec start;
-        clock_gettime(CLOCK_MONOTONIC, &start);
 
         for (;;)
         {
             ssize_t got = codec_produce(stream, buffer, buffer_size, dur,
-                                        0, 0, 0);
+                                        0, 0, 0,
+                                        have_target ? &target : NULL);
 
             if (got < 0)
             {
+                *bytes_written = 0;
                 ret = (int)got;
                 goto out;
             }
@@ -2098,20 +2703,30 @@ int HAMLIB_API rig_stream_write(RIG *rig,
             if (got > 0)
             {
                 *bytes_written = (size_t)got;
+
+                if (bind_eob)
+                {
+                    pthread_mutex_lock(&stream->ringbuf.lock);
+                    stream_bind_eob_target_locked(stream);
+                    ret = stream_stop_status_locked(&stream->ringbuf);
+                    pthread_mutex_unlock(&stream->ringbuf.lock);
+                }
+
                 goto out;
             }
 
-            /* Ring full: poll for space up to the timeout — the
-             * app-facing contract is block-not-drop. */
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
-                              + (now.tv_nsec - start.tv_nsec) / 1000000;
-
-            if (timeout_ms >= 0 && elapsed_ms >= timeout_ms)
+            if (stream_remaining_ms(&start, timeout_ms) == 0)
             {
                 *bytes_written = 0;
                 ret = -RIG_ETIMEOUT;
+                goto out;
+            }
+
+            /* The consumer died while we waited for space: it never will. */
+            if (stream_is_failed(stream))
+            {
+                *bytes_written = 0;
+                ret = -RIG_EIO;
                 goto out;
             }
 
@@ -2119,45 +2734,94 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         }
     }
 
-    int ovr_before = stream->ringbuf.overrun_count;
-
-    if (stream->conv)
-    {
-        /* Converted TX stream: the ring holds the backend-native format,
-         * so the client's bytes run through the pipeline on the way in. */
-        ssize_t consumed = stream_conv_process(stream->conv, buffer,
-                                               buffer_size, conv_ring_sink,
-                                               stream);
-
-        if (consumed < 0)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: conversion failed\n", __func__);
-            ret = -RIG_EINVAL;
-            goto out;
-        }
-
-        *bytes_written = (size_t)consumed;
-    }
-    else
-    {
-        *bytes_written = stream_ringbuf_write(&stream->ringbuf, buffer,
-                                              buffer_size);
-    }
-
-    /* A write that overwrote unread data is a local TX overrun: report it as a
-     * write-status event (the ring already counted it in overrun_count). */
-    if (stream->ringbuf.overrun_count != ovr_before)
-    {
-        struct rig_stream_write_status ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.event = RIG_STREAM_WRITE_EVENT_OVERRUN;
-        ev.sample_index = rig_stream_get_samples_written(stream);
-        stream_record_write_status(stream, &ev, 0);
-    }
+    ret = stream_write_pcm(stream, buffer, buffer_size, frame_bytes,
+                           bytes_written, &start, timeout_ms, &target,
+                           have_target, bind_eob);
 
 out:
+
+    if (owner)
+    {
+        if (owner == STREAM_PCM_MUTED_END && ret == RIG_OK)
+        {
+            *bytes_written = offered;
+        }
+
+        stream_end_pcm(stream, 0);
+    }
+
     stream_guard_leave(rig, stream);
     return ret;
+}
+
+
+static struct timespec stream_wait_deadline(struct rig_stream *stream,
+        int timeout_ms)
+{
+    struct timespec ts;
+    clockid_t clk = stream->ringbuf.use_monotonic
+                    ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    clock_gettime(clk, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    return ts;
+}
+
+
+enum stream_tx_wait_result stream_tx_wait_locked(struct rig_stream *stream,
+        size_t min_bytes, int check_targets, int timeout_ms)
+{
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    struct timespec deadline;
+    int have_deadline = 0;
+    int expired = 0;
+
+    for (;;)
+    {
+        if (rb->closing || rb->failed) { return STREAM_TX_STOPPED; }
+
+        if (stream->paused) { return STREAM_TX_PAUSED; }
+
+        if (check_targets && stream_has_tx_target_locked(stream))
+        {
+            return STREAM_TX_TARGET;
+        }
+
+        if (rb->count >= min_bytes) { return STREAM_TX_DATA; }
+
+        if (expired || timeout_ms == 0)
+        {
+            if (expired && !rb->count && rb->write_total)
+            {
+                rb->underrun_count++;
+            }
+
+            return STREAM_TX_TIMEOUT;
+        }
+
+        if (timeout_ms < 0)
+        {
+            pthread_cond_wait(&rb->data_available, &rb->lock);
+        }
+        else
+        {
+            if (!have_deadline)
+            {
+                deadline = stream_wait_deadline(stream, timeout_ms);
+                have_deadline = 1;
+            }
+
+            expired = pthread_cond_timedwait(&rb->data_available, &rb->lock,
+                                             &deadline) == ETIMEDOUT;
+        }
+    }
 }
 
 
@@ -2165,54 +2829,183 @@ out:
 /* rig_stream_drain                                                    */
 /* ------------------------------------------------------------------ */
 
-int HAMLIB_API rig_stream_drain(RIG *rig,
-                                rig_stream_t *stream,
-                                int timeout_ms)
+int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
+                      const int *dispatch_status)
 {
-    rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
-
-    if (!rig || !stream)
-    {
-        return -RIG_EINVAL;
-    }
-
-    if (stream_guard_enter(rig, stream) != RIG_OK)
-    {
-        return -RIG_EINVAL;
-    }
-
-    int ret = RIG_OK;
-
-    /* Use backend hook if available */
-    if (rig->caps->stream_drain)
-    {
-        ret = rig->caps->stream_drain(rig, stream, timeout_ms);
-        goto out;
-    }
-
-    /* Poll until ring buffer is empty or timeout expires */
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
-    while (stream_ringbuf_available(&stream->ringbuf) > 0)
+    for (;;)
     {
-        usleep(1000);  /* 1ms poll interval */
+        pthread_mutex_lock(&rb->lock);
+        int ret = stream_stop_status_locked(rb);
 
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
-                          + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (ret == RIG_OK && dispatch_status)
+        {
+            ret = *dispatch_status;
+        }
 
-        if (elapsed_ms >= timeout_ms)
+        if (ret == RIG_OK && (rb->count > 0 || rb->refill != NULL))
         {
             ret = -RIG_ETIMEOUT;
+        }
+
+        pthread_mutex_unlock(&rb->lock);
+
+        if (ret != -RIG_ETIMEOUT || stream_remaining_ms(&start, timeout_ms) == 0)
+        {
+            return ret;
+        }
+
+        usleep(1000);
+    }
+}
+
+static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
+                        int finish)
+{
+    rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
+
+    if (!rig || !stream || stream_guard_enter(rig, stream) != RIG_OK)
+    {
+        return -RIG_EINVAL;
+    }
+
+    enum stream_pcm_owner owner = STREAM_PCM_NONE;
+    int ret;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    if (stream_type_is_tx(stream->type) && !stream->is_codec
+            && !rig->caps->stream_write)
+    {
+        if (finish)
+        {
+            ret = stream_begin_pcm(stream, STREAM_PCM_END, 0, &start,
+                                   timeout_ms, &owner);
+
+            if (!owner)
+            {
+                goto out;
+            }
+        }
+
+        struct rig_stream_ringbuf *rb = &stream->ringbuf;
+
+        pthread_mutex_lock(&rb->lock);
+        ret = stream_stop_status_locked(rb);
+
+        if (ret == RIG_OK)
+        {
+            if (finish && stream->tx_eob_pending)
+            {
+                stream_bind_eob_target_locked(stream);
+            }
+            else if (finish && stream->conv
+                     && (stream->conversions & RIG_STREAM_CONV_RATE))
+            {
+                stream_arm_refill_locked(stream, 1);
+                stream_refill_conversion(stream, 0);
+            }
+        }
+
+        for (;;)
+        {
+            ret = stream_stop_status_locked(rb);
+
+            if (ret != RIG_OK || !rb->refill)
+            {
+                pthread_mutex_unlock(&rb->lock);
+                break;
+            }
+
+            pthread_mutex_unlock(&rb->lock);
+
+            if (stream_remaining_ms(&start, timeout_ms) == 0)
+            {
+                ret = -RIG_ETIMEOUT;
+                break;
+            }
+
+            usleep(1000);
+            pthread_mutex_lock(&rb->lock);
+        }
+
+        if (ret != RIG_OK)
+        {
             goto out;
         }
     }
 
+    if (rig->caps->stream_drain)
+    {
+        for (;;)
+        {
+            /* A passive drain leaves an open segment alone, but an EOB
+             * already accepted over UDP still owns its retained tail. */
+            struct rig_stream_ringbuf *rb = &stream->ringbuf;
+            pthread_mutex_lock(&rb->lock);
+            ret = stream_stop_status_locked(rb);
+            int refilling = rb->refill != NULL;
+            pthread_mutex_unlock(&rb->lock);
+
+            if (ret != RIG_OK)
+            {
+                break;
+            }
+
+            int remaining = stream_remaining_ms(&start, timeout_ms);
+
+            if (refilling)
+            {
+                if (remaining == 0)
+                {
+                    ret = -RIG_ETIMEOUT;
+                    break;
+                }
+
+                usleep(1000);
+                continue;
+            }
+
+            /* Older backend hooks accept finite millisecond budgets. */
+            int retry = owner && remaining < 0;
+            ret = rig->caps->stream_drain(rig, stream, retry ? 100 : remaining);
+
+            if (!retry || ret != -RIG_ETIMEOUT)
+            {
+                break;
+            }
+
+            usleep(1000);
+        }
+    }
+    else
+    {
+        int remaining = stream_remaining_ms(&start, timeout_ms);
+        ret = stream_drain_ring(stream, remaining, NULL);
+    }
+
 out:
+
+    if (owner)
+    {
+        stream_end_pcm(stream, ret == RIG_OK);
+    }
+
     stream_guard_leave(rig, stream);
     return ret;
+}
+
+int HAMLIB_API rig_stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms)
+{
+    return stream_drain(rig, stream, timeout_ms, 1);
+}
+
+int stream_drain_passive(RIG *rig, rig_stream_t *stream, int timeout_ms)
+{
+    return stream_drain(rig, stream, timeout_ms, 0);
 }
 
 
@@ -2287,10 +3080,23 @@ void stream_skip_samples(struct rig_stream *stream, uint64_t dropped_samples,
 
     pthread_mutex_lock(&stream->ringbuf.lock);
 
-    stream->pending_drop_flags |= drop_flag;
+    /* The local-overrun marker is internal: the reader sees a plain OVERRUN. */
+    stream->pending_drop_flags |= (drop_flag == STREAM_DROP_LOCAL_OVERRUN)
+                                  ? RIG_STREAM_DROP_OVERRUN : drop_flag;
 
     switch (drop_flag)
     {
+    case STREAM_DROP_LOCAL_OVERRUN:
+        stream->backend_overruns++;
+
+        if (dropped_samples == 0)
+        {
+            stream->pending_drop_flags |= RIG_STREAM_DROP_UNSIZED;
+        }
+
+        stream->dropped_samples_overrun += dropped_samples;
+        break;
+
     case RIG_STREAM_DROP_GAP:
         stream->gap_count++;
 
@@ -2339,6 +3145,143 @@ void stream_skip_samples(struct rig_stream *stream, uint64_t dropped_samples,
 }
 
 
+/* The byte that means silence in a sample format: the midpoint of the range,
+ * which is 0 for signed and float formats but 0x80 for unsigned bytes. */
+static unsigned char stream_silence_byte(rig_stream_format_t format)
+{
+    return (format == RIG_STREAM_FORMAT_PCM_U8
+            || format == RIG_STREAM_FORMAT_IQ_CU8) ? 0x80 : 0x00;
+}
+
+
+int stream_fill_gap(struct rig_stream *stream, uint64_t native_samples,
+                    uint8_t cause)
+{
+    unsigned char silence[4096];
+    uint64_t fill_samples, rest_samples, remaining;
+    int bpf;
+
+    if (!stream || stream->is_codec
+            || (cause != RIG_STREAM_DROP_GAP && cause != RIG_STREAM_DROP_OVERRUN))
+    {
+        return -RIG_EINVAL;
+    }
+
+    uint8_t skip_flag = (cause == RIG_STREAM_DROP_GAP)
+                        ? RIG_STREAM_DROP_GAP : STREAM_DROP_LOCAL_OVERRUN;
+
+    int is_codec;
+    int geometry_ret = stream_frame_geometry(stream->backend_config.format,
+        stream->backend_config.channels, &bpf, &is_codec);
+
+    /* Nothing to size the fill by: report the loss without inventing
+     * anything. */
+    if (native_samples == 0 || geometry_ret != RIG_OK || bpf <= 0)
+    {
+        stream_skip_samples(stream, native_samples, skip_flag);
+        return RIG_OK;
+    }
+
+    /* Conceal at most one second; a longer outage is a hole, not a pause. */
+    fill_samples = native_samples;
+
+    if (stream->backend_config.sample_rate > 0
+            && fill_samples > (uint64_t)stream->backend_config.sample_rate)
+    {
+        fill_samples = (uint64_t)stream->backend_config.sample_rate;
+    }
+
+    rest_samples = native_samples - fill_samples;
+
+    /* Flags and counters first, so the read that consumes the silence
+     * already carries them. */
+    pthread_mutex_lock(&stream->ringbuf.lock);
+
+    uint64_t concealed = stream_scale_backend_samples(stream, fill_samples);
+
+    stream->pending_drop_flags |= cause | RIG_STREAM_DROP_CONCEALED;
+
+    if (cause == RIG_STREAM_DROP_GAP)
+    {
+        stream->gap_count++;
+        stream->concealed_samples_gap += concealed;
+    }
+    else
+    {
+        stream->backend_overruns++;
+        stream->concealed_samples_overrun += concealed;
+    }
+
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+
+    memset(silence, stream_silence_byte(stream->backend_config.format),
+           sizeof(silence));
+    remaining = fill_samples * (uint64_t)bpf;
+
+    while (remaining > 0)
+    {
+        size_t chunk = sizeof(silence) - (sizeof(silence) % (size_t)bpf);
+
+        if ((uint64_t)chunk > remaining)
+        {
+            chunk = (size_t)remaining;
+        }
+
+        (void)stream_backend_write(stream, silence, chunk);
+        remaining -= chunk;
+    }
+
+    /* The part beyond the cap is reported as an index hole. It adds to the
+     * same event, so it must not count a second one. */
+    if (rest_samples > 0)
+    {
+        uint64_t hole = stream_scale_backend_samples(stream, rest_samples);
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+
+        if (cause == RIG_STREAM_DROP_GAP)
+        {
+            stream->dropped_samples_gap += hole;
+        }
+        else
+        {
+            stream->dropped_samples_overrun += hole;
+        }
+
+        stream->skipped_samples += hole;
+        stream->skip_samples_unread += hole;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+    }
+
+    return RIG_OK;
+}
+
+
+void stream_mark_failed(struct rig_stream *stream, unsigned int reason)
+{
+    if (!stream)
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    stream_mark_failed_locked(stream, reason);
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+}
+
+
+int stream_is_failed(struct rig_stream *stream)
+{
+    int failed;
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    failed = stream->ringbuf.failed;
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+
+    return failed;
+}
+
+
 int HAMLIB_API rig_stream_get_stats(RIG *rig, rig_stream_t *stream,
                                     struct rig_stream_stats *stats)
 {
@@ -2358,7 +3301,8 @@ int HAMLIB_API rig_stream_get_stats(RIG *rig, rig_stream_t *stream,
     pthread_mutex_lock(&stream->ringbuf.lock);
 
     /* overruns/underruns are LOCAL-ring only; remote losses are separate. */
-    stats->overruns = (uint32_t)stream->ringbuf.overrun_count;
+    stats->overruns = (uint32_t)stream->ringbuf.overrun_count
+                      + stream->backend_overruns;
     stats->underruns = (uint32_t)stream->ringbuf.underrun_count;
     stats->gaps = (uint32_t)stream->gap_count;
     stats->gaps_unknown = stream->gaps_unknown;
@@ -2371,6 +3315,9 @@ int HAMLIB_API rig_stream_get_stats(RIG *rig, rig_stream_t *stream,
     stats->dropped_samples_overrun = stream->dropped_samples_overrun;
     stats->dropped_samples_link = stream->dropped_samples_link;
     stats->codec_frames = stream->codec_frames;
+    stats->concealed_samples_gap = stream->concealed_samples_gap;
+    stats->concealed_samples_overrun = stream->concealed_samples_overrun;
+    stats->fail_reason = stream->fail_reason;
 
     pthread_mutex_unlock(&stream->ringbuf.lock);
 
@@ -2517,18 +3464,7 @@ int HAMLIB_API rig_stream_wait_write_status(RIG *rig, rig_stream_t *stream,
 
     if (timeout_ms > 0)
     {
-        clockid_t clk = stream->ringbuf.use_monotonic
-                        ? CLOCK_MONOTONIC : CLOCK_REALTIME;
-        clock_gettime(clk, &ts);
-        ts.tv_sec  += timeout_ms / 1000;
-        ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
-
-        if (ts.tv_nsec >= 1000000000L)
-        {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-
+        ts = stream_wait_deadline(stream, timeout_ms);
         have_deadline = 1;
     }
 
@@ -2548,6 +3484,14 @@ int HAMLIB_API rig_stream_wait_write_status(RIG *rig, rig_stream_t *stream,
             *status = stream->write_events[idx];
             stream->write_event_count--;
             ret = RIG_OK;
+            break;
+        }
+
+        /* Events recorded before the failure are still delivered above; once
+         * they are gone no new one can arrive. */
+        if (stream->ringbuf.failed)
+        {
+            ret = -RIG_EIO;
             break;
         }
 
@@ -2600,21 +3544,7 @@ uint64_t HAMLIB_API rig_stream_get_samples_written(const rig_stream_t *stream)
     struct rig_stream *s = (struct rig_stream *)stream;
 
     pthread_mutex_lock(&s->ringbuf.lock);
-
-    if (s->is_codec)
-    {
-        /* Decoded-sample producer position: frame durations plus gap
-         * skips, all folded into codec_pos as they happen. */
-        uint64_t pos = s->codec_pos;
-        pthread_mutex_unlock(&s->ringbuf.lock);
-        return pos;
-    }
-
-    uint64_t written = s->frame_bytes > 0
-                       ? s->ringbuf.write_total / (uint64_t)s->frame_bytes
-                       : 0;
-    written += s->skipped_samples;
-
+    uint64_t written = stream_samples_written_locked(s);
     pthread_mutex_unlock(&s->ringbuf.lock);
 
     return written;
@@ -2696,7 +3626,23 @@ int HAMLIB_API rig_stream_pause(RIG *rig, rig_stream_t *stream)
 
     if (ret == RIG_OK)
     {
+        /* Mirror pause into the ring buffer for RX streams only: a reader
+         * blocked inside stream_ringbuf_wait_data_locked() wakes immediately
+         * instead of sleeping until close or charging a timeout underrun.
+         * TX rings are drained by backend workers (e.g. Icom LAN TX) that
+         * rely on stream_ringbuf_wait_data_locked() to wait for frames rather
+         * than spinning or padding mid-frame on pause. Broadcast for both
+         * directions so stream_tx_wait_locked() sees stream->paused. */
+        pthread_mutex_lock(&stream->ringbuf.lock);
         stream->paused = 1;
+
+        if (!stream_type_is_tx(stream->type))
+        {
+            stream->ringbuf.paused = 1;
+        }
+
+        pthread_cond_broadcast(&stream->ringbuf.data_available);
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
@@ -2726,7 +3672,10 @@ int HAMLIB_API rig_stream_resume(RIG *rig, rig_stream_t *stream)
 
     if (ret == RIG_OK)
     {
+        pthread_mutex_lock(&stream->ringbuf.lock);
         stream->paused = 0;
+        stream->ringbuf.paused = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
