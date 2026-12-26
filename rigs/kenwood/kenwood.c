@@ -315,6 +315,10 @@ int kenwood_transaction(RIG *rig, const char *cmdstr, char *data,
     rs = STATE(rig);
     rp = RIGPORT(rig);
 
+    /* A lost verification reply does not mean the K4 ignored TX. */
+    const int k4_tx = RIG_IS_K4 && cmdstr && strcmp(cmdstr, "TX") == 0;
+    const int retries = k4_tx ? 0 : rp->retry;
+
     rs->transaction_active = 1;
 
     /* Emulators don't need any post_write_delay */
@@ -463,7 +467,7 @@ transaction_read:
                   retval, retry_read, rp->retry);
 
         // only retry if we expect a response from the command
-        if (retry_read++ < rp->retry)
+        if (retry_read++ < retries)
         {
             goto transaction_write;
             // we use to not re-do the write
@@ -502,7 +506,7 @@ transaction_read:
         rig_debug(RIG_DEBUG_ERR, "%s: Response is not correctly terminated '%s'\n",
                   __func__, buffer);
 
-        if (retry_read++ < rp->retry)
+        if (retry_read++ < retries)
         {
             goto transaction_write;
         }
@@ -534,7 +538,7 @@ transaction_read:
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: Overflow for '%s'\n", __func__, cmdstr);
             }
 
-            if (retry_read++ < rp->retry)
+            if (retry_read++ < retries)
             {
                 goto transaction_write;
             }
@@ -551,7 +555,7 @@ transaction_read:
                           cmdstr);
             }
 
-            if (retry_read++ < rp->retry)
+            if (retry_read++ < retries)
             {
                 goto transaction_write;
             }
@@ -574,7 +578,8 @@ transaction_read:
              *
              * There are more cases like these and they vary by rig model.
              */
-            if (priv->question_mark_response_means_rejected)
+            if (priv->question_mark_response_means_rejected
+                    || k4_tx)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: Command rejected by the rig (get): '%s'\n",
                           __func__, cmdstr);
@@ -595,7 +600,7 @@ transaction_read:
                 }
             }
 
-            if (retry_read++ < rp->retry)
+            if (retry_read++ < retries)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: Retrying shortly %d of %d\n", __func__,
                           retry_read, rp->retry);
@@ -631,7 +636,7 @@ transaction_read:
             rig_debug(RIG_DEBUG_ERR, "%s: retry_read=%d, rp->retry=%d\n", __func__,
                       retry_read, rp->retry);
 
-            if (retry_read++ < rp->retry)
+            if (retry_read++ < retries)
             {
                 if (strlen(buffer) == 0)
                 {
@@ -684,6 +689,22 @@ transaction_read:
              * the decoder for callback. That way we don't ignore any
              * commands.
              */
+            if (k4_tx)
+            {
+                /* Drain a short burst of unsolicited reports up to the ID
+                 * reply. Only the subsequent TQ query can confirm TX. */
+                if (++retry_read > 4)
+                {
+                    retval = -RIG_EPROTO;
+                    goto transaction_quit;
+                }
+
+                if (strcmp(buffer, "TQ0;") == 0 || strcmp(buffer, "TQ1;") == 0)
+                {
+                    goto transaction_read;
+                }
+            }
+
             // If we got FA or FB unexpectedly then perhaps RIG_TRN is enabled
             //    and we just need to handle it
             if (buffer[0] == 'F' && (buffer[1] == 'A' || buffer[1] == 'B'))
@@ -698,7 +719,7 @@ transaction_read:
                       __func__, buffer[0], buffer[1]
                       , priv->verify_cmd[0], priv->verify_cmd[1]);
 
-            if (retry_read++ < rp->retry)
+            if (retry_read++ < retries)
             {
                 goto transaction_write;
             }

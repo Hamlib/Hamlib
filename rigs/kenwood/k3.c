@@ -3147,6 +3147,12 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 
     if (ptt) { cmd[0] = 'T'; }
 
+    if (RIG_IS_K4)
+    {
+        CACHE(rig)->ptt_pending = true;
+        elapsed_ms(&CACHE(rig)->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
+    }
+
     retval = kenwood_transaction(rig, cmd, NULL, 0);
 
     if (retval != RIG_OK)
@@ -3169,6 +3175,8 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
             rig_debug(RIG_DEBUG_TRACE, "%s: ptt=%d, expected=%d\n", __func__, ptt2, ptt);
         }
     }
+
+    if (RIG_IS_K4 && ptt2 != ptt) { return -RIG_ETIMEOUT; }
 
     // had one report of Fake It not returning to RX freq after TX -- so a little more time for the K4
     if (ptt == RIG_PTT_OFF) { hl_usleep(100 * 1000); }
