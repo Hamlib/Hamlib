@@ -4713,12 +4713,14 @@ int HAMLIB_API rig_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    rig_get_cache_ptt(rig, ptt, &cache_ms, &cache_timeout_ms);
+    ptt_t cached_ptt;
+    rig_get_cache_ptt(rig, &cached_ptt, &cache_ms, &cache_timeout_ms);
     rig_debug(RIG_DEBUG_TRACE, "%s: cache check age=%dms\n", __func__, cache_ms);
 
     if (cache_ms < cache_timeout_ms)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age=%dms\n", __func__, cache_ms);
+        *ptt = cached_ptt;
         ELAPSED2;
         RETURNFUNC(RIG_OK);
     }
