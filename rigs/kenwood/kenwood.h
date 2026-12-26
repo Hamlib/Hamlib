@@ -359,6 +359,7 @@ extern struct rig_caps ts890s_caps;
 extern struct rig_caps pt8000a_caps;
 extern struct rig_caps malachite_caps;
 extern struct rig_caps tx500_caps;
+extern struct rig_caps tx500mp_caps;
 extern struct rig_caps sdruno_caps;
 /* Shared QRP Labs helpers implemented in qmx.c. */
 int qrplabs_open(RIG *rig);

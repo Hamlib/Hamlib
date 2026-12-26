@@ -9,6 +9,10 @@ Please send Hamlib bug reports to hamlib-developer@lists.sourceforge.net
 
 
 Version 5.x -- future
+        * Added Lab599 TX-500MP (model 2060): frequency, mode and PTT.  Its
+          DIG mode is PKTUSB and is written as MD6;, as Lab599's CAT
+          document has it.  DIG reads back as PKTUSB when the radio's CAT
+          protocol is set to LAB599, and as USB when it is TS2000.
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
           and the Field head now uses 10 W on battery as well (it was 6 W
           on battery), so a stored RFPOWER level asks for more power on
