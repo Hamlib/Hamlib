@@ -2214,38 +2214,55 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     retcode = reconcile_k4_ptt(rig);
     if (retcode != RIG_OK) { return retcode; }
+    retcode = refresh_k4_current_vfo(rig, &vfo);
+    if (retcode != RIG_OK) { return retcode; }
 
     cachep = CACHE(rig);
     rs = STATE(rig);
 
     curr_band = rig_get_band(rig, freq, -1);
 
-    if (rs->tx_vfo == vfo && curr_band != last_band)
+    bool change_tx_band = rs->tx_vfo == vfo && curr_band != last_band;
+    if (rig->caps->rig_model == RIG_MODEL_K4 && cachep->ptt)
+    {
+        /* Another handle can change last_band. Check the frequency of
+         * this transmitter and preserve its target across unkeying. */
+        vfo_t tx = rs->tx_vfo;
+        if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO) { vfo = rs->current_vfo; }
+        if (vfo == RIG_VFO_MAIN) { vfo = RIG_VFO_A; }
+        if (vfo == RIG_VFO_SUB) { vfo = RIG_VFO_B; }
+        if (vfo == RIG_VFO_TX || vfo == tx)
+        {
+            if (tx != RIG_VFO_A && tx != RIG_VFO_B) { return -RIG_ENTARGET; }
+            freq_t previous = tx == RIG_VFO_B ? cachep->freqMainB : cachep->freqMainA;
+            change_tx_band = !previous || rig_get_band(rig, previous, -1) != curr_band;
+            vfo = tx;
+        }
+    }
+
+    if (change_tx_band)
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: band changing to %s\n", __func__,
                   rig_get_band_str(rig, curr_band, 0));
         band_changing = 1;
-        //rig_band_changed(rig, curr_band);
-        last_band = curr_band;
 
         if (cachep->ptt)
         {
-            rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+            retcode = rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+            if (rig->caps->rig_model == RIG_MODEL_K4 && retcode != RIG_OK)
+            {
+                /* A retry must still require a successful release. */
+                return retcode;
+            }
             hl_usleep(200); // make sure PTT is off
         }
+
+        last_band = curr_band;
     }
 
     ELAPSED1;
     ENTERFUNC;
     LOCK(1);
-    retcode = refresh_k4_current_vfo(rig, &vfo);
-    if (retcode != RIG_OK)
-    {
-        ELAPSED2;
-        LOCK(0);
-        RETURNFUNC(retcode);
-    }
-
 
 
 #if BUILTINFUNC
