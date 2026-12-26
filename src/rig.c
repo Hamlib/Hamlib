@@ -2729,6 +2729,20 @@ static double freq_last_two_digits(freq_t freq)
     return fmod(trunc(freq), 100.0);
 }
 
+/* A failed CAT transaction can still have changed the K4's PTT state.
+ * Only a fresh observation can make the cached value usable again. */
+static int reconcile_k4_ptt(RIG *rig)
+{
+    if (rig->caps->rig_model != RIG_MODEL_K4) { return RIG_OK; }
+
+    struct rig_cache_routing_snapshot routing;
+    rig_get_cache_routing_snapshot(rig, &routing);
+    if (!routing.ptt_pending) { return RIG_OK; }
+
+    ptt_t observed;
+    return rig_get_ptt(rig, RIG_VFO_CURR, &observed);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2769,6 +2783,9 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     }
 
     if (!isfinite(freq)) { return -RIG_EINVAL; }
+
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
 
     rs = STATE(rig);
     rig_get_cache_routing_snapshot(rig, &routing);
@@ -3518,6 +3535,9 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
         return -RIG_EINVAL;
     }
+
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
 
     ENTERFUNC;
     ELAPSED1;
@@ -5398,6 +5418,9 @@ int HAMLIB_API rig_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
         return -RIG_EINVAL;
     }
 
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
+
     ENTERFUNC2;
     ELAPSED1;
 
@@ -5806,6 +5829,9 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
         rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
         return -RIG_EINVAL;
     }
+
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
 
     ELAPSED1;
     ENTERFUNC;
@@ -6232,6 +6258,9 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
         return -RIG_EINVAL;
     }
 
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
+
     ELAPSED1;
     ENTERFUNC;
 
@@ -6479,6 +6508,9 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
         return -RIG_EINVAL;
     }
+
+    retcode = reconcile_k4_ptt(rig);
+    if (retcode != RIG_OK) { return retcode; }
 
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);

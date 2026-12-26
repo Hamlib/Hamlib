@@ -3939,7 +3939,7 @@ static int kx3_get_bar_graph_level(RIG *rig, float *level)
     return RIG_OK;
 }
 
-int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
+static int read_ptt(RIG *rig, ptt_t *ptt, int64_t deadline)
 {
     char pttbuf[6];
     int retval;
@@ -3951,7 +3951,10 @@ int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         return -RIG_EINVAL;
     }
 
-    retval = kenwood_safe_transaction(rig, "TQ", pttbuf, 6, 3);
+    retval = deadline
+             ? kenwood_transaction_k4_read_until(rig, "TQ", pttbuf,
+                                                 sizeof(pttbuf), deadline)
+             : kenwood_safe_transaction(rig, "TQ", pttbuf, sizeof(pttbuf), 3);
 
     if (retval != RIG_OK)
     {
@@ -3974,6 +3977,31 @@ int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 }
 
 
+int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
+{
+    return read_ptt(rig, ptt, 0);
+}
+
+static int k4_confirm_ptt(RIG *rig, ptt_t requested)
+{
+    const int interval_ms = 100;
+    int64_t deadline = rig_monotonic_ms() + RIGPORT(rig)->timeout;
+
+    while (rig_monotonic_ms() < deadline)
+    {
+        ptt_t observed;
+        int retval = read_ptt(rig, &observed, deadline);
+
+        if (retval != RIG_OK) { return retval; }
+        if (observed == requested) { return RIG_OK; }
+        int64_t remaining = deadline - rig_monotonic_ms();
+        if (remaining <= interval_ms) { break; }
+        hl_usleep(interval_ms * 1000);
+    }
+
+    return -RIG_ETIMEOUT;
+}
+
 // The K4 has a problem in Fake It mode where the FA command is ignored
 // We will use its special TQ command to try and ensure PTT is really off
 int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
@@ -3989,6 +4017,11 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 
     if (ptt) { cmd[0] = 'T'; }
 
+    if (RIG_IS_K4)
+    {
+        rig_invalidate_cache_ptt(rig);
+    }
+
     retval = kenwood_transaction(rig, cmd, NULL, 0);
 
     if (retval != RIG_OK)
@@ -3996,19 +4029,27 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
         return retval;
     }
 
-    for (i = 0; i < 5 && ptt2 != ptt; ++i)
+    if (RIG_IS_K4)
     {
-        retval = k4_get_ptt(rig, vfo, &ptt2);
-
-        if (retval != RIG_OK)
+        retval = k4_confirm_ptt(rig, ptt);
+        if (retval != RIG_OK) { return retval; }
+    }
+    else
+    {
+        for (i = 0; i < 5 && ptt2 != ptt; ++i)
         {
-            return retval;
-        }
+            retval = k4_get_ptt(rig, vfo, &ptt2);
 
-        if (ptt2 != ptt)
-        {
-            hl_usleep(100 * 1000);
-            rig_debug(RIG_DEBUG_TRACE, "%s: ptt=%d, expected=%d\n", __func__, ptt2, ptt);
+            if (retval != RIG_OK)
+            {
+                return retval;
+            }
+
+            if (ptt2 != ptt)
+            {
+                hl_usleep(100 * 1000);
+                rig_debug(RIG_DEBUG_TRACE, "%s: ptt=%d, expected=%d\n", __func__, ptt2, ptt);
+            }
         }
     }
 

@@ -478,13 +478,79 @@ static int check_invalid_ptt(RIG *rig)
     return get != -RIG_EPROTO || ptt != RIG_PTT_ON || set != -RIG_EPROTO;
 }
 
+static int check_ptt_deadline(RIG *rig)
+{
+    /* The closing ID marker completes exactly at the deadline. */
+    RIGPORT(rig)->timeout = 3 * SCRIPT_FRAME_MS;
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK;
+}
+
+static int check_ptt_timeout(RIG *rig)
+{
+    ptt_t ptt = RIG_PTT_ON;
+
+    /* Each fenced query advances the test clock by three frames. */
+    RIGPORT(rig)->timeout = 5 * 3 * SCRIPT_FRAME_MS + 100;
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_ETIMEOUT
+            || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+            || ptt != RIG_PTT_OFF)
+    {
+        return 1;
+    }
+
+    /* Keying took effect late. A failed release must discard cached OFF. */
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != -RIG_ETIMEOUT
+            || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+            || ptt != RIG_PTT_ON)
+    {
+        return 1;
+    }
+
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK
+           || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+           || ptt != RIG_PTT_OFF;
+}
+
 static int test_k4_ptt(void)
 {
-    static const char *commands[] = { "TQ;", "ID;", "RX;", "TQ;", "ID;" };
-    static const char *replies[] = { "TQ7;", "ID017;", NULL, "TQ7;", "ID017;" };
+    static const char *commands[] = { "TQ;", "ID;", "RX;", "ID;", "TQ;", "ID;" };
+    static const char *replies[] = { "TQ7;", "ID017;", NULL, "ID017;", "TQ7;", "ID017;" };
+
+    static const char *edge_commands[] = { "TX;", "ID;", "ID;", "TQ;", "ID;" };
+    static const char *edge_replies[] = { NULL, "ID017;", "ID017;", "TQ1;", "ID017;" };
+
+    static const char *timeout_commands[] =
+    {
+        "TX;", "ID;", "ID;", "TQ;", "ID;", "ID;",
+        "TQ;", "ID;", "ID;", "TQ;", "ID;", "ID;",
+        "TQ;", "ID;", "ID;", "TQ;", "ID;", "TQ;",
+        "ID;", "RX;", "ID;", "TQ;", "ID;", "ID;",
+        "TQ;", "ID;", "ID;", "TQ;", "ID;", "ID;",
+        "TQ;", "ID;", "ID;", "TQ;", "ID;", "TQ;",
+        "ID;", "RX;", "ID;", "TQ;", "ID;", "ID;",
+        "TQ;", "ID;"
+    };
+    static const char *timeout_replies[] =
+    {
+        NULL, "ID017;", "ID017;", "TQ0;", "ID017;", "ID017;",
+        "TQ0;", "ID017;", "ID017;", "TQ0;", "ID017;", "ID017;",
+        "TQ0;", "ID017;", "ID017;", "TQ0;", "ID017;", "TQ0;",
+        "ID017;", NULL, "ID017;", "TQ1;", "ID017;", "ID017;",
+        "TQ1;", "ID017;", "ID017;", "TQ1;", "ID017;", "ID017;",
+        "TQ1;", "ID017;", "ID017;", "TQ1;", "ID017;", "TQ1;",
+        "ID017;", NULL, "ID017;", "TQ1;", "ID017;", "ID017;",
+        "TQ0;", "ID017;"
+    };
+
+    if (run_ptt_case("ptt-deadline", edge_commands, edge_replies,
+                     sizeof(edge_commands) / sizeof(edge_commands[0]),
+                     check_ptt_deadline)) { return 1; }
 
     return run_ptt_case("invalid-ptt", commands, replies,
-                        sizeof(commands) / sizeof(commands[0]), check_invalid_ptt);
+                        sizeof(commands) / sizeof(commands[0]), check_invalid_ptt)
+           || run_ptt_case("ptt-timeout", timeout_commands, timeout_replies,
+                           sizeof(timeout_commands) / sizeof(timeout_commands[0]),
+                           check_ptt_timeout);
 }
 
 static int run_case(const char *name, const char *fr, const char *ft,
@@ -3009,7 +3075,7 @@ static int run_query_failure_case(const struct query_failure_case *test, int ser
     scripted_clock_ms = CONFIRMATION_CLOCK_START_MS;
     if (test->expected == -RIG_ETIMEOUT)
     {
-        expect_read_timeout(&peer.gate, test->transmit ? "ID017;" : test->partial ? "TQ" : "");
+        expect_read_timeout(&peer.gate, test->transmit ? "ID017;ID017;" : test->partial ? "TQ" : "");
     }
     int first = test->transmit ? rig_set_ptt(rig, RIG_VFO_A, RIG_PTT_ON)
                 : rig_get_ptt(rig, RIG_VFO_A, &ptt);
