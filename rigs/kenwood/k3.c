@@ -174,6 +174,8 @@ static int k3_stop_voice_mem(RIG *rig, vfo_t vfo);
 static int k3_stop_morse(RIG *rig, vfo_t vfo);
 
 /* Private helper functions */
+static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
+                         int both_vfos);
 static int set_rit_xit(RIG *rig, shortfreq_t rit);
 static int k3_set_nb_level(RIG *rig, float dsp_nb, float if_nb);
 static int k3_get_nb_level(RIG *rig, float *dsp_nb, float *if_nb);
@@ -182,6 +184,8 @@ static int k3_get_bar_graph_level(RIG *rig, float *smeter, float *pwr, float *al
 static int k4_get_bar_graph_level(RIG *rig, float *swr, float *alc);
 
 /* K4 functions */
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width);
 static int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt);
 static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt);
 static int k4_send_voice_mem(RIG *rig, vfo_t vfo, int ch);
@@ -657,7 +661,7 @@ struct rig_caps k4_caps =
     .get_mode =     k3_get_mode,
     .set_vfo =      k3_set_vfo,
     .get_vfo =      elecraft_get_vfo_tq,
-    .set_split_mode =   k3_set_split_mode,
+    .set_split_mode =   k4_set_split_mode,
     .get_split_mode =   k3_get_split_mode,
     .set_split_vfo =    kenwood_set_split_vfo,
     .get_split_vfo =    kenwood_get_split_vfo_if,
@@ -1142,10 +1146,6 @@ static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     int err, err2;
-    char cmd_m[5];
-    char buf[KENWOOD_MAX_BUF_LEN];
-    char *dtcmd;
-    struct kenwood_priv_caps *caps = kenwood_caps(rig);
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
     ENTERFUNC;
@@ -1157,8 +1157,14 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         vfo = STATE(rig)->current_vfo;
     }
 
-    rmode_t tmodeA, tmodeB;
-    pbwidth_t twidth;
+    if (RIG_IS_K4 && vfo == RIG_VFO_B)
+    {
+        err = k4_set_split_mode(rig, vfo, mode, width);
+        RETURNFUNC(err);
+    }
+
+    rmode_t tmodeA = RIG_MODE_NONE, tmodeB = RIG_MODE_NONE;
+    pbwidth_t twidth = 0;
     err = k3_get_mode(rig, RIG_VFO_A, &tmodeA, &twidth);
     err2 = k3_get_mode(rig, RIG_VFO_B, &tmodeB, &twidth);
 
@@ -1179,6 +1185,20 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                   __LINE__, rig_strrmode(tmodeA), rig_strrmode(tmodeB), rig_strrmode(mode),
                   twidth, width);
     }
+
+    err = k3_write_mode(rig, vfo, mode, width, priv->split);
+    RETURNFUNC(err);
+}
+
+static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
+                         int both_vfos)
+{
+    char cmd_m[5];
+    char buf[KENWOOD_MAX_BUF_LEN];
+    char *dtcmd;
+    struct kenwood_priv_caps *caps = kenwood_caps(rig);
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int err;
 
     dtcmd = "DT";
 
@@ -1210,7 +1230,7 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     case RIG_MODE_RTTYR:
         mode = RIG_MODE_RTTYR; // in "DT2" Subband RIG_MODE_RTTY = LSB and RIG_MODE_RTTYR = USB
         SNPRINTF(cmd_m, sizeof(cmd_m),
-                 "%s1", dtcmd); /* FSK D mode - direct FSK keying, LSB is "normal", VFO dial is MARK */
+                 "%s%d", dtcmd, RIG_IS_K4 ? K3_MODE_FSK_D : K3_MODE_AFSK_A);
         break;
 
     case RIG_MODE_PSK:
@@ -1227,11 +1247,12 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     int c;
     kmode = rmode2kenwood(mode, caps->mode_table);
 
-    if (kmode < 0)
+    /* K4 MD accepts decimal digits only. PSK D is a DATA submode. */
+    if (kmode < 0 || (RIG_IS_K4 && kmode > 9))
     {
         rig_debug(RIG_DEBUG_WARN, "%s: unsupported mode '%s'\n",
                   __func__, rig_strrmode(mode));
-        RETURNFUNC(-RIG_EINVAL);
+        return -RIG_EINVAL;
     }
 
     if (kmode <= 9)
@@ -1254,15 +1275,17 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         SNPRINTF(buf, sizeof(buf), "MD%c", c);
     }
 
-    if (priv->split)
+    if (both_vfos)
     {
-        // then we keep both VFOS in the same mode
+        /* The core updates only the requested side. B can change even
+         * if a later bandwidth or DATA command fails. */
+        if (RIG_IS_K4) { rig_invalidate_cache_mode(rig, RIG_VFO_B); }
         SNPRINTF(buf, sizeof(buf), "MD%c;MD$%c", c, c);
     }
 
     err = kenwood_transaction(rig, buf, NULL, 0);
 
-    if (err != RIG_OK) { RETURNFUNC(err); }
+    if (err != RIG_OK) { return err; }
 
     if (width != RIG_PASSBAND_NOCHANGE)
     {
@@ -1319,7 +1342,7 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
         if (err != RIG_OK)
         {
-            RETURNFUNC(err);
+            return err;
         }
     }
 
@@ -1333,11 +1356,84 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
         if (err != RIG_OK)
         {
-            RETURNFUNC(err);
+            return err;
         }
     }
 
-    RETURNFUNC(RIG_OK);
+    return RIG_OK;
+}
+
+static int k4_read_split(RIG *rig, split_t *split)
+{
+    char buf[KENWOOD_MAX_BUF_LEN];
+    int err = kenwood_safe_transaction(rig, "FT", buf, sizeof(buf), 3);
+
+    if (err != RIG_OK) { return err; }
+
+    if (!strcmp(buf, "FT0")) { *split = RIG_SPLIT_OFF; }
+    else if (!strcmp(buf, "FT1")) { *split = RIG_SPLIT_ON; }
+    else { return -RIG_EPROTO; }
+
+    return RIG_OK;
+}
+
+static int k4_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
+                             pbwidth_t width)
+{
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    split_t initial, observed;
+    rmode_t actual;
+    pbwidth_t actual_width;
+    int err, restore;
+
+    if (mode == RIG_MODE_NONE && width == RIG_PASSBAND_NOCHANGE) { return RIG_OK; }
+
+    rig_lock(rig, 1);
+    err = k4_read_split(rig, &initial);
+
+    if (err == RIG_OK && mode == RIG_MODE_NONE)
+    {
+        err = k3_get_mode(rig, RIG_VFO_B, &mode, &actual_width);
+    }
+
+    if (err == RIG_OK)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_B);
+        err = k3_write_mode(rig, RIG_VFO_B, mode, width, 0);
+
+        if (err == RIG_OK)
+        {
+            err = k3_get_mode(rig, RIG_VFO_B, &actual, &actual_width);
+
+            if (err == RIG_OK && actual != mode) { err = -RIG_ERJCTED; }
+        }
+
+        /* A mode change can cancel split. The generic split setter can
+         * copy A to B, so restore only the FT selector here. */
+        restore = k4_read_split(rig, &observed);
+
+        if (restore == RIG_OK && observed != initial)
+        {
+            restore = kenwood_transaction(rig, initial ? "FT1" : "FT0", NULL, 0);
+
+            if (restore == RIG_OK) { restore = k4_read_split(rig, &observed); }
+
+            if (restore == RIG_OK && observed != initial) { restore = -RIG_ERJCTED; }
+        }
+
+        priv->cache_start.tv_sec = 0;
+        elapsed_ms(&CACHE(rig)->time_split, HAMLIB_ELAPSED_INVALIDATE);
+
+        if (err == RIG_OK) { err = restore; }
+
+        if (err == RIG_OK)
+        {
+            rig_set_cache_mode(rig, RIG_VFO_B, actual, actual_width);
+        }
+    }
+
+    rig_lock(rig, 0);
+    return err;
 }
 
 /* Elecraft rigs don't really know about swappings vfos.

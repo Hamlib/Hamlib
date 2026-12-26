@@ -556,7 +556,20 @@ static int test_k4_data(int variant)
         "MD$;", "DT$;", "BW$;",
         "MD$;", "DT$;", "BW$;",
         "MD$;", "DT$;",
-        "MD$;", "DT$;", "BW$;"
+        "MD$;", "DT$;", "BW$;",
+        "FT;",
+        "FT;", "MD$9;", "ID;", "DT$2;", "ID;",
+        "MD$;", "DT$;", "BW$;", "FT;", "FT1;", "ID;", "FT;",
+        "FT;", "MD$6;", "ID;", "DT$0;", "ID;",
+        "MD$;", "DT$;", "BW$;", "FT;",
+        "MD$;", "DT$;", "BW$;",
+        "FT;", "FT;",
+        "MD$;", "DT$;", "BW$;",
+        "FT;", "MD$9;", "ID;", "DT$0;", "ID;",
+        "MD$;", "DT$;", "BW$;", "FT;",
+        "FT;", "MD$6;", "ID;", "BW$0240;", "ID;", "DT$0;", "ID;",
+        "MD$;", "DT$;", "BW$;", "FT;",
+        "MD;", "DT;", "BW;"
     };
     static const char *responses[] =
     {
@@ -565,7 +578,20 @@ static int test_k4_data(int variant)
         "MD$9;", "DT$1;", "BW$0310;",
         "MD$9;", "DT$2;", "BW$0310;",
         "MD$6;", "DT$X;",
-        "MD$6;", "DT$3;", "BW$0310;"
+        "MD$6;", "DT$3;", "BW$0310;",
+        "FT7;",
+        "FT1;", NULL, "ID017;", NULL, "ID017;",
+        "MD$9;", "DT$2;", "BW$0310;", "FT0;", NULL, "ID017;", "FT1;",
+        "FT1;", NULL, "ID017;", NULL, "ID017;",
+        "MD$6;", "DT$1;", "BW$0310;", "FT1;",
+        "MD$6;", "DT$1;", "BW$0310;",
+        "FT1;", "FT1;",
+        "MD$6;", "DT$0;", "BW$0310;",
+        "FT1;", NULL, "ID017;", NULL, "ID017;",
+        "MD$9;", "DT$0;", "BW$0310;", "FT1;",
+        "FT0;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;",
+        "MD$6;", "DT$0;", "BW$0240;", "FT0;",
+        "MD9;", "DT0;", "BW0230;"
     };
     struct peer_case peer =
     {
@@ -628,6 +654,45 @@ static int test_k4_data(int variant)
     {
         fprintf(stderr, "K4 DATA readback failed for variant %d (%s, %ld Hz)\n",
                 variant, rig_strrmode(mode), width);
+        goto cleanup;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 10000);
+
+    if (rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_RTTYR,
+                           RIG_PASSBAND_NOCHANGE) != -RIG_EPROTO
+            || rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_RTTYR,
+                                  RIG_PASSBAND_NOCHANGE) != RIG_OK
+            || rig_get_mode(rig, RIG_VFO_B, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_RTTYR || width != 3100
+            || rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_PKTUSB,
+                                  RIG_PASSBAND_NOCHANGE) != -RIG_ERJCTED
+            || rig_get_split_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTLSB || width != 3100)
+    {
+        fprintf(stderr, "K4 split DATA change failed for variant %d\n", variant);
+        goto cleanup;
+    }
+
+    if (rig_set_mode(rig, RIG_VFO_B, RIG_MODE_PSK, 2400) != -RIG_EINVAL
+            || rig_set_mode(rig, RIG_VFO_B, RIG_MODE_PKTLSB,
+                            RIG_PASSBAND_NOCHANGE) != RIG_OK)
+    {
+        fprintf(stderr, "K4 named B DATA change failed for variant %d\n", variant);
+        goto cleanup;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    /* The backend can be called directly to prepare B before split is on. */
+    priv->split = CACHE(rig)->split = RIG_SPLIT_OFF;
+    STATE(rig)->tx_vfo = RIG_VFO_A;
+
+    if (rig->caps->set_split_mode(rig, RIG_VFO_B, RIG_MODE_PKTUSB, 2400) != RIG_OK
+            || rig_get_mode(rig, RIG_VFO_A, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTLSB || width != 2300)
+    {
+        fprintf(stderr, "K4 simplex DATA change failed for variant %d\n", variant);
         goto cleanup;
     }
 
