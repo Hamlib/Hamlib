@@ -1031,19 +1031,6 @@ static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s\n", __func__, rig_strvfo(vfo));
 
-    if ((priv->is_k3 || priv->is_k3s || priv->is_k4 || priv->is_k4d
-            || priv->is_k4hd)  && vfo == RIG_VFO_B)
-    {
-        if (!(priv->is_k3 || priv->is_k3s))
-        {
-            cmd_data = "DT$";
-        }
-
-        cmd_bw = "BW$";
-        cmd_bw_len = 7;
-
-    }
-
     if (!mode || !width)
     {
         return -RIG_EINVAL;
@@ -1054,6 +1041,18 @@ static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         vfo = STATE(rig)->current_vfo;
     }
 
+    if ((priv->is_k3 || priv->is_k3s || priv->is_k4 || priv->is_k4d
+            || priv->is_k4hd)  && vfo == RIG_VFO_B)
+    {
+        if (!(priv->is_k3 || priv->is_k3s))
+        {
+            cmd_data = "DT$";
+        }
+
+        cmd_bw = "BW$";
+        cmd_bw_len = 7;
+    }
+
     err = kenwood_get_mode(rig, vfo, &temp_m, &temp_w);
 
     if (err != RIG_OK)
@@ -1061,66 +1060,33 @@ static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         return err;
     }
 
-    if (temp_m == RIG_MODE_RTTY)
+    if (temp_m == RIG_MODE_RTTY || temp_m == RIG_MODE_RTTYR)
     {
-        err = kenwood_safe_transaction(rig, cmd_data, buf, KENWOOD_MAX_BUF_LEN,
-                                       strlen(cmd_data) + 1);
+        size_t prefix = strlen(cmd_data);
+        int reverse = RIG_IS_K4 && temp_m == RIG_MODE_RTTYR;
 
-        if (err != RIG_OK)
+        err = kenwood_safe_transaction(rig, cmd_data, buf, KENWOOD_MAX_BUF_LEN,
+                                       prefix + 1);
+
+        if (err != RIG_OK) { return err; }
+
+        if (RIG_IS_K4 && (strncmp(buf, cmd_data, prefix) != 0
+                          || buf[prefix] < '0' || buf[prefix] > '3'))
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: Cannot read K3 DT value\n",
-                      __func__);
-            return err;
+            return -RIG_EPROTO;
         }
 
-        switch (atoi(&buf[2]))
+        switch (atoi(&buf[prefix]))
         {
         case K3_MODE_DATA_A:
         case K3_MODE_PSK_D:
-            *mode = RIG_MODE_PKTUSB;
+            temp_m = reverse ? RIG_MODE_PKTLSB : RIG_MODE_PKTUSB;
             break;
 
         case K3_MODE_AFSK_A:
-            *mode = RIG_MODE_PKTLSB;
-            break;
-
-        default:
-            *mode = temp_m;
+            temp_m = reverse ? RIG_MODE_PKTUSB : RIG_MODE_PKTLSB;
             break;
         }
-    }
-    else if (temp_m == RIG_MODE_RTTYR)
-    {
-        err = kenwood_safe_transaction(rig, cmd_data, buf, KENWOOD_MAX_BUF_LEN,
-                                       strlen(cmd_data) + 1);
-
-        if (err != RIG_OK)
-        {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: Cannot read K3 DT value\n",
-                      __func__);
-            return err;
-        }
-
-        switch (atoi(&buf[2]))
-        {
-        case K3_MODE_DATA_A:
-        case K3_MODE_PSK_D:
-            *mode = RIG_MODE_PKTUSB;
-            break;
-
-        case K3_MODE_AFSK_A:
-            *mode = RIG_MODE_PKTLSB;
-            break;
-
-        case K3_MODE_FSK_D:
-        default:
-            *mode = temp_m;
-            break;
-        }
-    }
-    else
-    {
-        *mode = temp_m;
     }
 
     /* The K3 is not limited to specific filter widths so we can query
@@ -1135,6 +1101,7 @@ static int k3_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         return err;
     }
 
+    *mode = temp_m;
     *width = atoi(&buf[cmd_bw_len - 4]) * 10;
 
     return RIG_OK;
@@ -1755,6 +1722,11 @@ static int k3_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
     if (!tx_mode || !tx_width)
     {
         return -RIG_EINVAL;
+    }
+
+    if (RIG_IS_K4)
+    {
+        return k3_get_mode(rig, RIG_VFO_B, tx_mode, tx_width);
     }
 
     err = kenwood_safe_transaction(rig, "MD$", buf, KENWOOD_MAX_BUF_LEN, 4);

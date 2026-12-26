@@ -547,6 +547,102 @@ cleanup:
     return failed || test.status != 0;
 }
 
+static int test_k4_data(int variant)
+{
+    static const char *commands[] =
+    {
+        "MD;", "DT;", "BW;",
+        "MD$;", "DT$;", "BW$;",
+        "MD$;", "DT$;", "BW$;",
+        "MD$;", "DT$;", "BW$;",
+        "MD$;", "DT$;",
+        "MD$;", "DT$;", "BW$;"
+    };
+    static const char *responses[] =
+    {
+        "MD9;", "DT0;", "BW0230;",
+        "MD$6;", "DT$1;", "BW$0310;",
+        "MD$9;", "DT$1;", "BW$0310;",
+        "MD$9;", "DT$2;", "BW$0310;",
+        "MD$6;", "DT$X;",
+        "MD$6;", "DT$3;", "BW$0310;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1
+    };
+    RIG *rig = rig_init(RIG_MODEL_K4);
+    struct kenwood_priv_data *priv;
+    int sockets[2];
+    pthread_t thread;
+    int failed = 1;
+    rmode_t mode = RIG_MODE_NONE;
+    pbwidth_t width = 0;
+
+    if (!rig) { return 1; }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->current_vfo = RIG_VFO_A;
+    STATE(rig)->tx_vfo = RIG_VFO_B;
+    priv = STATE(rig)->priv;
+    priv->is_k4 = variant == 0;
+    priv->is_k4d = variant == 1;
+    priv->is_k4hd = variant == 2;
+    priv->split = CACHE(rig)->split = RIG_SPLIT_ON;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_get_mode(rig, RIG_VFO_A, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTLSB || width != 2300
+            || rig_get_mode(rig, RIG_VFO_B, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTLSB || width != 3100
+            || rig_get_split_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTUSB || width != 3100
+            || rig_get_split_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_RTTYR || width != 3100
+            || rig_get_split_mode(rig, RIG_VFO_CURR, &mode, &width) != -RIG_EPROTO
+            || rig_get_split_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK
+            || mode != RIG_MODE_PKTUSB || width != 3100)
+    {
+        fprintf(stderr, "K4 DATA readback failed for variant %d (%s, %ld Hz)\n",
+                variant, rig_strrmode(mode), width);
+        goto cleanup;
+    }
+
+    failed = 0;
+
+cleanup:
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+    close_test_socket(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+    return failed || peer.status != 0;
+}
+
 static int run_meter_case(const char *name, setting_t level,
                           const char *command,
                           const char *response, int expected_retval,
@@ -788,6 +884,8 @@ int main(void)
     if (!failed) { failed = test_k3_agc_and_nb(); }
     if (!failed) { failed = test_k3_vfo_steps(); }
     if (!failed) { failed = run_k3_passband_readback(); }
+
+    for (int i = 0; i < 3 && !failed; i++) { failed = test_k4_data(i); }
 
 cleanup:
 #ifdef _WIN32
