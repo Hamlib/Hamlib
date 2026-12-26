@@ -237,6 +237,27 @@ static int run_ptt_case(const char *name, const char *const *commands,
     return 0;
 }
 
+static int check_tx_verification(RIG *rig)
+{
+    RIGPORT(rig)->retry = 2;
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_ERJCTED
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_EPROTO;
+}
+
+static int check_tx_errors(RIG *rig)
+{
+    ptt_t ptt;
+    RIGPORT(rig)->retry = 2;
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_EIO
+           || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+           || ptt != RIG_PTT_OFF
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_ERJCTED
+           || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+           || ptt != RIG_PTT_OFF;
+}
+
 static int check_invalid_ptt(RIG *rig)
 {
     ptt_t ptt = RIG_PTT_ON;
@@ -246,13 +267,78 @@ static int check_invalid_ptt(RIG *rig)
     return get != -RIG_EPROTO || ptt != RIG_PTT_ON || set != -RIG_EPROTO;
 }
 
+static int check_ptt_timeout(RIG *rig)
+{
+    ptt_t ptt = RIG_PTT_ON;
+
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_ETIMEOUT
+            || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+            || ptt != RIG_PTT_OFF)
+    {
+        return 1;
+    }
+
+    /* Keying took effect late. A failed release must discard cached OFF. */
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != -RIG_ETIMEOUT
+            || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+            || ptt != RIG_PTT_ON)
+    {
+        return 1;
+    }
+
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK
+           || rig_get_ptt(rig, RIG_VFO_CURR, &ptt) != RIG_OK
+           || ptt != RIG_PTT_OFF;
+}
+
 static int test_k4_ptt(void)
 {
     static const char *commands[] = { "TQ;", "RX;", "TQ;" };
     static const char *replies[] = { "TQ7;", NULL, "TQ7;" };
 
+    static const char *verify_commands[] =
+    {
+        "TX;", "ID;", "TX;", "ID;", "TQ;", "TQ;", "RX;", "TQ;", "TX;", "ID;"
+    };
+    static const char *verify_replies[] =
+    {
+        NULL, "TQ1;?;", NULL, "TQ1;ID017;", "TQ0;", "TQ1;", NULL, "TQ0;",
+        NULL, "TQ1;TQ1;TQ1;TQ1;TQ1;"
+    };
+
+    static const char *error_commands[] =
+    {
+        "TX;", "ID;", "TQ;", "TX;", "ID;", "TQ;"
+    };
+    static const char *error_replies[] =
+    {
+        NULL, "E;", "TQ0;", NULL, "?;", "TQ0;"
+    };
+
+    static const char *timeout_commands[] =
+    {
+        "TX;", "ID;", "TQ;", "TQ;", "TQ;", "TQ;", "TQ;",
+        "TQ;", "RX;", "TQ;", "TQ;", "TQ;", "TQ;", "TQ;",
+        "TQ;", "RX;", "TQ;", "TQ;"
+    };
+    static const char *timeout_replies[] =
+    {
+        NULL, "ID017;", "TQ0;", "TQ0;", "TQ0;", "TQ0;", "TQ0;",
+        "TQ0;", NULL, "TQ1;", "TQ1;", "TQ1;", "TQ1;", "TQ1;",
+        "TQ1;", NULL, "TQ1;", "TQ0;"
+    };
+
     return run_ptt_case("invalid-ptt", commands, replies,
-                        sizeof(commands) / sizeof(commands[0]), check_invalid_ptt);
+                        sizeof(commands) / sizeof(commands[0]), check_invalid_ptt)
+           || run_ptt_case("tx-verification", verify_commands, verify_replies,
+                           sizeof(verify_commands) / sizeof(verify_commands[0]),
+                           check_tx_verification)
+           || run_ptt_case("tx-errors", error_commands, error_replies,
+                           sizeof(error_commands) / sizeof(error_commands[0]),
+                           check_tx_errors)
+           || run_ptt_case("ptt-timeout", timeout_commands, timeout_replies,
+                           sizeof(timeout_commands) / sizeof(timeout_commands[0]),
+                           check_ptt_timeout);
 }
 
 static int run_case(const char *name, const char *fr, const char *ft,
