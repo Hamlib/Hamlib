@@ -2743,6 +2743,22 @@ static int reconcile_k4_ptt(RIG *rig)
     return rig_get_ptt(rig, RIG_VFO_CURR, &observed);
 }
 
+/* PTT can change the active K4 VFO without changing split. Resolve CURR
+ * on demand so keying and explicit A/B requests need no extra CAT traffic. */
+static int refresh_k4_current_vfo(RIG *rig, vfo_t *vfo)
+{
+    if (*vfo != RIG_VFO_CURR || rig->caps->rig_model != RIG_MODEL_K4)
+    {
+        return RIG_OK;
+    }
+
+    vfo_t observed;
+    int age, timeout;
+    rig_get_cached_vfo(rig, &observed, &age, &timeout);
+    if (observed != RIG_VFO_NONE) { return RIG_OK; }
+    return rig_get_vfo(rig, vfo);
+}
+
 /**
  * \brief set the frequency of the target VFO
  * \param rig   The rig handle
@@ -2810,6 +2826,14 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     ELAPSED1;
     ENTERFUNC;
     LOCK(1);
+    retcode = refresh_k4_current_vfo(rig, &vfo);
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        LOCK(0);
+        RETURNFUNC(retcode);
+    }
+
     rig_get_cache_routing_snapshot(rig, &routing);
 
 
@@ -2916,7 +2940,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (!independent && vfo != vfo_save && vfo != RIG_VFO_CURR)
+            if (!independent && rig->caps->rig_model != RIG_MODEL_K4
+                    && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
                 rig_set_vfo(rig, vfo_save);
@@ -3033,7 +3058,8 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (vfo != vfo_save && vfo != RIG_VFO_CURR)
+            if (rig->caps->rig_model != RIG_MODEL_K4
+                    && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
                 rig_set_vfo(rig, vfo_save);
@@ -3109,7 +3135,9 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s, save=%s\n", __func__, rig_strvfo(vfo), rig_strvfo(vfo_save));
-    if (vfo != vfo_save && vfo != RIG_VFO_CURR
+    /* K4 FA/FB writes never select a VFO. Restoring the prior emulated
+     * selection would republish the transmit VFO after release. */
+    if (rig->caps->rig_model != RIG_MODEL_K4 && vfo != vfo_save && vfo != RIG_VFO_CURR
             && !(independent && (caps->targetable_vfo & RIG_TARGETABLE_FREQ)))
     {
         HAMLIB_TRACE;
@@ -3165,7 +3193,6 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     }
 
     rs = STATE(rig);
-    rig_get_cache_routing_snapshot(rig, &routing);
 
     ENTERFUNC;
 #if BUILTINFUNC
@@ -3190,6 +3217,14 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     rig_cache_show(rig, __func__, __LINE__);
 
 
+    retcode = refresh_k4_current_vfo(rig, &vfo);
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    rig_get_cache_routing_snapshot(rig, &routing);
     curr_vfo = routing.current_vfo; // save vfo for restore later
 
     vfo = vfo_fixup_current(rig, vfo);
@@ -3542,6 +3577,14 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     ENTERFUNC;
     ELAPSED1;
     LOCK(1);
+    retcode = refresh_k4_current_vfo(rig, &vfo);
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        LOCK(0);
+        RETURNFUNC(retcode);
+    }
+
     rig_get_cache_routing_snapshot(rig, &routing);
 
     rig_debug(RIG_DEBUG_VERBOSE,
@@ -3808,6 +3851,13 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     {
         ELAPSED2;
         RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    retcode = refresh_k4_current_vfo(rig, &vfo);
+    if (retcode != RIG_OK)
+    {
+        ELAPSED2;
+        RETURNFUNC(retcode);
     }
 
     curr_vfo = rig_get_current_vfo_state(rig);
@@ -4301,7 +4351,26 @@ int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
     // See comments in rig_get_freq
     use_cache = morse_busy_load(rs);
 
-    if (cache_ms < cache_timeout_ms || use_cache)
+    if (rig->caps->rig_model == RIG_MODEL_K4 && result_vfo == RIG_VFO_NONE)
+    {
+        if (use_cache)
+        {
+            /* During Morse, derive the active side without issuing CAT or
+             * publishing it as a fresh VFO observation. */
+            struct rig_cache_routing_snapshot routing;
+            rig_get_cache_routing_snapshot(rig, &routing);
+            vfo_t active = routing.ptt ? routing.tx_vfo : RIG_VFO_A;
+            bool pending = routing.ptt_pending;
+            ELAPSED2;
+            if (pending || (active != RIG_VFO_A && active != RIG_VFO_B))
+            {
+                RETURNFUNC(-RIG_ENAVAIL);
+            }
+            *vfo = active;
+            RETURNFUNC(RIG_OK);
+        }
+    }
+    else if (cache_ms < cache_timeout_ms || use_cache)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age=%dms, vfo=%s\n", __func__,
                   cache_ms, rig_strvfo(result_vfo));

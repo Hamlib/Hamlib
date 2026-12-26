@@ -4020,6 +4020,7 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     if (RIG_IS_K4)
     {
         rig_invalidate_cache_ptt(rig);
+        rig_invalidate_cache_vfo(rig);
     }
 
     retval = kenwood_transaction(rig, cmd, NULL, 0);
