@@ -1195,6 +1195,11 @@ void rig_invalidate_cache_vfo(RIG *rig)
         route_independent_cache(CACHE(rig), RIG_VFO_ALL, VALID_ALL, NULL);
     }
 
+    if (rig->caps->rig_model == RIG_MODEL_K4)
+    {
+        CACHE(rig)->observed_vfo = RIG_VFO_NONE;
+    }
+
     elapsed_ms(&CACHE(rig)->time_vfo, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
 }

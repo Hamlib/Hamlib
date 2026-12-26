@@ -511,6 +511,35 @@ static int check_ptt_timeout(RIG *rig)
            || ptt != RIG_PTT_OFF;
 }
 
+static int check_ptt_routing(RIG *rig)
+{
+    freq_t freq;
+    vfo_t active;
+
+    rig_observe_current_vfo(rig, RIG_VFO_A);
+    rig_set_tx_vfo_state(rig, RIG_VFO_B);
+    rig_set_cache_freq(rig, RIG_VFO_B, 14074500);
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK) { return 1; }
+
+    STATE(rig)->morse_busy = true;
+    int rc = rig_get_freq(rig, RIG_VFO_CURR, &freq);
+    STATE(rig)->morse_busy = false;
+    if (rc != RIG_OK || freq != 14074500) { return 1; }
+    if (rig_get_vfo(rig, &active) != RIG_OK || active != RIG_VFO_B) { return 1; }
+
+    rig_set_cache_freq(rig, RIG_VFO_A, 14074000);
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK) { return 1; }
+    STATE(rig)->morse_busy = true;
+    rc = rig_get_freq(rig, RIG_VFO_CURR, &freq);
+    STATE(rig)->morse_busy = false;
+    if (rc != RIG_OK || freq != 14074000) { return 1; }
+
+    /* A named write before the next poll must leave CURR unresolved. */
+    return rig_set_freq(rig, RIG_VFO_A, 14074100) != RIG_OK
+           || rig_get_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+           || freq != 14074100;
+}
+
 static int test_k4_ptt(void)
 {
     static const char *commands[] = { "TQ;", "ID;", "RX;", "ID;", "TQ;", "ID;" };
@@ -542,6 +571,23 @@ static int test_k4_ptt(void)
         "TQ0;", "ID017;"
     };
 
+    static const char *route_commands[] =
+    {
+        "TX;", "ID;", "ID;", "TQ;", "ID;", "FR;",
+        "ID;", "FT;", "ID;", "TQ;", "ID;", "RX;",
+        "ID;", "TQ;", "ID;", "ID;", "FA;", "ID;", "FA00014074100;",
+        "ID;", "ID;", "FA;", "ID;", "ID;", "FA;", "ID;",
+        "FR;", "ID;", "FT;", "ID;", "TQ;", "ID;"
+    };
+    static const char *route_replies[] =
+    {
+        NULL, "ID017;", "ID017;", "TQ1;", "ID017;", "FR0;",
+        "ID017;", "FT1;", "ID017;", "TQ1;", "ID017;", NULL,
+        "ID017;", "TQ0;", "ID017;", "ID017;", "FA00014074000;", "ID017;", NULL,
+        "ID017;", "ID017;", "FA00014074100;", "ID017;", "ID017;", "FA00014074100;", "ID017;",
+        "FR0;", "ID017;", "FT1;", "ID017;", "TQ0;", "ID017;"
+    };
+
     if (run_ptt_case("ptt-deadline", edge_commands, edge_replies,
                      sizeof(edge_commands) / sizeof(edge_commands[0]),
                      check_ptt_deadline)) { return 1; }
@@ -550,7 +596,10 @@ static int test_k4_ptt(void)
                         sizeof(commands) / sizeof(commands[0]), check_invalid_ptt)
            || run_ptt_case("ptt-timeout", timeout_commands, timeout_replies,
                            sizeof(timeout_commands) / sizeof(timeout_commands[0]),
-                           check_ptt_timeout);
+                           check_ptt_timeout)
+           || run_ptt_case("ptt-routing", route_commands, route_replies,
+                           sizeof(route_commands) / sizeof(route_commands[0]),
+                           check_ptt_routing);
 }
 
 static int run_case(const char *name, const char *fr, const char *ft,
