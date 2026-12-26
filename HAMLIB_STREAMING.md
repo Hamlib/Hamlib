@@ -305,10 +305,10 @@ Limits: `HAMLIB_MAX_STREAM_RATES = 32`,
   48000, 96000, 192000}, plus every exact integer division (factors
   2…10) of each native rate. Candidates outside libsamplerate's
   single-stage 1/256…256 conversion-ratio range are omitted. The result
-  is deduplicated, ascending, and bounded by the largest native rate:
-  audio up to and including it, I/Q strictly below it (an I/Q stream's
-  sample rate is its represented bandwidth, so upsampling past the
-  hardware cannot create information).
+  is deduplicated and ascending. Curated RX candidates are bounded by the
+  largest native rate, strictly below it for I/Q, because upsampling cannot
+  increase the captured bandwidth. TX may accept a higher application rate
+  and downsample to the native rate.
 - **Channels:** the declared list is exact — the effective list equals
   the native list, and unlisted counts are never invented (a device may
   genuinely support only very specific counts, which is exactly what the
@@ -349,18 +349,15 @@ identically. For a remote rig (netrigctl, §6.1) it is the **server's**
 build that matters — conversion runs there, and the effective rate list
 the server advertises already reflects whether its resampler is present.
 
-**Acceptance at `rig_stream_open()` is by rule, not by list membership** —
-the advertised effective list is for discoverability. Any rate at or
-below the largest native rate is accepted when the resampler is built and
-the selected native/requested pair is within libsamplerate's single-stage
-1/256…256 ratio range, listed or not (e.g. an arbitrary 22 222 Hz). The
-frontend resolves the request to a native source: format prefers the float
-format (lossless staging), then S16, then the lowest declared bit; the rate
-source is the smallest native rate ≥ the request; and a conversion pipeline
-is installed between that source and the stream. Requests beyond the rules
-(an unsupported conversion ratio, a rate above the largest native rate, an
-I/Q format on an audio stream, or more channels than the mapping allows)
-fail with `-RIG_EINVAL`.
+**Acceptance at `rig_stream_open()` follows conversion rules.** The advertised
+list helps applications discover rates. With a resampler, an unlisted rate
+such as 22 222 Hz is valid if the selected rate pair is within the
+single-stage ratio range of 1/256…256 and the direction permits it.
+Hamlib selects the smallest native rate at or above the request. Above
+the highest native rate, TX downsamples to that highest rate and RX
+rejects the request. Format conversion prefers float, then S16, then
+the lowest declared format bit. Unsupported ratios, incompatible
+formats and unsupported channel mappings return `-RIG_EINVAL`.
 
 `rig_stream_get_conversions()` reports the installed stages
 (`RIG_STREAM_CONV_FORMAT/RATE/CHANNELS`, 0 = native stream). The same

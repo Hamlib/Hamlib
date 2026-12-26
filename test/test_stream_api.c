@@ -760,6 +760,64 @@ void test_rate_ratio_limits(void)
     teardown_rig(rig);
 }
 
+static void test_tx_rate_above_native(void)
+{
+    RIG *rig = setup_rig(&stub_caps_ratio_stream);
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_caps session[2];
+    memcpy(session, stub_ratio_stream_caps, sizeof(session));
+    session[0].sample_rates[0] = 12000;
+    session[1].sample_rates[0] = 12000;
+    TEST_ASSERT(stream_set_session_caps(rig, session, 2) == RIG_OK);
+
+    const struct rig_stream_caps *rx = rig_stream_caps_at(rig, 0);
+    const struct rig_stream_caps *tx = rig_stream_caps_at(rig, 1);
+    TEST_ASSERT(rx != NULL && tx != NULL);
+    TEST_CHECK(!rate_in_list(rx->sample_rates, 48000));
+    TEST_CHECK(tx->native_sample_rates[0] == 12000);
+#ifdef HAVE_SAMPLERATE
+    TEST_CHECK(rate_in_list(tx->sample_rates, 48000));
+#else
+    TEST_CHECK(!rate_in_list(tx->sample_rates, 48000));
+#endif
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->channels = 1;
+    cfg->sample_rate = 48000;
+    rig_stream_t *stream = NULL;
+    int ret = rig_stream_open(rig, cfg, &stream);
+#ifdef HAVE_SAMPLERATE
+    TEST_CHECK(ret == RIG_OK);
+
+    if (ret == RIG_OK)
+    {
+        TEST_CHECK(stream->backend_config.sample_rate == 12000);
+        TEST_CHECK(rig_stream_get_conversions(stream) == RIG_STREAM_CONV_RATE);
+        rig_stream_close(rig, stream);
+    }
+
+#else
+    TEST_CHECK(ret == -RIG_EINVAL);
+#endif
+    cfg->require_native = RIG_STREAM_CONV_RATE;
+#ifdef HAVE_SAMPLERATE
+    TEST_CHECK(rig_stream_open(rig, cfg, &stream) == -RIG_ENAVAIL);
+#else
+    TEST_CHECK(rig_stream_open(rig, cfg, &stream) == -RIG_EINVAL);
+#endif
+    cfg->require_native = 0;
+    cfg->sample_rate = 12000 * 257;
+    TEST_CHECK(rig_stream_open(rig, cfg, &stream) == -RIG_EINVAL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_RX;
+    cfg->sample_rate = 48000;
+    TEST_CHECK(rig_stream_open(rig, cfg, &stream) == -RIG_EINVAL);
+    rig_stream_config_free(cfg);
+    teardown_rig(rig);
+}
+
 #ifdef HAVE_SAMPLERATE
 static void check_converted_tx_drain_and_cancel(RIG *rig, int app_rate,
         int native_rate)
@@ -864,6 +922,7 @@ static void test_converted_tx_drain_and_cancel(void)
 {
     RIG *rig = setup_rig(&stub_caps_ratio_stream);
     TEST_ASSERT(rig != NULL);
+    check_converted_tx_drain_and_cancel(rig, 48000, 12000);
     check_converted_tx_drain_and_cancel(rig, 12000, 48000);
     teardown_rig(rig);
 }
@@ -5748,6 +5807,7 @@ TEST_LIST =
     { "stream_frame_geometry_limits", test_stream_frame_geometry_limits },
     { "stream_buffer_geometry_limits", test_stream_buffer_geometry_limits },
     { "rate_ratio_limits",        test_rate_ratio_limits },
+    { "tx_rate_above_native",     test_tx_rate_above_native },
 #ifdef HAVE_SAMPLERATE
     { "converted_tx_drain_and_cancel", test_converted_tx_drain_and_cancel },
 #endif
