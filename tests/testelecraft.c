@@ -3471,7 +3471,7 @@ static void *run_split_mode_peer(void *arg)
     return NULL;
 }
 
-static int test_k4_split_mode_only(split_t initial)
+static int test_k4_b_mode(split_t initial, bool named)
 {
     const bool splitting = initial == RIG_SPLIT_ON;
     const rmode_t wanted_mode = splitting ? RIG_MODE_RTTYR : RIG_MODE_PKTUSB;
@@ -3497,8 +3497,13 @@ static int test_k4_split_mode_only(split_t initial)
     vfo_t tx_vfo = RIG_VFO_NONE;
     rmode_t mode_a = RIG_MODE_NONE, mode_b = RIG_MODE_NONE;
     pbwidth_t width_a = 0, width_b = 0;
-    int rc = rig_set_split_mode(rig, RIG_VFO_B, wanted_mode, wanted_width);
-    int failed = rc != RIG_OK
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->split = initial;
+    int rejected = named ? rig_set_mode(rig, RIG_VFO_B, RIG_MODE_PSK, 2400)
+                   : rig_set_split_mode(rig, RIG_VFO_B, RIG_MODE_PSK, 2400);
+    int rc = named ? rig_set_mode(rig, RIG_VFO_B, wanted_mode, wanted_width)
+             : rig_set_split_mode(rig, RIG_VFO_B, wanted_mode, wanted_width);
+    int failed = rejected != -RIG_EINVAL || rc != RIG_OK
                  || rig_get_mode(rig, RIG_VFO_A, &mode_a, &width_a) != RIG_OK
                  || rig_get_mode(rig, RIG_VFO_B, &mode_b, &width_b) != RIG_OK
                  || mode_a != RIG_MODE_PKTLSB || width_a != 2700
@@ -3513,8 +3518,8 @@ static int test_k4_split_mode_only(split_t initial)
             || peer.md_b != peer.wanted_md || peer.dt_b != peer.wanted_dt)
     {
         fprintf(stderr,
-                "K4 split-mode-only initial=%d rc=%d A=%s/%ld B=%s/%ld final=%d\n",
-                initial, rc, rig_strrmode(mode_a), width_a, rig_strrmode(mode_b), width_b,
+                "K4 VFO B mode named=%d initial=%d rc=%d A=%s/%ld B=%s/%ld final=%d\n",
+                named, initial, rc, rig_strrmode(mode_a), width_a, rig_strrmode(mode_b), width_b,
                 split);
         return 1;
     }
@@ -4988,8 +4993,10 @@ int main(void)
         goto cleanup;
     }
 
-    failed = test_k4_split_mode_only(RIG_SPLIT_OFF)
-             || test_k4_split_mode_only(RIG_SPLIT_ON)
+    failed = test_k4_b_mode(RIG_SPLIT_OFF, false)
+             || test_k4_b_mode(RIG_SPLIT_ON, false)
+             || test_k4_b_mode(RIG_SPLIT_OFF, true)
+             || test_k4_b_mode(RIG_SPLIT_ON, true)
              || test_k4_receiver_functions()
              || test_k4_noise_blanker()
              || test_k4_vox();
