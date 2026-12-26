@@ -1677,6 +1677,87 @@ int rigctld_stream_metadata_refresh_due(int refresh_ms, int sample_rate,
 #define RIGCTLD_TX_WRITE_RETRY_SLICE_MS 20
 #define RIGCTLD_TX_WRITE_RETRY_MAX_MS   200
 
+static int write_tx_packet(struct rigctld_stream *stream,
+                           const unsigned char *data, size_t len,
+                           const struct rig_stream_write_info *info,
+                           size_t *written)
+{
+    rig_stream_t *tx = stream->backend_stream;
+
+    if (tx->is_codec)
+    {
+        return rig_stream_write(stream->rig, tx, data, len, written, 0, info);
+    }
+
+    struct timespec start;
+
+    const struct rig_stream_write_info eob = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    *written = 0;
+
+    for (;;)
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remaining = RIGCTLD_TX_WRITE_RETRY_MAX_MS - elapsed_ms(&start, &now);
+
+        if (remaining <= 0 || !stream->running) { return -RIG_ETIMEOUT; }
+
+        int slice_ms = remaining < RIGCTLD_TX_WRITE_RETRY_SLICE_MS
+                       ? (int)remaining : RIGCTLD_TX_WRITE_RETRY_SLICE_MS;
+        size_t prefix = 0;
+        int ret = rig_stream_write(stream->rig, tx, data + *written,
+                                   len - *written, &prefix, slice_ms, info);
+        *written += prefix;
+
+        if ((*written == len && (len || ret == RIG_OK))
+                || (ret != RIG_OK && ret != -RIG_ETIMEOUT))
+        {
+            return ret;
+        }
+
+        /* Every retry still offers the last frame, but only the first
+         * accepted frame carries SOB and the scheduled start. */
+        if (prefix && info)
+        {
+            info = (info->flags & RIG_STREAM_TIME_FLAG_EOB) ? &eob : NULL;
+        }
+
+#ifdef RIGCTLD_COMMANDS_TEST_SENDTO
+        rigctld_commands_test_tx_write_timeout(stream);
+#endif
+    }
+}
+
+static void close_dropped_tx_burst(struct rigctld_stream *stream,
+                                   const unsigned char *data, int *burst_open)
+{
+    const struct rig_stream_write_info eob_only =
+    {
+        .flags = RIG_STREAM_TIME_FLAG_EOB
+    };
+    size_t marker_written = 0;
+    int end_ret = rig_stream_write(stream->rig, stream->backend_stream,
+                                   data, 0, &marker_written,
+                                   RIGCTLD_TX_WRITE_RETRY_SLICE_MS,
+                                   &eob_only);
+
+    if (end_ret == RIG_OK)
+    {
+        *burst_open = 0;
+    }
+    else
+    {
+        /* Without an end marker the next packet could continue the
+         * abandoned burst. */
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: stream %d could not end dropped TX burst: %s\n",
+                  __func__, stream->stream_id, rigerror2(end_ret));
+        stream_mark_failed(stream->backend_stream, RIG_COMM_REASON_NONE);
+        rigctld_stream_backend_failed(stream, -RIG_EIO);
+    }
+}
+
 /* TX feeder thread: receives UDP packets from client, writes to backend ring buffer.
  * Records client address from first packet. Detects sequence gaps. */
 static void *rigctld_stream_feeder_tx(void *arg)
@@ -1916,8 +1997,6 @@ static void *rigctld_stream_feeder_tx(void *arg)
             if (data_len > 0 || winfo_ptr)
             {
                 int is_codec = stream->backend_stream->is_codec;
-                int can_retry = (stream->backend_stream->conv != NULL
-                                 && !stream->rig->caps->stream_write);
                 int starts_burst = winfo_ptr && (winfo_ptr->time_valid
                                                  || (winfo_ptr->flags & RIG_STREAM_TIME_FLAG_SOB));
                 int ends_burst = winfo_ptr
@@ -1926,8 +2005,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
                 /* A split write can carry only a time target on its first
                  * packet. A failed stream still needs to report its error
                  * while the feeder is discarding a burst. */
-                if (!is_codec && burst_dropped
-                        && !stream_is_failed(stream->backend_stream))
+                if (burst_dropped && !stream_is_failed(stream->backend_stream))
                 {
                     if (starts_burst)
                     {
@@ -1963,64 +2041,35 @@ static void *rigctld_stream_feeder_tx(void *arg)
                 }
 
                 size_t bytes_written = 0;
-                int wret;
-
-                if (can_retry)
-                {
-                    struct timespec retry_start;
-                    clock_gettime(CLOCK_MONOTONIC, &retry_start);
-
-                    for (;;)
-                    {
-                        int slice_ms = RIGCTLD_TX_WRITE_RETRY_SLICE_MS;
-                        struct timespec now;
-                        clock_gettime(CLOCK_MONOTONIC, &now);
-                        long spent_ms = elapsed_ms(&retry_start, &now);
-
-                        if (spent_ms >= RIGCTLD_TX_WRITE_RETRY_MAX_MS)
-                        {
-                            slice_ms = 0;
-                        }
-                        else if (RIGCTLD_TX_WRITE_RETRY_MAX_MS - spent_ms
-                                 < slice_ms)
-                        {
-                            slice_ms = (int)(RIGCTLD_TX_WRITE_RETRY_MAX_MS
-                                             - spent_ms);
-                        }
-
-                        wret = rig_stream_write(stream->rig,
-                                                stream->backend_stream,
-                                                data, data_len, &bytes_written,
-                                                slice_ms, winfo_ptr);
-
-#ifdef RIGCTLD_COMMANDS_TEST_SENDTO
-
-                        if (wret == -RIG_ETIMEOUT && bytes_written == 0
-                                && slice_ms > 0)
-                        {
-                            rigctld_commands_test_tx_write_timeout(stream);
-                        }
-
-#endif
-
-                        if (wret != -RIG_ETIMEOUT || bytes_written > 0
-                                || !stream->running || slice_ms == 0)
-                        {
-                            break;
-                        }
-                    }
-                }
-                else
-                {
-                    wret = rig_stream_write(stream->rig, stream->backend_stream,
-                                            data, data_len, &bytes_written,
-                                            0, winfo_ptr);
-                }
+                int wret = write_tx_packet(stream, data, data_len, winfo_ptr,
+                                           &bytes_written);
 
                 rig_debug(RIG_DEBUG_TRACE,
                           "%s: stream %d TX payload=%zu written=%zu rc=%d\n",
                           __func__, stream->stream_id, data_len, bytes_written,
                           wret);
+
+                if (wret == RIG_OK || bytes_written > 0)
+                {
+                    packet_admitted = 1;
+
+                    if (starts_burst || bytes_written > 0)
+                    {
+                        burst_open = 1;
+                        burst_dropped = 0;
+                    }
+
+                    if (ends_burst && wret == RIG_OK)
+                    {
+                        burst_open = 0;
+                        burst_dropped = 0;
+                    }
+
+                    if (!is_codec)
+                    {
+                        stream->timestamp += bytes_written / frame_bytes;
+                    }
+                }
 
                 if (wret == -RIG_EIO)
                 {
@@ -2034,11 +2083,8 @@ static void *rigctld_stream_feeder_tx(void *arg)
                         rigctld_stream_send_error(stream);
                     }
                 }
-                else if (wret == -RIG_ETIMEOUT && bytes_written == 0)
+                else if (wret == -RIG_ETIMEOUT)
                 {
-                    /* Rejected before admission: report an overrun rather
-                     * than silently advancing counters. Suppress PTT edges
-                     * unless closing a burst already admitted earlier. */
                     if (stream->running)
                     {
                         pthread_mutex_lock(&stream->backend_stream->ringbuf.lock);
@@ -2050,25 +2096,23 @@ static void *rigctld_stream_feeder_tx(void *arg)
                         ev.event = RIG_STREAM_WRITE_EVENT_OVERRUN;
                         ev.sample_index = rig_stream_get_samples_written(
                                               stream->backend_stream);
+
+                        if (!is_codec && !(stream->backend_stream->conversions
+                                           & RIG_STREAM_CONV_RATE))
+                        {
+                            ev.dropped_samples = (uint32_t)((data_len - bytes_written)
+                                                            / frame_bytes);
+                        }
+
                         stream_record_write_status(stream->backend_stream,
                                                    &ev, 0);
 
-                        if (!is_codec && burst_open && ends_burst && !starts_burst)
+                        if (burst_open && ends_burst
+                                && (bytes_written || !starts_burst))
                         {
-                            struct rig_stream_write_info eob_only;
-                            size_t marker_written = 0;
-                            memset(&eob_only, 0, sizeof(eob_only));
-                            eob_only.flags = RIG_STREAM_TIME_FLAG_EOB;
-
-                            if (rig_stream_write(stream->rig,
-                                                 stream->backend_stream,
-                                                 data, 0, &marker_written, 0,
-                                                 &eob_only) == RIG_OK)
-                            {
-                                burst_open = 0;
-                            }
+                            close_dropped_tx_burst(stream, data, &burst_open);
                         }
-                        else if (!is_codec && !burst_open && winfo_ptr)
+                        else if (!burst_open && winfo_ptr)
                         {
                             if (starts_burst && !ends_burst)
                             {
@@ -2081,33 +2125,12 @@ static void *rigctld_stream_feeder_tx(void *arg)
                         }
                     }
                 }
-                else if (wret == RIG_OK || bytes_written > 0)
+                else if (wret == -RIG_EINVAL && stream->running
+                         && burst_open && ends_burst
+                         && (bytes_written || !starts_burst))
                 {
-                    packet_admitted = 1;
-
-                    if (!is_codec)
-                    {
-                        if (starts_burst)
-                        {
-                            burst_open = 1;
-                            burst_dropped = 0;
-                        }
-                        else if (bytes_written > 0)
-                        {
-                            burst_open = 1;
-                        }
-
-                        if (ends_burst)
-                        {
-                            burst_open = 0;
-                            burst_dropped = 0;
-                        }
-
-                        /* Advance the sample counter by whole admitted frames
-                         * (all channels); codec frame durations are not on the
-                         * wire, so a codec TX position stays byte-agnostic (0). */
-                        stream->timestamp += bytes_written / frame_bytes;
-                    }
+                    /* The feeder discards rejected input permanently. */
+                    close_dropped_tx_burst(stream, data, &burst_open);
                 }
             }
         }

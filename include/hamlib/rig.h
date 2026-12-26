@@ -3770,26 +3770,41 @@ rig_stream_read(RIG *rig,
  * \brief Write \a buffer_size bytes of TX stream data.
  *
  * \a timeout_ms follows the same < 0 / 0 / > 0 convention as
- * rig_stream_read(). \a *bytes_written is set to the accepted byte count. \a
- * info, when non-NULL, carries a timed-burst target (seconds/picoseconds) and
- * SOB/EOB flags. For PCM, EOB ends the burst after the accepted samples,
- * including when a zero-length write ends a previous block. A muted write
- * is accepted for pacing and its samples are discarded.
+ * rig_stream_read(). For PCM, supply whole frames in the application
+ * format. A misaligned request returns -RIG_EINVAL with zero progress
+ * and leaves the burst unchanged. Local writes preserve unread audio.
+ * \a *bytes_written counts the accepted prefix in input bytes, even on
+ * error. Retry only the remaining input when the status permits. Over
+ * netrigctl, acceptance means submission to the local UDP socket. It does
+ * not guarantee delivery to the radio.
  *
- * SOB and scheduled starts refer to the next native output sample. For a
- * distinct rate-converted burst, first end any previous segment with EOB
- * or a successful local drain. A start marker alone does not flush the
- * previous filter tail. EOB binds after the tail.
+ * A non-NULL \a info can carry a scheduled time and burst flags. Supply
+ * the time and SOB until the first frame is accepted. Include EOB on each
+ * attempt that offers the final frame. A short write does not commit EOB.
+ * To discard the rest of an open burst, send a zero-length EOB with a
+ * valid buffer pointer and codec_frame_samples set to zero.
+ *
+ * Conversion may retain one bounded slice of accepted output while the TX
+ * ring is full. The consumer refills the ring from that slice as space
+ * becomes available. A rate converter can also need more input before it
+ * produces output. EOB seals the conversion segment and binds after its
+ * filter tail. For a distinct rate-converted burst, first end any previous
+ * segment with EOB or a successful local drain. A start marker alone
+ * does not flush the previous filter tail.
+ *
+ * A muted write acknowledges and discards input for pacing. It cannot
+ * start a burst. A muted PCM write carrying EOB can still end a burst
+ * that started before mute.
  *
  * A local resampler drain fences unmuted writes from the time drain is
  * requested, even if it times out waiting for converter access. Retry
  * drain to completion before writing again, or close the stream.
  *
- * \return RIG_OK on success, -RIG_EINVAL on bad arguments or a write
- *         during an unfinished local resampler drain, -RIG_ETIMEOUT
- *         when converter admission or codec space times out (zero bytes
- *         accepted), -RIG_ENAVAIL for unsupported timed TX or a closing
- *         stream, -RIG_EIO for stream failure, or a backend error.
+ * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments
+ *         or a write during an unfinished local resampler drain,
+ *         -RIG_ETIMEOUT when PCM admission or ring space times out
+ *         (zero bytes accepted), -RIG_ENAVAIL for unsupported timed TX or a
+ *         closing stream, -RIG_EIO for stream failure, or a backend error.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_write(RIG *rig,
@@ -3803,9 +3818,11 @@ rig_stream_write(RIG *rig,
 /*!
  * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * For a local TX rate converter, calling drain ends the current segment,
- * including when \a timeout_ms is zero. Hamlib submits the filter tail to
- * the native TX ring before waiting for the ring or backend to drain.
+ * A finishing local PCM drain waits for an active write within the same
+ * timeout budget. It then settles any short final write at the accepted
+ * boundary. A local resampler drain fences new unmuted writes even when
+ * \a timeout_ms is zero. Hamlib submits the filter tail to the native TX
+ * ring before waiting for the ring or backend to drain.
  * After a timeout, retry drain or close the stream. A write after a
  * successful drain starts a fresh segment. For burst callers, setting
  * RIG_STREAM_TIME_FLAG_EOB on the final write (or a zero-length PCM write)

@@ -131,7 +131,8 @@ void stream_push_tx_target_locked(struct rig_stream *stream,
         stream->tx_target_count++;
     }
 
-    if (stream->ringbuf.refill && stream->unbound_tx_targets < stream->tx_target_count)
+    if (stream->conv_sealed && (stream->conversions & RIG_STREAM_CONV_RATE)
+            && stream->unbound_tx_targets < stream->tx_target_count)
     {
         stream->unbound_tx_targets++;
     }

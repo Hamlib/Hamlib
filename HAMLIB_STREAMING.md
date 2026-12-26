@@ -541,6 +541,26 @@ Semantics:
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **PCM TX writes** require a whole-frame byte count, preserve unread samples,
+  and can accept a whole-frame prefix. A misaligned request returns
+  `-RIG_EINVAL` without changing the burst. Even on error, advance by
+  `bytes_written` in the input format. Retry only the remaining bytes
+  when the status permits. Local writes can return `RIG_OK` with a short
+  count, or `-RIG_ETIMEOUT` with zero progress. Over netrigctl, the count
+  measures submission to the local UDP socket.
+- **Burst retries** carry the scheduled time and SOB until the first frame
+  is accepted. Include EOB on each attempt that offers the last frame.
+  For example, if a write of frames 0–63 accepts 0–31, retry 32–63 with
+  EOB alone. If you split that retry into 32–47 and 48–63, only 48–63
+  carries EOB. To discard the rest of an open burst, send a zero-length
+  EOB with a valid buffer pointer and `codec_frame_samples == 0`.
+- **Converted TX** can retain one bounded slice of produced output while
+  the native ring is full. The consumer refills that ring as space becomes
+  available. Rate-filter priming may take more input before producing
+  anything, and EOB or a finishing local drain releases the filter tail.
+- **Muted TX writes** acknowledge input for pacing and discard the samples.
+  A muted PCM write carrying EOB still ends a previously started burst at
+  its last audible frame. A wholly muted burst never keys PTT.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -561,6 +581,9 @@ Semantics:
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
 - **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  A finishing local PCM drain waits for an active write within the caller's
+  timeout. If that wait expires, it leaves the burst intact. Once admitted,
+  it ends a short final write at the accepted boundary.
   If Hamlib resamples TX locally, `RIG_STREAM_TIME_FLAG_EOB` on the final
   write (or a zero-length PCM write) finishes the conversion segment in sample
   order and binds `EOB` after the filter tail, refilling the ring as the
@@ -571,10 +594,11 @@ Semantics:
   if the drain timed out before taking ownership of the converter. On
   `-RIG_ETIMEOUT`, retry drain with the same handle or close it to discard
   pending data. Once drain succeeds, the next write starts a fresh
-  resampler segment. Native PCM and format- or channel-only conversion use
-  the ordinary ring or backend drain. Dummy waits for scheduled PCM
-  and burst targets, including PTT release on EOB. Backend completion
-  need not include radio playout.
+  resampler segment. Dummy waits for scheduled PCM and burst targets,
+  including PTT release on EOB. The daemon's netrigctl drain is passive
+  because UDP samples can arrive after the TCP drain command; complete a
+  remote burst with EOB on the data path. Backend completion need not
+  include radio playout.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -706,13 +730,14 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
-wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
-streams instead **drop the newest** incoming frame on the RX producer edge
-(overwriting would destroy frame alignment; see §4), and the blocking
-`rig_stream_write()` never drops at all.
+wins), which is the right trade-off for real-time audio/I/Q. Raw TX streams
+instead preserve unread samples and apply backpressure (`-RIG_ETIMEOUT` or a
+partial prefix write) when full. Codec-frame streams instead **drop the newest**
+incoming frame on the RX producer edge (overwriting would destroy frame
+alignment; see §4), and the blocking `rig_stream_write()` never drops at all.
 
 ---
 

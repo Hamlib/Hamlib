@@ -2147,7 +2147,13 @@ void test_write_tx_multi(void)
         half_frame[i] = (int16_t)(i & 0x7FFF);
     }
 
-    size_t written = 0;
+    size_t written = sizeof(half_frame);
+    ret = rig_stream_write(rig, stream, half_frame, 3, &written, 1000, NULL);
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 3);
+    TEST_CHECK(sess->tx_timestamp == 1440);
+
     ret = rig_stream_write(rig, stream, half_frame, sizeof(half_frame),
                            &written, 1000, NULL);
     TEST_CHECK(ret == RIG_OK);
@@ -2155,12 +2161,31 @@ void test_write_tx_multi(void)
     TEST_MSG("half frame: written=%zu, expected %zu",
              written, sizeof(half_frame));
 
-    /* After 4th write: seq=4, timestamp=1440+240=1680 */
+    /* After the fourth accepted write: seq=4, timestamp=1440+240=1680 */
     TEST_CHECK(sess->tx_seq == 4);
     TEST_MSG("tx_seq: got %u, expected 4", sess->tx_seq);
     TEST_CHECK(sess->tx_timestamp == 1680);
     TEST_MSG("tx_timestamp: got %llu, expected 1680",
              (unsigned long long)sess->tx_timestamp);
+
+    /* A muted end forwards just the marker for an already started burst. */
+    struct rig_stream_write_info info = { .flags = RIG_STREAM_TIME_FLAG_SOB };
+    TEST_ASSERT(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                 &info) == RIG_OK);
+    TEST_ASSERT(written == 2);
+    TEST_ASSERT(rig_stream_mute(rig, stream) == RIG_OK);
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                &info) == RIG_OK);
+    TEST_CHECK(written == 2);
+    TEST_CHECK(sess->tx_seq == 6);
+    TEST_CHECK(sess->tx_timestamp == 1681);
+    info.flags |= RIG_STREAM_TIME_FLAG_SOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                &info) == RIG_OK);
+    TEST_CHECK(written == 2);
+    TEST_CHECK(sess->tx_seq == 6);
+    TEST_CHECK(sess->tx_timestamp == 1681);
 
     ret = rig_stream_close(rig, stream);
     TEST_CHECK(ret == RIG_OK);
@@ -2221,9 +2246,18 @@ void test_write_tx_larger_than_payload(void)
                  sizeof(samples));
     unsigned expect_seq = (unsigned)((sizeof(samples) + budget - 1) / budget);
 
-    size_t written = 0;
-    int ret = rig_stream_write(rig, stream, samples, sizeof(samples), &written,
+    /* A missing stereo channel must reject even the first full datagram. */
+    size_t written = sizeof(samples);
+    int ret = rig_stream_write(rig, stream, samples,
+                               sizeof(samples) - sizeof(float), &written,
                                1000, NULL);
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 0);
+    TEST_CHECK(sess->tx_timestamp == 0);
+
+    ret = rig_stream_write(rig, stream, samples, sizeof(samples), &written,
+                           1000, NULL);
     TEST_CHECK_(ret == RIG_OK, "rig_stream_write returned %d", ret);
     TEST_CHECK_(written == sizeof(samples), "written=%zu, expected %zu",
                 written, sizeof(samples));

@@ -88,9 +88,11 @@ struct rig_stream
                                      * and the ring, NULL on a native stream.
                                      * The ring always holds the CONSUMER's
                                      * format: requested for RX, native for TX. */
-    /* Protected by ringbuf.lock. A conversion owner works outside the mutex;
-     * a timed-out drain keeps the segment fenced until a retry succeeds. */
-    int conv_busy;
+    /* Protected by ringbuf.lock. Ownership serializes application operations
+     * across ring waits. The consumer can refill the ring between operations
+     * on the converter or while the owner waits for the backend. */
+    int pcm_busy;
+    int conv_sealed;                /* Refill must finish the current burst */
     int tx_draining;
     uint64_t drained_segments;      /* Identifies the segment joined by a drain */
     struct rig_stream_ringbuf ringbuf;
@@ -171,6 +173,8 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    int tx_burst_open;              /* A muted EOB can end an audible burst */
+    int tx_eob_pending;             /* A short final write may end via drain */
     int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
