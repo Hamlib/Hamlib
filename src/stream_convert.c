@@ -825,8 +825,6 @@ int rig_stream_resample(const float *src, int src_rate,
 /* Persistent per-stream conversion context (stream_conv)              */
 /* ------------------------------------------------------------------ */
 
-/* Frames processed per pipeline pass; bounds scratch working-set growth. */
-#define STREAM_CONV_CHUNK_FRAMES 1024
 #define STREAM_CONV_MAX_SCRATCH_BYTES (16U * 1024U * 1024U)
 
 struct stream_conv
@@ -842,7 +840,7 @@ struct stream_conv
     unsigned char *buf_a;           /* ping-pong scratch */
     unsigned char *buf_b;
     size_t buf_bytes;
-    const unsigned char *pending;   /* unaccepted filter tail in buf_a/buf_b */
+    const unsigned char *pending;   /* unaccepted bounded output in buf_a/buf_b */
     size_t pending_bytes;
     enum
     {
@@ -1049,7 +1047,7 @@ void stream_conv_free(struct stream_conv *c)
 static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
                              size_t in_frames, stream_conv_sink_fn sink,
                              void *ctx, size_t *out_bytes_total,
-                             size_t *in_frames_used)
+                             size_t *in_frames_used, int retain_suffix)
 {
     *in_frames_used = in_frames;
     /* Ping-pong: each stage reads cur and writes other, then swaps. The
@@ -1146,7 +1144,21 @@ static size_t conv_run_slice(struct stream_conv *c, const unsigned char *in,
         return 0;  /* resampler primed but produced nothing yet */
     }
 
-    return sink(ctx, cur, out_bytes);
+    size_t accepted = sink(ctx, cur, out_bytes);
+
+    if (retain_suffix && accepted < out_bytes)
+    {
+        if (cur != c->buf_a && cur != c->buf_b)
+        {
+            memcpy(c->buf_a, cur, out_bytes);
+            cur = c->buf_a;
+        }
+
+        c->pending = cur + accepted;
+        c->pending_bytes = out_bytes - accepted;
+    }
+
+    return accepted;
 }
 
 int stream_conv_is_finishing(const struct stream_conv *c)
@@ -1154,10 +1166,19 @@ int stream_conv_is_finishing(const struct stream_conv *c)
     return c && c->state == STREAM_CONV_FINISHING;
 }
 
-#ifdef HAVE_SAMPLERATE
-static int flush_filter_tail(struct stream_conv *c, stream_conv_sink_fn sink,
-                             void *ctx)
+size_t stream_conv_pending_frames(const struct stream_conv *c)
 {
+    return c ? c->pending_bytes / (size_t)c->dst_frame_bytes : 0;
+}
+
+int stream_conv_flush_pending(struct stream_conv *c, stream_conv_sink_fn sink,
+                              void *ctx)
+{
+    if (!c || !sink)
+    {
+        return 0;
+    }
+
     if (c->pending_bytes > 0)
     {
         size_t n = sink(ctx, c->pending, c->pending_bytes);
@@ -1173,10 +1194,10 @@ static int flush_filter_tail(struct stream_conv *c, stream_conv_sink_fn sink,
 
     return c->pending_bytes != 0;
 }
-#endif
 
-ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
-                            size_t len, stream_conv_sink_fn sink, void *ctx)
+static ssize_t conv_process(struct stream_conv *c, const void *buf, size_t len,
+                            stream_conv_sink_fn sink, void *ctx,
+                            int retain_suffix)
 {
     if (!c || !buf || !sink || stream_conv_is_finishing(c)
             || len % c->src_frame_bytes != 0)
@@ -1202,6 +1223,11 @@ ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
         c->state = STREAM_CONV_RUNNING;
     }
 
+    if (retain_suffix && stream_conv_flush_pending(c, sink, ctx))
+    {
+        return 0;
+    }
+
     const unsigned char *in = buf;
     size_t frames_left = len / c->src_frame_bytes;
     size_t consumed_frames = 0;
@@ -1213,7 +1239,7 @@ ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
         size_t offered = 0;
         size_t used = 0;
         size_t accepted = conv_run_slice(c, in, slice, sink, ctx, &offered,
-                                         &used);
+                                         &used, retain_suffix);
 
         if (accepted == (size_t) -1)
         {
@@ -1222,7 +1248,8 @@ ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
 
         if (accepted < offered)
         {
-            consumed_frames += (uint64_t)used * accepted / offered;
+            consumed_frames += retain_suffix ? used
+                               : (uint64_t)used * accepted / offered;
             return (ssize_t)(consumed_frames * c->src_frame_bytes);
         }
 
@@ -1237,6 +1264,19 @@ ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
     }
 
     return (ssize_t)(consumed_frames * c->src_frame_bytes);
+}
+
+ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
+                            size_t len, stream_conv_sink_fn sink, void *ctx)
+{
+    return conv_process(c, buf, len, sink, ctx, 0);
+}
+
+ssize_t stream_conv_process_bounded(struct stream_conv *c, const void *buf,
+                                    size_t len, stream_conv_sink_fn sink,
+                                    void *ctx)
+{
+    return conv_process(c, buf, len, sink, ctx, 1);
 }
 
 int stream_conv_finish(struct stream_conv *c,
@@ -1254,17 +1294,17 @@ int stream_conv_finish(struct stream_conv *c,
 
     c->state = STREAM_CONV_FINISHING;
 
+    if (stream_conv_flush_pending(c, sink, ctx))
+    {
+        return 1;
+    }
+
 #ifdef HAVE_SAMPLERATE
 
     if (c->src_state)
     {
         for (;;)
         {
-            if (flush_filter_tail(c, sink, ctx))
-            {
-                return 1;
-            }
-
             SRC_DATA data = { 0 };
             data.data_in = (float *)c->buf_b;
             data.data_out = (float *)c->buf_a;
@@ -1302,6 +1342,11 @@ int stream_conv_finish(struct stream_conv *c,
 
             c->pending = output;
             c->pending_bytes = frames * c->dst_frame_bytes;
+
+            if (stream_conv_flush_pending(c, sink, ctx))
+            {
+                return 1;
+            }
         }
     }
 

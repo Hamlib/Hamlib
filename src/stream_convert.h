@@ -84,6 +84,8 @@ int stream_conv_rate_supported(int src_rate, int dst_rate);
  * one-shot src_simple() produces boundary artifacts on continuous data. */
 struct stream_conv;
 
+#define STREAM_CONV_CHUNK_FRAMES 1024
+
 /* Sink for converted output. Returns the number of bytes accepted;
  * returning less than len stops processing (used for ring-full/timeout). */
 typedef size_t (*stream_conv_sink_fn)(void *ctx, const void *buf,
@@ -110,6 +112,21 @@ int stream_conv_init(struct stream_conv **out,
 ssize_t stream_conv_process(struct stream_conv *c, const void *buf,
                             size_t len, stream_conv_sink_fn sink,
                             void *ctx);
+
+/* Like stream_conv_process(), for bounded TX rings: retains any unaccepted
+ * output suffix from a slice so no unread or already-converted samples are lost,
+ * flushing retained output before consuming more input. */
+ssize_t stream_conv_process_bounded(struct stream_conv *c, const void *buf,
+                                    size_t len, stream_conv_sink_fn sink,
+                                    void *ctx);
+
+/* Deliver any output previously retained in scratch buffers to sink.
+ * Returns 0 when nothing remains, 1 if more output still awaits space. */
+int stream_conv_flush_pending(struct stream_conv *c,
+                              stream_conv_sink_fn sink, void *ctx);
+
+/* Number of already-converted destination frames currently retained. */
+size_t stream_conv_pending_frames(const struct stream_conv *c);
 
 /* Finish a segment by delivering the resampler's filter tail. The sink
  * returns the length of the prefix it accepted. Returns 0 when complete,
