@@ -24,6 +24,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 
+#include "misc.h"
 #include "cache.h"
 #include "../rigs/kenwood/kenwood.h"
 
@@ -291,6 +292,36 @@ static int check_ptt_timeout(RIG *rig)
            || ptt != RIG_PTT_OFF;
 }
 
+static int check_ptt_routing(RIG *rig)
+{
+    freq_t freq;
+    vfo_t active;
+
+    STATE(rig)->current_vfo = CACHE(rig)->vfo = RIG_VFO_A;
+    elapsed_ms(&CACHE(rig)->time_vfo, HAMLIB_ELAPSED_SET);
+    STATE(rig)->tx_vfo = RIG_VFO_B;
+    rig_set_cache_freq(rig, RIG_VFO_B, 14074500);
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK) { return 1; }
+
+    STATE(rig)->morse_busy = true;
+    int rc = rig_get_freq(rig, RIG_VFO_CURR, &freq);
+    STATE(rig)->morse_busy = false;
+    if (rc != RIG_OK || freq != 14074500) { return 1; }
+    if (rig_get_vfo(rig, &active) != RIG_OK || active != RIG_VFO_B) { return 1; }
+
+    rig_set_cache_freq(rig, RIG_VFO_A, 14074000);
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK) { return 1; }
+    STATE(rig)->morse_busy = true;
+    rc = rig_get_freq(rig, RIG_VFO_CURR, &freq);
+    STATE(rig)->morse_busy = false;
+    if (rc != RIG_OK || freq != 14074000) { return 1; }
+
+    /* A named write before the next poll must leave CURR unresolved. */
+    return rig_set_freq(rig, RIG_VFO_A, 14074100) != RIG_OK
+           || rig_get_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
+           || freq != 14074100;
+}
+
 static int test_k4_ptt(void)
 {
     static const char *commands[] = { "TQ;", "RX;", "TQ;" };
@@ -328,6 +359,17 @@ static int test_k4_ptt(void)
         "TQ1;", NULL, "TQ1;", "TQ0;"
     };
 
+    static const char *route_commands[] =
+    {
+        "TX;", "ID;", "TQ;", "FR;", "FT;", "TQ;",
+        "RX;", "TQ;", "FA00014074100;", "ID;", "FR;", "FT;", "TQ;"
+    };
+    static const char *route_replies[] =
+    {
+        NULL, "ID017;", "TQ1;", "FR0;", "FT1;", "TQ1;",
+        NULL, "TQ0;", NULL, "ID017;", "FR0;", "FT1;", "TQ0;"
+    };
+
     return run_ptt_case("invalid-ptt", commands, replies,
                         sizeof(commands) / sizeof(commands[0]), check_invalid_ptt)
            || run_ptt_case("tx-verification", verify_commands, verify_replies,
@@ -338,7 +380,23 @@ static int test_k4_ptt(void)
                            check_tx_errors)
            || run_ptt_case("ptt-timeout", timeout_commands, timeout_replies,
                            sizeof(timeout_commands) / sizeof(timeout_commands[0]),
-                           check_ptt_timeout);
+                           check_ptt_timeout)
+           || run_ptt_case("ptt-routing", route_commands, route_replies,
+                           sizeof(route_commands) / sizeof(route_commands[0]),
+                           check_ptt_routing);
+}
+
+static int check_k4_split_tx(RIG *rig)
+{
+    vfo_t active, tx;
+    split_t split;
+
+    return rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) != RIG_OK
+           || rig_get_vfo(rig, &active) != RIG_OK || active != RIG_VFO_B
+           || rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx) != RIG_OK
+           || split != RIG_SPLIT_ON || tx != RIG_VFO_B
+           || STATE(rig)->rx_vfo != RIG_VFO_A || STATE(rig)->tx_vfo != RIG_VFO_B
+           || STATE(rig)->current_vfo != RIG_VFO_B;
 }
 
 static int run_case(const char *name, const char *fr, const char *ft,
@@ -865,7 +923,16 @@ int main(void)
     rig_register(&k4_caps);
     rig_register(&k3_caps);
 
-    if (test_k4_ptt())
+    static const char *split_commands[] = { "FR;", "FT;", "TQ;", "IF;" };
+    static const char *split_replies[] =
+    {
+        "FR0;", "FT1;", "TQ1;", "IF00014074000     +000000 0016001001 ;"
+    };
+
+    if (test_k4_ptt()
+            || run_ptt_case("split-tx", split_commands, split_replies,
+                            sizeof(split_commands) / sizeof(split_commands[0]),
+                            check_k4_split_tx))
     {
         failed = 1;
         goto cleanup;
