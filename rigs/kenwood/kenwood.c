@@ -7236,6 +7236,7 @@ DECLARE_INITRIG_BACKEND(kenwood)
     rig_register(&pt8000a_caps);
     rig_register(&malachite_caps);
     rig_register(&tx500_caps);
+    rig_register(&tx500mp_caps);
     rig_register(&sdruno_caps);
     rig_register(&qrplabs_caps);
     rig_register(&qrplabs_qmx_caps);
