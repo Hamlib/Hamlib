@@ -540,6 +540,34 @@ static int check_ptt_routing(RIG *rig)
            || freq != 14074100;
 }
 
+static int check_ptt_recovery(RIG *rig)
+{
+    rig_set_tx_vfo_state(rig, RIG_VFO_B);
+    rig_set_cache_freq(rig, RIG_VFO_B, 14074500);
+    if (rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60000) != RIG_OK) { return 1; }
+
+    /* TX took effect despite a malformed reply. A failed status query
+     * must also leave the next band change guarded. */
+    return rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != -RIG_EPROTO
+           || rig_set_freq(rig, RIG_VFO_B, 7074500) != -RIG_EPROTO
+           || rig_set_freq(rig, RIG_VFO_B, 7074500) != -RIG_EPROTO
+           || rig_set_mode(rig, RIG_VFO_A, RIG_MODE_CW,
+                           RIG_PASSBAND_NOCHANGE) != -RIG_EPROTO
+           || rig_set_split_vfo(rig, RIG_VFO_A, RIG_SPLIT_OFF,
+                                RIG_VFO_A) != -RIG_EPROTO
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK;
+}
+
+static int check_band_release(RIG *rig)
+{
+    rig_set_tx_vfo_state(rig, RIG_VFO_B);
+    if (rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK) { return 1; }
+
+    return rig_set_freq(rig, RIG_VFO_B, 7074500) != -RIG_EPROTO
+           || rig_set_freq(rig, RIG_VFO_B, 7074500) != -RIG_EPROTO
+           || rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK;
+}
+
 static int test_k4_ptt(void)
 {
     static const char *commands[] = { "TQ;", "ID;", "RX;", "ID;", "TQ;", "ID;" };
@@ -588,6 +616,34 @@ static int test_k4_ptt(void)
         "FR0;", "ID017;", "FT1;", "ID017;", "TQ0;", "ID017;"
     };
 
+    static const char *recover_commands[] =
+    {
+        "TX;", "ID;", "ID;", "TQ;", "ID;", "TQ;", "ID;", "TQ;", "ID;",
+        "RX;", "ID;", "TQ;", "ID;", "TQ;", "ID;", "TQ;", "ID;",
+        "RX;", "ID;", "TQ;", "ID;"
+    };
+    static const char *recover_replies[] =
+    {
+        NULL, "ID017;", "ID017;", "TQ7;", "ID017;", "TQ7;", "ID017;", "TQ1;", "ID017;",
+        NULL, "ID017;", "TQ7;", "ID017;", "TQ7;", "ID017;", "TQ7;", "ID017;",
+        NULL, "ID017;", "TQ0;", "ID017;"
+    };
+
+    static const char *band_commands[] =
+    {
+        "TX;", "ID;", "ID;", "TQ;", "ID;",
+        "RX;", "ID;", "TQ;", "ID;", "TQ;", "ID;",
+        "RX;", "ID;", "TQ;", "ID;",
+        "RX;", "ID;", "TQ;", "ID;"
+    };
+    static const char *band_replies[] =
+    {
+        NULL, "ID017;", "ID017;", "TQ1;", "ID017;",
+        NULL, "ID017;", "TQ7;", "ID017;", "TQ1;", "ID017;",
+        NULL, "ID017;", "TQ7;", "ID017;",
+        NULL, "ID017;", "TQ0;", "ID017;"
+    };
+
     if (run_ptt_case("ptt-deadline", edge_commands, edge_replies,
                      sizeof(edge_commands) / sizeof(edge_commands[0]),
                      check_ptt_deadline)) { return 1; }
@@ -599,7 +655,13 @@ static int test_k4_ptt(void)
                            check_ptt_timeout)
            || run_ptt_case("ptt-routing", route_commands, route_replies,
                            sizeof(route_commands) / sizeof(route_commands[0]),
-                           check_ptt_routing);
+                           check_ptt_routing)
+           || run_ptt_case("ptt-recovery", recover_commands, recover_replies,
+                           sizeof(recover_commands) / sizeof(recover_commands[0]),
+                           check_ptt_recovery)
+           || run_ptt_case("band-release", band_commands, band_replies,
+                           sizeof(band_commands) / sizeof(band_commands[0]),
+                           check_band_release);
 }
 
 static int run_case(const char *name, const char *fr, const char *ft,
