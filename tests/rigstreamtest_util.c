@@ -28,12 +28,52 @@
 #endif
 
 #include "rigstreamtest_util.h"
+#include "misc.h"
 
 #include <math.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+
+int write_pcm_buffer(RIG *rig, rig_stream_t *stream, const void *buffer,
+                     size_t size, size_t *written, int timeout_ms,
+                     const struct rig_stream_write_info *info)
+{
+    const unsigned char *data = buffer;
+    const int retry_slice_ms = 20;
+    const int64_t deadline = rig_monotonic_ms() + timeout_ms;
+    const struct rig_stream_write_info eob = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    *written = 0;
+
+    for (;;)
+    {
+        int64_t remaining = deadline - rig_monotonic_ms();
+
+        if (remaining <= 0)
+        {
+            return -RIG_ETIMEOUT;
+        }
+
+        int slice = remaining < retry_slice_ms ? (int)remaining : retry_slice_ms;
+        size_t prefix = 0;
+        int ret = rig_stream_write(rig, stream, data + *written,
+                                   size - *written, &prefix, slice, info);
+        *written += prefix;
+
+        if ((*written == size && (size || ret == RIG_OK))
+                || (ret != RIG_OK && ret != -RIG_ETIMEOUT))
+        {
+            return ret;
+        }
+
+        if (prefix && info)
+        {
+            info = (info->flags & RIG_STREAM_TIME_FLAG_EOB) ? &eob : NULL;
+        }
+    }
+}
 
 
 uint64_t dir_issues(const struct dir_stats *d)

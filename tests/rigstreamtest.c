@@ -122,6 +122,13 @@ static void pace_to_frame(const struct timespec *start,
 }
 
 
+static void report_pcm_write_error(int ret, size_t pending)
+{
+    fprintf(stderr, "rig_stream_write error: %s, %zu bytes unsent\n",
+            rigerror(ret), pending);
+}
+
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -749,18 +756,15 @@ static int run_tx_single(RIG *rig, int use_iq, int sample_rate, int channels,
         }
 
         size_t bytes_written = 0;
-        retval = rig_stream_write(rig, stream, buf, frame_bytes,
+        retval = write_pcm_buffer(rig, stream, buf, frame_bytes,
                                   &bytes_written, 500, NULL);
+        total_bytes += bytes_written;
+        frames_written += bytes_written
+                          / ((size_t)floats_per_frame * sizeof(float));
 
-        if (retval == RIG_OK)
+        if (retval != RIG_OK)
         {
-            total_bytes += bytes_written;
-            frames_written += bytes_written
-                              / ((size_t)floats_per_frame * sizeof(float));
-        }
-        else if (retval != -RIG_ETIMEOUT)
-        {
-            fprintf(stderr, "rig_stream_write error: %s\n", rigerror(retval));
+            report_pcm_write_error(retval, frame_bytes - bytes_written);
             write_error = retval;
             break;
         }
@@ -890,6 +894,7 @@ static int run_loopback(RIG *rig, int sample_rate, int channels,
 
     uint64_t total_rx = 0;
     uint64_t total_tx = 0;
+    int write_error = RIG_OK;
     int elapsed = 0;
     time_t last_sec = time(NULL);
 
@@ -924,12 +929,14 @@ static int run_loopback(RIG *rig, int sample_rate, int channels,
             }
 
             size_t bytes_written = 0;
-            retval = rig_stream_write(rig, tx_stream, buf, bytes_read,
-                                      &bytes_written, 200, NULL);
+            write_error = write_pcm_buffer(rig, tx_stream, buf, bytes_read,
+                                           &bytes_written, 200, NULL);
+            total_tx += bytes_written;
 
-            if (retval == RIG_OK)
+            if (write_error != RIG_OK)
             {
-                total_tx += bytes_written;
+                report_pcm_write_error(write_error, bytes_read - bytes_written);
+                break;
             }
         }
 
@@ -967,7 +974,7 @@ static int run_loopback(RIG *rig, int sample_rate, int channels,
     free(buf);
     rig_stream_close(rig, tx_stream);
     rig_stream_close(rig, rx_stream);
-    return RIG_OK;
+    return write_error;
 }
 
 
@@ -1242,24 +1249,23 @@ static void run_tx_phase(RIG *rig, rig_stream_type_t type,
         }
 
         size_t wrote = 0;
-        ret = rig_stream_write(rig, stream, buf, frame_bytes, &wrote, 500, NULL);
+        ret = write_pcm_buffer(rig, stream, buf, frame_bytes, &wrote, 500, NULL);
+        acc->bytes += wrote;
+        frames_written += wrote / ((size_t)floats_per_frame * sizeof(float));
 
-        if (ret == RIG_OK)
+        if (ret != RIG_OK)
         {
-            acc->bytes += wrote;
-            frames_written += wrote
-                              / ((size_t)floats_per_frame * sizeof(float));
+            report_pcm_write_error(ret, frame_bytes - wrote);
 
-            if (wrote < frame_bytes)
+            if (ret == -RIG_ETIMEOUT)
             {
                 err->short_write++;
             }
-        }
-        else if (ret != -RIG_ETIMEOUT)
-        {
-            fprintf(stderr, "  rig_stream_write error: %s\n", rigerror(ret));
-            err->write_err++;
-            break;
+            else
+            {
+                err->write_err++;
+                break;
+            }
         }
 
         pace_to_frame(&pace_start, frames_written, o->sample_rate);
@@ -1553,25 +1559,23 @@ static void *duplex_tx_thread(void *arg)
         }
 
         size_t wrote = 0;
-        int ret = rig_stream_write(a->rig, a->stream, buf, frame_bytes,
+        int ret = write_pcm_buffer(a->rig, a->stream, buf, frame_bytes,
                                    &wrote, 500, NULL);
+        a->bytes += wrote;
+        frames_written += frame_pairs;
 
-        if (ret == RIG_OK)
+        if (ret != RIG_OK)
         {
-            a->bytes += wrote;
-            frames_written += wrote / ((size_t)floats_per_frame * sizeof(float));
+            report_pcm_write_error(ret, frame_bytes - wrote);
 
-            if (wrote < frame_bytes)
+            if (ret == -RIG_ETIMEOUT)
             {
                 a->err.short_write++;
             }
-        }
-        else if (ret != -RIG_ETIMEOUT)
-        {
-            a->err.write_err++;
-            /* The frame's time has passed all the same: without this a
-             * failing stream turns the paced loop into a busy one. */
-            frames_written += frame_pairs;
+            else
+            {
+                a->err.write_err++;
+            }
         }
 
         pace_to_frame(&pace_start, frames_written, a->sample_rate);
