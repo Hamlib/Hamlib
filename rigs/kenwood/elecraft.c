@@ -591,8 +591,8 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
 
 //  FR;FT;TQ; is faster than IF;
 //  Works on K4
-static int parse_binary_response(const char *response, const char *command,
-                                 int *value)
+int elecraft_parse_binary_response(const char *response, const char *command,
+                                   int *value)
 {
     if (response[0] != command[0] || response[1] != command[1]
             || (response[2] != '0' && response[2] != '1')
@@ -627,7 +627,7 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    retval = parse_binary_response(splitbuf, "FR", &fr);
+    retval = elecraft_parse_binary_response(splitbuf, "FR", &fr);
 
     if (retval != RIG_OK)
     {
@@ -642,7 +642,7 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    retval = parse_binary_response(splitbuf, "FT", &ft);
+    retval = elecraft_parse_binary_response(splitbuf, "FT", &ft);
 
     if (retval != RIG_OK)
     {
@@ -673,7 +673,7 @@ int elecraft_get_vfo_tq(RIG *rig, vfo_t *vfo)
         RETURNFUNC2(retval);
     }
 
-    retval = parse_binary_response(splitbuf, "TQ", &tq);
+    retval = elecraft_parse_binary_response(splitbuf, "TQ", &tq);
 
     if (retval != RIG_OK)
     {

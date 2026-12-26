@@ -3048,8 +3048,18 @@ int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         return retval;
     }
 
-    *ptt = pttbuf[2] == '1' ? RIG_PTT_ON : RIG_PTT_OFF;
-    // we're not caching this for now
+    if (RIG_IS_K4)
+    {
+        int keyed;
+        retval = elecraft_parse_binary_response(pttbuf, "TQ", &keyed);
+        if (retval != RIG_OK) { return retval; }
+        *ptt = keyed ? RIG_PTT_ON : RIG_PTT_OFF;
+    }
+    else
+    {
+        *ptt = pttbuf[2] == '1' ? RIG_PTT_ON : RIG_PTT_OFF;
+    }
+
     return RIG_OK;
 }
 
@@ -3058,7 +3068,6 @@ int k4_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 // We will use its special TQ command to try and ensure PTT is really off
 int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 {
-    char pttbuf[6];
     int i;
     int retval;
     ptt_t ptt2 = -1;
@@ -3079,14 +3088,12 @@ int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 
     for (i = 0; i < 5 && ptt2 != ptt; ++i)
     {
-        retval = kenwood_safe_transaction(rig, "TQ", pttbuf, 6, 3);
+        retval = k4_get_ptt(rig, vfo, &ptt2);
 
         if (retval != RIG_OK)
         {
             return retval;
         }
-
-        ptt2 = pttbuf[2] == '1' ? RIG_PTT_ON : RIG_PTT_OFF;
 
         if (ptt2 != ptt)
         {

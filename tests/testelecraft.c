@@ -186,6 +186,75 @@ static void *run_peer(void *arg)
     return NULL;
 }
 
+static int run_ptt_case(const char *name, const char *const *commands,
+                        const char *const *replies, size_t count,
+                        int (*exercise)(RIG *))
+{
+    struct peer_case peer =
+    {
+        .commands = commands, .responses = replies, .count = count, .status = -1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K4);
+
+    if (!rig) { return 1; }
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 1000;
+    RIGPORT(rig)->retry = 0;
+    STATE(rig)->comm_state = 1;
+    int failed = exercise(rig);
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_test_socket(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+    rig_cleanup(rig);
+
+    if (failed || peer.status)
+    {
+        fprintf(stderr, "%s: API failure=%d, peer status=%d\n", name,
+                failed, peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_invalid_ptt(RIG *rig)
+{
+    ptt_t ptt = RIG_PTT_ON;
+    int get = rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    int set = rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+
+    return get != -RIG_EPROTO || ptt != RIG_PTT_ON || set != -RIG_EPROTO;
+}
+
+static int test_k4_ptt(void)
+{
+    static const char *commands[] = { "TQ;", "RX;", "TQ;" };
+    static const char *replies[] = { "TQ7;", NULL, "TQ7;" };
+
+    return run_ptt_case("invalid-ptt", commands, replies,
+                        sizeof(commands) / sizeof(commands[0]), check_invalid_ptt);
+}
+
 static int run_case(const char *name, const char *fr, const char *ft,
                     const char *tq, int expected_retval,
                     vfo_t expected_vfo, vfo_t expected_rx_vfo,
@@ -709,6 +778,12 @@ int main(void)
 
     rig_register(&k4_caps);
     rig_register(&k3_caps);
+
+    if (test_k4_ptt())
+    {
+        failed = 1;
+        goto cleanup;
+    }
 
     if (run_case("receive-vfo-a", "FR0;", "FT0;", "TQ0;", RIG_OK,
                  RIG_VFO_A, RIG_VFO_MAIN, RIG_VFO_A) != 0)
