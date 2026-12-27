@@ -2296,11 +2296,12 @@ static void *rigctld_stream_feeder_rx(void *arg)
     int channels = stream->config.channels > 0 ? stream->config.channels : 1;
     int frame_bytes = sample_size * channels;
 
-    /* Derive the per-datagram budget from the configured (clamped) MTU, then
-     * reserve room for the embedded time block so stamped packets never
-     * exceed it. */
+    /* Raw samples reserve room for an embedded time block. Indivisible
+     * codec frames use the full payload and can carry their anchor in a
+     * separate time-only packet. */
     int mtu_payload = stream_max_payload_from_mtu(stream->config.mtu, 0);
-    int max_payload = mtu_payload - RIG_STREAM_TIME_BLOCK_SIZE;
+    int max_payload = stream->backend_stream->is_codec ? mtu_payload
+                      : mtu_payload - RIG_STREAM_TIME_BLOCK_SIZE;
     /* Align to frame boundary */
     max_payload = (max_payload / frame_bytes) * frame_bytes;
 
@@ -2432,14 +2433,33 @@ static void *rigctld_stream_feeder_rx(void *arg)
                 blk.accuracy = rinfo.time_accuracy;
 
                 hdr.control |= RIG_STREAM_CTRL_TIME;
-                hdr.payload_len = (uint16_t)(RIG_STREAM_TIME_BLOCK_SIZE
-                                             + bytes_read);
-                stream_packet_header_pack(&hdr, pkt_buf);
-                stream_time_block_pack(&blk,
-                                       pkt_buf + RIG_STREAM_HEADER_SIZE);
-                send_ptr = pkt_buf;
-                send_len = RIG_STREAM_HEADER_SIZE
-                           + RIG_STREAM_TIME_BLOCK_SIZE + bytes_read;
+                if (RIG_STREAM_TIME_BLOCK_SIZE + bytes_read > (size_t)mtu_payload)
+                {
+                    /* Codec frames are indivisible. Publish their anchor
+                     * separately when the complete frame fills the MTU. */
+                    hdr.payload_len = RIG_STREAM_TIME_BLOCK_SIZE;
+                    stream_packet_header_pack(&hdr, pkt_buf);
+                    stream_time_block_pack(&blk, pkt_buf + RIG_STREAM_HEADER_SIZE);
+                    send_to_client(stream, pkt_buf, RIG_STREAM_HEADER_SIZE
+                                   + RIG_STREAM_TIME_BLOCK_SIZE);
+                    hdr.seq = stream->seq++;
+                    hdr.control = 0;
+                    hdr.payload_len = (uint16_t)bytes_read;
+                    send_ptr = pkt_buf + RIG_STREAM_TIME_BLOCK_SIZE;
+                    stream_packet_header_pack(&hdr, send_ptr);
+                    send_len = RIG_STREAM_HEADER_SIZE + bytes_read;
+                }
+                else
+                {
+                    hdr.payload_len = (uint16_t)(RIG_STREAM_TIME_BLOCK_SIZE
+                                                 + bytes_read);
+                    stream_packet_header_pack(&hdr, pkt_buf);
+                    stream_time_block_pack(&blk,
+                                           pkt_buf + RIG_STREAM_HEADER_SIZE);
+                    send_ptr = pkt_buf;
+                    send_len = RIG_STREAM_HEADER_SIZE
+                               + RIG_STREAM_TIME_BLOCK_SIZE + bytes_read;
+                }
             }
             else
             {

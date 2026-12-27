@@ -3240,6 +3240,7 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
     /* Larger than CMD_MAX: type + format + rate + key=value options. */
     char cmd[160];
     char native_req[64] = "";
+    char mtu_req[16] = "";
     char buf[BUF_MAX];
     hamlib_port_t *rp = RIGPORT(rig);
     struct rig_stream_net_session *sess;
@@ -3276,14 +3277,31 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
         SNPRINTF(native_req, sizeof(native_req), " require_native=%s", stages);
     }
 
-    SNPRINTF(cmd, sizeof(cmd), "+\\stream_open %s %s %d channels=%d%s\n",
-             stream_type_name(stream->type),
-             stream_format_name(stream->config.format),
-             stream->config.sample_rate,
-             stream->config.channels,
-             native_req);
+    if (stream->config.mtu)
+    {
+        unsigned int mtu = stream->config.mtu;
 
-    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
+        if (mtu > RIG_STREAM_MAX_DATAGRAM)
+        {
+            mtu = RIG_STREAM_MAX_DATAGRAM;
+        }
+
+        SNPRINTF(mtu_req, sizeof(mtu_req), " mtu=%u", mtu);
+    }
+
+    int len = snprintf(cmd, sizeof(cmd),
+                       "+\\stream_open %s %s %d channels=%d%s%s\n",
+                       stream_type_name(stream->type),
+                       stream_format_name(stream->config.format),
+                       stream->config.sample_rate, stream->config.channels,
+                       native_req, mtu_req);
+
+    if (len < 0 || (size_t)len >= sizeof(cmd))
+    {
+        return -RIG_EINVAL;
+    }
+
+    ret = netrigctl_transaction(rig, cmd, len, buf);
 
     if (ret < 0)
     {

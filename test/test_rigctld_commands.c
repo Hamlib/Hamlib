@@ -2766,6 +2766,74 @@ void test_rx_codec_passthrough_audio(void)
 }
 
 
+static void test_rx_codec_mtu_loopback(void)
+{
+    RIG *rig = stream_test_begin();
+    TEST_ASSERT(rig != NULL);
+    token_t token = rig_token_lookup(rig, "stream_mode");
+    TEST_ASSERT(rig_set_conf(rig, token, "loopback") == RIG_OK);
+    char response[1024];
+    int tx_id, tx_port, rx_id, rx_port, budget;
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX OPUS 48000 mtu=576",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &tx_id, &tx_port) == 0);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_RX OPUS 48000 mtu=576",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &rx_id, &rx_port) == 0);
+    TEST_ASSERT(parse_ext_int(response, "max_payload", &budget) == 0);
+    TEST_ASSERT(budget == 496);
+    struct rigctld_stream *tx = rigctld_stream_registry_find_by_id(&g_stream_registry, tx_id);
+    struct rigctld_stream *rx = rigctld_stream_registry_find_by_id(&g_stream_registry, rx_id);
+    TEST_ASSERT(tx != NULL && rx != NULL);
+    struct rig_stream_time_anchor anchor = { 0 };
+    anchor.seconds = 1700000000;
+    anchor.source = RIG_STREAM_TIME_SRC_HOST;
+    anchor.flags = RIG_STREAM_TIME_FLAG_DISCONTINUITY;
+    rig_stream_push_time_anchor(rx->backend_stream, &anchor);
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+    unsigned char packet[RIG_STREAM_MAX_DATAGRAM];
+    TEST_ASSERT(subscribe_and_await_ack(sock, rx_port, RIG_STREAM_TYPE_AUDIO_RX,
+                                       rx_id, packet, sizeof(packet)) >= 0);
+    unsigned char input[480];
+    memset(input, 0x5a, sizeof(input));
+    struct rig_stream_write_info info = { .codec_frame_samples = 960 };
+    size_t written;
+    TEST_ASSERT(rig_stream_write(rig, tx->backend_stream, input, sizeof(input),
+                                 &written, 1000, &info) == RIG_OK);
+    TEST_ASSERT(written == sizeof(input));
+    TEST_ASSERT(rig_stream_write(rig, tx->backend_stream, input, 96,
+                                 &written, 1000, &info) == RIG_OK);
+    int frames = 0, time_only = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (frames < 2)
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        TEST_ASSERT((now.tv_sec - start.tv_sec) * 1000
+                    + (now.tv_nsec - start.tv_nsec) / 1000000 < 5000);
+        ssize_t n = udp_recv_timeout(sock, packet, sizeof(packet), 2000);
+        TEST_ASSERT(n >= RIG_STREAM_HEADER_SIZE);
+        TEST_CHECK(n <= RIG_STREAM_HEADER_SIZE + budget);
+        struct rig_stream_packet_header hdr;
+        TEST_ASSERT(stream_packet_header_unpack(packet, n, &hdr) == 0);
+        if (!pkt_is_data(&hdr)) { continue; }
+        if (pkt_data_len(&hdr) == 0)
+        {
+            if (hdr.control == RIG_STREAM_CTRL_TIME && hdr.timestamp == 0) { ++time_only; }
+            continue;
+        }
+        TEST_CHECK(hdr.timestamp == (uint64_t)frames * 960);
+        TEST_CHECK(pkt_data_len(&hdr) == (frames ? 96 : 480));
+        TEST_CHECK(memcmp(packet + pkt_data_offset(&hdr), input, pkt_data_len(&hdr)) == 0);
+        ++frames;
+    }
+    TEST_CHECK(time_only > 0);
+    close(sock);
+    stream_test_end(rig);
+}
+
 /* A codec request that is not exactly native must be refused outright:
  * rates a raw format would reach through resampling (44100 curated,
  * 12000 = 48000/4) are -RIG_EINVAL for a codec. */
@@ -7873,6 +7941,7 @@ TEST_LIST =
     /* IQ and payload verification */
     { "rx_iq_data_arrives",                 test_rx_iq_data_arrives },
     { "rx_counter_payload_audio",           test_rx_counter_payload_audio },
+    { "rx_codec_mtu_loopback", test_rx_codec_mtu_loopback },
     { "rx_codec_passthrough_audio",         test_rx_codec_passthrough_audio },
     { "cmd_stream_open_codec_non_native",   test_cmd_stream_open_codec_non_native },
     { "rx_counter_payload_iq",              test_rx_counter_payload_iq },
