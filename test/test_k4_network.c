@@ -11,6 +11,30 @@
 
 #ifdef HAVE_K4_OPENSSL
 #include "stream_tx_lead.h"
+#include "k4_network.h"
+
+static void test_tcp_first_send_position(void)
+{
+    /* Three variable-sized Opus packets share the connection with CAT.
+     * The first two have left TCP. The third is only partially sent. */
+    const uint64_t base = UINT64_C(1) << 33;
+    struct k4_opus_backlog backlog = {0};
+    k4_opus_backlog_push(&backlog, base + 90);
+    k4_opus_backlog_push(&backlog, base + 270);
+    k4_opus_backlog_push(&backlog, base + 390);
+    uint64_t submitted = base + 400;
+    int queued;
+    TEST_ASSERT(k4_tcp_unsent(submitted, base + 300, 0, &queued) == RIG_OK);
+    TEST_CHECK(queued == 100);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, submitted, queued) == K4_TX_FRAME_MS);
+
+    /* Retransmitting data cannot retire the rest of that packet. */
+    TEST_ASSERT(k4_tcp_unsent(submitted, base + 400, 100, &queued) == RIG_OK);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, submitted, queued) == K4_TX_FRAME_MS);
+    TEST_ASSERT(k4_tcp_unsent(submitted, base + 500, 100, &queued) == RIG_OK);
+    TEST_CHECK(queued == 0);
+    TEST_CHECK(k4_opus_backlog_ms(&backlog, submitted, queued) == 0);
+}
 
 static void test_tx_lead_send_deadline_matches_admission(void)
 {
@@ -75,7 +99,6 @@ static void unavailable(void)
 TEST_LIST = {{"unavailable", unavailable}, {NULL, NULL}};
 #elif defined(_WIN32)
 #include <string.h>
-#include "k4_network.h"
 
 static void win32_config_smoke(void)
 {
@@ -188,6 +211,7 @@ TEST_LIST =
 {
     {"tx_lead_send_deadline_matches_admission", test_tx_lead_send_deadline_matches_admission},
     {"win32_config_smoke", win32_config_smoke},
+    {"tcp_first_send_position", test_tcp_first_send_position},
     {"win32_tcp_pending_bytes", win32_tcp_pending_bytes},
     {NULL, NULL}
 };
@@ -216,7 +240,6 @@ TEST_LIST =
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "k4_network.h"
 #include "kenwood.h"
 #include "elecraft.h"
 #include "hamlib/port.h"
@@ -6883,6 +6906,7 @@ TEST_LIST =
     {"fresh_query_fences_older_response", test_fresh_query_fences_older_response},
     {"retained_query_observes_rollback", test_retained_query_observes_rollback},
     {"network_setters_verify_retained_state", test_network_setters_verify_retained_state},
+    {"tcp_first_send_position", test_tcp_first_send_position},
     {"network_confirmation_window", test_network_confirmation_window},
     {"cat_rejection_correlation", test_cat_rejection_correlation},
     {"cat_timeouts_preserve_reply_correlation", test_cat_timeouts_preserve_reply_correlation},

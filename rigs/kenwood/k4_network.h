@@ -2,6 +2,7 @@
 #ifndef HAMLIB_K4_NETWORK_H
 #define HAMLIB_K4_NETWORK_H
 
+#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 #include <hamlib/rig.h>
@@ -9,6 +10,19 @@
 #define K4_TX_FRAME_MS 20
 #define K4_MAX_TX_BACKLOG_MS 500
 #define K4_OPUS_BACKLOG_CAP (K4_MAX_TX_BACKLOG_MS / K4_TX_FRAME_MS)
+
+/* Submitted and transmitted count TCP payload, including CAT and TLS.
+ * Retries do not advance the first-send position. ACKs do not affect it. */
+static inline int k4_tcp_unsent(uint64_t submitted, uint64_t transmitted,
+                                uint64_t retransmitted, int *queued)
+{
+    if (transmitted < retransmitted) { return -RIG_EIO; }
+    uint64_t sent = transmitted - retransmitted;
+    if (sent > submitted) { return -RIG_EIO; }
+    uint64_t pending = submitted - sent;
+    *queued = pending > INT_MAX ? INT_MAX : (int)pending;
+    return RIG_OK;
+}
 
 /* A short packet advances the 12 kHz wire clock by its actual duration,
  * but still has a full scheduling interval in which to be sent. */

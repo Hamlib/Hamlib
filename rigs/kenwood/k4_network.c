@@ -1602,25 +1602,22 @@ int k4_network_tcp_queued(uintptr_t socket, uint64_t submitted,
 
     if (length != sizeof(info)) { return -RIG_EIO; }
 
-    /* TCP counts retransmissions in BytesOut. Extend the 32-bit retransmit
-     * counter across wraps before deriving the acknowledged wire position. */
+    /* Extend the 32-bit retransmit counter across wraps. BytesInFlight
+     * has already left the host, regardless of the radio's ACK latency. */
     *retransmitted += (uint32_t)(info.BytesRetrans - (uint32_t) * retransmitted);
-    uint64_t unacked = *retransmitted + info.BytesInFlight;
-    uint64_t acked = info.BytesOut > unacked ? info.BytesOut - unacked : 0;
-
-    if (acked > submitted) { return -RIG_EIO; }
-
-    uint64_t pending = submitted - acked;
-    *queued = pending > INT_MAX ? INT_MAX : (int)pending;
-    return RIG_OK;
+    return k4_tcp_unsent(submitted, info.BytesOut, *retransmitted, queued);
 #else
     (void)socket; (void)submitted; (void)retransmitted; (void)queued;
     return -RIG_ENAVAIL;
 #endif
 }
 
-static uint64_t socket_bytes_sent(struct k4_session *s);
 #endif
+
+static uint64_t socket_bytes_sent(struct k4_session *s)
+{
+    return s->ssl ? BIO_number_written(SSL_get_wbio(s->ssl)) : s->plain_bytes_sent;
+}
 
 static int socket_queued(struct k4_session *s, int *queued)
 {
@@ -1629,12 +1626,20 @@ static int socket_queued(struct k4_session *s, int *queued)
 #ifdef _WIN32
     return k4_network_tcp_queued((uintptr_t)s->fd, socket_bytes_sent(s),
                                  &s->tcp_retransmitted, queued);
-#elif defined(SO_NWRITE)
-    socklen_t length = sizeof(*queued);
-    return getsockopt(s->fd, SOL_SOCKET, SO_NWRITE, queued,
-                      &length) ? -RIG_EIO : RIG_OK;
-#elif defined(SIOCOUTQ)
-    return ioctl(s->fd, SIOCOUTQ, queued) ? -RIG_EIO : RIG_OK;
+#elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
+    struct tcp_connection_info info;
+    socklen_t length = sizeof(info);
+    if (getsockopt(s->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length))
+    {
+        return errno == ENOPROTOOPT ? -RIG_ENAVAIL : -RIG_EIO;
+    }
+    if (length < offsetof(struct tcp_connection_info, tcpi_txretransmitbytes)
+            + sizeof(info.tcpi_txretransmitbytes)) { return -RIG_ENAVAIL; }
+    return k4_tcp_unsent(socket_bytes_sent(s), info.tcpi_txbytes,
+                         info.tcpi_txretransmitbytes, queued);
+#elif defined(SIOCOUTQNSD)
+    if (ioctl(s->fd, SIOCOUTQNSD, queued) == 0) { return RIG_OK; }
+    return errno == ENOTTY || errno == EINVAL ? -RIG_ENAVAIL : -RIG_EIO;
 #else
     (void)s; (void)queued;
     return -RIG_ENAVAIL;
@@ -1645,11 +1650,6 @@ static int socket_writable(struct k4_session *s)
 {
     k4_pollfd_t descriptor = {s->fd, POLLOUT, 0};
     return k4_poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLOUT);
-}
-
-static uint64_t socket_bytes_sent(struct k4_session *s)
-{
-    return s->ssl ? BIO_number_written(SSL_get_wbio(s->ssl)) : s->plain_bytes_sent;
 }
 
 static int opus_backlog_ms(struct k4_session *s, int queued)
