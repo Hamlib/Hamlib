@@ -4836,7 +4836,11 @@ void test_session_caps_narrow_only_the_served_view(void)
     TEST_CHECK(stream_set_session_caps(rig, session, 1) == RIG_OK);
     TEST_CHECK(rig_stream_caps_count(rig) == 1);
 
-    teardown_rig(rig);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(STATE(rig)->stream_state == NULL);
+    TEST_CHECK(stream_set_session_caps(rig, session, 0) == RIG_OK);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
+    rig_cleanup(rig);
 }
 
 static const struct rig_stream_caps stub_tx_conv_stream_caps[] =

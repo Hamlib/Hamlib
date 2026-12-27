@@ -660,9 +660,13 @@ int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
 
     if (!ss)
     {
-        /* Backends publish from their rig_open hook, which the frontend
-         * calls BEFORE its own stream-state init: create the state on
-         * first use here; the later init finds it and leaves it alone. */
+        /* A backend may clear its caps after rig_close detached the state. */
+        if (!caps || count == 0)
+        {
+            return RIG_OK;
+        }
+
+        /* Backends may publish before the frontend initializes the state. */
         if (rig_stream_state_init((struct rig_stream_state **)
                                   &STATE(rig)->stream_state) != 0)
         {
