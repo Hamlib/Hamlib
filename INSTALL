@@ -334,10 +334,8 @@ discovery of local packages are welcome.
     Lua binding will be installed into $(libdir)/lua/$(LUA_VERSION) (default).
 For non-default settings, see notes at other bindings.
 
-    When running 'make uninstall' the installed files for the Python, Lua and TCL
-modules are removed.  The Perl files will remain due to a design decision
-of the Perl MakeMaker module.  Installed Perl binding files will need to be
-removed manually.
+    Running 'make uninstall' removes the installed Perl, Python, Lua and TCL
+modules.  Perl's shared perllocal.pod is left untouched.
 
 Static Build
 ============
