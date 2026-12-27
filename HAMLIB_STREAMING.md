@@ -936,6 +936,9 @@ exceed the signed-char range used by the short-form parser:
                               5..3600 (0 = default 30; see 6.3)
 ```
 
+`\stream_open` accepts up to 16 key=value pairs, counting repeated keys.
+Extra options cause `-RIG_EINVAL` before the daemon opens a stream.
+
 Without the `channels=` key the command opens with channels = 1, so a
 stereo-only backend needs `channels=2` for a correctly-labeled stream.
 

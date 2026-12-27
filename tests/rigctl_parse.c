@@ -148,7 +148,7 @@ static char *rp_hist_buf = (char *)NULL;
 static const int have_rl = 0;
 #endif
 
-#define STREAM_OPEN_MAX_KV 12
+#define STREAM_OPEN_MAX_KV 16
 
 union rigctl_command_input
 {
@@ -1561,7 +1561,32 @@ static int rigctl_prepare_command_input(RIG *rig, FILE *fin, FILE *fout,
     if (cmd == 0xb1 && interactive)
     {
         prepared->stream_open.count = hamlib_parse_kv_args(
-                                          fin, prepared->stream_open.pairs, STREAM_OPEN_MAX_KV);
+                                          fin, prepared->stream_open.pairs,
+                                          STREAM_OPEN_MAX_KV);
+
+        /* At capacity the parser leaves the rest of this line unread. */
+        if (prepared->stream_open.count == STREAM_OPEN_MAX_KV)
+        {
+            int c, overflow = 0;
+
+            while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r')
+            {
+                if (!isspace((unsigned char)c))
+                {
+                    overflow = 1;
+                }
+            }
+
+            if (ferror(fin))
+            {
+                return RIGCTL_PARSE_ERROR;
+            }
+
+            if (overflow)
+            {
+                return -RIG_EINVAL;
+            }
+        }
     }
 
     return RIG_OK;
