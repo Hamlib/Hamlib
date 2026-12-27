@@ -22,6 +22,25 @@ struct rig_vfo_scope
     vfo_t saved_letter;
 };
 
+/* RX/TX identify rows (CURR or OTHER), or NONE if unobservable. */
+struct rig_passive_status
+{
+    vfo_t active;
+    vfo_t rx, tx;
+    split_t split;
+    int satmode;
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    freq_t other_freq;
+    rmode_t other_mode;
+    pbwidth_t other_width;
+};
+
+typedef int (*rig_passive_status_t)(RIG *, struct rig_passive_status *,
+                                    bool include_other);
+void rig_set_passive_status_hook(RIG *rig, rig_passive_status_t observe);
+
 typedef int (*rig_vfo_prepare_t)(RIG *, vfo_t, struct rig_vfo_scope *);
 typedef int (*rig_vfo_finish_t)(RIG *, const struct rig_vfo_scope *, int);
 void rig_set_vfo_hooks(RIG *rig, rig_vfo_prepare_t prepare,
@@ -128,5 +147,7 @@ HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_independent_main_sub_vfos(RIG *rig);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_has_independent_main_sub_vfos(const RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_is_passive_vfo_poll(const RIG *rig);
 
 #endif /* HAMLIB_RIG_INTERNAL_H */

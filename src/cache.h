@@ -111,6 +111,11 @@ struct rig_cache_routing_snapshot
  */
 struct rig_cache *rig_cache_create(void);
 void rig_cache_destroy(struct rig_cache *cache);
+struct rig_passive_status;
+int rig_get_cached_status(RIG *rig, struct rig_passive_status *status);
+void rig_prepare_current_poll(RIG *rig, vfo_t active, bool refresh);
+void rig_set_cached_status(RIG *rig, const struct rig_passive_status *status,
+                           bool include_other);
 int rig_set_cache_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 int rig_set_cache_mode_only(RIG *rig, vfo_t vfo, rmode_t mode);
 int rig_invalidate_cache_mode(RIG *rig, vfo_t vfo);
