@@ -1221,7 +1221,7 @@ static int k3_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         vfo = rig_get_current_vfo_state(rig);
     }
 
-    if (RIG_IS_K4 && vfo == RIG_VFO_B)
+    if (RIG_IS_K4_FAMILY && vfo == RIG_VFO_B)
     {
         err = k4_set_split_mode(rig, vfo, mode, width);
         RETURNFUNC(err);
@@ -1314,7 +1314,7 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     kmode = rmode2kenwood(mode, caps->mode_table);
 
     /* K4 MD accepts decimal digits only. PSK D is a DATA submode. */
-    if (kmode < 0 || (RIG_IS_K4 && kmode > 9))
+    if (kmode < 0 || (RIG_IS_K4_FAMILY && kmode > 9))
     {
         rig_debug(RIG_DEBUG_WARN, "%s: unsupported mode '%s'\n",
                   __func__, rig_strrmode(mode));
@@ -1345,7 +1345,7 @@ static int k3_write_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width,
     {
         /* The core updates only the requested side. B can change even
          * if a later bandwidth or DATA command fails. */
-        if (RIG_IS_K4) { rig_invalidate_cache_mode(rig, RIG_VFO_B); }
+        if (RIG_IS_K4_FAMILY) { rig_invalidate_cache_mode(rig, RIG_VFO_B); }
         SNPRINTF(buf, sizeof(buf), "MD%c;MD$%c", c, c);
     }
 
