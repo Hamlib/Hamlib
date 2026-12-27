@@ -2163,7 +2163,7 @@ static vfo_t vfo_fixup_worker(
     if (rig_has_independent_main_sub_vfos(rig)
             && (vfo == RIG_VFO_A || vfo == RIG_VFO_B
                 || vfo == RIG_VFO_MAIN || vfo == RIG_VFO_SUB
-                || vfo == RIG_VFO_OTHER))
+                || vfo == RIG_VFO_OTHER || vfo == RIG_VFO_TX))
     {
         return vfo;
     }

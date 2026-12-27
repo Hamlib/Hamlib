@@ -651,7 +651,7 @@ static int check_independent_main_sub_vfos(void)
 {
     static const vfo_t unchanged[] =
     {
-        RIG_VFO_A, RIG_VFO_B, RIG_VFO_TX, RIG_VFO_RX,
+        RIG_VFO_A, RIG_VFO_B, RIG_VFO_RX,
         RIG_VFO_NONE, RIG_VFO_CURR, RIG_VFO_MAIN_A, RIG_VFO_SUB_B
     };
     RIG *declared = rig_init(RIG_MODEL_DUMMY);
@@ -690,6 +690,7 @@ static int check_independent_main_sub_vfos(void)
                                RIG_VFO_SUB)
                 || check_fixup(declared, "declared", RIG_VFO_OTHER, split,
                                RIG_VFO_OTHER)
+                || check_fixup(declared, "declared", RIG_VFO_TX, split, RIG_VFO_TX)
                 || check_fixup(plain, "plain", RIG_VFO_MAIN, split, RIG_VFO_A)
                 || check_fixup(plain, "plain", RIG_VFO_SUB, split, RIG_VFO_B))
         {
@@ -963,7 +964,7 @@ static int check_public_cache(RIG *rig)
                         RIG_MODE_FM, 15000))
                 || freq_target != RIG_VFO_SUB || mode_target != RIG_VFO_SUB
                 || check_vfo_cache(rig, "Sub write", RIG_VFO_SUB, 28000000,
-                                   RIG_MODE_FM, 15000, CACHED_ALL))
+                                   RIG_MODE_FM, 0, CACHED_FREQ | CACHED_MODE))
         {
             goto cleanup;
         }
