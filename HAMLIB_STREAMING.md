@@ -536,6 +536,9 @@ counts and capture time.
 
 Semantics:
 
+- Use each handle with the rig that opened it. Sample and metadata reads
+  require RX, and writes require TX. A mismatched rig or direction returns
+  `-RIG_EINVAL` before any data is transferred or metadata is applied.
 - **read/write** block up to `timeout_ms`, returning the number of bytes
   transferred via the out-parameter. A read timeout returns 0 bytes and
   increments the underrun counter. A non-NULL `info` additionally reports

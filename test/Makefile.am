@@ -168,7 +168,7 @@ test_icom_network_reconnect_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
 TESTS = $(check_PROGRAMS)
 
-EXTRA_DIST = acutest.h test_debug.h
+EXTRA_DIST = acutest.h test_debug.h stream_fixture.h
 
 # Convenience target for CI cross builds: compile every suite without
 # running it (the .exe files are executed under Wine in a separate step).

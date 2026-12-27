@@ -2792,9 +2792,12 @@ void test_write_metadata(void)
     RIG *rig = setup_rig(&stub_caps_with_stream);
     TEST_ASSERT(rig != NULL);
 
+    struct rig_stream_caps session = stub_stream_caps[0];
+    session.type = RIG_STREAM_TYPE_AUDIO_TX;
+    TEST_ASSERT(stream_set_session_caps(rig, &session, 1) == RIG_OK);
     struct rig_stream_config *config = rig_stream_config_alloc();
     TEST_ASSERT(config != NULL);
-    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->type = RIG_STREAM_TYPE_AUDIO_TX;
     config->format = RIG_STREAM_FORMAT_PCM_S16;
     config->sample_rate = 48000;
     config->channels = 1;
@@ -2919,17 +2922,18 @@ void test_write_via_api(void)
     RIG *rig = setup_rig(&stub_caps_with_stream);
     TEST_ASSERT(rig != NULL);
 
+    struct rig_stream_caps session = stub_stream_caps[0];
+    session.type = RIG_STREAM_TYPE_AUDIO_TX;
+    TEST_ASSERT(stream_set_session_caps(rig, &session, 1) == RIG_OK);
     struct rig_stream_config *config = rig_stream_config_alloc();
     TEST_ASSERT(config != NULL);
-    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->type = RIG_STREAM_TYPE_AUDIO_TX;
     config->format = RIG_STREAM_FORMAT_PCM_S16;
     config->sample_rate = 48000;
     config->channels = 1;
     rig_stream_t *stream = NULL;
     rig_stream_open(rig, config, &stream);
     TEST_ASSERT(stream != NULL);
-
-    /* Write via the public API (not stream_ringbuf_write) */
     int16_t samples[4] = { 111, -222, 333, -444 };
     size_t bytes_written = 0;
     int ret = rig_stream_write(rig, stream, samples, sizeof(samples),
@@ -2938,14 +2942,16 @@ void test_write_via_api(void)
     TEST_CHECK(bytes_written == sizeof(samples));
     TEST_MSG("bytes_written=%zu", bytes_written);
 
-    /* Read back via API and verify data integrity */
     int16_t out[4] = { 0 };
-    size_t bytes_read = 0;
-    ret = rig_stream_read(rig, stream, out, sizeof(out), &bytes_read, 100, NULL);
-    TEST_CHECK(ret == RIG_OK);
-    TEST_CHECK(bytes_read == sizeof(samples));
+    size_t bytes_read = 99;
+    TEST_CHECK(rig_stream_read(rig, stream, out, sizeof(out), &bytes_read, 0,
+                               NULL) == -RIG_EINVAL);
+    TEST_CHECK(bytes_read == 0);
+    struct rig_stream_metadata meta;
+    TEST_CHECK(rig_stream_read_metadata(rig, stream, &meta) == -RIG_EINVAL);
+    TEST_ASSERT(stream_ringbuf_read(&stream->ringbuf, out, sizeof(out), 0)
+                == sizeof(out));
     TEST_CHECK(memcmp(samples, out, sizeof(samples)) == 0);
-    TEST_MSG("Write-read roundtrip via API: data mismatch");
 
     rig_stream_close(rig, stream);
     rig_stream_config_free(config);
@@ -3297,6 +3303,56 @@ void test_flush(void)
 
     rig_stream_close(rig, stream);
     rig_stream_config_free(config);
+    teardown_rig(rig);
+}
+
+static void test_stream_ownership_and_direction(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+    RIG *other = rig_init(stub_caps_with_stream.rig_model);
+    TEST_ASSERT(other != NULL);
+    struct rig_stream_config cfg = { 0 };
+    cfg.struct_size = sizeof(cfg);
+    cfg.type = RIG_STREAM_TYPE_AUDIO_RX;
+    cfg.format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg.sample_rate = 48000;
+    cfg.channels = 1;
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(rig_stream_open(rig, &cfg, &rx) == RIG_OK);
+
+    struct rig_stream_stats stats;
+    struct rig_stream_write_status event;
+    TEST_CHECK(rig_stream_get_stats(other, rx, &stats) == -RIG_EINVAL);
+    TEST_ASSERT(rig_open(other) == RIG_OK);
+    TEST_CHECK(rig_stream_get_stats(other, rx, &stats) == -RIG_EINVAL);
+    TEST_CHECK(rig_stream_wait_write_status(other, rx, &event, 0) == -RIG_EINVAL);
+    TEST_CHECK(rig_stream_close(other, rx) == -RIG_EINVAL);
+    TEST_CHECK(rig_stream_wait_write_status(rig, rx, &event, 0) == -RIG_ENAVAIL);
+
+    float samples[80] = { 0.5f };
+    size_t n = 99;
+    TEST_CHECK(rig_stream_write(rig, rx, samples, sizeof(samples), &n, 0,
+                                NULL) == -RIG_EINVAL);
+    TEST_CHECK(n == 0);
+    TEST_CHECK(stream_ringbuf_available(&rx->ringbuf) == 0);
+    struct rig_stream_metadata meta = { 0 };
+    meta.field_mask = RIG_STREAM_META_VFO_FREQ;
+    meta.vfo_freq = 14200000;
+    stub_set_freq_calls = 0;
+    TEST_CHECK(rig_stream_write_metadata(rig, rx, &meta) == -RIG_EINVAL);
+    TEST_CHECK(stub_set_freq_calls == 0);
+
+    stream_backend_write(rx, samples, sizeof(samples));
+    float out[80];
+    TEST_CHECK(rig_stream_read(other, rx, out, sizeof(out), &n, 0, NULL)
+               == -RIG_EINVAL);
+    TEST_ASSERT(rig_stream_read(rig, rx, out, sizeof(out), &n, 0, NULL)
+                == RIG_OK);
+    TEST_CHECK(n == sizeof(samples) && memcmp(out, samples, n) == 0);
+    TEST_CHECK(rig_stream_get_stats(rig, rx, &stats) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+    teardown_rig(other);
     teardown_rig(rig);
 }
 
@@ -5913,6 +5969,7 @@ TEST_LIST =
     { "buffer_duration_ms",       test_buffer_duration_ms },
     { "mute_while_paused",        test_mute_while_paused },
     { "default_buffer_size",      test_default_buffer_size },
+    { "stream_ownership_and_direction", test_stream_ownership_and_direction },
     { "close_unknown_stream",     test_close_unknown_stream },
     { "close_error_releases_stream", test_close_error_releases_stream },
     { "close_wakes_blocked_reader", test_close_wakes_blocked_reader },

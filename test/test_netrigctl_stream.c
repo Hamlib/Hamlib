@@ -53,7 +53,7 @@ TEST_LIST =
 #include <hamlib/rig_state.h>
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
-#include "../src/stream.h"
+#include "stream_fixture.h"
 #include "../src/stream_net.h"
 #include "../src/iofunc.h"
 #include "../src/stream_proto.h"
@@ -4009,6 +4009,7 @@ void test_rx_write_status_frame(void)
     s.type = RIG_STREAM_TYPE_AUDIO_TX;   /* write-status events are TX-only */
 
     TEST_ASSERT(rig != NULL);
+    attach_test_stream(rig, &s);
 
     unsigned char buf[256];
 
@@ -4038,6 +4039,7 @@ void test_rx_write_status_frame(void)
     TEST_CHECK(out.flags & RIG_STREAM_WRITE_STATUS_REMOTE);
     TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == -RIG_ETIMEOUT);
 
+    detach_test_stream(rig, &s);
     stream_write_event_destroy(&s);
     stream_ringbuf_destroy(&s.ringbuf);
     rig_cleanup(rig);
