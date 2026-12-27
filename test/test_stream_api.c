@@ -2519,6 +2519,73 @@ void test_pause_tx_keeps_ringbuf_unpaused(void)
     teardown_rig(rig);
 }
 
+static int read_muted_fixture(RIG *rig, rig_stream_t *stream, void *buffer,
+                              size_t size, size_t *read_bytes, int timeout_ms,
+                              struct rig_stream_read_info *info)
+{
+    (void)rig;
+    (void)info;
+    *read_bytes = stream_ringbuf_read(&stream->ringbuf, buffer, size, timeout_ms);
+    return RIG_OK;
+}
+
+static void test_mute_sample_formats(void)
+{
+    RIG *rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+    struct rig_caps *original = rig->caps;
+    struct rig_caps caps = *original;
+    rig->caps = &caps;
+    const rig_stream_format_t formats[] =
+    {
+        RIG_STREAM_FORMAT_PCM_U8, RIG_STREAM_FORMAT_IQ_CU8,
+        RIG_STREAM_FORMAT_PCM_F32
+    };
+
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i)
+    {
+        struct rig_stream_config cfg = { 0 };
+        cfg.struct_size = sizeof(cfg);
+        cfg.type = formats[i] == RIG_STREAM_FORMAT_IQ_CU8
+                   ? RIG_STREAM_TYPE_IQ_RX : RIG_STREAM_TYPE_AUDIO_RX;
+        cfg.format = formats[i];
+        cfg.sample_rate = 48000;
+        cfg.channels = 1;
+        unsigned char silence = cfg.format == RIG_STREAM_FORMAT_PCM_F32
+                                ? 0 : 0x80;
+
+        for (int custom = 0; custom <= 1; ++custom)
+        {
+            TEST_CASE_("format %u, custom %d", cfg.format, custom);
+            caps.stream_read = custom ? read_muted_fixture : NULL;
+            rig_stream_t *rx = NULL;
+            TEST_ASSERT(rig_stream_open(rig, &cfg, &rx) == RIG_OK);
+            unsigned char input[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            unsigned char output[4];
+            size_t n;
+            stream_ringbuf_write(&rx->ringbuf, input, sizeof(input));
+            TEST_ASSERT(rig_stream_mute(rig, rx) == RIG_OK);
+            TEST_ASSERT(rig_stream_read(rig, rx, output, sizeof(output),
+                                        &n, 0, NULL) == RIG_OK);
+            TEST_ASSERT(n == sizeof(output));
+
+            for (size_t j = 0; j < n; ++j)
+            {
+                TEST_CHECK(output[j] == silence);
+            }
+
+            TEST_ASSERT(rig_stream_unmute(rig, rx) == RIG_OK);
+            TEST_ASSERT(rig_stream_read(rig, rx, output, sizeof(output),
+                                        &n, 0, NULL) == RIG_OK);
+            TEST_CHECK(n == sizeof(output) && !memcmp(output, input + 4, n));
+            TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+        }
+    }
+
+    rig->caps = original;
+    teardown_rig(rig);
+}
+
 void test_mute_unmute(void)
 {
     RIG *rig = setup_rig(&stub_caps_with_stream);
@@ -5967,6 +6034,7 @@ TEST_LIST =
     { "pause_with_buffered_data_and_failure", test_pause_with_buffered_data_and_failure },
     { "pause_tx_keeps_ringbuf_unpaused", test_pause_tx_keeps_ringbuf_unpaused },
     { "mute_unmute",              test_mute_unmute },
+    { "mute_sample_formats",      test_mute_sample_formats },
     { "flush",                    test_flush },
     { "set_buffer_size",          test_set_buffer_size },
     { "max_streams_enforced",     test_max_streams_enforced },

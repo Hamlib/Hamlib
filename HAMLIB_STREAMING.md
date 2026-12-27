@@ -602,10 +602,10 @@ Semantics:
   because UDP samples can arrive after the TCP drain command; complete a
   remote burst with EOB on the data path. Backend completion need not
   include radio playout.
-- **pause/resume** stop and restart backend device I/O. **mute/unmute**
-  act at the ring-buffer level (RX writes discarded, TX reads return
-  zeros). They are independent: a stream can be muted but not paused, and
-  vice versa.
+- **pause/resume** stop and restart backend device I/O independently of
+  **mute/unmute**. Muted raw RX reads consume data and return silence
+  (0x80 for unsigned 8-bit samples, zero for signed and floating-point
+  samples). Muted codec RX frames are discarded.
 - **open** validates the config against the effective-set acceptance rules
   (§3.3), resolves the native source the backend will run at, and installs
   any conversion pipeline. It additionally rejects a non-positive
@@ -890,7 +890,7 @@ exceed the signed-char range used by the short-form parser:
 | `\stream_status`       | 0xb3 | Per-stream counters (packets, per-cause losses, overruns, underruns, tx_late, latest time anchor) |
 | `\stream_pause`        | 0xb4 | Pause backend I/O |
 | `\stream_resume`       | 0xb5 | Resume backend I/O |
-| `\stream_mute`         | 0xb6 | Mute (discard RX / zero TX) |
+| `\stream_mute`         | 0xb6 | Mute (silence raw RX / discard TX) |
 | `\stream_unmute`       | 0xb7 | Unmute |
 | `\stream_metadata_read` | 0xb8 | Read latest metadata |
 | `\stream_drain`        | 0xb9 | Drain TX buffer |
@@ -1037,7 +1037,7 @@ error). Commands with no output fields answer with the echo line and
   suspend and restart backend I/O without releasing anything; a paused
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
-  the stream flowing but discard RX payloads / substitute silence on TX.
+  the stream flowing while silencing raw RX reads and discarding TX input.
 - `\stream_drain <stream_id>` — ask the server to drain its TX ring or
   backend with a one-second timeout. Audio arrives separately over UDP,
   so the daemon keeps its resampler segment open for packets still in
