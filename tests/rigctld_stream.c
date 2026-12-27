@@ -1775,7 +1775,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
     unsigned char pkt_buf[RIG_STREAM_MAX_DATAGRAM];
     int first_data = 1;    /* Skip gap detection on first data packet */
     int burst_open = 0;    /* 1 after admitting burst data/SOB until EOB */
-    int burst_dropped = 0; /* 1 after dropping an opening SOB before admission */
+    int burst_rejection = RIG_OK;
     struct timespec ts_now;
     clock_gettime(CLOCK_MONOTONIC, &ts_now);
     struct timespec last_activity = ts_now;
@@ -2005,15 +2005,17 @@ static void *rigctld_stream_feeder_tx(void *arg)
                 /* A split write can carry only a time target on its first
                  * packet. A failed stream still needs to report its error
                  * while the feeder is discarding a burst. */
-                if (burst_dropped && !stream_is_failed(stream->backend_stream))
+                if (burst_rejection != RIG_OK
+                        && !stream_is_failed(stream->backend_stream))
                 {
                     if (starts_burst)
                     {
-                        burst_dropped = 0;
+                        burst_rejection = RIG_OK;
                     }
                     else
                     {
-                        if (data_len > 0 && stream->running)
+                        if (burst_rejection == -RIG_ETIMEOUT
+                                && data_len > 0 && stream->running)
                         {
                             pthread_mutex_lock(
                                 &stream->backend_stream->ringbuf.lock);
@@ -2032,7 +2034,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
 
                         if (ends_burst)
                         {
-                            burst_dropped = 0;
+                            burst_rejection = RIG_OK;
                         }
 
                         poll_and_emit_write_status(stream);
@@ -2056,19 +2058,27 @@ static void *rigctld_stream_feeder_tx(void *arg)
                     if (starts_burst || bytes_written > 0)
                     {
                         burst_open = 1;
-                        burst_dropped = 0;
                     }
 
                     if (ends_burst && wret == RIG_OK)
                     {
                         burst_open = 0;
-                        burst_dropped = 0;
                     }
 
                     if (!is_codec)
                     {
                         stream->timestamp += bytes_written / frame_bytes;
                     }
+                }
+                else if (starts_burst && wret != -RIG_EIO)
+                {
+                    /* Continuations carry no target of their own. Only a
+                     * timeout makes the discarded audio an overrun. */
+                    if (burst_open)
+                    {
+                        close_dropped_tx_burst(stream, data, &burst_open);
+                    }
+                    burst_rejection = ends_burst ? RIG_OK : wret;
                 }
 
                 if (wret == -RIG_EIO)
@@ -2111,17 +2121,6 @@ static void *rigctld_stream_feeder_tx(void *arg)
                                 && (bytes_written || !starts_burst))
                         {
                             close_dropped_tx_burst(stream, data, &burst_open);
-                        }
-                        else if (!burst_open && winfo_ptr)
-                        {
-                            if (starts_burst && !ends_burst)
-                            {
-                                burst_dropped = 1;
-                            }
-                            else if (ends_burst)
-                            {
-                                burst_dropped = 0;
-                            }
                         }
                     }
                 }
