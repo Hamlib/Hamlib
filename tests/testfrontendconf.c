@@ -240,6 +240,33 @@ done:
     return result;
 }
 
+static int bounded_calls;
+static int legacy_calls;
+
+static int amp_backend_get_conf2(AMP *amp, hamlib_token_t token, char *val,
+                                 int val_len)
+{
+    (void)amp;
+    bounded_calls++;
+
+    if (token != 1 || val_len != 4)
+    {
+        return -RIG_EINVAL;
+    }
+
+    memcpy(val, "new", sizeof("new"));
+    return RIG_OK;
+}
+
+static int amp_backend_get_conf(AMP *amp, hamlib_token_t token, char *val)
+{
+    (void)amp;
+    (void)token;
+    legacy_calls++;
+    memcpy(val, "old", sizeof("old"));
+    return RIG_OK;
+}
+
 static int test_amplifier_frontend(void)
 {
     char long_value[HAMLIB_FILPATHLEN + 32];
@@ -257,6 +284,8 @@ static int test_amplifier_frontend(void)
     make_long_value(long_value, sizeof(long_value));
     caps = *amp->caps;
     caps.port_type = RIG_PORT_SERIAL;
+    caps.get_conf2 = amp_backend_get_conf2;
+    caps.get_conf = amp_backend_get_conf;
     amp->caps = &caps;
 
     if (amp_set_conf(amp, amp_token_lookup(amp, "amp_pathname"),
@@ -294,6 +323,48 @@ static int test_amplifier_frontend(void)
                                     amp_token_lookup(amp, "serial_parity"),
                                     output.value, sizeof(output.value)),
                       &output, "Spa"))
+    {
+        goto done;
+    }
+
+    prepare_buffer(&output);
+
+    if (verify_buffer("preferred amplifier getter",
+                      amp_get_conf2(amp, 1, output.value, sizeof(output.value)),
+                      &output, "new")
+            || amp_get_conf2(amp, 2, output.value,
+                             sizeof(output.value)) != -RIG_EINVAL
+            || bounded_calls != 2 || legacy_calls != 0)
+    {
+        fprintf(stderr, "amplifier getter precedence failed\n");
+        goto done;
+    }
+
+    caps.get_conf = NULL;
+    prepare_buffer(&output);
+
+    if (verify_buffer("bounded-only amplifier getter",
+                      amp_get_conf2(amp, 1, output.value, sizeof(output.value)),
+                      &output, "new"))
+    {
+        goto done;
+    }
+
+    caps.get_conf2 = NULL;
+
+    if (amp_get_conf2(amp, 1, output.value, sizeof(output.value)) != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "amplifier without getters did not return ENAVAIL\n");
+        goto done;
+    }
+
+    caps.get_conf = amp_backend_get_conf;
+    prepare_buffer(&output);
+
+    if (verify_buffer("legacy amplifier getter",
+                      amp_get_conf2(amp, 1, output.value, sizeof(output.value)),
+                      &output, "old")
+            || legacy_calls != 1)
     {
         goto done;
     }
