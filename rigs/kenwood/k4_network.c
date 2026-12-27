@@ -2294,20 +2294,20 @@ static int transaction_locked(struct k4_session *s, const char *command,
             }
     }
 
+    int64_t timeout = K4_TIMEOUT_MS;
     if (rc == RIG_OK && deadline > 0)
     {
-        int64_t now_rig = rig_monotonic_ms();
+        int64_t remaining = deadline - rig_monotonic_ms();
 
-        if (now_rig >= deadline) { rc = -RIG_ETIMEOUT; }
-        else { s->command_deadline = now_ms() + (deadline - now_rig); }
-    }
-    else if (rc == RIG_OK)
-    {
-        s->command_deadline = now_ms() + K4_TIMEOUT_MS;
+        /* A setter's poll window limits admission. Cutting a retained query
+         * short between its PONG fences would lose CAT reply correlation. */
+        if (remaining <= 0) { rc = -RIG_ETIMEOUT; }
+        else if (readback != K4_RETAINED_REPLY) { timeout = remaining; }
     }
 
     if (rc == RIG_OK)
     {
+        s->command_deadline = now_ms() + timeout;
         if (verified_setter && !size)
         {
             s->observing_setter = 1;

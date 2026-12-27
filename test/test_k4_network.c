@@ -254,6 +254,7 @@ struct radio
     int split, fa_queries, fb_queries, ft_queries, if_queries, ft_sets, fr_sets,
         fb_sets, fa_sets;
     int reject_frequency_set, rollback_on_set, rollback_on_fa, rollback_pending;
+    int delay_fa_readback, omit_fa_readback;
     long long rollback_frequency;
     int stale_frequency, reject_routing, reject_split_enable;
     int query_rejection, stale_rejection, silent_query, hold_pong, held_pongs;
@@ -663,6 +664,13 @@ static void command(struct radio *m, const char *text)
         ++m->fa_queries;
 
         if (m->silent_query) { return; }
+        if (m->fa_sets && m->omit_fa_readback && !--m->omit_fa_readback) { return; }
+        if (m->fa_sets && m->delay_fa_readback && !--m->delay_fa_readback)
+        {
+            /* The query was sent during the poll window. Its reply arrives
+             * after the window but within the network transaction timeout. */
+            usleep(600000);
+        }
 
         if (m->query_rejection == 1) { strcpy(reply, "FA?;"); }
         else if (m->query_rejection == 2) { strcpy(reply, "?;"); }
@@ -2437,6 +2445,46 @@ static void test_network_setters_verify_retained_state(void)
         pthread_mutex_unlock(&m.lock);
         rig_close(rig); rig_cleanup(rig); stop(&m);
         TEST_CHECK(m.keys == 0 && m.audio_frames == 0);
+    }
+}
+
+static void test_network_confirmation_window(void)
+{
+    for (int scenario = 0; scenario < 3; ++scenario)
+    {
+        struct radio m;
+        TEST_ASSERT(start(&m) == 0);
+        RIG *rig = configure(&m, "Main");
+        TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "timeout"),
+                                 "400") == RIG_OK);
+        pthread_mutex_lock(&m.lock);
+        m.freq_b = 14075000;
+        m.rollback_on_set = scenario != 0;
+        if (scenario == 2) { m.omit_fa_readback = 3; }
+        else { m.delay_fa_readback = 2; }
+        pthread_mutex_unlock(&m.lock);
+
+        char reply[32];
+        alarm(8);
+        int result = rig_set_freq(rig, RIG_VFO_A, 14074000);
+        int next = k4_network_query_fresh(rig, "FB", reply, sizeof(reply));
+        if (scenario == 2)
+        {
+            /* Two old values do not override loss of the outstanding reply. */
+            TEST_CHECK(result == -RIG_ETIMEOUT && next == -RIG_ETIMEOUT);
+        }
+        else
+        {
+            TEST_CHECK(result == (scenario ? -RIG_ERJCTED : RIG_OK));
+            TEST_CHECK(next == RIG_OK && !strcmp(reply, "FB00014075000"));
+            TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 14076000) == RIG_OK);
+        }
+        alarm(0);
+        rig_close(rig); rig_cleanup(rig); stop(&m);
+        TEST_CHECK(!m.delay_fa_readback && !m.omit_fa_readback);
+        TEST_CHECK(m.fa_sets == (scenario == 2 ? 1 : 2));
+        TEST_CHECK(m.freq_a == (scenario == 2 ? 10136000 : 14076000));
     }
 }
 
@@ -6835,6 +6883,7 @@ TEST_LIST =
     {"fresh_query_fences_older_response", test_fresh_query_fences_older_response},
     {"retained_query_observes_rollback", test_retained_query_observes_rollback},
     {"network_setters_verify_retained_state", test_network_setters_verify_retained_state},
+    {"network_confirmation_window", test_network_confirmation_window},
     {"cat_rejection_correlation", test_cat_rejection_correlation},
     {"cat_timeouts_preserve_reply_correlation", test_cat_timeouts_preserve_reply_correlation},
     {"missing_pong_with_live_rx", test_missing_pong_with_live_rx},
