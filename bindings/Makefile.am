@@ -76,21 +76,19 @@ check-perl: all-perl
 
 clean-perl: Hamlib-pl.mk
 	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk clean
+## In parallel builds mostlyclean can run before MakeMaker creates the backup.
+	$(AM_V_at)rm -f Hamlib-pl.mk.old
 
-## 'distclean' target is a NOOP in Hamlib-pl.mk
-distclean-perl: ## Hamlib-pl.mk
-##	$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk distclean
+distclean-perl:
 
 distcheck-perl: Hamlib-pl.mk
 	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk distcheck
 
 install-perl: Hamlib-pl.mk
-	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk install_site
+	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk pure_site_install
 
-## ExtUtils::MakeMaker says uninstall is deprecated and won't remove the files
-## anyway, so we'll have to figure out another way to remove the installed files.
-uninstall-perl: ## Hamlib-pl.mk
-##	$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk uninstall
+uninstall-perl: Hamlib-pl.mk
+	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -f Hamlib-pl.mk uninstall_hamlib
 
 endif
 # Perl
