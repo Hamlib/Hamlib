@@ -3752,7 +3752,8 @@ rig_stream_close(RIG *rig,
  * without blocking; > 0 bounds the wait. \a *bytes_read is set to the byte
  * count (0 on timeout). \a info, when non-NULL, is filled with per-read
  * position/drop/time details. A paused stream returns -RIG_ETIMEOUT with
- * \a *bytes_read == 0; a muted stream returns silence (zeros).
+ * \a *bytes_read == 0. Muted raw streams return silence (0x80 for
+ * unsigned 8-bit samples, zero for signed and floating-point samples).
  *
  * \return RIG_OK on data, -RIG_ETIMEOUT if none arrived in time,
  *         -RIG_ENAVAIL if the stream is closing, -RIG_EINVAL on bad args.

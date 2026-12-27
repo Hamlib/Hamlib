@@ -1897,6 +1897,14 @@ int HAMLIB_API rig_stream_close(RIG *rig, rig_stream_t *stream)
 /* rig_stream_read                                                     */
 /* ------------------------------------------------------------------ */
 
+/* The byte that means silence in a sample format: the midpoint of the range,
+ * which is 0 for signed and float formats but 0x80 for unsigned bytes. */
+static unsigned char stream_silence_byte(rig_stream_format_t format)
+{
+    return (format == RIG_STREAM_FORMAT_PCM_U8
+            || format == RIG_STREAM_FORMAT_IQ_CU8) ? 0x80 : 0x00;
+}
+
 /* The one mapping from ring state to a read's terminal result, used before
  * and after the wait so the two can never disagree. A deliberate close wins:
  * it is the application's own action and must not turn into an I/O error
@@ -1972,7 +1980,8 @@ int HAMLIB_API rig_stream_read(RIG *rig,
         /* Muted: consume as usual but hand back silence. */
         if (ret == RIG_OK && stream->muted && *bytes_read > 0)
         {
-            memset(buffer, 0, *bytes_read);
+            memset(buffer, stream_silence_byte(stream->config.format),
+                   *bytes_read);
         }
 
         goto out;
@@ -2094,7 +2103,7 @@ int HAMLIB_API rig_stream_read(RIG *rig,
     /* Muted: consume data from ring buffer but return silence */
     if (stream->muted)
     {
-        memset(buffer, 0, *bytes_read);
+        memset(buffer, stream_silence_byte(stream->config.format), *bytes_read);
     }
 
     if (info)
@@ -3159,14 +3168,6 @@ void stream_skip_samples(struct rig_stream *stream, uint64_t dropped_samples,
     pthread_mutex_unlock(&stream->ringbuf.lock);
 }
 
-
-/* The byte that means silence in a sample format: the midpoint of the range,
- * which is 0 for signed and float formats but 0x80 for unsigned bytes. */
-static unsigned char stream_silence_byte(rig_stream_format_t format)
-{
-    return (format == RIG_STREAM_FORMAT_PCM_U8
-            || format == RIG_STREAM_FORMAT_IQ_CU8) ? 0x80 : 0x00;
-}
 
 
 int stream_fill_gap(struct rig_stream *stream, uint64_t native_samples,
