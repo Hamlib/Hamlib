@@ -699,8 +699,8 @@ int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
             ss->session_caps[i] = caps[i];
         }
 
-        /* The array is 0-terminated by type, so a full-length publication has
-         * no terminator to spare; readers stop at HAMLIB_MAX_STREAM_CAPS. */
+        /* A full-length array has no formats == 0 terminator. Readers
+         * also stop at HAMLIB_MAX_STREAM_CAPS. */
     }
 
     /* The derived view is rebuilt on the next query rather than compared by
@@ -1238,9 +1238,9 @@ int HAMLIB_API rig_stream_open(RIG *rig,
         return -RIG_EINVAL;
     }
 
-    if (!rig->caps->stream_open)
+    if (!rig->caps->stream_open || !rig->caps->stream_close)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: backend does not implement stream_open\n",
+        rig_debug(RIG_DEBUG_ERR, "%s: streaming requires open and close hooks\n",
                   __func__);
         return -RIG_ENIMPL;
     }

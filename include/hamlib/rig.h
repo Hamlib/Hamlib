@@ -2261,9 +2261,8 @@ struct rig_stream_write_info {
 /* Stream health snapshot returned by rig_stream_get_stats() */
 struct rig_stream_stats {
     /* event counts (local) */
-    uint32_t overruns;          /* local overrun: ring full on write (oldest
-                                   overwritten), or a backend receive queue
-                                   that overflowed before the ring */
+    uint32_t overruns;          /* RX ring loss or backend drops, including
+                                   TX packets the daemon could not admit */
     uint32_t underruns;         /* local blocking read timed out empty */
     uint32_t gaps;              /* radio/network-side gaps marked by backend */
     uint32_t gaps_unknown;      /* subset of gaps with unknown size */
@@ -2302,7 +2301,7 @@ enum rig_stream_write_event {
     RIG_STREAM_WRITE_EVENT_NONE     = 0,
     RIG_STREAM_WRITE_EVENT_LATE     = 1,  /* timed-TX burst missed its slot */
     RIG_STREAM_WRITE_EVENT_UNDERRUN = 2,  /* TX ring emptied (writer too slow) */
-    RIG_STREAM_WRITE_EVENT_OVERRUN  = 3   /* TX ring full (writer too fast) */
+    RIG_STREAM_WRITE_EVENT_OVERRUN  = 3   /* TX data dropped downstream */
 };
 
 /* rig_stream_write_status.flags bits */
@@ -2679,12 +2678,10 @@ struct rig_caps {
     short timeout_retry;    /*!< number of retries to make in case of read timeout errors, some serial interfaces may require this, 0 to use default value, -1 to disable */
     short morse_qsize;  /*!< max length of morse message rig can accept in one command */
 
-    /* Data streaming caps: a 0-terminated array (terminator has formats==0),
-     * or NULL. A pointer, not an embedded array, so the descriptor
-     * (struct rig_stream_caps) can gain fields without changing sizeof(rig_caps).
-     * Backends with static caps point at a `static const` array; backends that
-     * build caps at runtime (netrigctl, icom_network) fill a mutable buffer they
-     * own and assign it here.
+    /* Data streaming caps: up to HAMLIB_MAX_STREAM_CAPS entries.
+     * The array is publicly indexable, so its element size is fixed
+     * for this ABI major. Backends can publish session-specific caps
+     * during open.
      *
      * Backends declare the HARDWARE-NATIVE formats, rates and channel counts
      * in the classic fields and nothing else; the frontend derives the wider
@@ -2697,7 +2694,8 @@ struct rig_caps {
      * serves them verbatim. netrigctl uses this to relay the remote
      * server's authoritative effective/native split, since conversion for
      * such streams happens server-side. */
-    const struct rig_stream_caps *stream_caps; /*!< Streaming capabilities, 0-terminated by type, or NULL */
+    /*! NULL or an array ending at formats == 0 or HAMLIB_MAX_STREAM_CAPS. */
+    const struct rig_stream_caps *stream_caps;
 
     /* Data streaming API backend hooks. Only stream_open and stream_close are
      * required; the frontend drives the data path through stream->ringbuf.

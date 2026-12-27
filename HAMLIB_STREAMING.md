@@ -233,8 +233,8 @@ instant): see §4 for the API semantics and §6.2.1 for the wire contract.
 
 ### 3.3 Capabilities (`struct rig_stream_caps`)
 
-A backend declares a 0-terminated `stream_caps[HAMLIB_MAX_STREAM_CAPS]`
-array in its `rig_caps`. One entry per stream type it supports:
+A backend declares one `stream_caps` entry per supported type in `rig_caps`.
+The array ends at `formats == 0` or `HAMLIB_MAX_STREAM_CAPS` entries.
 
 ```c
 struct rig_stream_caps {
@@ -645,8 +645,8 @@ allocates the storage?*
   `rig_stream_caps_count()` / `rig_stream_caps_at()`. The returned pointer is
   owned by the library and valid **for the life of the rig**; its contents are
   immutable. The caller MUST NOT free it and copies fields out to retain them.
-  No caps array is allocated by the application, so the descriptor may grow
-  freely.
+  The public array in `rig_caps` fixes the descriptor stride at 448 bytes
+  for this ABI major. New fields must fit in the reserved space.
 - **Caller-allocated (out-param + reserved tail)** — `rig_stream_stats`,
   `rig_stream_metadata`, `rig_stream_time_anchor`, `rig_stream_read_info`,
   `rig_stream_write_info`. These are filled on the caller's stack, which gives
@@ -681,9 +681,8 @@ lost-sample totals, so loss *ratios* by cause are directly computable:
 ```c
 struct rig_stream_stats {
     /* event counts (local) */
-    uint32_t overruns;      /* local overrun: ring full on write (oldest
-                               overwritten), or a backend receive queue that
-                               overflowed before the ring */
+    uint32_t overruns;      /* RX ring loss or backend drops, including
+                               TX packets the daemon could not admit */
     uint32_t underruns;     /* local blocking read timed out empty —
                                counted only once the producer has ever
                                delivered (startup silence is not an

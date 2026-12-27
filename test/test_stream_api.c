@@ -1750,7 +1750,22 @@ void test_open_no_backend(void)
     rig_stream_t *stream = NULL;
     int ret = rig_stream_open(rig, config, &stream);
     TEST_CHECK(ret == -RIG_ENIMPL);
-    TEST_MSG("Expected -RIG_ENIMPL, got %d", ret);
+    teardown_rig(rig);
+
+    rig = setup_rig(&stub_caps_with_stream);
+    TEST_ASSERT(rig != NULL);
+    struct rig_caps *original = rig->caps;
+    struct rig_caps caps = *original;
+    rig->caps = &caps;
+    stub_stream_open_calls = 0;
+    caps.stream_close = NULL;
+    TEST_CHECK(rig_stream_open(rig, config, &stream) == -RIG_ENIMPL);
+    TEST_CHECK(stub_stream_open_calls == 0);
+    caps.stream_close = stub_stream_close;
+    caps.stream_open = NULL;
+    TEST_CHECK(rig_stream_open(rig, config, &stream) == -RIG_ENIMPL);
+    TEST_CHECK(stream == NULL);
+    rig->caps = original;
 
     rig_stream_config_free(config);
     teardown_rig(rig);
