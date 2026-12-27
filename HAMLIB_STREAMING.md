@@ -2439,6 +2439,11 @@ at moderate drive in EM0 through EM3, including mono and stereo Opus.
 The tone was audible on the radio's TX monitor. These checks did not
 measure RF waveform fidelity or the timing of the final samples at unkey.
 
+The `k4_tx_backlog_ms` budget applies to bytes still waiting for TCP to
+send. Bytes already sent do not consume that budget while waiting for
+acknowledgment. Opus counts pending packets by their audio duration.
+Audio TX requires kernel support for measuring this queue.
+
 TX drain waits for all earlier samples to leave the host pipeline. An
 overrun retires the affected samples and reports their index and count
 through write status and stream statistics. A lost connection or revoked
