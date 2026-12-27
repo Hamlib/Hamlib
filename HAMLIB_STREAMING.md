@@ -396,6 +396,9 @@ struct rig_stream_config {
                                              * 0 = convert as needed,
                                              * RIG_STREAM_CONV_ALL = fully
                                              * native (see 3.3) */
+#if SIZE_MAX > UINT32_MAX
+    uint32_t            _reserved;          /* former padding, always ignored */
+#endif
 };
 ```
 
@@ -603,7 +606,8 @@ Semantics:
 - **open** validates the config against the effective-set acceptance rules
   (§3.3), resolves the native source the backend will run at, and installs
   any conversion pipeline. It additionally rejects a non-positive
-  `sample_rate` or `channels`, an unknown stream type, a `struct_size` of 0,
+  `sample_rate` or `channels`, an unknown stream type, a config prefix that
+  omits `channels` or ends inside a known field,
   a rate conversion outside libsamplerate's supported ratio, unrepresentable
   frame or buffer geometry (including power-of-two ring capacity), and
   exhaustion of either the caps `max_streams` limit or the
@@ -631,12 +635,12 @@ allocates the storage?*
 - **Library-allocated, durable** — `rig_stream_config`. Applications MUST get
   one from `rig_stream_config_alloc()` (zeroed; `0` == default everywhere) and
   release it with `rig_stream_config_free()` rather than declaring one on the
-  stack. Because the library allocates it, the buffer is always sized to the
-  library's own view of the struct, so appended fields (e.g. `mtu`) stay
-  ABI-safe. `rig_stream_config_alloc()` stamps `struct_size`, and
-  `rig_stream_open()` **rejects a config with `struct_size == 0`** — so a
-  stack-declared config fails fast instead of corrupting memory. The config may
-  be freed as soon as `rig_stream_open()` returns — the stream keeps its own copy.
+  stack. The allocator stamps `struct_size` with the library's size.
+  `rig_stream_open()` requires the prefix through `channels`, rejects a
+  partial field, defaults omitted fields to zero and ignores unknown
+  trailing fields. On 64-bit platforms the four bytes after
+  `require_native` are permanently reserved. The stream keeps its own
+  copy, so the config may be freed as soon as the call returns.
 - **Library-owned, immutable (borrow)** — `rig_stream_caps`, reached through
   `rig_stream_caps_count()` / `rig_stream_caps_at()`. The returned pointer is
   owned by the library and valid **for the life of the rig**; its contents are
@@ -663,8 +667,8 @@ with a tail-only reserve (`uint32_t _reserved32[1]` +
 `rig_caps.stream_caps` is a publicly indexable array and its element
 `sizeof` is therefore frozen for the ABI major — future scalars carve
 reserve slots instead (32-bit from `_reserved32`, 64-bit from
-`_reserved`). `rig_stream_config` needs no reserved tail at all — the
-allocator plus `struct_size` make plain appending safe. Flag headroom
+`_reserved`). New `rig_stream_config` fields must start beyond the previous
+struct size so older prefixes omit them. Flag headroom
 lives inside the fields themselves (`caps_flags` is a 64-bit namespace
 with 60 free bits, metadata `field_mask` bits ≥ `1<<4`, time-flag bits
 5–7) and the wire protocol's extension seams are listed in §6.2.1.

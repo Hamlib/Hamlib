@@ -36,6 +36,7 @@
 #include "cache.h"
 #include "misc.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -1189,25 +1190,43 @@ static void resolve_stale_thresholds(RIG *rig,
 
 
 int HAMLIB_API rig_stream_open(RIG *rig,
-                               const struct rig_stream_config *config,
+                               const struct rig_stream_config *caller,
                                rig_stream_t **stream)
 {
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
-    if (!rig || !config || !stream)
+    if (!rig || !caller || !stream)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: null rig, config, or stream pointer\n",
                   __func__);
         return -RIG_EINVAL;
     }
 
-    if (config->struct_size == 0)
+    struct rig_stream_config normalized = { 0 };
+    size_t size = caller->struct_size;
+
+    if (size > sizeof(normalized))
     {
-        rig_debug(RIG_DEBUG_ERR,
-                  "%s: config not obtained from rig_stream_config_alloc()\n",
-                  __func__);
+        size = sizeof(normalized);
+    }
+
+    size_t offset = offsetof(struct rig_stream_config, buffer_bytes);
+
+    /* After channels, only buffer_bytes can span two 32-bit words. */
+    if (size < offsetof(struct rig_stream_config, frame_samples)
+            || size % sizeof(uint32_t) != 0
+            || (size > offset && size < offset + sizeof(normalized.buffer_bytes)))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: invalid config size %zu\n", __func__, size);
         return -RIG_EINVAL;
     }
+
+    memcpy(&normalized, caller, size);
+    normalized.struct_size = sizeof(normalized);
+#if SIZE_MAX > UINT32_MAX
+    normalized._reserved = 0;
+#endif
+    const struct rig_stream_config *config = &normalized;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: type=%d format=0x%x rate=%u\n",
               __func__, config->type, config->format, config->sample_rate);
@@ -1403,21 +1422,12 @@ int HAMLIB_API rig_stream_open(RIG *rig,
     }
 
     s->type = config->type;
-    /* Sized copy over a zeroed target: an older app's config may be smaller
-     * than our struct (its unset trailing fields default to 0), and a newer
-     * app's may be larger (we ignore fields we don't know). */
-    {
-        size_t copy = config->struct_size < sizeof(s->config)
-                      ? config->struct_size : sizeof(s->config);
-        memset(&s->config, 0, sizeof(s->config));
-        memcpy(&s->config, config, copy);
-    }
+    s->config = normalized;
     s->id = ss->stream_next_id[config->type]++;
 
     /* The backend runs at the resolved native source; equal to the request
      * on a native stream. backend_cfg is a full struct copy of the request
      * with format/rate/channels replaced, so backends read it directly. */
-    backend_cfg.struct_size = sizeof(s->backend_config);
     s->backend_config = backend_cfg;
     s->conversions = conversions;
 
