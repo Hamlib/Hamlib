@@ -3972,8 +3972,8 @@ rig_stream_mute(RIG *rig, rig_stream_t *stream);
 extern HAMLIB_EXPORT(int)
 rig_stream_unmute(RIG *rig, rig_stream_t *stream);
 
-/*! \brief Copy the most recent metadata (frequency/PTT/center) for the stream
- *  into \a meta. \return RIG_OK or a negative error. */
+/*! \brief Copy the most recent RX metadata (frequency/PTT/center) into
+ *  \a meta. \return RIG_OK or a negative error. */
 extern HAMLIB_EXPORT(int)
 rig_stream_read_metadata(RIG *rig, rig_stream_t *stream,
                                struct rig_stream_metadata *meta);

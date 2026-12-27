@@ -150,9 +150,10 @@ void rig_stream_state_cleanup(struct rig_stream_state *state)
     {
         for (int i = 0; i < HAMLIB_MAX_STREAMS; i++)
         {
+            pthread_mutex_lock(&state->stream_mutex);
             struct rig_stream *s = state->streams[t][i];
-
             state->streams[t][i] = NULL;
+            pthread_mutex_unlock(&state->stream_mutex);
 
             if (s)
             {
@@ -285,31 +286,39 @@ static struct rig_stream_state *get_stream_state(RIG *rig)
 }
 
 
-/* Reference a stream for the duration of a public API call so a concurrent
- * rig_stream_close() cannot free it mid-call. Returns RIG_OK with in_use
- * incremented, or an error if the stream has been closed. Pair with
- * stream_guard_leave() on every exit path.
- *
- * rig_stream_close() clears active and drains in_use under stream_mutex, so a
- * call that gets the lock first is counted (close waits for it), and one that
- * arrives after close has cleared active is rejected. Passing a handle whose
- * close has already returned is use-after-free, as with any handle-based API. */
+/* Caller holds stream_mutex. The handle may belong to another rig or
+ * be closing, so even its type is unavailable until a slot matches. */
+static rig_stream_t **stream_slot_locked(struct rig_stream_state *ss,
+        rig_stream_t *stream)
+{
+    for (int type = 0; type < RIG_STREAM_TYPE_COUNT; ++type)
+    {
+        for (int i = 0; i < HAMLIB_MAX_STREAMS; ++i)
+        {
+            if (ss->streams[type][i] == stream)
+            {
+                return &ss->streams[type][i];
+            }
+        }
+    }
+
+    return NULL;
+}
+
+/* Pair each successful entry with stream_guard_leave(). Close removes
+ * the slot before waiting for all outstanding references to drain. */
 static int stream_guard_enter(RIG *rig, rig_stream_t *stream)
 {
     struct rig_stream_state *ss = get_stream_state(rig);
 
-    /* No per-rig streaming registry (e.g. a white-box test operating on a
-     * stack stream, or a rig not opened for streaming): nothing can close and
-     * free this stream underneath us, so the call proceeds unguarded.
-     * stream_guard_leave() mirrors this via the same NULL check. */
     if (!ss)
     {
-        return RIG_OK;
+        return -RIG_EINVAL;
     }
 
     pthread_mutex_lock(&ss->stream_mutex);
 
-    if (!stream->active)
+    if (!stream_slot_locked(ss, stream) || !stream->active)
     {
         pthread_mutex_unlock(&ss->stream_mutex);
         return -RIG_EINVAL;
@@ -326,11 +335,6 @@ static int stream_guard_enter(RIG *rig, rig_stream_t *stream)
 static void stream_guard_leave(RIG *rig, rig_stream_t *stream)
 {
     struct rig_stream_state *ss = get_stream_state(rig);
-
-    if (!ss)
-    {
-        return;
-    }
 
     pthread_mutex_lock(&ss->stream_mutex);
 
@@ -1869,28 +1873,17 @@ int HAMLIB_API rig_stream_close(RIG *rig, rig_stream_t *stream)
      * lock to observe the closing flag and exit. */
     pthread_mutex_lock(&ss->stream_mutex);
 
-    int found = 0;
+    rig_stream_t **slot = stream_slot_locked(ss, stream);
 
-    for (int i = 0; i < HAMLIB_MAX_STREAMS; i++)
+    if (!slot)
     {
-        if (ss->streams[stream->type][i] == stream)
-        {
-            ss->streams[stream->type][i] = NULL;
-            /* Clear active under the same lock stream_guard_enter() checks it
-             * under, so a call starting concurrently is cleanly rejected rather
-             * than referencing a stream that is about to be freed. */
-            stream->active = 0;
-            found = 1;
-            break;
-        }
-    }
-
-    pthread_mutex_unlock(&ss->stream_mutex);
-
-    if (!found)
-    {
+        pthread_mutex_unlock(&ss->stream_mutex);
         return -RIG_EINVAL;
     }
+
+    *slot = NULL;
+    stream->active = 0;
+    pthread_mutex_unlock(&ss->stream_mutex);
 
     return stream_teardown(ss, stream);
 }
@@ -1940,12 +1933,16 @@ int HAMLIB_API rig_stream_read(RIG *rig,
         memset(info, 0, sizeof(*info));
     }
 
-    /* Hold a reference for the whole call so a concurrent rig_stream_close()
-     * waits for this read to finish (past the accounting that re-locks the
-     * ring) before it destroys the ring and frees the stream. The guard also
-     * confirms the stream is still live and registered. */
+    *bytes_read = 0;
+
     if (stream_guard_enter(rig, stream) != RIG_OK)
     {
+        return -RIG_EINVAL;
+    }
+
+    if (!stream_type_is_rx(stream->type))
+    {
+        stream_guard_leave(rig, stream);
         return -RIG_EINVAL;
     }
 
@@ -2564,10 +2561,14 @@ int HAMLIB_API rig_stream_write(RIG *rig,
 
     *bytes_written = 0;
 
-    /* Hold a reference so a concurrent close waits for this write to finish
-     * before it destroys the ring and frees the stream. */
     if (stream_guard_enter(rig, stream) != RIG_OK)
     {
+        return -RIG_EINVAL;
+    }
+
+    if (!stream_type_is_tx(stream->type))
+    {
+        stream_guard_leave(rig, stream);
         return -RIG_EINVAL;
     }
 
@@ -3450,16 +3451,15 @@ int HAMLIB_API rig_stream_wait_write_status(RIG *rig, rig_stream_t *stream,
         return -RIG_EINVAL;
     }
 
-    /* The write-status event channel is TX-stream only. */
-    if (stream->type != RIG_STREAM_TYPE_AUDIO_TX
-            && stream->type != RIG_STREAM_TYPE_IQ_TX)
-    {
-        return -RIG_ENAVAIL;
-    }
-
     if (stream_guard_enter(rig, stream) != RIG_OK)
     {
         return -RIG_EINVAL;
+    }
+
+    if (!stream_type_is_tx(stream->type))
+    {
+        stream_guard_leave(rig, stream);
+        return -RIG_ENAVAIL;
     }
 
     int ret = -RIG_ETIMEOUT;
@@ -3858,7 +3858,8 @@ int HAMLIB_API rig_stream_read_metadata(RIG *rig,
         return -RIG_EINVAL;
     }
 
-    int ret = cache_to_metadata(rig, stream, meta);
+    int ret = stream_type_is_rx(stream->type)
+              ? cache_to_metadata(rig, stream, meta) : -RIG_EINVAL;
     stream_guard_leave(rig, stream);
     return ret;
 }
@@ -3897,6 +3898,12 @@ int HAMLIB_API rig_stream_write_metadata(RIG *rig,
 
     if (stream_guard_enter(rig, stream) != RIG_OK)
     {
+        return -RIG_EINVAL;
+    }
+
+    if (!stream_type_is_tx(stream->type))
+    {
+        stream_guard_leave(rig, stream);
         return -RIG_EINVAL;
     }
 
