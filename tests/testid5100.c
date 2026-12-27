@@ -328,6 +328,13 @@ int main(void)
                            RIG_VFO_CURR);
     failed |= check_result("dual watch unchanged", STATE(rig)->dual_watch, 1);
 
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    int satmode;
+    retval = rig_get_vfo_info(rig, RIG_VFO_A, &freq, &mode, &width, &split, &satmode);
+    failed |= check_result("unknown poll side is not targetable", retval, -RIG_ENTARGET);
+
     retval = rig_get_freq(rig, RIG_VFO_A, &freq);
     failed |= check_result("unknown side is not targetable", retval,
                            -RIG_ENTARGET);
