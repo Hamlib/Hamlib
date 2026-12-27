@@ -336,6 +336,69 @@ int parse_array_double(const char *s, const char *delim, double *array,
 
 
 
+static void sync_setting_masks(RIG *rig)
+{
+    struct rig_state *rs = STATE(rig);
+
+    rs->has_get_func = rig->caps->has_get_func;
+    rs->has_set_func = rig->caps->has_set_func;
+    rs->has_get_level = rig->caps->has_get_level;
+    rs->has_set_level = rig->caps->has_set_level;
+    rs->has_get_parm = rig->caps->has_get_parm;
+    rs->has_set_parm = rig->caps->has_set_parm;
+}
+
+static int read_setting_masks(RIG *rig)
+{
+    setting_t masks[6];
+
+    for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i)
+    {
+        char line[BUF_MAX];
+        int len = read_string(RIGPORT(rig), (unsigned char *)line,
+                              sizeof(line), "\n", 1, 0, 1);
+
+        if (len < 0)
+        {
+            return len;
+        }
+
+        const char *start = line + strspn(line, " \t");
+
+        if (*start < '0' || *start > '9')
+        {
+            return -RIG_EPROTO;
+        }
+
+        char *end;
+        errno = 0;
+        unsigned long long mask = strtoull(start, &end, 0);
+
+        if (errno == ERANGE || mask > UINT64_MAX || end == start)
+        {
+            return -RIG_EPROTO;
+        }
+
+        end += strspn(end, " \t\r");
+
+        if (*end != '\n' || end + 1 != line + len)
+        {
+            return -RIG_EPROTO;
+        }
+
+        masks[i] = mask;
+    }
+
+    rig->caps->has_get_func = masks[0];
+    rig->caps->has_set_func = masks[1];
+    rig->caps->has_get_level = masks[2];
+    rig->caps->has_set_level = masks[3];
+    rig->caps->has_get_parm = masks[4];
+    rig->caps->has_set_parm = masks[5];
+    sync_setting_masks(rig);
+    return RIG_OK;
+}
+
 static int netrigctl_open(RIG *rig)
 {
     int ret, i;
@@ -361,6 +424,7 @@ static int netrigctl_open(RIG *rig)
     }
 
     priv->caps = *priv->model_caps;
+    sync_setting_masks(rig);
     rs->vfo_ops = priv->caps.vfo_ops;
     rs->ctcss_list = priv->caps.ctcss_list;
     rs->dcs_list = priv->caps.dcs_list;
@@ -624,72 +688,12 @@ static int netrigctl_open(RIG *rig)
 
     rig->caps->attenuator[ret] = rs->attenuator[ret] = RIG_DBLST_END;
 
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+    ret = read_setting_masks(rig);
 
-    if (ret <= 0)
+    if (ret != RIG_OK)
     {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
+        RETURNFUNC(ret);
     }
-
-    rig->caps->has_get_func = rs->has_get_func = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_func = rs->has_set_func = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_get_level = rs->has_get_level = strtoll(buf, NULL, 0);
-
-#if 0 // don't think we need this anymore
-
-    if (rs->has_get_level & RIG_LEVEL_RAWSTR)
-    {
-        /* include STRENGTH because the remote rig may be able to
-           provide a front end emulation, if it can't then an
-           -RIG_EINVAL will be returned */
-        rs->has_get_level |= RIG_LEVEL_STRENGTH;
-        rig->caps->has_get_level |= RIG_LEVEL_STRENGTH;
-    }
-
-#endif
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_level = rs->has_set_level = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rs->has_get_parm = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_parm = rs->has_set_parm = strtoll(buf, NULL, 0);
 
     for (i = 0; i < HAMLIB_FRQRANGESIZ
             && !RIG_IS_FRNG_END(rs->rx_range_list[i]); i++)
@@ -3719,14 +3723,8 @@ static int netrigctl_stream_drain(RIG *rig, struct rig_stream *stream,
 /*
  * Netrigctl rig capabilities.
  *
- * netrigctl discovers the remote rig's capabilities at open and records many
- * of them (max_rit/xit, has_*_func/level, vfo_ops, ptt_type, timeout,
- * ctcss/dcs lists, several method pointers, and stream_caps) directly into this
- * shared per-model struct. Those fields are therefore process-global, not
- * per-connection: opening two netrigctl rigs against servers with different
- * capabilities in one process makes the last open win for every instance. Run
- * a single netrigctl instance per process, or resolve the discovered values
- * from per-instance state instead of this struct.
+ * Each handle copies these defaults before applying the capabilities
+ * advertised by its server.
  */
 
 struct rig_caps netrigctl_caps =
