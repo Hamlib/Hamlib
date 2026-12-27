@@ -3024,6 +3024,12 @@ static void test_split_mode_and_data_vfo_isolation(void)
     freq_t freq;
     TEST_CHECK(rig_get_split_freq_mode(rig, RIG_VFO_B, &freq, &mode, &width) == RIG_OK
                && freq == 14074000 && mode == RIG_MODE_RTTYR && width == 600);
+    TEST_CHECK(rig_set_mode(rig, RIG_VFO_B, RIG_MODE_USB,
+                            RIG_PASSBAND_NOCHANGE) == RIG_OK);
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_B, &mode, &width) == RIG_OK
+               && mode == RIG_MODE_USB);
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_A, &mode, &width) == RIG_OK
+               && mode == RIG_MODE_PKTUSB);
     rig_close(rig);
     rig_cleanup(rig);
     stop(&m);
