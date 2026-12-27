@@ -2077,11 +2077,9 @@ struct rig_stream_caps {
 };
 
 struct rig_stream_config {
-    size_t struct_size;                     /* Set by rig_stream_config_alloc()
-                                             * to sizeof(struct rig_stream_config).
-                                             * rig_stream_open() rejects 0, so a
-                                             * config MUST come from the allocator;
-                                             * this makes appended fields ABI-safe. */
+    size_t struct_size;                     /* Allocator stamps sizeof. A shorter
+                                             * prefix must include channels and
+                                             * end between fields. */
     rig_stream_type_t type;
     rig_stream_format_t format;             /* Single RIG_STREAM_FORMAT_* value */
     int32_t sample_rate;
@@ -2118,6 +2116,9 @@ struct rig_stream_config {
                                              * alone demands a native sample rate
                                              * while allowing format and channel
                                              * conversion. */
+#if SIZE_MAX > UINT32_MAX
+    uint32_t _reserved;                     /* Former tail padding. Never reuse. */
+#endif
 };
 
 typedef struct rig_stream rig_stream_t;     /* Opaque — defined in src/stream.h */
@@ -3706,11 +3707,12 @@ rig_stream_config_free(struct rig_stream_config *config);
 /*!
  * \brief Open a data stream on \a rig from an allocated configuration.
  *
- * \a config must come from rig_stream_config_alloc() (its \c struct_size gates
- * ABI compatibility; a zero \c struct_size is rejected). \a config->format must
- * be a single supported RIG_STREAM_FORMAT_* bit. On success \a *stream receives
- * the opaque handle; free it with rig_stream_close(). \a config may be freed
- * immediately after this call returns.
+ * \a config must come from rig_stream_config_alloc(). Its \c struct_size
+ * must cover \c channels and cannot split a known field.
+ * Missing fields default to zero and unknown trailing fields are ignored.
+ * \a config->format must be a single supported RIG_STREAM_FORMAT_* bit.
+ * On success \a *stream receives the opaque handle. Release it with
+ * rig_stream_close(). You may free \a config as soon as this call returns.
  *
  * A request that the backend cannot serve natively but the frontend can
  * convert to is opened through conversion (see RIG_STREAM_CONV_* and

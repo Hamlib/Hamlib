@@ -4535,9 +4535,6 @@ void test_cancel_runs_once_on_failure_before_close(void)
 }
 
 
-/* The struct_size field is the ABI forward-compatibility gate: rig_stream_open
- * rejects a zero struct_size and copies min(struct_size, sizeof) over a zeroed
- * target, so an older/smaller or newer/larger caller struct stays safe. */
 /* Layout contract for the publicly indexable caps struct: exact-width
  * fields, no hidden padding anywhere, the 64-bit flags word 8-aligned by
  * construction, reserve tail-only. sizeof is FROZEN for the ABI major
@@ -4578,21 +4575,68 @@ void test_struct_size_gate(void)
     cfg.struct_size = sizeof(cfg);
     TEST_CHECK(rig_stream_open(rig, &cfg, NULL) == -RIG_EINVAL);
 
-    /* An older/smaller struct_size opens; the uncopied tail defaults to 0. */
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.type = RIG_STREAM_TYPE_AUDIO_RX;
-    cfg.format = RIG_STREAM_FORMAT_PCM_S16;
-    cfg.sample_rate = 48000;
-    cfg.channels = 1;
-    cfg.struct_size = offsetof(struct rig_stream_config, frame_samples);
-    stream = NULL;
-    TEST_CHECK(rig_stream_open(rig, &cfg, &stream) == RIG_OK);
-    TEST_CHECK(stream != NULL);
-
-    if (stream)
+    size_t minimum = offsetof(struct rig_stream_config, frame_samples);
+    size_t invalid[] =
     {
-        rig_stream_close(rig, stream);
+        minimum - sizeof(cfg.channels), minimum - 1, minimum + 1,
+        offsetof(struct rig_stream_config, buffer_bytes) + 1,
+        offsetof(struct rig_stream_config, require_native) + 2
+    };
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    {
+        cfg.struct_size = invalid[i];
+        TEST_CASE_("size %zu", cfg.struct_size);
+        TEST_ASSERT(rig_stream_open(rig, &cfg, &stream) == -RIG_EINVAL);
     }
+
+    if (sizeof(size_t) == 8)
+    {
+        TEST_CHECK(sizeof(cfg) == 72);
+        cfg.struct_size = offsetof(struct rig_stream_config, buffer_bytes) + 4;
+        TEST_CHECK(rig_stream_open(rig, &cfg, &stream) == -RIG_EINVAL);
+    }
+    else
+    {
+        TEST_CHECK(sizeof(cfg) == 56);
+    }
+
+    cfg.struct_size = minimum;
+    cfg.format = RIG_STREAM_FORMAT_PCM_U8;
+    void *prefix = malloc(minimum);
+    TEST_ASSERT(prefix != NULL);
+    memcpy(prefix, &cfg, minimum);
+    TEST_ASSERT(rig_stream_open(rig, prefix, &stream) == RIG_OK);
+    free(prefix);
+    unsigned int coarse = stream->stale_coarse_ms;
+    unsigned int invalidate = stream->stale_invalidate_ms;
+    size_t capacity = stream->ringbuf.capacity;
+    int payload = rig_stream_get_max_payload(stream);
+    TEST_CHECK(rig_stream_get_conversions(stream) == RIG_STREAM_CONV_FORMAT);
+    rig_stream_close(rig, stream);
+
+    cfg.buffer_bytes = 128;
+    cfg.mtu = 576;
+    cfg.time_stale_coarse_ms = 1;
+    cfg.time_stale_invalidate_ms = 2;
+    cfg.require_native = RIG_STREAM_CONV_ALL;
+    TEST_ASSERT(rig_stream_open(rig, &cfg, &stream) == RIG_OK);
+    TEST_CHECK(stream->stale_coarse_ms == coarse);
+    TEST_CHECK(stream->stale_invalidate_ms == invalidate);
+    TEST_CHECK(stream->ringbuf.capacity == capacity);
+    TEST_CHECK(rig_stream_get_max_payload(stream) == payload);
+    TEST_CHECK(stream->config.struct_size == sizeof(cfg));
+    TEST_CHECK(stream->backend_config.require_native == 0);
+    TEST_CHECK(stream->backend_config.mtu == 0);
+    rig_stream_close(rig, stream);
+
+    cfg.struct_size = offsetof(struct rig_stream_config, require_native);
+    TEST_ASSERT(rig_stream_open(rig, &cfg, &stream) == RIG_OK);
+    TEST_CHECK(rig_stream_get_max_payload(stream) == 496);
+    TEST_CHECK(stream->stale_coarse_ms == 1);
+    rig_stream_close(rig, stream);
+    cfg.struct_size += sizeof(cfg.require_native);
+    TEST_CHECK(rig_stream_open(rig, &cfg, &stream) == -RIG_ENAVAIL);
 
     /* A larger-than-known struct_size clamps to our sizeof (no over-read). */
     memset(&cfg, 0, sizeof(cfg));
