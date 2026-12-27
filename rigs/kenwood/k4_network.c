@@ -923,6 +923,9 @@ static void tx_drop_locked(struct k4_session *s, size_t samples,
 
 static void begin_tx_recovery_locked(struct k4_session *s)
 {
+    /* Recovery issues RX outside the public PTT setter. */
+    rig_invalidate_cache_ptt(s->rig);
+    rig_invalidate_cache_vfo(s->rig);
     s->authority = 0;
     s->tx_confirmation = K4_TX_UNCONFIRMED;
     ++s->generation;
@@ -3732,6 +3735,9 @@ static int k4_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     /* A delayed UDP TX command could arrive after a confirmed unkey. */
     if (ptt != RIG_PTT_OFF && s->udp) { return -RIG_ENAVAIL; }
 
+    rig_invalidate_cache_ptt(rig);
+    rig_invalidate_cache_vfo(rig);
+
     if (ptt == RIG_PTT_OFF)
     {
         /* Cancellation cannot wait behind an outstanding CAT reply. */
@@ -4003,7 +4009,8 @@ static int k4_resolve_current(RIG *rig, vfo_t *vfo)
 {
     if (*vfo == RIG_VFO_CURR || *vfo == RIG_VFO_VFO)
     {
-        *vfo = rig_get_current_vfo_state(rig);
+        int age, timeout;
+        rig_get_cached_vfo(rig, vfo, &age, &timeout);
 
         if (*vfo == RIG_VFO_CURR || *vfo == RIG_VFO_VFO || *vfo == RIG_VFO_NONE)
         {

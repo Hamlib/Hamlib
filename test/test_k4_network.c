@@ -2964,6 +2964,59 @@ static void test_k4_split_preserves_other_vfo(void)
              m.fb_sets);
 }
 
+static void test_k4_split_current_after_ptt(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    m.freq_b = 14075000;
+    m.split = 1;
+    m.mode[0] = 2;
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    vfo_t current, tx;
+    split_t split;
+    TEST_ASSERT(rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx) == RIG_OK
+                && split == RIG_SPLIT_ON && tx == RIG_VFO_B);
+    TEST_ASSERT(rig_get_vfo(rig, &current) == RIG_OK && current == RIG_VFO_A);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 1000) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(rig_get_vfo(rig, &current) == RIG_OK && current == RIG_VFO_B);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    TEST_ASSERT(rig_get_vfo(rig, &current) == RIG_OK && current == RIG_VFO_B);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 10138000) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.freq_a == 10138000 && m.freq_b == 14075000);
+    pthread_mutex_unlock(&m.lock);
+
+    /* A named write after release must not restore the transmit selection. */
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(rig_get_vfo(rig, &current) == RIG_OK && current == RIG_VFO_B);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 10139000) == RIG_OK);
+    rmode_t mode;
+    pbwidth_t width;
+    TEST_CHECK(rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) == RIG_OK
+               && mode == RIG_MODE_USB);
+
+    /* RX takes effect but the readback is malformed. */
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(rig_get_vfo(rig, &current) == RIG_OK && current == RIG_VFO_B);
+    pthread_mutex_lock(&m.lock);
+    m.invalid_recovery_ptt = 1;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == -RIG_EPROTO);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 10140000) == -RIG_EPROTO);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(!m.tx && m.freq_a == 10139000);
+    m.invalid_recovery_ptt = 0;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 10141000) == RIG_OK);
+    rig_close(rig); rig_cleanup(rig); stop(&m);
+    TEST_CHECK(m.freq_a == 10141000 && m.freq_b == 14075000 && m.split);
+}
+
 static void test_k4_split_current_aliases(void)
 {
     struct radio m;
@@ -6788,6 +6841,7 @@ TEST_LIST =
     {"public_getters_bypass_network_cache", test_public_getters_bypass_network_cache},
     {"k4_if_cache_and_split_verification", test_k4_if_cache_and_split_verification},
     {"k4_split_preserves_other_vfo", test_k4_split_preserves_other_vfo},
+    {"k4_split_current_after_ptt", test_k4_split_current_after_ptt},
     {"k4_split_current_aliases", test_k4_split_current_aliases},
     {"split_mode_and_data_vfo_isolation", test_split_mode_and_data_vfo_isolation},
     {"network_vox_report_group", test_network_vox_report_group},
