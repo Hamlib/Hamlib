@@ -4184,6 +4184,34 @@ static void test_ptt_refusal_preserves_cat_and_rx(void)
     TEST_CHECK(m.keys == 1 && m.unkeys >= 1 && m.tx == 0 && m.audio_frames == 0);
 }
 
+static void test_band_change_requires_confirmed_rx(void)
+{
+    struct radio m;
+    TEST_ASSERT(start(&m) == 0);
+    RIG *rig = configure(&m, "Main");
+    TEST_ASSERT(rig != NULL && rig_open(rig) == RIG_OK);
+    freq_t freq;
+    TEST_ASSERT(rig_get_freq(rig, RIG_VFO_A, &freq) == RIG_OK && freq == 10136000);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(rig_set_freq(rig, RIG_VFO_A, 10136500) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.tx && m.unkeys == 0 && m.freq_a == 10136500);
+    m.refuse_rx = 1;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 14074000) < 0);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(m.tx && m.unkeys > 0 && m.fa_sets == 1 && m.freq_a == 10136500);
+    m.refuse_rx = 0;
+    pthread_mutex_unlock(&m.lock);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_A, 14074000) == RIG_OK);
+    pthread_mutex_lock(&m.lock);
+    TEST_CHECK(!m.tx && m.freq_a == 14074000 && m.fa_sets == 2);
+    pthread_mutex_unlock(&m.lock);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop(&m);
+}
+
 static void test_invalid_ptt_readback(void)
 {
     struct radio m;
@@ -6781,6 +6809,7 @@ TEST_LIST =
     {"external_rx_before_tx_stream_open", test_external_rx_before_tx_stream_open},
     {"late_ptt_confirmation", test_late_ptt_confirmation},
     {"ptt_refusal_preserves_cat_rx", test_ptt_refusal_preserves_cat_and_rx},
+    {"band_change_requires_confirmed_rx", test_band_change_requires_confirmed_rx},
     {"invalid_ptt_readback", test_invalid_ptt_readback},
     {"tx_pacing_recovery", test_tx_pacing_recovery},
     {"clocked_tx_preserves_sample_timeline", test_clocked_tx_preserves_sample_timeline},
