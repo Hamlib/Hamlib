@@ -2202,6 +2202,63 @@ void test_write_tx_multi(void)
 }
 
 
+static void test_stream_mtu(void)
+{
+    struct rigctld_proc proc = { 0 };
+    TEST_ASSERT(start_rigctld(&proc) == 0);
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_config cfg = { 0 };
+    cfg.struct_size = sizeof(cfg);
+    cfg.format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg.sample_rate = 48000;
+    cfg.require_native = RIG_STREAM_CONV_ALL;
+    const struct
+    {
+        uint32_t mtu;
+        int channels;
+        int payload;
+    } cases[] =
+    {
+        { 0, 1, 1420 }, { 576, 1, 496 }, { 1500, 2, 1416 },
+        { UINT32_MAX, 1, 9136 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        cfg.mtu = cases[i].mtu;
+        cfg.channels = cases[i].channels;
+
+        for (int tx = 0; tx <= 1; ++tx)
+        {
+            cfg.type = tx ? RIG_STREAM_TYPE_AUDIO_TX : RIG_STREAM_TYPE_AUDIO_RX;
+            TEST_CASE_("mtu %u, tx %d", cfg.mtu, tx);
+            rig_stream_t *stream = NULL;
+            TEST_ASSERT(rig_stream_open(rig, &cfg, &stream) == RIG_OK);
+            TEST_CHECK(rig_stream_get_max_payload(stream) == cases[i].payload);
+
+            if (tx && cfg.mtu == 576)
+            {
+                struct rig_stream_net_session *session = stream->backend_priv;
+                float samples[125] = { 0 };
+                size_t written;
+                TEST_ASSERT(rig_stream_write(rig, stream, samples,
+                                             sizeof(samples), &written, 0,
+                                             NULL) == RIG_OK);
+                TEST_CHECK(written == sizeof(samples));
+                TEST_CHECK(session->tx_seq == 2);
+                TEST_CHECK(session->tx_timestamp == 125);
+            }
+
+            TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+        }
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 /* Open an AUDIO_TX stream of 48 kHz float through rigctld. */
 static rig_stream_t *open_tx_f32(RIG *rig, int channels)
 {
@@ -5382,6 +5439,7 @@ TEST_LIST =
     { "open_close_tx",             test_open_close_tx },
     { "open_close_rx",             test_open_close_rx },
     { "close_response_and_cleanup", test_close_response_and_cleanup },
+    { "stream_mtu", test_stream_mtu },
     { "write_tx_multi",            test_write_tx_multi },
     { "write_tx_larger_than_payload", test_write_tx_larger_than_payload },
     { "tx_timed_burst_split_keeps_target", test_tx_timed_burst_split_keeps_target },
