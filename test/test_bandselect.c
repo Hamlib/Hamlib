@@ -19,6 +19,13 @@
 #include "hamlib/rig.h"
 #include "misc.h"
 
+static void test_band_masks(void)
+{
+    TEST_CHECK(RIG_BANDSELECT_VHF == (RIG_BANDSELECT_AIR | RIG_BANDSELECT_2M
+                                      | RIG_BANDSELECT_1_25M));
+    TEST_CHECK(RIG_BANDSELECT_ALL == UINT64_C(0x0ffffffe));
+}
+
 /* The dummy rig's list is "BANDUNUSED,BAND70CM,BAND33CM,BAND23CM". */
 static void test_every_band_name_is_found(void)
 {
@@ -104,6 +111,7 @@ static void test_rig_without_a_band_list(void)
 
 TEST_LIST =
 {
+    { "band_masks", test_band_masks },
     { "every_band_name_is_found", test_every_band_name_is_found },
     { "frequency_maps_to_its_band", test_frequency_maps_to_its_band },
     { "band_the_rig_does_not_have_is_refused",

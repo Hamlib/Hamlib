@@ -24,7 +24,7 @@
 #ifndef _RIG_STATE_H
 #define _RIG_STATE_H 1
 
-//#include <hamlib/rig.h>
+#include <hamlib/rig.h>
 #include <pthread.h>
 #include <stdbool.h>
 
