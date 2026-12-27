@@ -4655,6 +4655,148 @@ static size_t build_tx_time_packet(unsigned char *pkt,
     return RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE + payload_len;
 }
 
+static void check_tx_feeder_rejected_start(int unsupported, int prior)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+
+    if (unsupported)
+    {
+        struct rig_stream_caps caps =
+        {
+            .type = RIG_STREAM_TYPE_AUDIO_TX,
+            .formats = RIG_STREAM_FORMAT_PCM_F32,
+            .sample_rates = { 48000 },
+            .channels = { 1 },
+            .max_streams = 1
+        };
+        TEST_ASSERT(stream_set_session_caps(rig, &caps, 1) == RIG_OK);
+    }
+
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_F32 48000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+
+    /* Send directly to the feeder so client preflight cannot mask a
+     * continuation playing without its rejected time target. */
+    unsigned char pkt[RIG_STREAM_MAX_DATAGRAM];
+    float samples[350] = { 0 };
+    if (prior)
+    {
+        size_t previous;
+        if (prior == 2)
+        {
+            previous = build_tx_time_packet(pkt, s, UINT32_MAX, 0,
+                        RIG_STREAM_TIME_FLAG_SOB, samples, sizeof(float));
+        }
+        else
+        {
+            previous = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX,
+                        (uint16_t)id, UINT32_MAX, 0, 48000,
+                        RIG_STREAM_FMT_ID_PCM_F32, 1, samples, sizeof(float));
+        }
+        TEST_ASSERT(send_data_pkt(sock, port, pkt, previous) == 0);
+        TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                                  (uint16_t)id) == 0);
+        TEST_ASSERT(wait_for_pong(sock, 2000));
+        TEST_ASSERT(rig_stream_get_samples_written(tx) == 1);
+    }
+    size_t prefix = prior ? 1 : 0;
+    struct rig_stream_time_anchor start = { 0 };
+    start.seconds = time(NULL) + 60;
+    start.flags = RIG_STREAM_TIME_FLAG_TX_TIMED
+                  | (unsupported ? 0 : RIG_STREAM_TIME_FLAG_SOB);
+    size_t len = build_tx_time_packet(pkt, s, 0, 0, start.flags,
+                                      samples, sizeof(samples));
+    stream_time_block_pack(&start, pkt + RIG_STREAM_HEADER_SIZE);
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    len = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX, (uint16_t)id,
+                            1, 350, 48000, RIG_STREAM_FMT_ID_PCM_F32, 1,
+                            samples, sizeof(samples));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    len = build_tx_time_packet(pkt, s, 2, 700,
+                               unsupported ? 0 : RIG_STREAM_TIME_FLAG_EOB,
+                               samples, 100 * sizeof(float));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 2000));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == prefix * sizeof(float));
+    TEST_CHECK(rig_stream_get_samples_written(tx) == prefix);
+    struct rig_stream_tx_target target;
+    if (prior == 2)
+    {
+        TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+        TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB
+                   && target.sample_index == 0);
+    }
+    if (prior)
+    {
+        TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+        TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB
+                   && target.sample_index == prefix);
+        float previous;
+        TEST_ASSERT(stream_ringbuf_read(&tx->ringbuf, &previous,
+                                        sizeof(previous), 0) == sizeof(previous));
+    }
+    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+
+    /* After EOB even unmarked audio is valid. If EOB was lost, a fresh
+     * SOB must itself cancel the suppression. */
+    const float next[] = { 0.25f, -0.5f };
+    len = build_tx_time_packet(pkt, s, 3, 800, RIG_STREAM_TIME_FLAG_EOB
+                               | (unsupported ? RIG_STREAM_TIME_FLAG_SOB : 0),
+                               next, sizeof(next));
+    TEST_ASSERT(send_data_pkt(sock, port, pkt, len) == 0);
+    TEST_ASSERT(send_ping_pkt(sock, port, RIG_STREAM_TYPE_AUDIO_TX,
+                              (uint16_t)id) == 0);
+    TEST_ASSERT(wait_for_pong(sock, 2000));
+    TEST_ASSERT(rigctld_stream_feeder_stop(s) == 0);
+    TEST_CHECK(s->expected_seq == 4 && s->gap_count == 0);
+    TEST_CHECK(s->timestamp == prefix + 2 && rig_stream_get_samples_written(tx) == prefix + 2);
+    struct rig_stream_stats stats;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.overruns == 0);
+    float out[2];
+    TEST_ASSERT(stream_ringbuf_read(&tx->ringbuf, out, sizeof(out), 0)
+                == sizeof(out));
+    TEST_CHECK(memcmp(out, next, sizeof(next)) == 0);
+
+    if (unsupported)
+    {
+        TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+        TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB
+                   && target.sample_index == prefix);
+    }
+
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB
+               && target.sample_index == prefix + 2);
+    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+    close(sock);
+    stream_test_end(rig);
+}
+
+static void test_tx_feeder_rejected_start(void)
+{
+    for (int prior = 0; prior < 3; ++prior)
+    {
+        TEST_CASE_("beyond horizon, prefix %d", prior);
+        check_tx_feeder_rejected_start(0, prior);
+        TEST_CASE_("unsupported timed TX, prefix %d", prior);
+        check_tx_feeder_rejected_start(1, prior);
+    }
+}
+
 static void test_tx_feeder_partial_pcm_burst(void)
 {
     RIG *rig = stream_test_begin();
@@ -7974,6 +8116,7 @@ TEST_LIST =
     { "cmd_stream_drain_errors_stay_stream_local", test_cmd_stream_drain_errors_stay_stream_local },
     { "tx_codec_overrun_is_not_retried", test_tx_codec_overrun_is_not_retried },
     { "tx_feeder_partial_pcm_burst", test_tx_feeder_partial_pcm_burst },
+    { "tx_feeder_rejected_start", test_tx_feeder_rejected_start },
     { "tx_feeder_failed_eob_rejects_next_pcm", test_tx_feeder_failed_eob_rejects_next_pcm },
     { "tx_feeder_dropped_codec_eob_closes_burst", test_tx_feeder_dropped_codec_eob_closes_burst },
     { "tx_feeder_misaligned_pcm_eob_closes_burst", test_tx_feeder_misaligned_pcm_eob_closes_burst },
