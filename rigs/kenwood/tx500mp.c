@@ -75,9 +75,11 @@
  *   PA  0, 1        preamplifier, 18 dB                    RIG_LEVEL_PREAMP
  *   RA  00, 01      attenuator, 20 dB                      RIG_LEVEL_ATT
  *   VL              supply voltage, read only              RIG_LEVEL_VD_METER
- *   SM0 0000 to 0030  S-meter in dots, read only           RIG_LEVEL_RAWSTR
+ *   SM0 0000 to 0030  S-meter in dots, read only           RIG_LEVEL_RAWSTR,
+ *                                                          RIG_LEVEL_STRENGTH
  *   SM0 while the radio transmits: the output power in dots, read only
  *                   RIG_LEVEL_RFPOWER_METER, RIG_LEVEL_RFPOWER_METER_WATTS
+ *   RM1, RM         the SWR in dots, read only             RIG_LEVEL_SWR
  *   NB, NR, NT, PR  0, 1: noise blanker, noise reduction, automatic notch,
  *                   speech compressor       RIG_FUNC_NB, _NR, _ANF, _COMP
  *   LK  00, 10      lock                                   RIG_FUNC_LOCK
@@ -93,6 +95,15 @@
  *       stays off when the attenuator is switched off again.
  *   VL  The answer is the voltage as text, VL13.6 ; with a space before the
  *       terminator.
+ *   SM0 The S-meter in receive.  Only even numbers were seen.  Two dots are
+ *       one S-unit and 18 dots are S9: there the bar on the radio's display
+ *       ends at its 9.  The preamplifier (18 dB) moved the reading of a
+ *       broadcast carrier by 6 dots and the attenuator (20 dB) by 6 to 8,
+ *       so a dot is about 3 dB.  Above S9 the table follows the display's
+ *       scale, whose "20" ends 6 dots after the 9.  No signal that strong
+ *       was there to check it, and the last point, 30 dots as 40 dB over
+ *       S9, only continues that scale.  While the radio transmits SM0 is
+ *       the power (next point), so RIG_LEVEL_STRENGTH is for receive.
  *   SM0 The power in dots, against a wattmeter and a dummy load on 14 MHz,
  *       in FM: 3 dots 2 W, 9 dots 6 W, 13 dots 10 W.  The table below is
  *       these three points.  By the power setting the dots go 1, 3, 5, 7, 9,
@@ -100,8 +111,16 @@
  *       near full power the reading is coarse.  RM0 gives the same number
  *       but keeps it after the transmission, so SM0 is read, and only while
  *       PT says transmit.
- *   RM1 The SWR in dots, 0 into a dummy load.  Left out until the scale is
- *       measured against a known mismatch.
+ *   RM1 The SWR in dots, against the number on the radio's display, with
+ *       1 W into an antenna tuned on and off the frequency: 0 dots at 1.0
+ *       to 1.2, 1 dot at 1.3, 2 dots at 1.7 and at 1.9, 11 to 12 dots at
+ *       4.9.  That is a dot for each third of SWR, the first just under
+ *       1.3, and the table below is that line through the middle of each
+ *       dot.  13 dots were the most seen; the table goes on to 30.  RM1
+ *       chooses the meter that RM answers with and the choice stays, so
+ *       the one found is put back after the reading.  The meter keeps its
+ *       last value after the transmission, so it is read only while PT
+ *       says transmit, and in receive the level is 1.0.
  *   SQ  Left out.  The radio reads the squelch with SQ; and not with SQ0;
  *       as the document has it, and it answers a set with a bare ; that the
  *       shared code takes for a wrong reply.
@@ -122,11 +141,21 @@
                            RIG_LEVEL_NR|RIG_LEVEL_MONITOR_GAIN|\
                            RIG_LEVEL_VOXDELAY|RIG_LEVEL_PREAMP|RIG_LEVEL_ATT)
 #define TX500MP_LEVEL_GET (TX500MP_LEVEL_SET|RIG_LEVEL_VD_METER|\
-                           RIG_LEVEL_RAWSTR|RIG_LEVEL_RFPOWER_METER|\
+                           RIG_LEVEL_RAWSTR|RIG_LEVEL_STRENGTH|\
+                           RIG_LEVEL_RFPOWER_METER|RIG_LEVEL_SWR|\
                            RIG_LEVEL_RFPOWER_METER_WATTS)
 
 #define TX500MP_PREAMP 18 /* dB, from the user manual */
 #define TX500MP_ATT 20    /* dB, from the user manual */
+
+/* the S-meter: dots to dB over S9, see the top of this file */
+#define TX500MP_STR_CAL { 4, \
+    { \
+        {  0, -54 }, \
+        { 18,   0 }, \
+        { 24,  20 }, \
+        { 30,  40 }, \
+    } }
 
 /* the power meter: dots to watts, see the top of this file */
 #define TX500MP_RFPOWER_METER_CAL { 4, \
@@ -135,6 +164,14 @@
         {  3,  2.0f }, \
         {  9,  6.0f }, \
         { 13, 10.0f }, \
+    } }
+
+/* the SWR meter: dots to SWR, see the top of this file */
+#define TX500MP_SWR_CAL { 3, \
+    { \
+        {  0,  1.0f }, \
+        {  1,  1.4f }, \
+        { 30, 11.1f }, \
     } }
 
 static rmode_t tx500mp_mode_table[KENWOOD_MODE_TABLE_MAX] =
@@ -349,9 +386,65 @@ static int tx500mp_get_level(RIG *rig, vfo_t vfo, setting_t level,
         break;
 
     case RIG_LEVEL_RAWSTR:
+    case RIG_LEVEL_STRENGTH:
         retval = tx500mp_get_number(rig, "SM0", 4, &number);
-        val->i = number;
+        val->i = level == RIG_LEVEL_RAWSTR ? number :
+                 (int) rig_raw2val(number, &rig->caps->str_cal);
         break;
+
+    case RIG_LEVEL_SWR:
+    {
+        int meter;
+
+        /* the meter keeps its last value, so only while the radio transmits */
+        retval = tx500mp_get_number(rig, "PT", 1, &number);
+
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
+
+        val->f = 1.0f;
+
+        if (number == 0)
+        {
+            break;
+        }
+
+        /* RM; answers RM and five digits: the meter chosen and its dots */
+        retval = tx500mp_get_number(rig, "RM", 5, &number);
+
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
+
+        meter = number / 10000;
+
+        if (meter != 1)
+        {
+            retval = kenwood_transaction(rig, "RM1", NULL, 0);
+
+            if (retval != RIG_OK)
+            {
+                return retval;
+            }
+
+            retval = tx500mp_get_number(rig, "RM", 5, &number);
+
+            /* back to the meter that was chosen, whatever was read */
+            SNPRINTF(buf, sizeof(buf), "RM%d", meter);
+            kenwood_transaction(rig, buf, NULL, 0);
+
+            if (retval != RIG_OK)
+            {
+                return retval;
+            }
+        }
+
+        val->f = rig_raw2val_float(number % 10000, &rig->caps->swr_cal);
+        break;
+    }
 
     case RIG_LEVEL_RFPOWER_METER:
     case RIG_LEVEL_RFPOWER_METER_WATTS:
@@ -526,6 +619,8 @@ struct rig_caps tx500mp_caps =
     .has_set_level =  RIG_LEVEL_SET(TX500MP_LEVEL_SET),
     .level_gran =  {
         [LVL_RAWSTR] = { .min = { .i = 0 }, .max = { .i = 30 } },
+        [LVL_STRENGTH] = { .min = { .i = -54 }, .max = { .i = 40 } },
+        [LVL_SWR] = { .min = { .f = 1.0f }, .max = { .f = 11.1f }, .step = { .f = 1.0f / 3.0f } },
         [LVL_PREAMP] = { .min = { .i = 0 }, .max = { .i = TX500MP_PREAMP }, .step = { .i = TX500MP_PREAMP } },
         [LVL_ATT] = { .min = { .i = 0 }, .max = { .i = TX500MP_ATT }, .step = { .i = TX500MP_ATT } },
         [LVL_VOXDELAY] = { .min = { .i = 0 }, .max = { .i = 50 }, .step = { .i = 1 } },
@@ -588,6 +683,8 @@ struct rig_caps tx500mp_caps =
         RIG_FLT_END,
     },
 
+    .str_cal = TX500MP_STR_CAL,
+    .swr_cal = TX500MP_SWR_CAL,
     .rfpower_meter_cal = TX500MP_RFPOWER_METER_CAL,
 
     .priv = (void *)& tx500mp_priv_caps,

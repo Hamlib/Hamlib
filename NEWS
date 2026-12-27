@@ -15,7 +15,8 @@ Version 5.x -- future
           protocol is set to LAB599, and as USB when it is TS2000.
           Levels: RFPOWER, MICGAIN, USB_AF_INPUT (the DIG gain), AF, RF,
           VOXGAIN, VOXDELAY, COMP, NB, NR, MONITOR_GAIN, PREAMP, ATT,
-          VD_METER, RFPOWER_METER, RFPOWER_METER_WATTS and RAWSTR.
+          VD_METER, RFPOWER_METER, RFPOWER_METER_WATTS, SWR, STRENGTH
+          and RAWSTR.
           Functions: NB, NR, ANF, COMP, LOCK and MON.
           DCD is read from the radio.
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
