@@ -54,7 +54,7 @@ void stream_time_now(int64_t *seconds, uint64_t *picoseconds);
 void stream_time_add_samples(int64_t *seconds, uint64_t *picoseconds,
                              uint64_t samples, uint32_t sample_rate);
 
-/* Signed difference (a - b) in milliseconds, truncated toward zero. */
+/* Signed difference using millisecond-quantized fractions, saturated to int64_t. */
 int64_t stream_time_diff_ms(int64_t a_sec, uint64_t a_ps,
                             int64_t b_sec, uint64_t b_ps);
 

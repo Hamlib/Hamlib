@@ -3090,6 +3090,19 @@ static void test_pcm_target_publication(void)
     int16_t input[64] = { 0 }, out[32];
     size_t written;
     struct rig_stream_write_info info = { 0 };
+
+    info.time_valid = 1;
+    TEST_CHECK(rig_stream_write(rig, st, input, sizeof(input), &written,
+                                0, &info) == -RIG_ENAVAIL);
+    TEST_CHECK(written == 0);
+    info.time_valid = 0;
+    info.flags = RIG_STREAM_TIME_FLAG_TX_TIMED;
+    TEST_CHECK(rig_stream_write(rig, st, input, sizeof(input), &written,
+                                0, &info) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(st->tx_target_count == 0);
+    TEST_CHECK(stream_ringbuf_available(&st->ringbuf) == 0);
+
     info.flags = RIG_STREAM_TIME_FLAG_SOB;
     TEST_CHECK(rig_stream_write(rig, st, input, sizeof(input), &written,
                                 0, &info) == RIG_OK);
@@ -4987,6 +5000,79 @@ static rig_stream_t *open_test_tx(RIG *rig, rig_stream_format_t format,
     return tx;
 }
 
+static int validation_writer_calls;
+
+static int validation_stream_write(RIG *rig, struct rig_stream *stream,
+                                    const void *buffer, size_t size,
+                                    size_t *written, int timeout,
+                                    const struct rig_stream_write_info *info)
+{
+    (void)rig; (void)stream; (void)buffer; (void)timeout; (void)info;
+    ++validation_writer_calls;
+    *written = size;
+    return RIG_OK;
+}
+
+static void test_write_validation_before_admission(void)
+{
+    for (int custom = 0; custom <= 1; ++custom)
+    {
+        TEST_CASE_("custom writer %d", custom);
+        struct rig_caps caps;
+        RIG *rig = setup_tx_conv_rig(0, &caps);
+        TEST_ASSERT(rig != NULL);
+        rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 48000, 8192);
+        caps.stream_write = custom ? validation_stream_write : NULL;
+        validation_writer_calls = 0;
+        tx->caps_flags |= RIG_STREAM_CAP_TIMED_TX_COARSE;
+        tx->tx_horizon_ms = 30000;
+        int16_t input[2] = { 1, 2 };
+        size_t written = 99;
+        struct rig_stream_write_info info = { .time_valid = 1,
+                                             .seconds = INT64_MAX };
+        TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                    0, &info) == -RIG_EINVAL);
+        TEST_CHECK(written == 0 && validation_writer_calls == 0);
+        TEST_CHECK(tx->tx_target_count == 0);
+        info.seconds = 0;
+        info.picoseconds = UINT64_MAX;
+        TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                    0, &info) == -RIG_EINVAL);
+        TEST_CHECK(written == 0 && validation_writer_calls == 0);
+        info = (struct rig_stream_write_info){ .flags = RIG_STREAM_TIME_FLAG_SOB };
+        TEST_ASSERT(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                     0, &info) == RIG_OK);
+        TEST_ASSERT(rig_stream_mute(rig, tx) == RIG_OK);
+        int calls = validation_writer_calls;
+        int targets = tx->tx_target_count;
+        info.flags = RIG_STREAM_TIME_FLAG_EOB | 0x80;
+        TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                    0, &info) == -RIG_EINVAL);
+        TEST_CHECK(written == 0 && validation_writer_calls == calls);
+        TEST_CHECK(tx->tx_burst_open && tx->tx_target_count == targets);
+        info.flags = RIG_STREAM_TIME_FLAG_EOB;
+        TEST_ASSERT(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                     0, &info) == RIG_OK);
+        TEST_CHECK(written == sizeof(input) && !tx->tx_burst_open);
+        info.flags = 0x80;
+        calls = validation_writer_calls;
+        targets = tx->tx_target_count;
+        TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                    0, &info) == -RIG_EINVAL);
+        TEST_CHECK(written == 0 && validation_writer_calls == calls);
+        TEST_CHECK(!tx->tx_burst_open && tx->tx_target_count == targets);
+        TEST_ASSERT(rig_stream_unmute(rig, tx) == RIG_OK);
+        info = (struct rig_stream_write_info){ .time_valid = 1,
+                                              .seconds = INT64_MIN };
+        TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written,
+                                    0, &info) == RIG_OK);
+        TEST_CHECK(written == sizeof(input));
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+        teardown_rig(rig);
+    }
+}
+
+
 struct tx_wait_call
 {
     rig_stream_t *stream;
@@ -5985,6 +6071,7 @@ static void test_passive_drain_does_not_block_resampled_eob(void)
 
 TEST_LIST =
 {
+    { "write_validation_before_admission", test_write_validation_before_admission },
     { "get_stream_caps_none",     test_get_stream_caps_none },
     { "stream_conf_tokens",       test_stream_conf_tokens },
     { "get_stream_caps",          test_get_stream_caps },
