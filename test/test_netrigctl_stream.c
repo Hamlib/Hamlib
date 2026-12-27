@@ -2354,15 +2354,31 @@ void test_tx_timed_burst_split_keeps_target(void)
     rig_stream_t *stream = open_tx_f32(rig, 2);
     TEST_ASSERT(stream != NULL);
 
+    struct rig_stream_net_session *sess = stream->backend_priv;
+    TEST_ASSERT(sess != NULL);
+    TEST_ASSERT(stream->tx_horizon_ms == 30000);
+    float samples[960 * 2] = { 0 };
+    size_t written = 1;
     struct rig_stream_write_info winfo;
     memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_DISCONTINUITY;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
+                                &written, 1000, &winfo) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+
+    /* Reject the entire 3,200-byte burst before sending its first packet. */
     winfo.time_valid = 1;
+    winfo.seconds = (int64_t)time(NULL) + 60;
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 400 * 2 * sizeof(float),
+                                &written, 1000, &winfo) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 0);
+    TEST_CHECK(sess->tx_timestamp == 0);
+    TEST_CHECK(!stream->tx_burst_open);
+
     winfo.seconds = (int64_t)time(NULL) - 2;
     winfo.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
-
-    float samples[960 * 2];
-    memset(samples, 0, sizeof(samples));
-    size_t written = 0;
     TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
                                 &written, 1000, &winfo) == RIG_OK);
     TEST_CHECK_(written == sizeof(samples), "written=%zu", written);

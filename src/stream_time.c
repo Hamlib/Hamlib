@@ -23,6 +23,7 @@
 /* Exact integer math between ns/timespec/sample counts and sec+picoseconds. */
 
 #include "stream_time.h"
+#include <stdbool.h>
 
 #define NS_PER_SEC 1000000000LL
 
@@ -119,9 +120,46 @@ void stream_time_add_samples(int64_t *seconds, uint64_t *picoseconds,
 int64_t stream_time_diff_ms(int64_t a_sec, uint64_t a_ps,
                             int64_t b_sec, uint64_t b_ps)
 {
-    /* Each ps operand truncates to whole ms, so the result is exact to
-     * +/-1 ms — sufficient for watchdog staleness and timed-TX gating. */
-    return (a_sec - b_sec) * 1000
-           + (int64_t)(a_ps / RIG_STREAM_PS_PER_MS)
-           - (int64_t)(b_ps / RIG_STREAM_PS_PER_MS);
+    bool negative = a_sec < b_sec;
+    uint64_t seconds = negative ? (uint64_t)b_sec - (uint64_t)a_sec
+                       : (uint64_t)a_sec - (uint64_t)b_sec;
+    int64_t fraction = (int64_t)(a_ps / RIG_STREAM_PS_PER_MS)
+                       - (int64_t)(b_ps / RIG_STREAM_PS_PER_MS);
+
+    if (negative) { fraction = -fraction; }
+
+    /* Saturate without overflowing the subtraction or millisecond scaling. */
+    if (seconds > UINT64_MAX / 1000)
+    {
+        return negative ? INT64_MIN : INT64_MAX;
+    }
+
+    uint64_t magnitude = seconds * 1000;
+
+    if (fraction >= 0)
+    {
+        if (magnitude > UINT64_MAX - (uint64_t)fraction)
+        {
+            return negative ? INT64_MIN : INT64_MAX;
+        }
+
+        magnitude += (uint64_t)fraction;
+    }
+    else if (magnitude >= (uint64_t)-fraction)
+    {
+        magnitude -= (uint64_t)-fraction;
+    }
+    else
+    {
+        magnitude = (uint64_t)-fraction - magnitude;
+        negative = !negative;
+    }
+
+    if (negative)
+    {
+        return magnitude >= (uint64_t)INT64_MAX + 1 ? INT64_MIN
+               : -(int64_t)magnitude;
+    }
+
+    return magnitude > INT64_MAX ? INT64_MAX : (int64_t)magnitude;
 }

@@ -2245,7 +2245,7 @@ struct rig_stream_write_info {
     int32_t  time_valid;        /* 0 = send immediately (no scheduling) */
     int64_t  seconds;           /* UTC target */
     uint64_t picoseconds;       /* 0..999,999,999,999 */
-    uint8_t  flags;             /* SOB/EOB */
+    uint8_t  flags;             /* SOB/EOB only. Set time_valid to schedule. */
     uint32_t codec_frame_samples; /* Codec streams: decoded duration of the
                                    * written codec frame in samples, declared
                                    * by the application (0 allowed = unknown;
@@ -3801,7 +3801,8 @@ rig_stream_read(RIG *rig,
  * requested, even if it times out waiting for converter access. Retry
  * drain to completion before writing again, or close the stream.
  *
- * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments
+ * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments,
+ *         flags other than SOB/EOB, a target beyond tx_schedule_horizon_ms,
  *         or a write during an unfinished local resampler drain,
  *         -RIG_ETIMEOUT when PCM admission or ring space times out
  *         (zero bytes accepted), -RIG_ENAVAIL for unsupported timed TX or a

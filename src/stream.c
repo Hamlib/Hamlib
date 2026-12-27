@@ -2147,11 +2147,7 @@ static uint64_t stream_samples_written_locked(const struct rig_stream *stream)
 }
 
 
-/* Validate a burst target before accepting its samples or publishing metadata.
- * EOB is left out here: it ends the burst after this write's accepted samples,
- * so it is placed once the write completes. Returns RIG_OK,
- * or an error if a timed target is requested on a backend that lacks timed TX
- * or lands beyond the horizon. */
+/* EOB binds after the last accepted sample, separately from the start. */
 static int stream_prepare_tx_target(rig_stream_t *stream,
                                     const struct rig_stream_write_info *info,
                                     struct rig_stream_tx_target *target)
@@ -2188,7 +2184,7 @@ static int stream_prepare_tx_target(rig_stream_t *stream,
     }
 
     memset(target, 0, sizeof(*target));
-    target->flags = info->flags & ~RIG_STREAM_TIME_FLAG_EOB;
+    target->flags = info->flags & RIG_STREAM_TIME_FLAG_SOB;
 
     if (info->time_valid)
     {
@@ -2585,6 +2581,13 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         return -RIG_EINVAL;
     }
 
+    if (info && ((info->flags & ~(RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB))
+                 || (info->time_valid && info->picoseconds >= RIG_STREAM_PS_PER_SEC)))
+    {
+        stream_guard_leave(rig, stream);
+        return -RIG_EINVAL;
+    }
+
     int ret = RIG_OK;
     enum stream_pcm_owner owner = STREAM_PCM_NONE;
     int bind_eob = info && (info->flags & RIG_STREAM_TIME_FLAG_EOB);
@@ -2638,6 +2641,22 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         info = &end;
     }
 
+    struct rig_stream_tx_target target;
+
+    int have_target = 0;
+
+    if (info && (info->time_valid || info->flags))
+    {
+        ret = stream_prepare_tx_target(stream, info, &target);
+
+        if (ret != RIG_OK)
+        {
+            goto out;
+        }
+
+        have_target = target.flags != 0;
+    }
+
     if (rig->caps->stream_write)
     {
         ret = rig->caps->stream_write(rig, stream, buffer, buffer_size,
@@ -2651,7 +2670,7 @@ int HAMLIB_API rig_stream_write(RIG *rig,
             {
                 stream->tx_burst_open = *bytes_written < buffer_size;
             }
-            else if (info->time_valid || (info->flags & RIG_STREAM_TIME_FLAG_SOB))
+            else if (have_target)
             {
                 stream->tx_burst_open = 1;
             }
@@ -2660,26 +2679,6 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         }
 
         goto out;
-    }
-
-    struct rig_stream_tx_target target;
-
-    int have_target = 0;
-
-    /* A burst binds to producer indices: the scheduled time and SOB to the
-     * first sample of this write, EOB to the sample after its last. One write
-     * carrying both keys before its first sample and unkeys after its last. */
-    if (info && (info->time_valid || info->flags))
-    {
-        ret = stream_prepare_tx_target(stream, info, &target);
-
-        if (ret != RIG_OK)
-        {
-            goto out;
-        }
-
-        have_target = info->time_valid
-                      || ((info->flags & ~RIG_STREAM_TIME_FLAG_EOB) != 0);
     }
 
     if (stream->is_codec)
