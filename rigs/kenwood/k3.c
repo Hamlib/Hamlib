@@ -1498,9 +1498,11 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
         if (rig_monotonic_ms() >= deadline) { break; }
 
         retval = k4_read_value(rig, command, &sample, deadline);
-        if (retval == -RIG_ETIMEOUT) { break; }
+        /* K4NET finishes each admitted exchange under its own timeout.
+         * A lost reply takes precedence over earlier retained values. */
+        if (!RIG_IS_K4NET && retval == -RIG_ETIMEOUT) { break; }
         if (retval != RIG_OK) { return retval; }
-        if (rig_monotonic_ms() >= deadline) { break; }
+        if (!RIG_IS_K4NET && rig_monotonic_ms() >= deadline) { break; }
 
         *observed = sample;
         matches = *observed == requested ? matches + 1 : 0;
@@ -1519,7 +1521,6 @@ static int k4_confirm_value(RIG *rig, const char *command, freq_t requested,
         settle_ms = settle_interval_ms;
     }
 
-    /* Only complete readbacks within the deadline can establish retention. */
     if (retained)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: K4 %s requested %.0f, retained %.0f\n",
