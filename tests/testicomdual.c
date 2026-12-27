@@ -328,7 +328,13 @@ static void serve(struct dual_peer *peer)
             {
                 peer->split_writes++;
 
-                if (band) { break; }
+                if (band)
+                {
+                    /* Sub acknowledges split off without changing Main. */
+                    if (!frame[5]) { reply[4] = 0xfb; }
+
+                    break;
+                }
 
                 peer->split = frame[5];
 

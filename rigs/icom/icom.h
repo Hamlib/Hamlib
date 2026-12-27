@@ -298,6 +298,10 @@ struct icom_priv_data
     freq_t vfoa_freq_deprecated; /*!< @deprecated Use rig_cache.freqMainA - Track last setting of vfoa -- used to return last freq when ptt is asserted */
     freq_t vfob_freq_deprecated; /*!< @deprecated Use rig_cache.freqMainB - Track last setting of vfob -- used to return last freq when ptt is asserted */
     int x25cmdfails; /*!< This will get set if the 0x25 command fails so we try just once */
+    vfo_t memory_receiver;
+    vfo_t selected_letter[2]; /* IC-9700 Main/Sub recovery hints only */
+    int selecting_vfo; /* Also observed by the LAN receive thread */
+    int selection_lost; /* Cleared by the next foreground transaction */
     int x26cmdfails; /*!< This will get set if the 0x26 command fails so we try just once */
     int x1cx03cmdfails; /*!< This will get set if the 0x1c 0x03 command fails so we try just once */
     int poweron; /*!< To prevent powering on more than once */
@@ -356,6 +360,16 @@ extern const pbwidth_t
 rtty_fil[];  /* rtty filter passband width; available on 746pro and 756pro rigs */
 
 pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode);
+int icom_read_split(RIG *rig, split_t *split, int reject_duplex);
+int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
+                      int writing);
+void ic9700_init_vfos(RIG *rig);
+void ic9700_forget_selection(RIG *rig);
+int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
+int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
+int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
+int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width);
+int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 
 int icom_init(RIG *rig);
 int icom_rig_open(RIG *rig);

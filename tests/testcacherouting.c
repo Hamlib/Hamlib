@@ -761,7 +761,7 @@ static int check_receiver_model(rig_model_t model, int independent)
 
     STATE(rig)->comm_state = 1;
 
-    if (rig_has_independent_main_sub_vfos(rig))
+    if (rig_has_independent_main_sub_vfos(rig) != independent)
     {
         fprintf(stderr, "unexpected layout for model %u\n", (unsigned)model);
         goto cleanup;
@@ -779,8 +779,6 @@ static int check_receiver_model(rig_model_t model, int independent)
             RIG_VFO_MAIN_A, RIG_VFO_MAIN_B, RIG_VFO_SUB_A, RIG_VFO_SUB_B,
             RIG_VFO_MAIN, RIG_VFO_SUB
         };
-        rig_set_independent_main_sub_vfos(rig);
-
         for (size_t i = 0; i < sizeof(current) / sizeof(current[0]); i++)
         {
             rig_set_current_vfo_state(rig, current[i]);
