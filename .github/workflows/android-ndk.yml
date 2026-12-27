@@ -1,4 +1,6 @@
 name: Android NDK cross-compile
+permissions:
+  contents: read
 
 on:
   push:

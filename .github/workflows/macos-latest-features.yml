@@ -1,4 +1,6 @@
 name: MacOS latest C/C++ (features)
+permissions:
+  contents: read
 
 on:
   push:
