@@ -516,6 +516,8 @@ static int check_ptt_routing(RIG *rig)
     freq_t freq;
     vfo_t active;
 
+    if (rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60000) != RIG_OK) { return 1; }
+
     rig_observe_current_vfo(rig, RIG_VFO_A);
     rig_set_tx_vfo_state(rig, RIG_VFO_B);
     rig_set_cache_freq(rig, RIG_VFO_B, 14074500);
