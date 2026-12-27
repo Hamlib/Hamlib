@@ -2012,8 +2012,14 @@ void test_close_response_and_cleanup(void)
     rig_stream_t *stream = NULL;
     TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_stream_caps_count(rig) == 4);
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     rig_stream_config_free(cfg);
-    rig_close(rig);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
     rig_cleanup(rig);
     stop_rigctld(&proc);
 }
