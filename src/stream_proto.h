@@ -73,12 +73,8 @@
 #define RIG_STREAM_CTRL_TIME          0x0020  /* Payload begins with a time block */
 #define RIG_STREAM_CTRL_METADATA      0x0040  /* Metadata frame */
 #define RIG_STREAM_CTRL_WRITE_STATUS  0x0080  /* Server->client async write-status frame */
-/* Bits 0x0100-0x8000 are reserved; a receiver MUST drop a control frame whose
- * bits it does not recognize (current receivers ignore unknown bits, so a
- * reserved bit may also carry a per-data-packet flag). Earmarks: front-end
- * over-range/clip, fragment-continues, RTCP-style receiver-report, security
- * key-agreement.
- * Do not reuse a reserved bit for something else. */
+/* V1 receivers drop any packet with reserved bits (0x0100–0x8000)
+ * or more than one control bit set. */
 
 /* Metadata wire format size (v1) */
 #define RIG_STREAM_METADATA_WIRE_SIZE 22
@@ -227,6 +223,17 @@ void stream_packet_header_pack(const struct rig_stream_packet_header *hdr,
 int stream_packet_header_unpack(const unsigned char *buf, size_t len,
                                 struct rig_stream_packet_header *hdr);
 
+enum stream_packet_sender
+{
+    STREAM_FROM_CLIENT,
+    STREAM_FROM_SERVER
+};
+
+/* Validate an unpacked frame against its datagram and negotiated stream. */
+int stream_packet_valid(const struct rig_stream_packet_header *hdr, size_t len,
+                        rig_stream_type_t type,
+                        enum stream_packet_sender sender);
+
 /* Initialize a header-only control packet (PING, PONG, SUBSCRIBE, ACK).
  * Zeroes hdr, sets the current protocol version and an empty payload. */
 void stream_control_header_init(struct rig_stream_packet_header *hdr,
@@ -290,26 +297,6 @@ void stream_error_block_pack(int32_t rig_error, uint32_t comm_reason,
                              unsigned char *buf);
 int stream_error_block_unpack(const unsigned char *buf, size_t len,
                               int32_t *rig_error, uint32_t *comm_reason);
-
-/* Combination rule: the TIME bit is valid only on data and time-only
- * packets — never combined with frames that define their own payloads.
- * Returns 1 when the control word is acceptable, 0 when it must be
- * dropped (and logged) by the receiver. */
-static inline int stream_ctrl_time_valid(uint16_t control)
-{
-    if (!(control & RIG_STREAM_CTRL_TIME))
-    {
-        return 1;
-    }
-
-    return !(control & (RIG_STREAM_CTRL_SUBSCRIBE
-                        | RIG_STREAM_CTRL_SUBSCRIBE_ACK
-                        | RIG_STREAM_CTRL_METADATA
-                        | RIG_STREAM_CTRL_WRITE_STATUS
-                        | RIG_STREAM_CTRL_ERROR
-                        | RIG_STREAM_CTRL_PING
-                        | RIG_STREAM_CTRL_PONG));
-}
 
 /* Write comma-separated format names for all bits set in the bitmask;
  * STREAM_LIST_NONE for an empty bitmask.

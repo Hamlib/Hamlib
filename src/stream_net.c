@@ -348,6 +348,51 @@ static int wait_readable(int sock, int timeout_ms)
 }
 
 
+static int unpack_server_packet(const struct rig_stream_net_session *sess,
+                                const struct rig_stream *stream,
+                                const unsigned char *pkt, size_t n,
+                                struct rig_stream_packet_header *hdr)
+{
+    if (stream_packet_header_unpack(pkt, n, hdr) != 0
+            || !stream_packet_valid(hdr, n, stream->type, STREAM_FROM_SERVER))
+    {
+        return -1;
+    }
+
+    if (hdr->stream_id != (uint16_t)sess->remote_stream_id)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unexpected stream_id %d (expected %d)\n",
+                  __func__, hdr->stream_id, sess->remote_stream_id);
+        return -1;
+    }
+
+    if (hdr->subscribe_token != sess->subscribe_token)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: token mismatch on stream %d\n",
+                  __func__, hdr->stream_id);
+        return -1;
+    }
+
+    /* When the server advertised a source discriminator, the identity is the
+     * (source_id, stream_id) pair: drop frames bearing a different source_id
+     * so a second server sharing the stream_id namespace cannot be confused
+     * for this one. */
+    if (sess->remote_source_id != 0
+            && hdr->source_id != (uint16_t)sess->remote_source_id)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unexpected source_id %u (expected %d) on stream %d\n",
+                  __func__, hdr->source_id, sess->remote_source_id,
+                  hdr->stream_id);
+        return -1;
+    }
+
+    return 0;
+}
+
+
 int rig_stream_net_subscribe(struct rig_stream_net_session *sess,
                              struct rig_stream *stream, int timeout_ms)
 {
@@ -400,9 +445,9 @@ int rig_stream_net_subscribe(struct rig_stream_net_session *sess,
                  * short or malformed datagram — is discarded rather than
                  * treated as a failed handshake. */
                 if (n >= RIG_STREAM_HEADER_SIZE
-                        && stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0
-                        && (hdr.control & RIG_STREAM_CTRL_SUBSCRIBE_ACK)
-                        && hdr.stream_id == (uint16_t)sess->remote_stream_id)
+                        && unpack_server_packet(sess, stream, buf, (size_t)n,
+                                                &hdr) == 0
+                        && hdr.control == RIG_STREAM_CTRL_SUBSCRIBE_ACK)
                 {
                     return 0;
                 }
@@ -597,14 +642,6 @@ static int handle_write_status_frame(struct rig_stream_net_session *sess,
                                      const unsigned char *pkt,
                                      const struct rig_stream_packet_header *hdr)
 {
-    if (!stream_type_is_tx(stream->type))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: WRITE_STATUS on non-TX stream %d dropped\n",
-                  __func__, hdr->stream_id);
-        return 0;
-    }
-
     struct rig_stream_write_status st;
 
     if (hdr->payload_len >= RIG_STREAM_WRITE_STATUS_WIRE_SIZE
@@ -655,14 +692,6 @@ static int handle_data_frame(struct rig_stream_net_session *sess,
                              const unsigned char *pkt,
                              const struct rig_stream_packet_header *hdr)
 {
-    if (!stream_ctrl_time_valid(hdr->control))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: dropping packet with invalid TIME combination\n",
-                  __func__);
-        return -1;
-    }
-
     /* The server has reported this stream's source dead: a datagram still in
      * flight is neither data nor loss, and must not let a later read succeed
      * after the application has seen -RIG_EIO. */
@@ -726,56 +755,10 @@ int rig_stream_net_process_packet(struct rig_stream_net_session *sess,
                                   struct rig_stream *stream,
                                   const unsigned char *pkt, size_t n)
 {
-    if (n < RIG_STREAM_HEADER_SIZE)
-    {
-        return -1;
-    }
-
     struct rig_stream_packet_header hdr;
 
-    if (stream_packet_header_unpack(pkt, n, &hdr) != 0)
+    if (unpack_server_packet(sess, stream, pkt, n, &hdr) != 0)
     {
-        return -1;
-    }
-
-    /* Reject frames whose claimed payload exceeds the bytes received, so
-     * payload reads (metadata or data) stay within the datagram. */
-    if (hdr.payload_len > (uint16_t)(n - RIG_STREAM_HEADER_SIZE))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: payload_len %u exceeds %zd received body bytes\n",
-                  __func__, hdr.payload_len,
-                  (ssize_t)(n - RIG_STREAM_HEADER_SIZE));
-        return -1;
-    }
-
-    if (hdr.stream_id != (uint16_t)sess->remote_stream_id)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: unexpected stream_id %d (expected %d)\n",
-                  __func__, hdr.stream_id, sess->remote_stream_id);
-        return -1;
-    }
-
-    if (hdr.subscribe_token != sess->subscribe_token)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: token mismatch on stream %d\n",
-                  __func__, hdr.stream_id);
-        return -1;
-    }
-
-    /* When the server advertised a source discriminator, the identity is the
-     * (source_id, stream_id) pair: drop frames bearing a different source_id
-     * so a second server sharing the stream_id namespace cannot be confused
-     * for this one. */
-    if (sess->remote_source_id != 0
-            && hdr.source_id != (uint16_t)sess->remote_source_id)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: unexpected source_id %u (expected %d) on stream %d\n",
-                  __func__, hdr.source_id, sess->remote_source_id,
-                  hdr.stream_id);
         return -1;
     }
 

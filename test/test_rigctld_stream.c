@@ -2721,26 +2721,60 @@ void test_write_status_wire_layout(void)
 }
 
 
-void test_ctrl_time_combination_rule(void)
+static void test_packet_controls(void)
 {
-    /* TIME alone or on a plain data packet is valid */
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME) == 1);
-    TEST_CHECK(stream_ctrl_time_valid(0) == 1);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_METADATA) == 1);
+    static const struct
+    {
+        uint16_t control;
+        uint16_t payload;
+        int rx_server, rx_client, tx_server, tx_client;
+    } cases[] =
+    {
+        { 0,                            4, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_TIME,        20, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_TIME,        19, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_METADATA,    24, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_METADATA,    21, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_PING,         0, 0, 1, 0, 1 },
+        { RIG_STREAM_CTRL_PONG,         0, 1, 0, 1, 0 },
+        { RIG_STREAM_CTRL_SUBSCRIBE,    0, 0, 1, 0, 0 },
+        { RIG_STREAM_CTRL_SUBSCRIBE_ACK, 0, 1, 0, 0, 0 },
+        { RIG_STREAM_CTRL_ERROR,       12, 1, 0, 1, 0 },
+        { RIG_STREAM_CTRL_WRITE_STATUS, 36, 0, 0, 1, 0 },
+        { RIG_STREAM_CTRL_WRITE_STATUS, 35, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_PING | RIG_STREAM_CTRL_SUBSCRIBE, 0, 0, 0, 0, 0 },
+        { 0x0100, 32, 0, 0, 0, 0 },
+        { 0x8000 | RIG_STREAM_CTRL_TIME, 32, 0, 0, 0, 0 }
+    };
 
-    /* TIME combined with any frame that defines its own payload is not */
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_METADATA) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_ERROR) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_SUBSCRIBE) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_SUBSCRIBE_ACK) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_PING) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_PONG) == 0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct rig_stream_packet_header h =
+        {
+            .control = cases[i].control, .payload_len = cases[i].payload
+        };
+        size_t n = RIG_STREAM_HEADER_SIZE + h.payload_len;
+        TEST_CASE_("control 0x%04x, payload %u", h.control, h.payload_len);
+        h.type = RIG_STREAM_TYPE_IQ_RX;
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER)
+                   == cases[i].rx_server);
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT)
+                   == cases[i].rx_client);
+        h.type = RIG_STREAM_TYPE_AUDIO_TX;
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER)
+                   == cases[i].tx_server);
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT)
+                   == cases[i].tx_client);
+
+        if (h.control && h.control != RIG_STREAM_CTRL_TIME)
+        {
+            h.control |= RIG_STREAM_CTRL_TIME;
+            h.payload_len = 36;
+            n = RIG_STREAM_HEADER_SIZE + h.payload_len;
+            TEST_CHECK(!stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT));
+            TEST_CHECK(!stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER));
+        }
+    }
 }
 
 
@@ -3722,7 +3756,7 @@ TEST_LIST =
     { "multicast_send_high_fd_retry", test_multicast_send_high_fd_retry },
 #endif
     { "udp_error_send_backpressure", test_udp_error_send_backpressure },
-    { "ctrl_time_combination_rule", test_ctrl_time_combination_rule },
+    { "packet_controls", test_packet_controls },
     { "header_big_endian_byte_order", test_header_big_endian_byte_order },
     { "source_id_derive",             test_source_id_derive },
     { "header_unpack_too_short",      test_header_unpack_too_short },
