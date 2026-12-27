@@ -6039,6 +6039,56 @@ void test_cmd_stream_metadata_read_not_found(void)
 }
 
 
+static void test_cmd_stream_open_option_limit(void)
+{
+    RIG *rig = stream_test_begin();
+    TEST_ASSERT(rig != NULL);
+    FILE *fin = tmpfile();
+    FILE *fout = tmpfile();
+    TEST_ASSERT(fin && fout);
+    int vfo_opt = 0, ext_resp = 0;
+    char sep = '\n';
+
+    for (int i = 0; i < 2; i++)
+    {
+        fputs("+\\stream_open AUDIO_RX PCM_S16 48000", fin);
+
+        for (int j = 0; j < 12; j++)
+        {
+            fputs(" mtu=1500", fin);
+        }
+
+        fputs(" channels=2 mtu=1200 mtu=1024 mtu=576", fin);
+        fputs(i ? " \t\n" : " mtu=1800\r\n", fin);
+    }
+
+    rewind(fin);
+    errno = 0;
+    TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                            '\n', &ext_resp, &sep, 0) == -RIG_EINVAL);
+    TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
+    errno = 0;
+    TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                            '\n', &ext_resp, &sep, 0) == RIG_OK);
+    TEST_ASSERT(rigctld_stream_registry_count(&g_stream_registry) == 1);
+
+    char response[1024];
+    rewind(fout);
+    response[fread(response, 1, sizeof(response) - 1, fout)] = '\0';
+    int id, port;
+    int error;
+    TEST_CHECK(parse_rprt_code(response, &error) == 0 && error == -RIG_EINVAL);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL);
+    TEST_CHECK(s->config.channels == 2);
+    TEST_CHECK(s->config.mtu == 576);
+    fclose(fin);
+    fclose(fout);
+    stream_test_end(rig);
+}
+
 /* #13: Non-ext_resp streaming commands are rejected */
 void test_cmd_stream_requires_ext_resp(void)
 {
@@ -8211,6 +8261,7 @@ TEST_LIST =
 
     /* stream_open — happy paths with backend verification */
     { "cmd_stream_open_kv_config_params",   test_cmd_stream_open_kv_config_params },
+    { "cmd_stream_open_option_limit",       test_cmd_stream_open_option_limit },
     { "cmd_stream_open_kv_transport_buffer", test_cmd_stream_open_kv_transport_buffer },
     { "cmd_stream_open_audio",              test_cmd_stream_open_audio },
     { "cmd_stream_open_iq",                 test_cmd_stream_open_iq },
