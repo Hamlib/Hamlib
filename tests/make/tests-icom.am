@@ -35,7 +35,8 @@ testic7760civ_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
 
 check_PROGRAMS += testic9700civ
 TESTS += testic9700civ
-testic9700civ_SOURCES = testic9700civ.c testicomsock.c testicomsock.h
+testic9700civ_SOURCES = testic9700civ.c testicomsock.c testicomsock.h \
+	testicomdual.c testicomdual.h
 testic9700civ_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 testic9700civ_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testic9700civ_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \

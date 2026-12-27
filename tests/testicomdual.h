@@ -1,0 +1,63 @@
+/* Four-register Icom CI-V peer. SPDX-License-Identifier: LGPL-2.1-or-later */
+#ifndef TESTICOMDUAL_H
+#define TESTICOMDUAL_H
+
+#include <stdatomic.h>
+
+enum dual_fault
+{
+    DUAL_NORMAL,
+    DUAL_BAD_BAND,
+    DUAL_BAD_SAT,
+    DUAL_DUPLEX,
+    DUAL_REFUSE_MODE_WRITE,
+    DUAL_DROP_FREQ_ACK,
+    DUAL_DROP_MODE_ACK,
+    DUAL_DROP_SPLIT_ACK,
+    DUAL_REFUSE_MODE,
+    DUAL_REFUSE_MAIN,
+    DUAL_DUALWATCH_OFF,
+    DUAL_REFUSE_FREQ,
+    DUAL_DROP_SUB_ACK,
+    DUAL_DROP_EXCHANGE_ACK,
+    DUAL_BLANK_MEMORY,
+    DUAL_UNPLUGGED,
+    DUAL_ASYNC
+};
+
+struct dual_peer
+{
+    int fd;
+    int listener;
+    /* The client observes the panel and injects faults between replies. */
+    atomic_int band;
+    atomic_int letter[2];
+    atomic_int memory[2];
+    atomic_int scanning;
+    atomic_int satmode;
+    atomic_int split;
+    atomic_int freq[2][2];
+    atomic_int mode[2][2];
+    atomic_int data[2][2];
+    atomic_int filter[2][2];
+    atomic_int sat_rejections;
+    atomic_int split_writes;
+    atomic_int memory_selections;
+    atomic_int fault;
+    atomic_int band_queries;
+    atomic_int band_selections;
+    atomic_int letter_selections;
+    atomic_int exchanges;
+    atomic_int freq_reads;
+    atomic_int freq_writes;
+    atomic_int mode_writes;
+    atomic_int morse;
+    atomic_int injected;
+    atomic_int requests;
+    atomic_int invalid_target;
+};
+
+int dual_listen(struct dual_peer *peer);
+void *run_dual_peer(void *arg);
+
+#endif
