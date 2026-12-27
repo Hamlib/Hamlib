@@ -232,6 +232,8 @@ struct rig_private
     /* How many times the thread that holds the rig lock has taken it:
      * rig_lock() is recursive.  Changed and read only by that thread. */
     int api_lock_depth;
+    /* Selection fallbacks are denied during passive polling under api_mutex. */
+    int passive_vfo_poll;
     /* Guards publication, admission, and destruction of STATE(rig)->fifo_morse.
      * Lock order: api_mutex (rig_lock) -> morse_fifo_mutex -> fifo->mutex. */
     pthread_mutex_t morse_fifo_mutex;
@@ -3403,6 +3405,12 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     {
         int rc2;
 
+        if (rig->private_addr->passive_vfo_poll)
+        {
+            LOCK(0);
+            RETURNFUNC(-RIG_ENTARGET);
+        }
+
         // The ID-5100 cannot report its current A/B side, so an unknown side
         // cannot be restored after a targeted read.
         if (rig->caps->rig_model == RIG_MODEL_ID5100 &&
@@ -3449,6 +3457,13 @@ int HAMLIB_API rig_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
             /* Return the first error code */
             retcode = rc2;
         }
+    }
+
+    if (rig->private_addr->passive_vfo_poll && retcode == -RIG_ENTARGET)
+    {
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(retcode);
     }
 
     if (independent && retcode != RIG_OK)
@@ -3955,6 +3970,12 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     {
         int rc2;
 
+        if (rig->private_addr->passive_vfo_poll)
+        {
+            LOCK(0);
+            RETURNFUNC(-RIG_ENTARGET);
+        }
+
         if (!caps->set_vfo)
         {
             ELAPSED2;
@@ -4008,7 +4029,7 @@ int HAMLIB_API rig_get_mode(RIG *rig,
     {
         rig_set_cache_mode(rig, vfo, *mode, *width);
     }
-    else
+    else if (!(rig->private_addr->passive_vfo_poll && retcode == -RIG_ENTARGET))
     {
         rig_invalidate_cache_mode(rig, vfo);
     }
@@ -4262,6 +4283,11 @@ int HAMLIB_API rig_set_vfo(RIG *rig, vfo_t vfo)
     }
 
     LOCK(1);
+    if (rig->private_addr->passive_vfo_poll)
+    {
+        LOCK(0);
+        RETURNFUNC(-RIG_ENTARGET);
+    }
     HAMLIB_TRACE;
     vfo_t vfo_save = rig_get_current_vfo_state(rig);
 
@@ -9135,9 +9161,8 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
  * \param *mode mode answer
  * \param *width bandwidth answer
  *
- *  Gets the current VFO information. The VFO can be RIG_VFO_A, RIG_VFO_B, RIG_VFO_C
- *  for VFOA, VFOB, VFOC respectively or RIG_VFO_MEM for Memory mode.
- *  Supported VFOs depends on rig capabilities.
+ *  Poll the requested VFO without selecting it. For an inactive VFO,
+ *  fields the backend cannot query directly come from that VFO's cache.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case use rigerror(return)
@@ -9147,72 +9172,96 @@ int HAMLIB_API rig_get_rig_info(RIG *rig, char *response, int max_response_len)
 int HAMLIB_API rig_get_vfo_info(RIG *rig, vfo_t vfo, freq_t *freq,
                                 rmode_t *mode, pbwidth_t *width, split_t *split, int *satmode)
 {
-    int retval;
-    struct rig_cache_snapshot snapshot;
-    struct rig_cache_routing_snapshot routing;
-
-    rig_debug(RIG_DEBUG_VERBOSE, "%s called vfo=%s\n", __func__, rig_strvfo(vfo));
-
-    if (CHECK_RIG_ARG(rig))
+    if (CHECK_RIG_ARG(rig) || !freq || !mode || !width || !split || !satmode)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
         return -RIG_EINVAL;
     }
 
     ELAPSED1;
     ENTERFUNC;
+    /* Keep the decision and dispatch together, including nested backend calls. */
+    LOCK(1);
+    struct rig_cache_routing_snapshot routing;
+    rig_get_cache_routing_snapshot(rig, &routing);
+    vfo = vfo_fixup_from_snapshot(rig, vfo, routing.split, &routing,
+                                  __func__, __LINE__);
+    int retval = RIG_OK;
 
-    //if (vfo == RIG_VFO_CURR) { vfo = rig_get_current_vfo_state(rig); }
-
-    vfo = vfo_fixup_current(rig, vfo);
-    // we can't use the cached values as some clients may only call this function
-    // like Log4OM which mostly does polling
-    HAMLIB_TRACE;
-    retval = rig_get_freq(rig, vfo, freq);
-
-    if (retval != RIG_OK) { RETURNFUNC(retval); }
-
-    // we will ask for other vfo mode just once if not targetable
-    int allTheTimeA = vfo & (RIG_VFO_A | RIG_VFO_CURR | RIG_VFO_MAIN_A |
-                             RIG_VFO_SUB_A);
-    int allTheTimeB = (vfo & (RIG_VFO_B | RIG_VFO_SUB))
-                      && (rig->caps->targetable_vfo & RIG_TARGETABLE_MODE);
-    rig_get_cache_snapshot(rig, &snapshot);
-    int justOnceB = (vfo & (RIG_VFO_B | RIG_VFO_SUB))
-                    && (snapshot.modeMainB == RIG_MODE_NONE);
-
-    if (allTheTimeA || allTheTimeB || justOnceB)
+    if (rig->caps->rig_model == RIG_MODEL_ID5100
+            && (routing.current_vfo == RIG_VFO_CURR || routing.current_vfo == RIG_VFO_NONE)
+            && vfo != RIG_VFO_CURR)
     {
-        HAMLIB_TRACE;
-        retval = rig_get_mode(rig, vfo, mode, width);
-
-        if (retval != RIG_OK)
-        {
-            ELAPSED2;
-            RETURNFUNC(retval);
-        }
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(-RIG_ENTARGET);
     }
-    else // we'll just us VFOA so we don't swap vfos -- freq is what's important
+
+    bool current = vfo == RIG_VFO_CURR || vfo == routing.current_vfo;
+    unsigned int targetable = rig->caps->targetable_vfo & STATE(rig)->targetable_vfo;
+
+    if ((rig->caps->rig_model == RIG_MODEL_NETRIGCTL && !STATE(rig)->vfo_opt)
+            || (RIG_BACKEND_NUM(rig->caps->rig_model) == RIG_ICOM
+                && !rig_has_independent_main_sub_vfos(rig)
+                && VFO_HAS_MAIN_SUB_A_B_ONLY
+                && (vfo == RIG_VFO_SUB || vfo == RIG_VFO_SUB_A
+                    || vfo == RIG_VFO_SUB_B)))
     {
-        *mode = snapshot.modeMainA;
-        *width = snapshot.widthMainA;
+        targetable = 0;
+    }
+
+    bool get_freq = current || (targetable & RIG_TARGETABLE_FREQ);
+    bool get_mode = current || (targetable & RIG_TARGETABLE_MODE);
+    int freq_ms, mode_ms, width_ms;
+    *freq = 0;
+    *mode = RIG_MODE_NONE;
+    *width = 0;
+    int cache_status = rig_get_cache(rig, vfo, freq, &freq_ms, mode, &mode_ms,
+                                     width, &width_ms);
+    if (cache_status != RIG_OK && (!get_freq || !get_mode))
+    {
+        LOCK(0);
+        ELAPSED2;
+        RETURNFUNC(cache_status);
+    }
+
+    freq_t cached_freq = *freq;
+    rmode_t cached_mode = *mode;
+    pbwidth_t cached_width = *width;
+    ++rig->private_addr->passive_vfo_poll;
+
+    if (get_freq)
+    {
+        retval = rig_get_freq(rig, vfo, freq);
+        if (retval == -RIG_ENTARGET)
+        {
+            *freq = cached_freq;
+            retval = cache_status;
+        }
+        if (retval != RIG_OK) { goto done; }
+    }
+
+    if (get_mode)
+    {
+        retval = rig_get_mode(rig, vfo, mode, width);
+        if (retval == -RIG_ENTARGET)
+        {
+            *mode = cached_mode;
+            *width = cached_width;
+            retval = cache_status;
+        }
+        if (retval != RIG_OK) { goto done; }
     }
 
     rig_get_cache_routing_snapshot(rig, &routing);
     *satmode = routing.satmode;
-    // we should only need to ask for VFO_CURR to minimize display swapping
-    HAMLIB_TRACE;
     vfo_t tx_vfo;
     retval = rig_get_split_vfo(rig, RIG_VFO_CURR, split, &tx_vfo);
 
-    if (retval != RIG_OK)
-    {
-        ELAPSED2;
-        RETURNFUNC(retval);
-    }
-
+done:
+    --rig->private_addr->passive_vfo_poll;
+    LOCK(0);
     ELAPSED2;
-    RETURNFUNC(RIG_OK);
+    RETURNFUNC(retval);
 }
 
 /**
