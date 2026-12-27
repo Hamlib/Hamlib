@@ -2824,11 +2824,26 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     curr_band = rig_get_band(rig, freq, -1);
 
     bool change_tx_band = routing.tx_vfo == vfo && curr_band != last_band;
-    if (rig->caps->rig_model == RIG_MODEL_K4 && routing.ptt)
+    bool k4 = rig->caps->rig_model == RIG_MODEL_K4
+              || rig->caps->rig_model == RIG_MODEL_K4NET;
+    if (k4 && routing.ptt)
     {
         /* Another handle can change last_band. Check the frequency of
          * this transmitter and preserve its target across unkeying. */
         vfo_t tx = routing.tx_vfo;
+        if (rig->caps->rig_model == RIG_MODEL_K4NET)
+        {
+            /* A network session can key before its first routing query. */
+            split_t split;
+            retcode = rig_get_split_vfo(rig, RIG_VFO_A, &split, &tx);
+            if (retcode != RIG_OK) { return retcode; }
+            if (tx != RIG_VFO_A && tx != RIG_VFO_B) { return -RIG_ENTARGET; }
+            if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO)
+            {
+                retcode = rig_get_vfo(rig, &vfo);
+                if (retcode != RIG_OK) { return retcode; }
+            }
+        }
         if (vfo == RIG_VFO_CURR || vfo == RIG_VFO_VFO) { vfo = routing.current_vfo; }
         if (vfo == RIG_VFO_MAIN) { vfo = RIG_VFO_A; }
         if (vfo == RIG_VFO_SUB) { vfo = RIG_VFO_B; }
@@ -2851,7 +2866,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         if (routing.ptt)
         {
             retcode = rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
-            if (rig->caps->rig_model == RIG_MODEL_K4 && retcode != RIG_OK)
+            if (k4 && retcode != RIG_OK)
             {
                 /* A retry must still require a successful release. */
                 return retcode;
