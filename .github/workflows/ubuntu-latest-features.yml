@@ -31,7 +31,7 @@ jobs:
             --with-xml-support=yes
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install dependencies on Ubuntu latest
       run: |
         sudo apt update
