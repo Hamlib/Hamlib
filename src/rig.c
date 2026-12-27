@@ -2182,6 +2182,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     if (backend_negotiates)
     {
         rig_set_current_vfo_state(rig, RIG_VFO_CURR);
+        rig_invalidate_cache_vfo(rig);
         rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_NONE, RIG_VFO_NONE);
         rig_set_cache_ptt(rig, RIG_PTT_OFF);
         rig_invalidate_cache(rig);
@@ -2743,7 +2744,7 @@ static double freq_last_two_digits(freq_t freq)
  * Only a fresh observation can make the cached value usable again. */
 static int reconcile_k4_ptt(RIG *rig)
 {
-    if (rig->caps->rig_model != RIG_MODEL_K4) { return RIG_OK; }
+    if (!rig_is_k4_family(rig)) { return RIG_OK; }
 
     struct rig_cache_routing_snapshot routing;
     rig_get_cache_routing_snapshot(rig, &routing);
@@ -2757,7 +2758,7 @@ static int reconcile_k4_ptt(RIG *rig)
  * on demand so keying and explicit A/B requests need no extra CAT traffic. */
 static int refresh_k4_current_vfo(RIG *rig, vfo_t *vfo)
 {
-    if (*vfo != RIG_VFO_CURR || rig->caps->rig_model != RIG_MODEL_K4)
+    if (*vfo != RIG_VFO_CURR || !rig_is_k4_family(rig))
     {
         return RIG_OK;
     }
@@ -2821,8 +2822,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     curr_band = rig_get_band(rig, freq, -1);
 
     bool change_tx_band = routing.tx_vfo == vfo && curr_band != last_band;
-    bool k4 = rig->caps->rig_model == RIG_MODEL_K4
-              || rig->caps->rig_model == RIG_MODEL_K4NET;
+    bool k4 = rig_is_k4_family(rig);
     if (k4 && routing.ptt)
     {
         /* Another handle can change last_band. Check the frequency of
@@ -2983,7 +2983,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (!independent && rig->caps->rig_model != RIG_MODEL_K4
+            if (!independent && !k4
                     && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
@@ -3101,7 +3101,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             rig_debug(RIG_DEBUG_TRACE, "%s: Ignoring set_freq due to VFO twiddling\n",
                       __func__);
 
-            if (rig->caps->rig_model != RIG_MODEL_K4
+            if (!k4
                     && vfo != vfo_save && vfo != RIG_VFO_CURR)
             {
                 HAMLIB_TRACE;
@@ -3183,7 +3183,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s, save=%s\n", __func__, rig_strvfo(vfo), rig_strvfo(vfo_save));
     /* K4 FA/FB writes never select a VFO. Restoring the prior emulated
      * selection would republish the transmit VFO after release. */
-    if (rig->caps->rig_model != RIG_MODEL_K4 && vfo != vfo_save && vfo != RIG_VFO_CURR
+    if (!k4 && vfo != vfo_save && vfo != RIG_VFO_CURR
             && !(independent && (caps->targetable_vfo & RIG_TARGETABLE_FREQ)))
     {
         HAMLIB_TRACE;
@@ -4421,7 +4421,7 @@ int HAMLIB_API rig_get_vfo(RIG *rig, vfo_t *vfo)
     // See comments in rig_get_freq
     use_cache = morse_busy_load(rs);
 
-    if (rig->caps->rig_model == RIG_MODEL_K4 && result_vfo == RIG_VFO_NONE)
+    if (rig_is_k4_family(rig) && result_vfo == RIG_VFO_NONE)
     {
         if (use_cache)
         {
@@ -5978,8 +5978,7 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
-    if ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
-            && caps->set_split_mode)
+    if (rig_is_k4_family(rig) && caps->set_split_mode)
     {
         retcode = routing.ptt ? RIG_OK
                   : caps->set_split_mode(rig, RIG_VFO_B, tx_mode, tx_width);
@@ -6706,8 +6705,7 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
         RETURNFUNC(retcode);
     }
 
-    if (caps->rig_model == RIG_MODEL_K4
-            || caps->rig_model == RIG_MODEL_K4NET)
+    if (rig_is_k4_family(rig))
     {
         /* K4 verifies fixed physical routing independently of its emulated VFO. */
         LOCK(1);
@@ -6930,8 +6928,7 @@ int HAMLIB_API rig_get_split_vfo(RIG *rig,
 
     if (CHECK_RIG_ARG(rig)) { return -RIG_EINVAL; }
 
-    lock_k4 = rig->caps->rig_model == RIG_MODEL_K4
-              || rig->caps->rig_model == RIG_MODEL_K4NET;
+    lock_k4 = rig_is_k4_family(rig);
 
     if (lock_k4) { rig_lock(rig, 1); }
 
@@ -7999,8 +7996,7 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     }
 
     if ((caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S
-            || caps->rig_model == RIG_MODEL_K4
-            || caps->rig_model == RIG_MODEL_K4NET)
+            || rig_is_k4_family(rig))
             && (op == RIG_OP_UP || op == RIG_OP_DOWN))
     {
         // K3 and K4 steps address A or B directly, without changing the active VFO.

@@ -1195,7 +1195,7 @@ void rig_invalidate_cache_vfo(RIG *rig)
         route_independent_cache(CACHE(rig), RIG_VFO_ALL, VALID_ALL, NULL);
     }
 
-    if (rig->caps->rig_model == RIG_MODEL_K4)
+    if (rig_is_k4_family(rig))
     {
         CACHE(rig)->observed_vfo = RIG_VFO_NONE;
     }
@@ -1220,7 +1220,7 @@ void rig_invalidate_cache_ptt(RIG *rig)
     struct rig_cache *cachep = CACHE(rig);
 
     rig_cache_lock(rig);
-    cachep->ptt_pending = rig->caps->rig_model == RIG_MODEL_K4;
+    cachep->ptt_pending = rig_is_k4_family(rig);
     elapsed_ms(&cachep->time_ptt, HAMLIB_ELAPSED_INVALIDATE);
     rig_cache_unlock(rig);
 }
