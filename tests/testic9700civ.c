@@ -701,7 +701,14 @@ static int check_satellite(RIG *rig, struct dual_peer *peer)
         return 1;
     }
 
-    return 0;
+    peer->fault = DUAL_NORMAL;
+    peer->satmode = 0;
+
+    return rig_set_vfo(rig, RIG_VFO_MAIN_B)
+           || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 1)
+           || !peer->satmode || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 0)
+           || peer->satmode || expect_frequency(rig, RIG_VFO_MAIN_A, 145300000)
+           || !peer->letter[0] || peer->band;
 }
 
 static int count_mode_event(RIG *rig, vfo_t vfo, rmode_t mode,
@@ -817,6 +824,23 @@ static int check_recovery(RIG *rig, struct dual_peer *peer)
         return 1;
     }
 
+    peer->fault = DUAL_NORMAL;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN)
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000) || peer->letter[0]
+            || expect_frequency(rig, RIG_VFO_SUB_A, 435100000) || !peer->letter[1])
+    {
+        fprintf(stderr, "Receiver restore failure lost the A/B selections\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_BAD_BAND;
+    int ret = rig_get_freq(rig, RIG_VFO_SUB_A, &freq);
+    peer->fault = DUAL_NORMAL;
+
+    if (ret != -RIG_EPROTO || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000)
+            || peer->band || peer->letter[0]) { return 1; }
+
     return 0;
 }
 
@@ -868,8 +892,199 @@ static int check_memory(RIG *rig, struct dual_peer *peer)
 
     peer->fault = DUAL_NORMAL;
 
-    return rig_get_freq(rig, RIG_VFO_MEM, &freq) != -RIG_ENAVAIL
-           || peer->freq_writes || peer->memory_selections != 3;
+    if (rig_get_freq(rig, RIG_VFO_MEM, &freq) != -RIG_ENAVAIL
+            || peer->freq_writes || peer->memory_selections != 3) { return 1; }
+
+    if (rig_set_vfo(rig, RIG_VFO_MEM)
+            || rig_vfo_op(rig, RIG_VFO_MEM, RIG_OP_XCHG) != -RIG_ENAVAIL
+            || peer->exchanges || rig_vfo_op(rig, RIG_VFO_MEM, RIG_OP_TO_VFO)
+            || peer->memory_transfers != 1) { return 1; }
+
+    peer->band = 1;
+    return rig_vfo_op(rig, RIG_VFO_MEM, RIG_OP_TO_VFO) != -RIG_ENAVAIL
+           || rig_vfo_op(rig, RIG_VFO_MEM, RIG_OP_TO_VFO) != -RIG_ENAVAIL
+           || peer->memory_transfers != 1 || peer->memory_selections != 4;
+}
+
+static int check_copy_after_open(RIG *rig, struct dual_peer *peer)
+{
+    return rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_CPY) || peer->band
+           || peer->copies[1] != 1 || peer->letter_selections
+           || peer->freq[1][1] != 435100000 || peer->mode[1][1] != S_CW
+           || peer->freq[0][1] != 145200000
+           || expect_frequency(rig, RIG_VFO_CURR, 145100000);
+}
+
+static int check_targeted_operations(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_A) || rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG)
+            || rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_CPY) || peer->band
+            || peer->copies[1] != 1 || peer->freq[1][1] != 145100000
+            || peer->mode[1][1] != S_USB
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 435200000)
+            || expect_frequency(rig, RIG_VFO_CURR, 435100000))
+    {
+        fprintf(stderr, "Copy or named read lost the exchanged Main VFO\n");
+        return 1;
+    }
+
+    peer->scanning = 1;
+
+    if (rig_scan(rig, RIG_VFO_SUB, RIG_SCAN_STOP, 0)
+            || peer->scan_stops[1] != 1 || peer->scanning || peer->band
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->band = 1;
+
+    if (rig_vfo_op(rig, RIG_VFO_MAIN_A, RIG_OP_CPY)
+            || peer->copies[0] != 1 || peer->copies[1] != 1 || !peer->band
+            || peer->freq[0][1] != 435100000 || peer->mode[0][1] != S_CW)
+    {
+        fprintf(stderr, "Copy trusted the receiver before a panel change\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_split_recovery(RIG *rig, struct dual_peer *peer)
+{
+    const vfo_t main_vfo[] = { RIG_VFO_MAIN_A, RIG_VFO_MAIN_B };
+
+    for (int rx = 0; rx < 2; rx++)
+    {
+        vfo_t tx = main_vfo[!rx];
+        rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL,
+                                 rx ? HAMLIB_CACHE_ALWAYS : 0);
+
+        if (rig_set_split_vfo(rig, main_vfo[rx], RIG_SPLIT_ON, tx)) { return 1; }
+
+        int before = peer->freq[0][rx];
+        peer->fault = DUAL_REFUSE_EXCHANGE;
+        int ret = rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG);
+        peer->fault = DUAL_NORMAL;
+
+        if (ret != -RIG_ERJCTED || peer->band
+                || expect_frequency(rig, tx, peer->freq[0][!rx])
+                || rig_set_split_freq(rig, RIG_VFO_CURR, 145550000)
+                || peer->letter[0] != rx || peer->freq[0][rx] != before
+                || peer->freq[0][!rx] != 145550000)
+        {
+            fprintf(stderr, "Refused exchange redirected the next TX write\n");
+            return 1;
+        }
+
+        peer->fault = DUAL_REFUSE_SPLIT;
+        ret = rig_set_split_vfo(rig, main_vfo[rx], RIG_SPLIT_OFF, tx);
+        peer->fault = DUAL_NORMAL;
+
+        if (ret != -RIG_ERJCTED || !peer->split
+                || expect_frequency(rig, tx, 145550000) || peer->letter[0] != rx
+                || rig_set_vfo(rig, RIG_VFO_SUB)
+                || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 0)
+                || rig_set_split_freq(rig, RIG_VFO_CURR, 145575000)
+                || !peer->split || !peer->band || peer->freq[0][rx] != before
+                || peer->freq[0][!rx] != 145575000 || rig_set_vfo(rig, RIG_VFO_MAIN))
+        {
+            fprintf(stderr, "Refusal or unchanged SATMODE lost Main split\n");
+            return 1;
+        }
+
+        split_t split;
+        vfo_t role;
+
+        if (rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG)
+                || rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &role) || split
+                || rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG)
+                || rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &role)
+                || !split || role != RIG_VFO_OTHER
+                || expect_frequency(rig, tx, 145575000)
+                || rig_set_split_freq(rig, RIG_VFO_CURR, 145600000)
+                || peer->band || peer->letter[0] != rx || peer->freq[0][rx] != before
+                || peer->freq[0][!rx] != 145600000)
+        {
+            fprintf(stderr, "Round-trip exchange redirected the next TX write\n");
+            return 1;
+        }
+
+        if (rig_set_vfo(rig, RIG_VFO_SUB)) { return 1; }
+
+        peer->fault = DUAL_DROP_SPLIT_OFF_ACK;
+        ret = rig_set_split_vfo(rig, main_vfo[rx], RIG_SPLIT_OFF, tx);
+        peer->fault = DUAL_NORMAL;
+
+        if (ret != -RIG_ETIMEOUT || peer->split || !peer->band
+                || expect_frequency(rig, tx, 145600000) || peer->letter[0] != rx
+                || !peer->band || rig_set_split_freq(rig, RIG_VFO_CURR, 145650000)
+                != -RIG_ENAVAIL || peer->freq[0][!rx] != 145600000)
+        {
+            fprintf(stderr, "Lost split-off ACK left a stale TX target\n");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int check_receiver_exchange(RIG *rig, struct dual_peer *peer)
+{
+    if (rig_set_vfo(rig, RIG_VFO_SUB_B)
+            || rig_set_split_vfo(rig, RIG_VFO_MAIN_A, RIG_SPLIT_ON, RIG_VFO_MAIN_B)
+            || rig_set_split_freq(rig, RIG_VFO_CURR, 145525000))
+    {
+        return 1;
+    }
+
+    int letters = peer->letter_selections;
+
+    if (rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG) || peer->band
+            || expect_frequency(rig, RIG_VFO_CURR, 435200000)
+            || rig_vfo_op(rig, RIG_VFO_SUB, RIG_OP_XCHG) || peer->band
+            || expect_frequency(rig, RIG_VFO_CURR, 145100000)
+            || peer->letter_selections != letters || peer->exchanges != 2)
+    {
+        fprintf(stderr, "Exchange failed to restore the receiver alone\n");
+        return 1;
+    }
+
+    if (expect_frequency(rig, RIG_VFO_MAIN_B, 145525000)
+            || peer->letter[0] || !peer->letter[1]
+            || rig_set_vfo(rig, RIG_VFO_SUB_A) || rig_set_vfo(rig, RIG_VFO_MAIN_B))
+    {
+        return 1;
+    }
+
+    peer->fault = DUAL_BAD_EXCHANGE_ACK;
+
+    if (rig_vfo_op(rig, RIG_VFO_SUB_B, RIG_OP_XCHG) != -RIG_EPROTO
+            || peer->band || peer->exchanges != 3 || !peer->letter[0]
+            || !peer->letter[1])
+    {
+        fprintf(stderr, "Malformed exchange ACK treated as a refusal\n");
+        return 1;
+    }
+
+    peer->fault = DUAL_NORMAL;
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_A) || rig_set_vfo(rig, RIG_VFO_MAIN_B))
+    {
+        return 1;
+    }
+
+    peer->fault = DUAL_DROP_EXCHANGE_ACK;
+
+    if (rig_vfo_op(rig, RIG_VFO_SUB_B, RIG_OP_XCHG) != -RIG_ETIMEOUT
+            || peer->band || peer->exchanges != 4 || !peer->letter[0]
+            || !peer->letter[1] || expect_frequency(rig, RIG_VFO_CURR, 145525000))
+    {
+        fprintf(stderr, "Lost exchange ACK restored a pre-exchange letter\n");
+        return 1;
+    }
+
+    return 0;
 }
 
 static int check_exchange(RIG *rig, struct dual_peer *peer)
@@ -881,7 +1096,7 @@ static int check_exchange(RIG *rig, struct dual_peer *peer)
             || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000)
             || rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG) != RIG_OK
             || expect_frequency(rig, RIG_VFO_CURR, 435200000)
-            || expect_frequency(rig, RIG_VFO_MAIN_B, 435200000)
+            || expect_frequency(rig, RIG_VFO_MAIN_A, 435100000)
             || expect_frequency(rig, RIG_VFO_CURR, 435200000)
             || !peer->letter[0] || peer->letter[1])
     {
@@ -894,7 +1109,7 @@ static int check_exchange(RIG *rig, struct dual_peer *peer)
             || rig_set_freq(rig, RIG_VFO_CURR, 145300000) != RIG_OK
             || peer->exchanges != 2 || peer->letter[0]
             || expect_frequency(rig, RIG_VFO_CURR, 145300000)
-            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000))
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000) || peer->letter[0])
     {
         fprintf(stderr, "Cross-band retry did not respect current VFO\n");
         return 1;
@@ -908,6 +1123,7 @@ static int check_exchange(RIG *rig, struct dual_peer *peer)
             || peer->exchanges != 2
             || rig_set_freq(rig, RIG_VFO_CURR, 435400000) != -RIG_ERJCTED
             || peer->exchanges != 4 || peer->letter[0]
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000)
             || expect_frequency(rig, RIG_VFO_CURR, 145300000))
     {
         fprintf(stderr, "Rejected tuning left the bands exchanged\n");
@@ -1139,6 +1355,14 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_relative);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_relative_recovery);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_relative_recovery);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_receiver_exchange);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_receiver_exchange);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_copy_after_open);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_copy_after_open);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_targeted_operations);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_targeted_operations);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_recovery);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_recovery);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_off);

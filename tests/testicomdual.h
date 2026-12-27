@@ -14,11 +14,15 @@ enum dual_fault
     DUAL_DROP_FREQ_ACK,
     DUAL_DROP_MODE_ACK,
     DUAL_DROP_SPLIT_ACK,
+    DUAL_DROP_SPLIT_OFF_ACK,
     DUAL_REFUSE_MODE,
     DUAL_REFUSE_MAIN,
     DUAL_DUALWATCH_OFF,
     DUAL_REFUSE_FREQ,
     DUAL_DROP_SUB_ACK,
+    DUAL_REFUSE_SPLIT,
+    DUAL_REFUSE_EXCHANGE,
+    DUAL_BAD_EXCHANGE_ACK,
     DUAL_DROP_EXCHANGE_ACK,
     DUAL_BLANK_MEMORY,
     DUAL_UNPLUGGED,
@@ -48,6 +52,9 @@ struct dual_peer
     atomic_int band_selections;
     atomic_int letter_selections;
     atomic_int exchanges;
+    atomic_int copies[2];
+    atomic_int scan_stops[2];
+    atomic_int memory_transfers;
     atomic_int freq_reads;
     atomic_int freq_writes;
     atomic_int mode_writes;

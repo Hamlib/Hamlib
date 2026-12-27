@@ -365,6 +365,9 @@ int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
                       int writing);
 void ic9700_init_vfos(RIG *rig);
 void ic9700_forget_selection(RIG *rig);
+void ic9700_invalidate_routing(RIG *rig);
+int ic9700_exchange(RIG *rig);
+int ic9700_check_memory_receiver(RIG *rig, vfo_t *active);
 int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
 int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq);

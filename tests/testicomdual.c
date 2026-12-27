@@ -86,6 +86,7 @@ static void serve(struct dual_peer *peer)
         }
     };
     struct dual_channel *channels[2] = { registers[0], registers[1] };
+    int sub_split = 0;
     struct dual_channel memory[2] =
     {
         { { 0, 0, 0x45, 0x45, 0x01 }, 0x05, 0, 0, 1 },
@@ -136,20 +137,36 @@ static void serve(struct dual_peer *peer)
                 reply[6] = peer->fault == DUAL_BAD_BAND ? 2 : band;
                 count = 3;
             }
+            else if (frame[5] == 0xa0)
+            {
+                int selected = peer->letter[band];
+                channels[band][!selected] = channels[band][selected];
+                record_registers(peer, channels);
+                peer->copies[band]++;
+                reply[4] = 0xfb;
+            }
             else if (frame[5] == 0xb0)
             {
+                if (peer->fault == DUAL_REFUSE_EXCHANGE) { break; }
+
                 struct dual_channel *main = channels[0];
+
                 int letter = peer->letter[0];
+                int split = peer->split;
                 channels[0] = channels[1];
                 channels[1] = main;
                 peer->letter[0] = peer->letter[1];
                 peer->letter[1] = letter;
+                peer->split = sub_split;
+                sub_split = split;
                 peer->exchanges++;
                 record_registers(peer, channels);
 
                 if (peer->fault == DUAL_DROP_EXCHANGE_ACK) { continue; }
 
                 reply[4] = 0xfb;
+
+                if (peer->fault == DUAL_BAD_EXCHANGE_ACK) { count = 2; }
             }
             else if (frame[5] == 0xd0 || frame[5] == 0xd1)
             {
@@ -323,10 +340,27 @@ static void serve(struct dual_peer *peer)
             reply[4] = 0xfb;
             break;
 
+        case 0x0a:
+            if (length != 6 || !peer->memory[band]) { break; }
+
+            peer->memory_transfers++;
+            reply[4] = 0xfb;
+            break;
+
+        case 0x0e:
+            if (length != 7 || frame[5]) { break; }
+
+            peer->scan_stops[band]++;
+            peer->scanning = 0;
+            reply[4] = 0xfb;
+            break;
+
         case 0x0f:
             if (length == 7 && frame[5] <= 1 && !peer->satmode)
             {
                 peer->split_writes++;
+
+                if (peer->fault == DUAL_REFUSE_SPLIT) { break; }
 
                 if (band)
                 {
@@ -339,6 +373,8 @@ static void serve(struct dual_peer *peer)
                 peer->split = frame[5];
 
                 if (peer->split && peer->fault == DUAL_DROP_SPLIT_ACK) { continue; }
+
+                if (!peer->split && peer->fault == DUAL_DROP_SPLIT_OFF_ACK) { continue; }
 
                 reply[4] = 0xfb;
             }

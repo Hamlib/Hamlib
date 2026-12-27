@@ -593,6 +593,13 @@ again2:
 
     case NAK:
         set_transaction_inactive(rig);
+
+        /* An incomplete reply cannot prove a state change was refused. */
+        if (ic9700_no_replay(rig, cmd, subcmd, payload_len))
+        {
+            RETURNFUNC(-RIG_EPROTO);
+        }
+
         RETURNFUNC(-RIG_ERJCTED);
 
     default:
@@ -603,6 +610,13 @@ again2:
     }
 
     if (frm_len < ACKFRMLEN)
+    {
+        set_transaction_inactive(rig);
+        RETURNFUNC(-RIG_EPROTO);
+    }
+
+    if (ic9700_no_replay(rig, cmd, subcmd, payload_len)
+            && buf[3] != sendbuf[2])
     {
         set_transaction_inactive(rig);
         RETURNFUNC(-RIG_EPROTO);

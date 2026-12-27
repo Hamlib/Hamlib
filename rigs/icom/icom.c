@@ -1048,7 +1048,7 @@ static void icom_satmode_fix(RIG *rig, int satmode)
 
         if (satmode != was_satmode)
         {
-            ic9700_forget_selection(rig);
+            ic9700_invalidate_routing(rig);
         }
 
         rig_debug(RIG_DEBUG_VERBOSE, "%s: toggling IC-9700 targetable for satmode=%d\n",
@@ -3069,7 +3069,7 @@ int icom_get_vfo(RIG *rig, vfo_t *vfo)
        one answering 03 and refusing 07 D2 again lacks it (IC-7800 < 3.10) */
     if (retval == -RIG_ERJCTED)
     {
-        if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
+        if (RIG_IS_IC9700) { ic9700_invalidate_routing(rig); }
 
         ack_len = sizeof(ackbuf);
 
@@ -3097,7 +3097,7 @@ int icom_get_vfo(RIG *rig, vfo_t *vfo)
 
     if (retval != RIG_OK)
     {
-        if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
+        if (RIG_IS_IC9700) { ic9700_invalidate_routing(rig); }
 
         RETURNFUNC(retval);
     }
@@ -7591,6 +7591,15 @@ int icom_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         break;
 
     case RIG_FUNC_SATMODE:
+        if (RIG_IS_IC9700)
+        {
+            /* Rewriting the current mode can disturb ordinary split state. */
+            int active;
+            retval = icom_get_func(rig, RIG_VFO_CURR, func, &active);
+
+            if (retval != RIG_OK || active == !!status) { RETURNFUNC(retval); }
+        }
+
         if (RIG_IS_IC910)
         {
             // Is the 910 the only one that uses this command?
@@ -7622,7 +7631,10 @@ int icom_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
             retval = -RIG_EPROTO;
         }
 
-        if (retval != -RIG_ERJCTED) { ic9700_forget_selection(rig); }
+        if (retval != RIG_OK && retval != -RIG_ERJCTED)
+        {
+            ic9700_invalidate_routing(rig);
+        }
     }
 
     if (retval != RIG_OK)
@@ -9062,6 +9074,14 @@ int icom_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
 
     ENTERFUNC;
 
+    if (RIG_IS_IC9700 && vfo == RIG_VFO_MEM)
+    {
+        vfo_t active;
+        retval = ic9700_check_memory_receiver(rig, &active);
+
+        if (retval != RIG_OK) { RETURNFUNC(retval); }
+    }
+
     switch (op)
     {
     case RIG_OP_CPY:
@@ -9085,6 +9105,8 @@ int icom_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         break;
 
     case RIG_OP_XCHG:
+        if (RIG_IS_IC9700) { RETURNFUNC(ic9700_exchange(rig)); }
+
         mv_cn = C_SET_VFO;
         mv_sc = S_XCHNG;
         break;
@@ -9120,11 +9142,7 @@ int icom_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     retval =
         icom_transaction(rig, mv_cn, mv_sc, mvbuf, mv_len, ackbuf, &ack_len);
 
-    if (RIG_IS_IC9700 && (op == RIG_OP_XCHG || op == RIG_OP_TOGGLE))
-    {
-        ic9700_forget_selection(rig);
-    }
-    else if (RIG_IS_IC9700) { rig_invalidate_cache(rig); }
+    if (RIG_IS_IC9700) { rig_invalidate_cache(rig); }
 
     if (retval != RIG_OK)
     {

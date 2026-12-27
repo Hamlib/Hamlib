@@ -738,14 +738,20 @@ static int select_register(RIG *rig, vfo_t vfo)
     return send_command(rig, C_SET_VFO, subcmd, NULL, 0);
 }
 
-void ic9700_forget_selection(RIG *rig)
+void ic9700_invalidate_routing(RIG *rig)
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
     priv->memory_receiver = RIG_VFO_NONE;
-    priv->selected_letter[0] = priv->selected_letter[1] = RIG_VFO_NONE;
     rig_set_current_vfo_state(rig, RIG_VFO_CURR);
     rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_CURR, RIG_VFO_CURR);
     rig_invalidate_cache(rig);
+}
+
+void ic9700_forget_selection(RIG *rig)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    priv->selected_letter[0] = priv->selected_letter[1] = RIG_VFO_NONE;
+    ic9700_invalidate_routing(rig);
 }
 
 static void check_session(RIG *rig)
@@ -756,6 +762,29 @@ static void check_session(RIG *rig)
     {
         ic9700_forget_selection(rig);
     }
+}
+
+int ic9700_exchange(RIG *rig)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    vfo_t *letter = priv->selected_letter;
+    check_session(rig);
+    int ret = send_command(rig, C_SET_VFO, S_XCHNG, NULL, 0);
+
+    if (ret == -RIG_ERJCTED) { return ret; }
+
+    /* A/B travels with the band. A lost reply leaves both assignments
+     * uncertain, and a memory selection is not an A/B recovery hint. */
+    if (ret == RIG_OK && letter[0] != RIG_VFO_MEM && letter[1] != RIG_VFO_MEM)
+    {
+        vfo_t main = letter[0];
+        letter[0] = letter[1];
+        letter[1] = main;
+        ic9700_invalidate_routing(rig);
+    }
+    else { ic9700_forget_selection(rig); }
+
+    return ret;
 }
 
 static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
@@ -788,6 +817,17 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
     receiver = receiver_of(vfo);
     letter = letter_of(vfo);
 
+    if (receiver)
+    {
+        ret = select_register(rig, receiver);
+
+        if (ret != RIG_OK)
+        {
+            ic9700_invalidate_routing(rig);
+            return ret;
+        }
+    }
+
     if (vfo == RIG_VFO_MEM || vfo == RIG_VFO_VFO)
     {
         ret = icom_get_vfo(rig, &receiver);
@@ -796,30 +836,48 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
 
         ret = send_command(rig, vfo == RIG_VFO_MEM ? C_SET_MEM : C_SET_VFO,
                            -1, NULL, 0);
-        priv->selected_letter[receiver == RIG_VFO_SUB] =
-            vfo == RIG_VFO_MEM ? RIG_VFO_MEM : RIG_VFO_NONE;
-    }
-    else
-    {
-        if (!receiver && !letter) { return -RIG_EINVAL; }
 
-        if (receiver) { ret = select_register(rig, receiver); }
-
-        if (ret == RIG_OK && letter)
+        if (ret == RIG_OK)
         {
-            ret = select_register(rig, letter);
-
-            /* Keep the public A/B name relative. A later operation must
-             * still query the receiver before using this recovery hint. */
-            if (!receiver && ret == RIG_OK) { ret = icom_get_vfo(rig, &receiver); }
-
-            if (receiver) { priv->selected_letter[receiver == RIG_VFO_SUB] = letter; }
+            priv->selected_letter[receiver == RIG_VFO_SUB] =
+                vfo == RIG_VFO_MEM ? RIG_VFO_MEM : RIG_VFO_NONE;
         }
     }
+    else if (letter)
+    {
+        ret = select_register(rig, letter);
+
+        /* Keep the public A/B name relative. A later operation must
+         * still query the receiver before using this recovery hint. */
+        if (!receiver && ret == RIG_OK)
+        {
+            ret = icom_get_vfo(rig, &receiver);
+
+            if (ret != RIG_OK)
+            {
+                ic9700_forget_selection(rig);
+                return ret;
+            }
+        }
+
+        if (ret == RIG_OK) { priv->selected_letter[receiver == RIG_VFO_SUB] = letter; }
+    }
+    else if (!receiver) { return -RIG_EINVAL; }
 
     if (ret != RIG_OK)
     {
-        ic9700_forget_selection(rig);
+        if (!receiver && ret != -RIG_ERJCTED)
+        {
+            ic9700_forget_selection(rig);
+            return ret;
+        }
+
+        if (ret != -RIG_ERJCTED)
+        {
+            priv->selected_letter[receiver == RIG_VFO_SUB] = RIG_VFO_NONE;
+        }
+
+        ic9700_invalidate_routing(rig);
         return ret;
     }
 
@@ -872,6 +930,29 @@ static int read_frequency(RIG *rig, int cmd, int subcmd, freq_t *freq)
     return RIG_OK;
 }
 
+int ic9700_check_memory_receiver(RIG *rig, vfo_t *active)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    check_session(rig);
+
+    if (!priv->memory_receiver || rig_get_current_vfo_state(rig) != RIG_VFO_MEM)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    int ret = icom_get_vfo(rig, active);
+
+    if (ret != RIG_OK) { return ret; }
+
+    if (*active != priv->memory_receiver)
+    {
+        ic9700_invalidate_routing(rig);
+        return -RIG_ENAVAIL;
+    }
+
+    return RIG_OK;
+}
+
 /* 07 D2 identifies a receiver only. 25 and 26 address the selected and
  * unselected Main registers even when the active receiver is Sub. */
 static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
@@ -907,20 +988,9 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
     {
         freq_t unused;
 
-        if (!priv->memory_receiver || routing.current_vfo != RIG_VFO_MEM)
-        {
-            return -RIG_ENAVAIL;
-        }
-
-        ret = icom_get_vfo(rig, &active);
+        ret = ic9700_check_memory_receiver(rig, &active);
 
         if (ret != RIG_OK) { return ret; }
-
-        if (active != priv->memory_receiver)
-        {
-            ic9700_forget_selection(rig);
-            return -RIG_ENAVAIL;
-        }
 
         /* Only Main has a passive VFO exit check. A NAK is also possible
          * in Call or DR, so it cannot authorize a write or a setting. */
@@ -930,7 +1000,8 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
         if (ret == -RIG_ERJCTED) { return RIG_OK; }
 
-        ic9700_forget_selection(rig);
+        priv->selected_letter[0] = RIG_VFO_NONE;
+        ic9700_invalidate_routing(rig);
         return ret == RIG_OK ? -RIG_ENAVAIL : ret;
     }
 
@@ -1059,7 +1130,7 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
     {
         restore = select_register(rig, target->saved_letter);
         priv->selected_letter[target->target_receiver == RIG_VFO_SUB] =
-            target->saved_letter;
+            restore == RIG_OK ? target->saved_letter : RIG_VFO_NONE;
     }
 
     if (target->saved_vfo)
@@ -1073,7 +1144,7 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
     {
         rig_debug(RIG_DEBUG_ERR, "%s: transfer status %d, restore failed %d\n",
                   __func__, result, restore);
-        ic9700_forget_selection(rig);
+        ic9700_invalidate_routing(rig);
     }
 
     __atomic_sub_fetch(&priv->selecting_vfo, 1, __ATOMIC_ACQ_REL);
@@ -1561,7 +1632,7 @@ static int ic9700_set_split_vfo(RIG *rig, vfo_t rx, split_t split, vfo_t tx)
                        : S_SPLT_OFF, NULL, 0);
 
     if (ret == RIG_OK) { rig_set_split_routing_state(rig, split, rx, tx); }
-    else { ic9700_forget_selection(rig); }
+    else if (ret != -RIG_ERJCTED) { ic9700_invalidate_routing(rig); }
 
     return finish_target(rig, &target, ret);
 }
@@ -1706,7 +1777,7 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
             rig_set_split_routing_state(rig, RIG_SPLIT_OFF,
                                         RIG_VFO_MAIN, RIG_VFO_MAIN);
         }
-        else { ic9700_forget_selection(rig); }
+        else { ic9700_invalidate_routing(rig); }
     }
 
     return finish_target(rig, &target, ret);

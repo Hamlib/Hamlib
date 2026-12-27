@@ -78,6 +78,17 @@ history, the requested letter stays selected. Hamlib checks for a readable
 alternate Main VFO before accessing a Main letter. Sub has no equivalent
 check, so a letter request there can also leave memory mode.
 
+On a band exchange (`G Sub XCHG` or `G currVFO XCHG`), each band's A/B
+selection moves with it. Hamlib moves its remembered selections only after
+an acknowledgement. A refusal leaves them in place. If the reply is lost
+or malformed, Hamlib cannot tell whether the bands moved and discards both
+selections. A targeted exchange restores the original receiver without
+selecting a letter on the incoming band.
+
+Select memory mode with `V MEM` before a memory operation such as
+`G MEM TO_VFO`. If the active receiver changes, select memory mode again
+on the intended receiver before retrying.
+
 #### Split and mode changes
 
 Ordinary split transmits on Main's unselected register. A split frequency

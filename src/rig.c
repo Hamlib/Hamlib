@@ -8108,6 +8108,11 @@ vfo_op_t HAMLIB_API rig_has_vfo_op(RIG *rig, vfo_op_t op)
     return retcode;
 }
 
+static bool named_vfo_target(vfo_t vfo)
+{
+    /* MEM and VFO are mode selections, not temporary receiver targets. */
+    return vfo & (RIG_VFO_MAIN | RIG_VFO_SUB | RIG_VFO_A | RIG_VFO_B | VFO_DUAL);
+}
 
 /**
  * \brief perform Memory/VFO operations
@@ -8160,8 +8165,32 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         RETURNFUNC(retcode);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_has_independent_main_sub_vfos(rig) && vfo != RIG_VFO_CURR
+            && (op == RIG_OP_XCHG || named_vfo_target(vfo)))
+    {
+        struct rig_vfo_scope scope;
+        retcode = prepare_vfo(rig, vfo, &scope);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = caps->vfo_op(rig, vfo, op);
+
+            /* Letters move with the bands. Unless the exchange was rejected,
+             * only the original receiver can safely be restored. */
+            if (op == RIG_OP_XCHG && retcode != -RIG_ERJCTED)
+            {
+                scope.saved_letter = RIG_VFO_NONE;
+            }
+
+            retcode = finish_vfo(rig, &scope, retcode);
+        }
+
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
+    if (vfo == RIG_VFO_CURR || vfo == rig_get_current_vfo_state(rig)
+            || (vfo == RIG_VFO_MEM && rig_has_independent_main_sub_vfos(rig)))
     {
         retcode = caps->vfo_op(rig, vfo, op);
 
@@ -8282,6 +8311,21 @@ int HAMLIB_API rig_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
             || (scan != RIG_SCAN_STOP && !rig_has_scan(rig, scan)))
     {
         RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    if (scan == RIG_SCAN_STOP && rig_has_independent_main_sub_vfos(rig)
+            && named_vfo_target(vfo))
+    {
+        struct rig_vfo_scope scope;
+        retcode = prepare_vfo(rig, vfo, &scope);
+
+        if (retcode == RIG_OK)
+        {
+            retcode = caps->scan(rig, vfo, scan, ch);
+            retcode = finish_vfo(rig, &scope, retcode);
+        }
+
+        RETURNFUNC(retcode);
     }
 
     if (vfo == RIG_VFO_CURR
