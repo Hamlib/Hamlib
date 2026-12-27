@@ -161,13 +161,17 @@ static int sockaddr_ip_cmp(const struct sockaddr_storage *a,
 }
 
 
-/* Validate a subscribe/control packet against the stream's token and
- * the TCP client IP captured at stream_open.
- * Returns 0 if valid, -1 on token or IP mismatch. */
-static int validate_subscribe_packet(struct rigctld_stream *stream,
-                                     const struct rig_stream_packet_header *hdr,
-                                     const struct sockaddr_storage *from_addr)
+static int validate_client_packet(struct rigctld_stream *stream,
+                                  const struct rig_stream_packet_header *hdr,
+                                  size_t len,
+                                  const struct sockaddr_storage *from_addr)
 {
+    if (hdr->stream_id != stream->stream_id
+            || !stream_packet_valid(hdr, len, stream->type, STREAM_FROM_CLIENT))
+    {
+        return -1;
+    }
+
     /* The stream source ID is meaningful only in the published direction;
      * a client MUST send 0 (reject rather than ingest, like unknown
      * control bits). */
@@ -1168,13 +1172,9 @@ static int wait_for_subscribe(struct rigctld_stream *stream)
             continue;
         }
 
-        if (stream_packet_header_unpack(buf, (size_t)n, &hdr) < 0)
-        {
-            continue;
-        }
-
-        /* Validate token and source IP */
-        if (validate_subscribe_packet(stream, &hdr, &client_addr) < 0)
+        if (stream_packet_header_unpack(buf, (size_t)n, &hdr) < 0
+                || validate_client_packet(stream, &hdr, (size_t)n,
+                                          &client_addr) < 0)
         {
             continue;
         }
@@ -1184,15 +1184,9 @@ static int wait_for_subscribe(struct rigctld_stream *stream)
         stream->client_addr_len = addr_len;
 
         /* PING before subscribe — reply PONG, keep waiting */
-        if ((hdr.control & RIG_STREAM_CTRL_PING)
-                && hdr.stream_id == stream->stream_id)
+        if (hdr.control == RIG_STREAM_CTRL_PING)
         {
             rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_PONG);
-            continue;
-        }
-
-        if (!(hdr.control & RIG_STREAM_CTRL_SUBSCRIBE))
-        {
             continue;
         }
 
@@ -1795,6 +1789,20 @@ static void *rigctld_stream_feeder_tx(void *arg)
 
     while (stream->running)
     {
+        /* Invalid packets can keep the socket continuously readable. */
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+
+        if (rigctld_stream_timed_out(&last_activity, &ts_now,
+                                     stream->subscribe_timeout_s))
+        {
+            rig_debug(RIG_DEBUG_WARN,
+                      "%s: inactivity timeout for TX stream %d\n",
+                      __func__, stream->stream_id);
+            stream->running = 0;
+            rigctld_stream_auto_close(&g_stream_registry, stream);
+            return NULL;
+        }
+
         /* select() with 100ms timeout for graceful shutdown */
         fd_set fds;
         struct timeval tv;
@@ -1825,26 +1833,8 @@ static void *rigctld_stream_feeder_tx(void *arg)
              * asynchronously by the backend's TX thread, so drain them on the
              * idle path too — not only when a client packet arrives. */
             poll_and_emit_write_status(stream);
-
-            /* Check inactivity timeout */
-            clock_gettime(CLOCK_MONOTONIC, &ts_now);
-
-            if (rigctld_stream_timed_out(&last_activity, &ts_now,
-                                         stream->subscribe_timeout_s))
-            {
-                rig_debug(RIG_DEBUG_WARN,
-                          "%s: inactivity timeout for TX stream %d\n",
-                          __func__, stream->stream_id);
-                stream->running = 0;
-                rigctld_stream_auto_close(&g_stream_registry, stream);
-                return NULL;
-            }
-
             continue;
         }
-
-        clock_gettime(CLOCK_MONOTONIC, &ts_now);
-        last_activity = ts_now;
 
         struct sockaddr_storage from_addr;
         socklen_t from_len = sizeof(from_addr);
@@ -1860,27 +1850,14 @@ static void *rigctld_stream_feeder_tx(void *arg)
         /* Validate header */
         struct rig_stream_packet_header hdr;
 
-        if (stream_packet_header_unpack(pkt_buf, (size_t)n, &hdr) < 0)
+        if (stream_packet_header_unpack(pkt_buf, (size_t)n, &hdr) < 0
+                || validate_client_packet(stream, &hdr, (size_t)n,
+                                          &from_addr) < 0)
         {
             continue;
         }
 
-        /* Reject frames whose claimed payload exceeds the bytes received,
-         * so payload reads (metadata or data) stay within the datagram. */
-        if (hdr.payload_len > (uint16_t)(n - RIG_STREAM_HEADER_SIZE))
-        {
-            rig_debug(RIG_DEBUG_WARN,
-                      "Stream %d: payload_len %u exceeds %zd received body bytes\n",
-                      stream->stream_id, hdr.payload_len,
-                      (ssize_t)(n - RIG_STREAM_HEADER_SIZE));
-            continue;
-        }
-
-        /* Validate token and source IP */
-        if (validate_subscribe_packet(stream, &hdr, &from_addr) < 0)
-        {
-            continue;
-        }
+        clock_gettime(CLOCK_MONOTONIC, &last_activity);
 
         /* Record client address on first valid packet */
         if (!stream->client_addr_known)
@@ -1890,9 +1867,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
             stream->client_addr_known = 1;
         }
 
-        /* PING — reply with PONG, don't process as data */
-        if ((hdr.control & RIG_STREAM_CTRL_PING)
-                && hdr.stream_id == stream->stream_id)
+        if (hdr.control == RIG_STREAM_CTRL_PING)
         {
             rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_PONG);
 
@@ -1905,17 +1880,13 @@ static void *rigctld_stream_feeder_tx(void *arg)
         }
 
         /* Metadata frame — apply immediately */
-        if (hdr.control & RIG_STREAM_CTRL_METADATA)
+        if (hdr.control == RIG_STREAM_CTRL_METADATA)
         {
-            if (hdr.payload_len >= RIG_STREAM_METADATA_WIRE_SIZE)
-            {
-                struct rig_stream_metadata meta;
-                stream_metadata_unpack(pkt_buf + RIG_STREAM_HEADER_SIZE,
-                                       hdr.payload_len, &meta);
-                rig_stream_write_metadata(stream->rig,
-                                          stream->backend_stream, &meta);
-            }
-
+            struct rig_stream_metadata meta;
+            stream_metadata_unpack(pkt_buf + RIG_STREAM_HEADER_SIZE,
+                                   hdr.payload_len, &meta);
+            rig_stream_write_metadata(stream->rig, stream->backend_stream,
+                                      &meta);
             stream->packet_count++;
             continue;
         }
@@ -1968,12 +1939,11 @@ static void *rigctld_stream_feeder_tx(void *arg)
 
             /* Embedded TX burst target: the payload begins with a time
              * block carrying the target instant and SOB/EOB flags. */
-            if (hdr.control & RIG_STREAM_CTRL_TIME)
+            if (hdr.control == RIG_STREAM_CTRL_TIME)
             {
                 struct rig_stream_time_anchor blk;
 
-                if (!stream_ctrl_time_valid(hdr.control)
-                        || stream_time_block_unpack(data, data_len, &blk) != 0)
+                if (stream_time_block_unpack(data, data_len, &blk) != 0)
                 {
                     rig_debug(RIG_DEBUG_WARN,
                               "Stream %d: dropping malformed TIME packet\n",
@@ -2191,29 +2161,25 @@ static void poll_incoming_control(struct rigctld_stream *stream,
     struct rig_stream_packet_header ctrl_hdr;
 
     if (stream_packet_header_unpack(ctrl_buf, (size_t)ctrl_n, &ctrl_hdr) != 0
-            || validate_subscribe_packet(stream, &ctrl_hdr, &from_addr) != 0)
+            || validate_client_packet(stream, &ctrl_hdr, (size_t)ctrl_n,
+                                      &from_addr) != 0)
     {
         return;
     }
 
-    if ((ctrl_hdr.control & RIG_STREAM_CTRL_PING)
-            && ctrl_hdr.stream_id == stream->stream_id)
+    stream->last_subscribe = *now;
+
+    if (ctrl_hdr.control == RIG_STREAM_CTRL_PING)
     {
         rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_PONG);
-        stream->last_subscribe = *now;
     }
-    else if (ctrl_hdr.control & RIG_STREAM_CTRL_SUBSCRIBE)
+    else
     {
         /* Re-subscribe: update client address, send ACK */
         memcpy(&stream->client_addr, &from_addr, from_len);
         stream->client_addr_len = from_len;
         stream->client_addr_known = 1;
-        stream->last_subscribe = *now;
         rigctld_stream_send_control_reply(stream, RIG_STREAM_CTRL_SUBSCRIBE_ACK);
-    }
-    else
-    {
-        return;
     }
 
     /* A client of a failed stream is reminded every time it speaks, so a lost

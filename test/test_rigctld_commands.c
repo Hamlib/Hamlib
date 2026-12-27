@@ -950,10 +950,18 @@ static int send_ping_pkt(int client_sock, int server_port,
 
 static int wait_for_pong(int sock, int timeout_ms)
 {
-    for (int i = 0; i < 32; i++)
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;)
     {
-        unsigned char rbuf[256];
-        ssize_t rn = udp_recv_timeout(sock, rbuf, sizeof(rbuf), timeout_ms);
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long spent_ms = (now.tv_sec - start.tv_sec) * 1000
+                        + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (spent_ms >= timeout_ms) { return 0; }
+        unsigned char rbuf[RIG_STREAM_MAX_DATAGRAM];
+        ssize_t rn = udp_recv_timeout(sock, rbuf, sizeof(rbuf),
+                                      timeout_ms - (int)spent_ms);
 
         if (rn < RIG_STREAM_HEADER_SIZE)
         {
@@ -963,7 +971,7 @@ static int wait_for_pong(int sock, int timeout_ms)
         struct rig_stream_packet_header rhdr;
 
         if (stream_packet_header_unpack(rbuf, (size_t)rn, &rhdr) == 0
-                && (rhdr.control & RIG_STREAM_CTRL_PONG))
+                && rhdr.control == RIG_STREAM_CTRL_PONG)
         {
             return 1;
         }
@@ -7441,6 +7449,103 @@ void test_tx_ping_pong_reply(void)
 }
 
 
+static void test_tx_invalid_controls(void)
+{
+    RIG *rig = stream_test_begin();
+    char buf[1024];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_F32 48000",
+                        buf, sizeof(buf)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(buf, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    TEST_ASSERT(rig_stream_pause(rig, s->backend_stream) == RIG_OK);
+    TEST_ASSERT(rig_set_freq(rig, RIG_VFO_CURR, 14000000) == RIG_OK);
+    int client = create_client_udp_socket();
+    int other = create_client_udp_socket();
+    TEST_ASSERT(client >= 0 && other >= 0);
+
+    /* No invalid packet may establish the address for the first PONG. */
+    TEST_ASSERT(send_control_pkt(other, port, RIG_STREAM_TYPE_AUDIO_TX,
+                                 id, RIG_STREAM_CTRL_PING | 0x0100) == 0);
+    TEST_ASSERT(send_ping_pkt(client, port, RIG_STREAM_TYPE_AUDIO_TX, id) == 0);
+    TEST_CHECK(wait_for_pong(client, FEEDER_TAKEUP_MS));
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + 24] = { 0 };
+    TEST_CHECK(udp_recv_timeout(other, pkt, sizeof(pkt), 0) < 0);
+
+    struct rig_stream_packet_header hdr = { 0 };
+    stream_control_header_init(&hdr, RIG_STREAM_TYPE_AUDIO_TX, id,
+                               s->subscribe_token, 0);
+    hdr.seq = 10;
+    hdr.payload_len = 24;
+    struct rig_stream_metadata meta =
+    {
+        .field_mask = RIG_STREAM_META_VFO_FREQ, .vfo_freq = 7050000
+    };
+    stream_metadata_pack(&meta, pkt + RIG_STREAM_HEADER_SIZE);
+    const uint16_t invalid[] =
+    {
+        0x0100, 0x8000 | RIG_STREAM_CTRL_TIME,
+        RIG_STREAM_CTRL_TIME | RIG_STREAM_CTRL_METADATA,
+        RIG_STREAM_CTRL_ERROR
+    };
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+    {
+        hdr.control = invalid[i];
+        stream_packet_header_pack(&hdr, pkt);
+        TEST_ASSERT(send_data_pkt(client, port, pkt, sizeof(pkt)) == 0);
+    }
+
+    float sample = 0.5f;
+    size_t n = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX, id, 20, 0,
+                                 48000, RIG_STREAM_FMT_ID_PCM_F32, 1,
+                                 &sample, sizeof(sample));
+    TEST_ASSERT(send_data_pkt(client, port, pkt, n) == 0);
+    TEST_ASSERT(send_ping_pkt(client, port, RIG_STREAM_TYPE_AUDIO_TX, id) == 0);
+    TEST_ASSERT(wait_for_pong(client, FEEDER_TAKEUP_MS));
+    TEST_CHECK(s->gap_count == 0);
+    TEST_CHECK(s->packet_count == 1);
+    TEST_CHECK(rig_stream_get_samples_written(s->backend_stream) == 1);
+    freq_t freq;
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+    TEST_CHECK(freq == 14000000);
+    close(client);
+    close(other);
+    stream_test_end(rig);
+}
+
+static void test_tx_invalid_controls_expire(void)
+{
+    RIG *rig = stream_test_begin();
+    char buf[1024];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+    g_stream_registry.keepalive_timeout_s = 1;
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_F32 48000",
+                        buf, sizeof(buf)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(buf, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->subscribe_timeout_s == 1);
+    int client = create_client_udp_socket();
+    TEST_ASSERT(client >= 0);
+
+    /* Keep the socket readable more often than the feeder's idle poll. */
+    for (int ms = 0; ms < AUTO_CLOSE_MS && !s->auto_closed; ms += 20)
+    {
+        TEST_ASSERT(send_control_pkt(client, port, RIG_STREAM_TYPE_AUDIO_TX,
+                                     id, RIG_STREAM_CTRL_PONG) == 0);
+        hl_usleep(20000);
+    }
+
+    TEST_CHECK(s->auto_closed);
+    close(client);
+    stream_test_end(rig);
+}
+
 /* Verify TX stream auto-closes when no data arrives within timeout. */
 void test_tx_timeout_auto_close(void)
 {
@@ -7962,6 +8067,70 @@ void test_rx_ping_wrong_stream_id_ignored(void)
 }
 
 
+static void test_pong_after_queued_audio(void)
+{
+    int receiver = create_client_udp_socket();
+    int sender = create_client_udp_socket();
+    TEST_ASSERT(receiver >= 0 && sender >= 0);
+    int receive_capacity = 262144;
+    socklen_t capacity_len = sizeof(receive_capacity);
+    TEST_ASSERT(setsockopt(receiver, SOL_SOCKET, SO_RCVBUF,
+                           (const char *)&receive_capacity, sizeof(receive_capacity)) == 0);
+    TEST_ASSERT(getsockopt(receiver, SOL_SOCKET, SO_RCVBUF,
+                           (char *)&receive_capacity, &capacity_len) == 0);
+    TEST_ASSERT(receive_capacity >= 131072);
+    struct sockaddr_in address;
+    socklen_t address_len = sizeof(address);
+    TEST_ASSERT(getsockname(receiver, (struct sockaddr *)&address, &address_len) == 0);
+    int port = ntohs(address.sin_port);
+    unsigned char samples[1024] = { 0 };
+    unsigned char packet[RIG_STREAM_MAX_DATAGRAM];
+    for (int i = 0; i < 40; ++i)
+    {
+        size_t len = build_data_packet(packet, RIG_STREAM_TYPE_AUDIO_RX, 1,
+                      i, (uint64_t)i * 512, 48000, RIG_STREAM_FMT_ID_PCM_S16,
+                      1, samples, sizeof(samples));
+        TEST_ASSERT(send_data_pkt(sender, port, packet, len) == 0);
+    }
+    TEST_ASSERT(send_control_pkt(sender, port, RIG_STREAM_TYPE_AUDIO_RX,
+                                 1, RIG_STREAM_CTRL_PONG) == 0);
+    TEST_CHECK(wait_for_pong(receiver, 2000));
+    TEST_CHECK(!wait_for_pong(receiver, 10));
+    close(sender);
+    close(receiver);
+}
+
+static void test_rx_invalid_subscribe(void)
+{
+    RIG *rig = stream_test_begin();
+    char buf[1024];
+    int id, port;
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_RX PCM_S16 48000",
+                        buf, sizeof(buf)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(buf, &id, &port) == 0);
+    int client = create_client_udp_socket();
+    int other = create_client_udp_socket();
+    TEST_ASSERT(client >= 0 && other >= 0);
+    unsigned char pkt[2048];
+    uint16_t bad = RIG_STREAM_CTRL_SUBSCRIBE | 0x8000;
+    TEST_ASSERT(send_control_pkt(other, port, RIG_STREAM_TYPE_AUDIO_RX,
+                                 id, bad) == 0);
+    TEST_ASSERT(subscribe_and_await_ack(client, port, RIG_STREAM_TYPE_AUDIO_RX,
+                                        id, pkt, sizeof(pkt)) >= 0);
+    TEST_CHECK(udp_recv_timeout(other, pkt, sizeof(pkt), 0) < 0);
+
+    /* A malformed re-subscribe must leave the reply address intact. */
+    TEST_ASSERT(send_control_pkt(other, port, RIG_STREAM_TYPE_AUDIO_RX,
+                                 id, bad) == 0);
+    TEST_ASSERT(send_ping_pkt(client, port, RIG_STREAM_TYPE_AUDIO_RX, id) == 0);
+    TEST_CHECK(wait_for_pong(client, FEEDER_TAKEUP_MS));
+    TEST_CHECK(udp_recv_timeout(other, pkt, sizeof(pkt), 0) < 0);
+    close(client);
+    close(other);
+    stream_test_end(rig);
+}
+
 /* Gap 6: Verify PING before subscribe gets PONG reply. */
 void test_rx_ping_before_subscribe(void)
 {
@@ -8177,6 +8346,8 @@ TEST_LIST =
     { "rx_ping_resets_timeout",              test_rx_ping_resets_timeout },
     { "rx_resubscribe_resets_timeout",       test_rx_resubscribe_resets_timeout },
     { "rx_multicast_no_timeout",             test_rx_multicast_no_timeout },
+    { "tx_invalid_controls",                 test_tx_invalid_controls },
+    { "tx_invalid_controls_expire",          test_tx_invalid_controls_expire },
     { "tx_timeout_auto_close",               test_tx_timeout_auto_close },
     { "tx_data_resets_timeout",              test_tx_data_resets_timeout },
     { "auto_close_then_stream_close",        test_auto_close_then_stream_close },
@@ -8186,6 +8357,8 @@ TEST_LIST =
     { "close_by_client_concurrent_auto_close", test_close_by_client_concurrent_with_auto_close },
     { "rx_ping_wrong_stream_id_ignored",    test_rx_ping_wrong_stream_id_ignored },
     { "tx_ping_resets_timeout",             test_tx_ping_resets_timeout },
+    { "pong_after_queued_audio", test_pong_after_queued_audio },
+    { "rx_invalid_subscribe",               test_rx_invalid_subscribe },
     { "rx_ping_before_subscribe",           test_rx_ping_before_subscribe },
 
     /* Key=value argument parsing regression */

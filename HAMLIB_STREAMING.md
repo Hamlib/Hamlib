@@ -1269,11 +1269,13 @@ receiver **MUST** treat a reserved or unadvertised format ID as an error.
 | 0x0040 | METADATA       | either | payload is a metadata frame, not samples |
 | 0x0080 | WRITE_STATUS   | server → client | payload is a 36-byte write-status block |
 
-Bits are grouped by role: keepalive pair, handshake pair, then the
-payload-affecting bits, with each request/reply pair on adjacent bits. Bits
-**`0x0100`–`0x8000` are reserved** and MUST be sent as zero; a receiver **MUST**
-drop a control frame carrying bits it does not recognize rather than ingest it
-as data. `ERROR` tells the client that the server's backend source for the
+In v1, `control` is zero for plain data or exactly one of the values above.
+Receivers **MUST** drop packets with reserved bits (`0x0100`–`0x8000`),
+combined controls or a control in the wrong direction before processing the
+packet or updating stream state. Data, TIME and METADATA travel from the
+server on RX streams and from the client on TX streams.
+
+`ERROR` tells the client that the server's backend source for the
 stream died (see "Source failure", §4). Its payload is a **12-byte error
 block**, big-endian: `version` (u16, currently 1), reserved (u16, 0),
 `rig_error` (i32, the Hamlib code the server's read or write returned, e.g.
@@ -1411,12 +1413,8 @@ or a reserved `rig_stream_time_anchor` byte; until then all absolute time is UTC
 
 **Reserved namespaces & extension seams.** Additions use these seams so v1
 receivers keep working:
-- **Control bits `0x0100`–`0x8000`** (8 free) — new frame types / per-data-packet
-  flags. Current receivers **ignore** unknown control bits, so these are usable
-  on data frames. Earmarked (reserved, not yet defined): a front-end
-  **over-range/clip** flag, a **fragment-continues** flag (reassembly via `seq`),
-  an RTCP-style **receiver-report** frame, and a **security key-agreement** frame.
-  (`0x0080` WRITE_STATUS is now assigned; see §8.9.)
+- **Control bits `0x0100`–`0x8000`** are reserved. Senders MUST set them
+  to zero. V1 receivers drop any datagram carrying one of these bits.
 - ~~Header bytes 30–31~~ — the former reserved tail is consumed by the
   `source_id` field (offsets 26–31 shifted); no reserved header bytes remain.
   New per-packet needs use a control bit or an appended payload block.

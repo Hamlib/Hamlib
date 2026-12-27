@@ -3953,6 +3953,46 @@ void test_rx_real_gap_counts_link_loss(void)
     stream_ringbuf_destroy(&s.ringbuf);
 }
 
+static void test_rx_invalid_controls(void)
+{
+    static const uint16_t controls[] =
+    {
+        0x0100, 0x8000 | RIG_STREAM_CTRL_TIME,
+        RIG_STREAM_CTRL_METADATA | RIG_STREAM_CTRL_TIME,
+        RIG_STREAM_CTRL_PING, RIG_STREAM_CTRL_SUBSCRIBE,
+        RIG_STREAM_CTRL_WRITE_STATUS
+    };
+    struct rig_stream s;
+    struct rig_stream_net_session sess;
+    unsigned char buf[256];
+    wb_setup(&s, &sess);
+    size_t n = wb_data(buf, 0, 0, 10, &sess);
+    TEST_ASSERT(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+
+    n = wb_meta(buf, 17, 100, &sess);
+    struct rig_stream_packet_header hdr;
+    TEST_ASSERT(stream_packet_header_unpack(buf, n, &hdr) == 0);
+
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
+    {
+        TEST_CASE_("control 0x%04x", controls[i]);
+        hdr.control = controls[i];
+        stream_packet_header_pack(&hdr, buf);
+        TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == -1);
+        TEST_CHECK(sess.rx_expected_seq == 1);
+        TEST_CHECK(sess.rx_expected_timestamp == 10);
+        TEST_CHECK(!s.last_metadata.field_mask);
+        TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 20);
+    }
+
+    n = wb_data(buf, 1, 10, 10, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    TEST_CHECK(s.link_loss == 0);
+    TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 40);
+    stream_write_event_destroy(&s);
+    stream_ringbuf_destroy(&s.ringbuf);
+}
+
 /* A reserved ERROR frame must be dropped, never written as sample data,
  * and must not disturb seq accounting. */
 void test_rx_error_frame_dropped(void)
@@ -4092,20 +4132,17 @@ void test_rx_write_status_frame(void)
 
     unsigned char buf[256];
 
-    rig_stream_net_process_packet(&sess, &s, buf, wb_data(buf, 0, 0, 10, &sess));
-    size_t avail_before = stream_ringbuf_available(&s.ringbuf);
-
-    TEST_CHECK(rig_stream_net_process_packet(&sess, &s,
-               buf, wb_write_status(buf, 1, RIG_STREAM_WRITE_EVENT_OVERRUN,
-                                    4242, &sess)) == 0);
-
-    rig_stream_net_process_packet(&sess, &s, buf, wb_data(buf, 2, 10, 10, &sess));
-
-    /* No false link loss; the status frame wrote nothing to the ring. */
-    TEST_CHECK_(s.link_loss == 0, "link_loss=%u (expected 0)", s.link_loss);
-    TEST_CHECK_(stream_ringbuf_available(&s.ringbuf) == avail_before + 20,
-                "avail=%zu (expected %zu)",
-                stream_ringbuf_available(&s.ringbuf), avail_before + 20);
+    size_t n = wb_write_status(buf, 1, RIG_STREAM_WRITE_EVENT_OVERRUN,
+                               4242, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    n = wb_data(buf, 7, 4242, 10, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == -1);
+    TEST_CHECK(sess.rx_expected_seq == 2);
+    n = wb_write_status(buf, 2, RIG_STREAM_WRITE_EVENT_UNDERRUN, 4242, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    TEST_CHECK(sess.rx_expected_seq == 3);
+    TEST_CHECK(s.link_loss == 0);
+    TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 0);
 
     /* Remote overrun surfaces through the remote_* stat and the event API. */
     TEST_CHECK_(s.remote_overruns == 1, "remote_overruns=%u", s.remote_overruns);
@@ -4116,6 +4153,8 @@ void test_rx_write_status_frame(void)
     TEST_CHECK(out.event == RIG_STREAM_WRITE_EVENT_OVERRUN);
     TEST_CHECK(out.sample_index == 4242);
     TEST_CHECK(out.flags & RIG_STREAM_WRITE_STATUS_REMOTE);
+    TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == RIG_OK);
+    TEST_CHECK(out.event == RIG_STREAM_WRITE_EVENT_UNDERRUN);
     TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == -RIG_ETIMEOUT);
 
     detach_test_stream(rig, &s);
@@ -4135,6 +4174,7 @@ struct sub_server
     int port;
     int drop_first;         /* answer nothing to the first SUBSCRIBE */
     int pong_before_ack;    /* emit a PONG ahead of the ACK */
+    int invalid_first_ack;
     HAMLIB_ATOMIC int subscribes_seen;   /* the server thread writes it */
     HAMLIB_ATOMIC int stop;
     pthread_t thread;
@@ -4195,6 +4235,12 @@ static void *sub_server_thread(void *arg)
         stream_control_header_init(&rhdr, hdr.type, hdr.stream_id,
                                    hdr.subscribe_token,
                                    RIG_STREAM_CTRL_SUBSCRIBE_ACK);
+
+        if (srv->invalid_first_ack && srv->subscribes_seen == 1)
+        {
+            rhdr.control |= 0x0100;
+        }
+
         stream_packet_header_pack(&rhdr, reply);
         sendto(srv->sock, reply, sizeof(reply), 0,
                (struct sockaddr *)&from, from_len);
@@ -4321,6 +4367,21 @@ void test_subscribe_retransmits_after_loss(void)
     sub_server_stop(&srv);
 }
 
+
+static void test_subscribe_ignores_invalid_ack(void)
+{
+    struct sub_server srv = { .invalid_first_ack = 1 };
+    struct rig_stream s;
+    struct rig_stream_net_session sess;
+    TEST_ASSERT(sub_server_start(&srv) == 0);
+    TEST_ASSERT(sub_session_init(&s, &sess, srv.port) == 0);
+
+    TEST_CHECK(rig_stream_net_subscribe(&sess, &s, 3000) == 0);
+    TEST_CHECK(srv.subscribes_seen >= 2);
+
+    sub_session_cleanup(&s, &sess);
+    sub_server_stop(&srv);
+}
 
 /* An unrelated control frame arriving before the ACK must be discarded, not
  * taken as a failed handshake. */
@@ -5446,6 +5507,7 @@ TEST_LIST =
     { "rx_error_frame_dropped",         test_rx_error_frame_dropped },
     { "rx_error_frame_fails_stream",    test_rx_error_frame_fails_stream },
     { "rx_data_after_error_frame_ignored", test_rx_data_after_error_frame_ignored },
+    { "rx_invalid_controls",            test_rx_invalid_controls },
     { "rx_write_status_frame",          test_rx_write_status_frame },
     { "password_startup_and_stream_caps", test_password_startup_and_stream_caps },
     { "connection_power_refresh", test_connection_power_refresh },
@@ -5480,6 +5542,7 @@ TEST_LIST =
     { "disconnect_stream_close_serialized", test_disconnect_stream_close_serialized },
     { "stream_source_id_cli_and_derived", test_stream_source_id_cli_and_derived },
     { "subscribe_retransmits_after_loss", test_subscribe_retransmits_after_loss },
+    { "subscribe_ignores_invalid_ack", test_subscribe_ignores_invalid_ack },
     { "subscribe_ignores_non_ack_first", test_subscribe_ignores_non_ack_first },
     { NULL, NULL }
 };
