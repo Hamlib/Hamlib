@@ -2881,6 +2881,9 @@ void *HAMLIB_API rig_get_function_ptr(rig_model_t rig_model,
     case RIG_FUNCTION_SEND_VOICE_MEM:
         return caps->send_voice_mem;
 
+    case RIG_FUNCTION_STOP_VOICE_MEM:
+        return caps->stop_voice_mem;
+
     case RIG_FUNCTION_SET_BANK:
         return caps->set_bank;
 
@@ -2990,6 +2993,9 @@ uint64_t HAMLIB_API rig_get_caps_int(rig_model_t rig_model,
 
     case RIG_CAPS_HAS_GET_LEVEL:
         return caps->has_get_level;
+
+    case RIG_CAPS_HAS_SET_LEVEL:
+        return caps->has_set_level;
 
     default:
 #if 0
