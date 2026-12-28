@@ -455,6 +455,34 @@ static void test_login_slice_is_not_a_second_vfo(void)
 }
 
 
+static void test_sub_frequency_never_aliases_main(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    freq_t freq;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_SUB, &freq) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_SUB, 14230000) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    check_main(rig, RIG_SPLIT_OFF, 14100000);
+
+    smartsdr_mock_reply(&m, "slice create", "1");
+    TEST_ASSERT(rig_set_split_freq(rig, RIG_VFO_CURR, 14230000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.230000"));
+    TEST_ASSERT(rig_set_freq(rig, RIG_VFO_SUB, 14240000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.240000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 0"));
+    check_main(rig, RIG_SPLIT_ON, 14100000);
+    close_on_mock(rig, &m);
+}
+
+
 static void test_split_beside_another_station(void)
 {
     struct smartsdr_mock m;
@@ -785,6 +813,7 @@ TEST_LIST =
     { "split_freq_tunes_the_transmit_slice", test_split_freq_tunes_the_transmit_slice },
     { "login_slice_precedes_bound_receiver", test_login_slice_precedes_bound_receiver },
     { "login_slice_is_not_a_second_vfo", test_login_slice_is_not_a_second_vfo },
+    { "sub_frequency_never_aliases_main", test_sub_frequency_never_aliases_main },
     { "split_beside_another_station", test_split_beside_another_station },
     { "configured_split_beside_another_station", test_configured_split_beside_another_station },
     { "main_slice_loss_discards_split", test_main_slice_loss_discards_split },

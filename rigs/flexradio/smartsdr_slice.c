@@ -789,7 +789,7 @@ int smartsdr_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
     smartsdr_state_lock(priv);
     tx_slice = smartsdr_effective_tx_slice(priv);
 
-    if (tx_slice < 0)
+    if (tx_slice < 0 || tx_slice == priv->slicenum)
     {
         smartsdr_state_unlock(priv);
         RETURNFUNC(-RIG_ENAVAIL);
@@ -826,13 +826,10 @@ int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    smartsdr_state_lock(priv);
-    tx_slice = smartsdr_effective_tx_slice(priv);
-    smartsdr_state_unlock(priv);
+    tx_slice = smartsdr_sub_slice(rig, 0);
 
     if (tx_slice < 0)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: no transmit slice to tune\n", __func__);
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
