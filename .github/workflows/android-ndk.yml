@@ -62,7 +62,7 @@ jobs:
         make install DESTDIR=/tmp/hamlib-android-${{ matrix.target.tag }}
 
     - name: 'Upload build artifacts'
-      uses: actions/upload-artifact@v4.6.2
+      uses: actions/upload-artifact@v7
       with:
         name: hamlib-android-${{ matrix.target.tag }}
         path: /tmp/hamlib-android-${{ matrix.target.tag }}
