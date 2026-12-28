@@ -41,6 +41,7 @@ DIRECT_TESTS = \
 	testmodecompat \
 	testmorse \
 	testsmartsdrstatus \
+	testsmartsdrtune \
 	testthd7x \
 	testthd75emu \
 	testts990s \
@@ -195,7 +196,10 @@ testnewcatwidth_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
 	$(top_builddir)/rigs/yaesu/libhamlib-yaesu.la $(LDADD)
 testnetrigctl_SOURCES = testnetrigctl.c $(top_srcdir)/rigs/dummy/dummy_common.c
 testnetrigctl_LDADD = $(PTHREAD_LIBS) $(top_builddir)/rigs/dummy/libhamlib-dummy.la $(LDADD)
-testsmartsdrstatus_LDADD = $(top_builddir)/rigs/flexradio/libhamlib-flexradio.la $(LDADD)
+testsmartsdrstatus_LDADD = $(NET_LIBS) $(top_builddir)/rigs/flexradio/libhamlib-flexradio.la $(LDADD)
+testsmartsdrtune_SOURCES = testsmartsdrtune.c testicomsock.c testicomsock.h
+testsmartsdrtune_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testsmartsdrtune_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
 if TESTS_HAVE_LIBUSB
     rigtestlibusb_LDADD = $(LIBUSB_LIBS)
 endif
