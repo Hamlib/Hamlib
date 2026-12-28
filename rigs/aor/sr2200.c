@@ -374,7 +374,7 @@ int sr2200_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (!rfp)
     {
-        rig_debug(RIG_DEBUG_WARN, "NO RF in returned string in %s: '%s'\n",
+        rig_debug(RIG_DEBUG_WARN, "%s: no RF in returned string in '%s'\n",
                   __func__, freqbuf);
         return -RIG_EPROTO;
     }
@@ -533,8 +533,8 @@ int sr2200_set_vfo(RIG *rig, vfo_t vfo)
     case RIG_VFO_N(9): vfocmd = "VJ" EOM; break;
 
     default:
-        rig_debug(RIG_DEBUG_ERR, "aor_set_vfo: unsupported vfo %s\n",
-                  rig_strvfo(vfo));
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported vfo %s\n",
+                  __func__, rig_strvfo(vfo));
         return -RIG_EINVAL;
     }
 
@@ -582,8 +582,8 @@ int sr2200_get_vfo(RIG *rig, vfo_t *vfo)
     case 'J': *vfo = RIG_VFO_N(9); break;
 
     default:
-        rig_debug(RIG_DEBUG_ERR, "aor_get_vfo: unknown vfo %c\n",
-                  vfobuf[1]);
+        rig_debug(RIG_DEBUG_ERR, "%s: unknown vfo %c\n",
+                  __func__, vfobuf[1]);
         return -RIG_EINVAL;
     }
 
@@ -668,7 +668,8 @@ int sr2200_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         break;
 
     default:
-        rig_debug(RIG_DEBUG_ERR, "Unsupported aor_set_level %s\n", rig_strlevel(level));
+        rig_debug(RIG_DEBUG_ERR, "%s: Unsupported level %s\n", __func__,
+                  rig_strlevel(level));
         return -RIG_EINVAL;
     }
 
@@ -756,7 +757,7 @@ int sr2200_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         if (att > HAMLIB_MAXDBLSTSIZ || rs->attenuator[att - 1] == 0)
         {
-            rig_debug(RIG_DEBUG_ERR, "Unsupported att %s %u\n",
+            rig_debug(RIG_DEBUG_ERR, "%s: Unsupported att %u\n",
                       __func__, att);
             return -RIG_EPROTO;
         }

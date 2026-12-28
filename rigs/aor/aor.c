@@ -223,8 +223,8 @@ int aor_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     if (!rfp)
     {
-        rig_debug(RIG_DEBUG_WARN, "NO RF in returned string in aor_get_freq: '%s'\n",
-                  freqbuf);
+        rig_debug(RIG_DEBUG_WARN, "%s: no RF in returned string: '%s'\n",
+                    __func__,  freqbuf);
         return -RIG_EPROTO;
     }
 
