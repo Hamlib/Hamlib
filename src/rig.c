@@ -203,6 +203,11 @@ const char hamlib_copyright[231] = /* hamlib 1.2 ABI specifies 231 bytes */
 #define LOCK(n) if (STATE(rig)->depth == 1) { rig_debug(RIG_DEBUG_CACHE, "%s: %s\n", n?"lock":"unlock", __func__);  rig_lock(rig,n); }
 #endif
 
+static bool is_smartsdr_slice(rig_model_t model)
+{
+    return model >= RIG_MODEL_SMARTSDR_A && model <= RIG_MODEL_SMARTSDR_H;
+}
+
 static bool morse_busy_load(const struct rig_state *rs)
 {
     return __atomic_load_n(&rs->morse_busy, __ATOMIC_RELAXED);
@@ -1197,15 +1202,7 @@ int HAMLIB_API rig_open(RIG *rig)
                   rp->pathname);
         rp->type.rig = RIG_PORT_NETWORK;
 
-        if (rig->caps->rig_model == RIG_MODEL_SMARTSDR_A
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_B
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_C
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_D
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_E
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_F
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_G
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_H
-           )
+        if (is_smartsdr_slice(rig->caps->rig_model))
         {
             if (strstr(rp->pathname, "127.0.0.1"))
             {
@@ -2505,10 +2502,10 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     if (retcode == RIG_OK && caps->get_freq != NULL)
     {
 
-        // verify our freq to ensure HZ mods are seen
-        // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
-        // we'll try this all the time and if it works out OK eliminate the #else
-        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
+        /* SmartSDR can report a correction before the reply even on a
+         * 100 Hz boundary. Its getter does not send another query. */
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0
+                || is_smartsdr_slice(rs->rig_model))
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
