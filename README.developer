@@ -614,6 +614,8 @@ are available and will be used to assist in improving Hamlib.
 
          make in topdir to rebuild all
 
+    2.8a Add an entry in the NEWS file.
+
     2.9. Commit your work to your local repository. (developer access to
          Hamlib Git required for pushing to the canonical Hamlib repository
          (origin))  Provide patches to the mailing list:
@@ -672,6 +674,8 @@ are available and will be used to assist in improving Hamlib.
             $ CONFIG_HEADERS= CONFIG_LINKS= CONFIG_FILES=mybackend/Makefile ./config.status
 
             Run 'make' in topdir to rebuild all.
+
+    3.7a Add an entry in the NEWS file.
 
     3.8. Commit your work (once tests are satisfactory):
          $ git add .
