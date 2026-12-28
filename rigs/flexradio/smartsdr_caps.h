@@ -26,8 +26,9 @@
     .attenuator =     { RIG_DBLST_END, },
     .preamp =      { 14, RIG_DBLST_END, },
 
+    /* The RF dial includes radio-configured transverter bands. */
     .rx_range_list1 =  { {
-            .startf = kHz(30), .endf = MHz(54), .modes = SMARTSDR_MODES,
+            .startf = kHz(30), .endf = GHz(300), .modes = SMARTSDR_MODES,
             .low_power = -1, .high_power = -1, SMARTSDR_VFO
         },
         RIG_FRNG_END,
@@ -40,7 +41,7 @@
     },
 
     .rx_range_list2 =  { {
-            .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
+            .startf = kHz(30), .endf = GHz(300), .modes = SMARTSDR_MODES,
             .low_power = -1, .high_power = -1, SMARTSDR_VFO
         },
         RIG_FRNG_END,
