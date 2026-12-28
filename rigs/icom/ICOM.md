@@ -216,6 +216,9 @@ Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
 on the whole radio regardless of the supplied VFO. The current status
 row carries TX when Sub is active. The alternate row can identify a role
 even when reading its values would require a receiver switch.
+Satellite split writes check both satellite mode and Sub focus before
+each change. A combined write also verifies the resulting frequency,
+mode, DATA setting and requested filter on Sub.
 
 #### Memory access
 

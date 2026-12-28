@@ -2036,6 +2036,20 @@ static int write_mode(RIG *rig, struct ic9700_transfer *transfer,
                             mode == RIG_MODE_PKTAM ? RIG_MODE_AM : mode, width);
 }
 
+static bool mode_matches(const struct mode_sample *sample, rmode_t mode,
+                         pbwidth_t width, unsigned char filter)
+{
+    if (sample->mode != mode || sample->filter != filter) { return false; }
+
+    if (width <= 3 || mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM)
+    {
+        return true;
+    }
+
+    pbwidth_t expected = icom_quantize_dsp_width(mode, width);
+    return !expected || sample->width == expected;
+}
+
 static int write_named_mode(RIG *rig, struct ic9700_transfer *transfer,
                             rmode_t mode, pbwidth_t width)
 {
@@ -2059,12 +2073,7 @@ static int write_named_mode(RIG *rig, struct ic9700_transfer *transfer,
 
     if (ret != RIG_OK) { return ret; }
 
-    pbwidth_t expected = width > 3 ? icom_quantize_dsp_width(mode, width) : 0;
-
-    if (mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM) { expected = 0; }
-
-    if (buf[2] && (initial.mode != mode || initial.filter != buf[2]
-                   || (expected && initial.width != expected)))
+    if (buf[2] && !mode_matches(&initial, mode, width, buf[2]))
     {
         rig_invalidate_cache_mode(rig, transfer->scope.target_receiver);
         ret = write_mode(rig, transfer, mode, width, buf);
@@ -2080,8 +2089,7 @@ static int write_named_mode(RIG *rig, struct ic9700_transfer *transfer,
 
     if (ret != RIG_OK) { return discard_letter(rig, transfer, ret); }
 
-    if (actual.mode != mode || actual.filter != (buf[2] ? buf[2] : initial.filter)
-            || (expected && actual.width != expected))
+    if (!mode_matches(&actual, mode, width, buf[2] ? buf[2] : initial.filter))
     {
         return reject_mode_sample(rig, transfer);
     }
@@ -2325,11 +2333,70 @@ int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
     return RIG_OK;
 }
 
+static int write_satellite_split(RIG *rig, freq_t freq, rmode_t mode,
+                                 pbwidth_t width)
+{
+    struct ic9700_transfer transfer = { .reg = ACTIVE_REGISTER };
+    struct mode_sample initial, actual;
+    unsigned char buf[3];
+    bool set_mode = mode != RIG_MODE_NONE || width != RIG_PASSBAND_NOCHANGE;
+    int ret = prepare_target(rig, RIG_VFO_SUB, NULL, &transfer.scope);
+
+    /* Ordinary Sub accepts the same active-receiver commands. Check
+     * satellite mode as well as focus before each mutation. */
+    transfer.scope.check_satmode = true;
+    transfer.scope.satmode = true;
+
+    if (ret == RIG_OK && set_mode)
+    {
+        ret = sample_mode(rig, ACTIVE_REGISTER, &initial);
+
+        if (ret == RIG_OK)
+        {
+            ret = encode_mode(rig, ACTIVE_REGISTER, &mode, width, buf, &initial);
+        }
+    }
+
+    if (ret == RIG_OK && freq != RIG_FREQ_NONE)
+    {
+        ret = check_target_routing(rig, &transfer.scope);
+
+        if (ret == RIG_OK)
+        {
+            rig_set_cache_freq(rig, RIG_VFO_SUB, 0);
+            ret = write_frequency(rig, ACTIVE_REGISTER, freq);
+        }
+    }
+
+    if (ret == RIG_OK && set_mode)
+    {
+        rig_invalidate_cache_mode(rig, RIG_VFO_SUB);
+        ret = write_mode(rig, &transfer, mode, width, buf);
+
+        if (ret == RIG_OK) { ret = sample_mode(rig, ACTIVE_REGISTER, &actual); }
+
+        if (ret == RIG_OK && !mode_matches(&actual, mode, width,
+                                           buf[2] ? buf[2] : initial.filter))
+        {
+            ret = -RIG_EPROTO;
+        }
+
+        if (ret == RIG_OK && freq != RIG_FREQ_NONE)
+        {
+            freq_t after;
+            ret = read_frequency(rig, C_RD_FREQ, -1, &after);
+
+            if (ret == RIG_OK && after != trunc(freq)) { ret = -RIG_EPROTO; }
+        }
+    }
+
+    return finish_target(rig, &transfer.scope, ret);
+}
+
 static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                       rmode_t mode, pbwidth_t width)
 {
     struct rig_cache_routing_snapshot routing;
-    struct ic9700_transfer transfer = { 0 };
     unsigned char buf[3];
     split_t split;
     vfo_t active, tx;
@@ -2355,18 +2422,13 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     struct icom_priv_data *priv = STATE(rig)->priv;
 
-    if (tx != RIG_VFO_SUB && priv->selection[0].rx_uncertain) { return -RIG_ENAVAIL; }
+    if (tx == RIG_VFO_SUB) { return write_satellite_split(rig, freq, mode, width); }
 
-    transfer.reg = tx == RIG_VFO_SUB ? ACTIVE_REGISTER : MAIN_OTHER;
+    if (priv->selection[0].rx_uncertain) { return -RIG_ENAVAIL; }
 
-    if (transfer.reg == ACTIVE_REGISTER)
+    if (set_mode)
     {
-        ret = prepare_target(rig, RIG_VFO_SUB, NULL, &transfer.scope);
-    }
-
-    if (ret == RIG_OK && set_mode)
-    {
-        ret = encode_mode(rig, transfer.reg, &mode, width, buf, NULL);
+        ret = encode_mode(rig, MAIN_OTHER, &mode, width, buf, NULL);
     }
     else if (!split)
     {
@@ -2374,7 +2436,7 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
         ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &unused);
     }
 
-    if (ret != RIG_OK) { return finish_target(rig, &transfer.scope, ret); }
+    if (ret != RIG_OK) { return ret; }
 
     if (!split)
     {
@@ -2391,21 +2453,10 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (ret == RIG_OK && freq != RIG_FREQ_NONE)
     {
-        ret = check_target_routing(rig, &transfer.scope);
-
-        if (ret != RIG_OK) { return finish_target(rig, &transfer.scope, ret); }
-
-        ret = write_frequency(rig, transfer.reg, freq);
-
-        if (transfer.reg == ACTIVE_REGISTER) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
+        ret = write_frequency(rig, MAIN_OTHER, freq);
     }
 
-    if (ret == RIG_OK && set_mode)
-    {
-        ret = write_mode(rig, &transfer, mode, width, buf);
-
-        if (transfer.reg == ACTIVE_REGISTER) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
-    }
+    if (ret == RIG_OK && set_mode) { ret = write_other_mode(rig, buf); }
 
     if (!split && ret != RIG_OK)
     {
@@ -2425,5 +2476,5 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
         else { ic9700_invalidate_routing(rig); }
     }
 
-    return finish_target(rig, &transfer.scope, ret);
+    return ret;
 }

@@ -716,6 +716,46 @@ static int check_setting_exchange(RIG *rig, struct dual_peer *peer)
     return 0;
 }
 
+static int check_split_satellite_exit(RIG *rig, struct dual_peer *peer)
+{
+    const int commands[] = { C_SET_FREQ, C_SET_MODE };
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    for (int i = 0; i < 2; i++)
+    {
+        if (rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON, RIG_VFO_SUB)
+                || !peer->satmode) { return 1; }
+
+        peer->panel_after_cmd = commands[i];
+        peer->panel_events_left = 1;
+
+        if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435325000,
+                                    RIG_MODE_PKTFM, 2) != -RIG_EPROTO
+                || peer->panel_events_left || peer->satmode || peer->band
+                || peer->mode_writes != i || peer->freq[1][0] != 435100000
+                || peer->mode[1][0] != S_CW || peer->data[1][0]
+                || expect_frequency(rig, RIG_VFO_SUB, 435100000))
+        {
+            fprintf(stderr, "Satellite exit redirected split after %02x\n",
+                    commands[i]);
+            return 1;
+        }
+    }
+
+    if (rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON, RIG_VFO_SUB))
+    {
+        return 1;
+    }
+
+    peer->fault = DUAL_IGNORE_DSP;
+    int ret = rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435425000,
+                                      RIG_MODE_PKTUSB, 1800);
+    peer->fault = DUAL_NORMAL;
+    return ret != -RIG_EPROTO || peer->band || !peer->satmode
+           || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435425000,
+                                      RIG_MODE_PKTUSB, 1800) || peer->band;
+}
+
 static int check_split_errors(RIG *rig, struct dual_peer *peer)
 {
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
@@ -2561,6 +2601,8 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_recovery);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_setting_exchange);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_setting_exchange);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_satellite_exit);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_satellite_exit);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_off);
