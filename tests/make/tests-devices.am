@@ -32,6 +32,12 @@ testsmartsdrstatus_CPPFLAGS = $(AM_CPPFLAGS) \
 testsmartsdrstatus_LDADD = $(NET_LIBS) \
 	$(top_builddir)/rigs/flexradio/libhamlib-flexradio.la $(LDADD)
 
+check_PROGRAMS += testsmartsdrtune
+TESTS += testsmartsdrtune
+testsmartsdrtune_SOURCES = testsmartsdrtune.c testicomsock.c testicomsock.h
+testsmartsdrtune_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testsmartsdrtune_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
+
 check_PROGRAMS += testtrusdx
 TESTS += testtrusdx
 
