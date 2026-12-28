@@ -483,6 +483,75 @@ static void test_sub_frequency_never_aliases_main(void)
 }
 
 
+static void test_invalid_sub_mode_does_not_create_split(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+
+    smartsdr_mock_reply(&m, "slice create", "2");
+    TEST_CHECK(rig_set_mode(rig, RIG_VFO_SUB, RIG_MODE_WFM,
+                            RIG_PASSBAND_NORMAL) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_WFM,
+                                  RIG_PASSBAND_NORMAL) == -RIG_EINVAL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    check_main(rig, RIG_SPLIT_OFF, 50200000.0);
+    close_on_mock(rig, &m);
+}
+
+
+static void test_refused_split_mode_preserves_routing(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    smartsdr_mock_reply(&m, "slice create", "1");
+    smartsdr_mock_fail(&m, "slice set 1 mode=", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_mode(rig, RIG_VFO_SUB, RIG_MODE_LSB,
+                                  RIG_PASSBAND_NORMAL) == -RIG_ERJCTED);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    check_main(rig, RIG_SPLIT_OFF, 14100000);
+
+    smartsdr_mock_fail(&m, "filt 1 ", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_freq_mode(rig, RIG_VFO_CURR, 14230000,
+                                       RIG_MODE_LSB, 2400) == -RIG_ERJCTED);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    check_main(rig, RIG_SPLIT_OFF, 14100000);
+
+    smartsdr_mock_fail(&m, "slice tune 1 ", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_freq_mode(rig, RIG_VFO_CURR, 14230000,
+                                       RIG_MODE_LSB, 2400) == -RIG_ERJCTED);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 mode="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    check_main(rig, RIG_SPLIT_OFF, 14100000);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_split_mode(rig, RIG_VFO_SUB, RIG_MODE_LSB, 2400) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "filt 1 0 2400", "slice set 1 tx=1"));
+    check_main(rig, RIG_SPLIT_ON, 14100000);
+
+    smartsdr_mock_fail(&m, "slice set 1 mode=", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_mode(rig, RIG_VFO_SUB, RIG_MODE_USB,
+                                  RIG_PASSBAND_NORMAL) == -RIG_ERJCTED);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove"));
+    TEST_ASSERT(rig_set_split_freq(rig, RIG_VFO_CURR, 14240000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.240000"));
+    close_on_mock(rig, &m);
+}
+
+
 static void test_split_beside_another_station(void)
 {
     struct smartsdr_mock m;
@@ -814,6 +883,8 @@ TEST_LIST =
     { "login_slice_precedes_bound_receiver", test_login_slice_precedes_bound_receiver },
     { "login_slice_is_not_a_second_vfo", test_login_slice_is_not_a_second_vfo },
     { "sub_frequency_never_aliases_main", test_sub_frequency_never_aliases_main },
+    { "invalid_sub_mode_does_not_create_split", test_invalid_sub_mode_does_not_create_split },
+    { "refused_split_mode_preserves_routing", test_refused_split_mode_preserves_routing },
     { "split_beside_another_station", test_split_beside_another_station },
     { "configured_split_beside_another_station", test_configured_split_beside_another_station },
     { "main_slice_loss_discards_split", test_main_slice_loss_discards_split },

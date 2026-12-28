@@ -4871,6 +4871,24 @@ static bool rig_is_smartsdr(const struct rig_caps *caps)
            && caps->rig_model <= RIG_MODEL_SMARTSDR;
 }
 
+/* Let the backend prepare a new slice before transferring TX. Enabling
+ * split first would leave TX there on a frequency or mode refusal. */
+static int prepare_smartsdr_split(RIG *rig, vfo_t rx, const freq_t *freq,
+                                   rmode_t mode, pbwidth_t width)
+{
+    int ret = freq ? rig->caps->set_split_freq_mode(rig, RIG_VFO_SUB, *freq, mode, width)
+              : rig->caps->set_split_mode(rig, RIG_VFO_SUB, mode, width);
+    if (ret != RIG_OK) { return ret; }
+
+    ret = rig_set_split_vfo(rig, rx, RIG_SPLIT_ON, RIG_VFO_SUB);
+    if (ret == RIG_OK)
+    {
+        if (freq) { rig_set_cache_freq(rig, RIG_VFO_SUB, *freq); }
+        rig_set_cache_mode(rig, RIG_VFO_SUB, mode, width);
+    }
+    return ret;
+}
+
 static bool rig_has_fixed_k3_split(const struct rig_caps *caps)
 {
     return caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S;
@@ -5319,6 +5337,14 @@ int HAMLIB_API rig_set_split_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
+    if (rig_is_smartsdr(caps) && caps->set_split_mode && routing.split == RIG_SPLIT_OFF
+            && routing.ptt == RIG_PTT_OFF && tx_mode != RIG_MODE_NONE)
+    {
+        retcode = prepare_smartsdr_split(rig, routing.current_vfo, NULL, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     if (caps->rig_model == RIG_MODEL_K4 && caps->set_split_mode)
     {
         retcode = routing.ptt ? RIG_OK
@@ -5744,6 +5770,15 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
     caps = rig->caps;
     rig_get_cache_routing_snapshot(rig, &routing);
 
+    if (rig_is_smartsdr(caps) && caps->set_split_freq_mode
+            && routing.split == RIG_SPLIT_OFF && routing.ptt == RIG_PTT_OFF
+            && tx_mode != RIG_MODE_NONE)
+    {
+        retcode = prepare_smartsdr_split(rig, routing.current_vfo, &tx_freq, tx_mode, tx_width);
+        ELAPSED2;
+        RETURNFUNC(retcode);
+    }
+
     if ((rig_has_fixed_k3_split(caps) || caps->rig_model == RIG_MODEL_K4) && caps->set_split_freq_mode)
     {
         /* These rigs can address B directly before split is possible. */
@@ -5788,7 +5823,7 @@ int HAMLIB_API rig_set_split_freq_mode(RIG *rig,
               "%s: vfo=%s, tx_freq=%.0f, tx_mode=%s, tx_width=%d\n", __func__,
               rig_strvfo(vfo), tx_freq, rig_strrmode(tx_mode), (int)tx_width);
 
-    if (caps->set_split_freq_mode)
+    if (caps->set_split_freq_mode && !rig_is_smartsdr(caps))
     {
 #if 0
         freq_t tfreq;

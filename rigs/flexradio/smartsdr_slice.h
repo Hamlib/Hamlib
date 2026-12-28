@@ -88,6 +88,8 @@ extern int smartsdr_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq);
 extern int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq);
 extern int smartsdr_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode,
                                    pbwidth_t width);
+extern int smartsdr_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
+                                        rmode_t mode, pbwidth_t width);
 extern int smartsdr_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
                                    pbwidth_t *width);
 

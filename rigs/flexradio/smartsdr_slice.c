@@ -528,7 +528,17 @@ static int remove_owned_slice(RIG *rig, int *owned)
 }
 
 
-static int create_split_slice(RIG *rig)
+struct split_settings
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+};
+
+static int configure_split_slice(RIG *rig, int slice, const struct split_settings *settings);
+
+
+static int create_split_slice(RIG *rig, const struct split_settings *settings)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[128];
@@ -606,6 +616,20 @@ static int create_split_slice(RIG *rig)
         }
     }
 
+    /* Keep the original transmitter until the radio accepts the request. */
+    if (settings)
+    {
+        retval = configure_split_slice(rig, created, settings);
+        if (retval != RIG_OK)
+        {
+            if (newly_created)
+            {
+                (void)remove_owned_slice(rig, &priv->split_created_slice);
+            }
+            return retval;
+        }
+    }
+
     smartsdr_state_lock(priv);
     valid = priv->split_created_slice == created
             && priv->slices[created].incarnation == created_incarnation
@@ -664,7 +688,7 @@ int smartsdr_create_split_slice(RIG *rig)
     int retval;
 
     pthread_mutex_lock(&priv->split_mutex);
-    retval = priv->session_lost ? -RIG_EIO : create_split_slice(rig);
+    retval = priv->session_lost ? -RIG_EIO : create_split_slice(rig, NULL);
     pthread_mutex_unlock(&priv->split_mutex);
     return retval;
 }
@@ -812,26 +836,11 @@ int smartsdr_freq_in_range(RIG *rig, freq_t freq)
 }
 
 
-int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
+static int tune_slice(RIG *rig, int tx_slice, freq_t tx_freq, uint64_t incarnation)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[96];
-    int tx_slice;
     int retval;
-
-    ENTERFUNC;
-
-    if (!smartsdr_freq_in_range(rig, tx_freq))
-    {
-        RETURNFUNC(-RIG_EINVAL);
-    }
-
-    tx_slice = smartsdr_sub_slice(rig, 0);
-
-    if (tx_slice < 0)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
 
     snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1", tx_slice,
              (double)tx_freq / 1e6);
@@ -840,11 +849,42 @@ int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
     if (retval == RIG_OK)
     {
         smartsdr_state_lock(priv);
-        priv->slices[tx_slice].freq_hz = (double)tx_freq;
+        if (priv->slices[tx_slice].incarnation == incarnation)
+        {
+            priv->slices[tx_slice].freq_hz = (double)tx_freq;
+        }
+        else
+        {
+            retval = -RIG_ENAVAIL;
+        }
         smartsdr_state_unlock(priv);
     }
 
-    RETURNFUNC(retval);
+    return retval;
+}
+
+
+int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    int slice;
+    uint64_t incarnation;
+
+    ENTERFUNC;
+    if (!smartsdr_freq_in_range(rig, tx_freq))
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+    smartsdr_state_lock(priv);
+    slice = smartsdr_effective_tx_slice(priv);
+    if (slice < 0 || slice == priv->slicenum)
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+    incarnation = priv->slices[slice].incarnation;
+    smartsdr_state_unlock(priv);
+    RETURNFUNC(tune_slice(rig, slice, tx_freq, incarnation));
 }
 
 
@@ -894,7 +934,7 @@ static int set_split(RIG *rig, split_t split)
         return RIG_OK;
     }
     smartsdr_state_unlock(priv);
-    return create_split_slice(rig);
+    return create_split_slice(rig, NULL);
 }
 
 
@@ -989,24 +1029,27 @@ int smartsdr_get_vfo(RIG *rig, vfo_t *vfo)
 /* Split mode                                                          */
 /* ------------------------------------------------------------------ */
 
-int smartsdr_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+static int configure_split_slice(RIG *rig, int slice, const struct split_settings *settings)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[96];
+    rmode_t mode = settings->mode;
+    pbwidth_t width = settings->width;
     const char *name = smartsdr_mode_name(mode);
-    int slice = smartsdr_sub_slice(rig, 1);
     int retval;
+    uint64_t incarnation;
 
-    ENTERFUNC;
+    smartsdr_state_lock(priv);
+    incarnation = priv->slices[slice].incarnation;
+    smartsdr_state_unlock(priv);
 
-    if (name == NULL)
+    if (settings->freq)
     {
-        RETURNFUNC(-RIG_EINVAL);
-    }
-
-    if (slice < 0)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
+        retval = tune_slice(rig, slice, settings->freq, incarnation);
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
     }
 
     snprintf(cmd, sizeof(cmd), "slice set %d mode=%s", slice, name);
@@ -1014,12 +1057,17 @@ int smartsdr_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     if (retval != RIG_OK)
     {
-        RETURNFUNC(retval);
+        return retval;
     }
 
     /* Only this rig's own slice has its properties tracked from status, so
      * record what the transmit slice accepted, as prop_set does for ours. */
     smartsdr_state_lock(priv);
+    if (priv->slices[slice].incarnation != incarnation)
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
     priv->slices[slice].mode = mode;
     priv->slices[slice].mode_seen = 1;
     smartsdr_state_unlock(priv);
@@ -1032,13 +1080,69 @@ int smartsdr_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         if (retval == RIG_OK)
         {
             smartsdr_state_lock(priv);
+            if (priv->slices[slice].incarnation != incarnation)
+            {
+                smartsdr_state_unlock(priv);
+                return -RIG_ENAVAIL;
+            }
             priv->slices[slice].filter_lo = 0;
             priv->slices[slice].filter_hi = (int)width;
             smartsdr_state_unlock(priv);
         }
     }
 
-    RETURNFUNC(retval);
+    return retval;
+}
+
+
+static int prepare_split(RIG *rig, const struct split_settings *settings)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    int slice, retval;
+
+    if (!smartsdr_mode_name(settings->mode))
+    {
+        return -RIG_EINVAL;
+    }
+
+    pthread_mutex_lock(&priv->split_mutex);
+    smartsdr_state_lock(priv);
+    slice = priv->split_slice_override >= 0
+            ? priv->split_slice_override : smartsdr_effective_tx_slice(priv);
+    if (slice == priv->slicenum)
+    {
+        slice = -1;
+    }
+    smartsdr_state_unlock(priv);
+    if (priv->session_lost)
+    {
+        retval = -RIG_EIO;
+    }
+    else if (slice < 0)
+    {
+        retval = create_split_slice(rig, settings);
+    }
+    else
+    {
+        retval = configure_split_slice(rig, slice, settings);
+    }
+    pthread_mutex_unlock(&priv->split_mutex);
+    return retval;
+}
+
+
+int smartsdr_set_split_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    const struct split_settings settings = {0, mode, width};
+    return prepare_split(rig, &settings);
+}
+
+
+int smartsdr_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq, rmode_t mode,
+                                 pbwidth_t width)
+{
+    const struct split_settings settings = {freq, mode, width};
+    return smartsdr_freq_in_range(rig, freq) ? prepare_split(rig, &settings) : -RIG_EINVAL;
 }
 
 
