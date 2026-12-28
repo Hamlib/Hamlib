@@ -1004,9 +1004,25 @@ static int require_receive(RIG *rig)
     return ptt == RIG_PTT_OFF ? RIG_OK : -RIG_ENAVAIL;
 }
 
+/* CI-V 25/26 take a Main-relative index. Active-receiver commands
+ * omit the subcommand entirely. */
+enum ic9700_register
+{
+    ACTIVE_REGISTER = -1,
+    MAIN_SELECTED = 0,
+    MAIN_OTHER = 1
+};
+
+struct ic9700_transfer
+{
+    struct rig_vfo_scope scope;
+    enum ic9700_register reg;
+    vfo_t letter;
+};
+
 /* 07 D2 identifies a receiver only. 25 and 26 address the selected and
  * unselected Main registers even when the active receiver is Sub. */
-static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
+static int prepare_target(RIG *rig, vfo_t vfo, enum ic9700_register *reg,
                           struct rig_vfo_scope *target)
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
@@ -1016,7 +1032,7 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
     *target = (struct rig_vfo_scope) { 0 };
 
-    if (relative) { *relative = -1; }
+    if (reg) { *reg = ACTIVE_REGISTER; }
 
     check_session(rig);
 
@@ -1025,7 +1041,7 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
     /* In satellite mode A/B name receivers. Recheck before interpreting
      * letters and before using a previous satellite observation for reads. */
     if ((vfo != RIG_VFO_MAIN && vfo != RIG_VFO_SUB)
-            || (relative && rig_get_cache_satmode(rig)))
+            || (reg && rig_get_cache_satmode(rig)))
     {
         int satmode;
         ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
@@ -1045,7 +1061,7 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
         /* Only Main has a passive VFO exit check. A NAK is also possible
          * in Call or DR, so it cannot authorize a write or a setting. */
-        if (!relative || active != RIG_VFO_MAIN) { return -RIG_ENAVAIL; }
+        if (!reg || active != RIG_VFO_MAIN) { return -RIG_ENAVAIL; }
 
         ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &unused);
 
@@ -1069,9 +1085,9 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
         if (vfo & VFO_DUAL) { return -RIG_EINVAL; }
     }
-    else if (relative && vfo == RIG_VFO_MAIN)
+    else if (reg && vfo == RIG_VFO_MAIN)
     {
-        *relative = 0;
+        *reg = MAIN_SELECTED;
         return RIG_OK;
     }
 
@@ -1099,9 +1115,9 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
         {
             vfo = active == RIG_VFO_MAIN ? RIG_VFO_SUB : RIG_VFO_MAIN;
         }
-        else if (relative && active == RIG_VFO_MAIN)
+        else if (reg && active == RIG_VFO_MAIN)
         {
-            *relative = 1;
+            *reg = MAIN_OTHER;
             return RIG_OK;
         }
         else { return -RIG_ENAVAIL; }
@@ -1230,16 +1246,19 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
     }
 
 done:
+
     if (restore != RIG_OK)
     {
         rig_debug(target->message_accepted ? RIG_DEBUG_WARN : RIG_DEBUG_ERR,
                   "%s: transfer status %d, restore failed %d\n",
                   __func__, result, restore);
+
         if (target->message_accepted) { ic9700_forget_selection(rig); }
         else { ic9700_invalidate_routing(rig); }
     }
 
     __atomic_sub_fetch(&priv->selecting_vfo, 1, __ATOMIC_ACQ_REL);
+
     /* A cleanup failure must not invite resubmission of an accepted message. */
     if (target->message_accepted) { return result; }
 
@@ -1275,10 +1294,39 @@ static int prepare_satellite_main(RIG *rig, struct rig_vfo_scope *target)
     return prepare_target(rig, RIG_VFO_MAIN, NULL, target);
 }
 
+static int prepare_transfer(RIG *rig, vfo_t vfo, bool writing,
+                            struct ic9700_transfer *transfer)
+{
+    struct rig_vfo_scope *scope = &transfer->scope;
+    bool allow_passive = !writing || vfo == RIG_VFO_OTHER;
+    transfer->reg = ACTIVE_REGISTER;
+    int ret = prepare_target(rig, vfo, allow_passive ? &transfer->reg : NULL,
+                             scope);
+
+    transfer->letter = scope->satmode ? RIG_VFO_NONE : letter_of(vfo);
+
+    if (ret != RIG_OK || !writing || scope->target_receiver != RIG_VFO_MAIN)
+    {
+        return ret;
+    }
+
+    /* 25/26 00 stay on Main across receiver changes. Satellite mode
+     * rejects both commands and requires the active receiver instead. */
+    int satmode = rig_get_cache_satmode(rig);
+
+    if (vfo == RIG_VFO_MAIN)
+    {
+        ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+    }
+
+    if (!satmode) { transfer->reg = MAIN_SELECTED; }
+
+    return ret;
+}
+
 int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 {
-    int relative;
-    struct rig_vfo_scope target;
+    struct ic9700_transfer transfer;
     int ret;
 
     if (vfo == RIG_VFO_TX)
@@ -1286,22 +1334,23 @@ int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
         return read_frequency(rig, C_CTL_PTT, S_RD_TX_FREQ, freq);
     }
 
-    ret = prepare_target(rig, vfo, &relative, &target);
+    ret = prepare_transfer(rig, vfo, false, &transfer);
 
     if (ret == RIG_OK)
     {
-        ret = read_frequency(rig, relative < 0 ? C_RD_FREQ : C_SEND_SEL_FREQ,
-                             relative, freq);
+        ret = read_frequency(rig,
+                             transfer.reg == ACTIVE_REGISTER ? C_RD_FREQ : C_SEND_SEL_FREQ,
+                             transfer.reg, freq);
 
-        if (ret == -RIG_ERJCTED && relative == 0)
+        if (ret == -RIG_ERJCTED && transfer.reg == MAIN_SELECTED)
         {
-            ret = prepare_satellite_main(rig, &target);
+            ret = prepare_satellite_main(rig, &transfer.scope);
 
             if (ret == RIG_OK) { ret = read_frequency(rig, C_RD_FREQ, -1, freq); }
         }
     }
 
-    return finish_target(rig, &target, ret);
+    return finish_target(rig, &transfer.scope, ret);
 }
 
 /* 25 01 and 26 01 change register contents without selecting a letter.
@@ -1318,55 +1367,31 @@ static void invalidate_other_contents(RIG *rig)
     }
 }
 
-static int write_frequency(RIG *rig, int relative, freq_t freq)
+static int write_frequency(RIG *rig, enum ic9700_register reg, freq_t freq)
 {
     unsigned char data[5];
     to_bcd(data, freq, 10);
 
-    if (relative >= 0)
+    if (reg != ACTIVE_REGISTER)
     {
-        if (relative == 1) { invalidate_other_contents(rig); }
+        if (reg == MAIN_OTHER) { invalidate_other_contents(rig); }
 
-        return send_command(rig, C_SEND_SEL_FREQ, relative, data, sizeof(data));
+        return send_command(rig, C_SEND_SEL_FREQ, reg, data, sizeof(data));
     }
 
     return send_command(rig, C_SET_FREQ, -1, data, sizeof(data));
 }
 
-/* 25/26 00 stay on Main even if the panel switches to Sub between the
- * receiver check and the write. Satellite mode rejects both commands. */
-static int prepare_write(RIG *rig, vfo_t vfo, int *relative,
-                         struct rig_vfo_scope *target)
-{
-    *relative = -1;
-    int ret = prepare_target(rig, vfo, vfo == RIG_VFO_OTHER ? relative : NULL,
-                             target);
-
-    if (ret != RIG_OK || target->target_receiver != RIG_VFO_MAIN) { return ret; }
-
-    int satmode = rig_get_cache_satmode(rig);
-
-    if (vfo == RIG_VFO_MAIN)
-    {
-        ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
-    }
-
-    if (!satmode) { *relative = 0; }
-
-    return ret;
-}
-
 int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
-    struct rig_vfo_scope target;
-    int relative;
-    int ret = prepare_write(rig, vfo, &relative, &target);
+    struct ic9700_transfer transfer;
+    int ret = prepare_transfer(rig, vfo, true, &transfer);
 
-    if (ret == RIG_OK) { ret = check_target_routing(rig, &target); }
+    if (ret == RIG_OK) { ret = check_target_routing(rig, &transfer.scope); }
 
     if (ret == RIG_OK)
     {
-        ret = write_frequency(rig, relative, freq);
+        ret = write_frequency(rig, transfer.reg, freq);
 
         if (ret == -RIG_ERJCTED && vfo == RIG_VFO_CURR)
         {
@@ -1387,7 +1412,7 @@ int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
                 if (ret == RIG_OK)
                 {
-                    ret = write_frequency(rig, -1, freq);
+                    ret = write_frequency(rig, ACTIVE_REGISTER, freq);
 
                     if (ret != RIG_OK)
                     {
@@ -1404,22 +1429,23 @@ int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         }
     }
 
-    return finish_target(rig, &target, ret);
+    return finish_target(rig, &transfer.scope, ret);
 }
 
-static int read_mode(RIG *rig, int relative, rmode_t *mode, pbwidth_t *width,
+static int read_mode(RIG *rig, enum ic9700_register reg, rmode_t *mode,
+                     pbwidth_t *width,
                      unsigned char *filter)
 {
     unsigned char reply[MAXFRAMELEN];
     int len = sizeof(reply);
-    int cmd = relative < 0 ? C_RD_MODE : C_SEND_SEL_MODE;
-    int ret = icom_transaction(rig, cmd, relative, NULL, 0, reply, &len);
+    int cmd = reg == ACTIVE_REGISTER ? C_RD_MODE : C_SEND_SEL_MODE;
+    int ret = icom_transaction(rig, cmd, reg, NULL, 0, reply, &len);
     int data = 0;
 
     if (ret != RIG_OK) { return ret; }
 
-    if (len != (relative < 0 ? 3 : 5) || reply[0] != cmd
-            || (relative >= 0 && reply[1] != relative))
+    if (len != (reg == ACTIVE_REGISTER ? 3 : 5) || reply[0] != cmd
+            || (reg != ACTIVE_REGISTER && reply[1] != reg))
     {
         return -RIG_EPROTO;
     }
@@ -1429,7 +1455,7 @@ static int read_mode(RIG *rig, int relative, rmode_t *mode, pbwidth_t *width,
     if (*filter < 1 || *filter > 3) { return -RIG_EPROTO; }
 
     *width = *filter;
-    icom2rig_mode(rig, reply[relative < 0 ? 1 : 2], *filter, mode, width);
+    icom2rig_mode(rig, reply[reg == ACTIVE_REGISTER ? 1 : 2], *filter, mode, width);
 
     if (*mode == RIG_MODE_NONE) { return -RIG_EPROTO; }
 
@@ -1440,7 +1466,7 @@ static int read_mode(RIG *rig, int relative, rmode_t *mode, pbwidth_t *width,
     else if (*mode != RIG_MODE_FM && *mode != RIG_MODE_WFM)
     {
         /* The preset in 26 does not identify a programmable DSP width. */
-        *width = relative < 0 ? icom_get_dsp_flt(rig, *mode) : 0;
+        *width = reg == ACTIVE_REGISTER ? icom_get_dsp_flt(rig, *mode) : 0;
 
         if (*width <= 0) { *width = RIG_PASSBAND_NORMAL; }
     }
@@ -1450,7 +1476,7 @@ static int read_mode(RIG *rig, int relative, rmode_t *mode, pbwidth_t *width,
         return RIG_OK;
     }
 
-    if (relative >= 0) { data = reply[3]; }
+    if (reg != ACTIVE_REGISTER) { data = reply[3]; }
     else
     {
         len = sizeof(reply);
@@ -1520,7 +1546,8 @@ static int read_poll_routing(RIG *rig, struct rig_passive_status *status,
     status->tx = split ? RIG_VFO_OTHER : RIG_VFO_CURR;
     ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &status->other_freq);
 
-    int mode_ret = read_mode(rig, 1, &status->other_mode, &status->other_width,
+    int mode_ret = read_mode(rig, MAIN_OTHER, &status->other_mode,
+                             &status->other_width,
                              &filter);
 
     if (mode_ret != RIG_OK)
@@ -1537,27 +1564,26 @@ static int read_poll_routing(RIG *rig, struct rig_passive_status *status,
 
 int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
-    int relative;
-    struct rig_vfo_scope target;
+    struct ic9700_transfer transfer;
     unsigned char filter;
-    int ret = prepare_target(rig, vfo, &relative, &target);
+    int ret = prepare_transfer(rig, vfo, false, &transfer);
 
     if (ret == RIG_OK)
     {
-        ret = read_mode(rig, relative, mode, width, &filter);
+        ret = read_mode(rig, transfer.reg, mode, width, &filter);
 
-        if (ret == -RIG_ERJCTED && relative == 0)
+        if (ret == -RIG_ERJCTED && transfer.reg == MAIN_SELECTED)
         {
-            ret = prepare_satellite_main(rig, &target);
+            ret = prepare_satellite_main(rig, &transfer.scope);
 
-            if (ret == RIG_OK) { ret = read_mode(rig, -1, mode, width, &filter); }
+            if (ret == RIG_OK) { ret = read_mode(rig, ACTIVE_REGISTER, mode, width, &filter); }
         }
     }
 
-    return finish_target(rig, &target, ret);
+    return finish_target(rig, &transfer.scope, ret);
 }
 
-static int encode_mode(RIG *rig, int relative, rmode_t *requested,
+static int encode_mode(RIG *rig, enum ic9700_register reg, rmode_t *requested,
                        pbwidth_t width,
                        unsigned char buf[3])
 {
@@ -1570,13 +1596,13 @@ static int encode_mode(RIG *rig, int relative, rmode_t *requested,
 
     /* Stay on the selected target for all filter and data operations. A
      * frontend get_mode here could hit a different cached current VFO. */
-    ret = read_mode(rig, relative, &current, &current_width, filter);
+    ret = read_mode(rig, reg, &current, &current_width, filter);
 
     if (ret != RIG_OK) { return ret; }
 
     if (mode == RIG_MODE_NONE) { *requested = mode = current; }
 
-    if (relative != 1 && mode == current && width == RIG_PASSBAND_NOCHANGE)
+    if (reg != MAIN_OTHER && mode == current && width == RIG_PASSBAND_NOCHANGE)
     {
         *filter = 0;
         return RIG_OK;
@@ -1586,7 +1612,7 @@ static int encode_mode(RIG *rig, int relative, rmode_t *requested,
 
     if (width > 3 && ((mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM)
                       ? width != 15000 && width != 10000 && width != 7000
-                      : relative == 1 || mode == RIG_MODE_DSTAR || mode == RIG_MODE_DD))
+                      : reg == MAIN_OTHER || mode == RIG_MODE_DSTAR || mode == RIG_MODE_DD))
     {
         return -RIG_ENAVAIL;
     }
@@ -1634,7 +1660,7 @@ static int write_other_mode(RIG *rig, const unsigned char buf[3])
 }
 
 static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
-                      int relative, rmode_t mode, pbwidth_t width,
+                      enum ic9700_register reg, rmode_t mode, pbwidth_t width,
                       unsigned char buf[3])
 {
     unsigned char *filter = &buf[2];
@@ -1642,19 +1668,19 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
 
     if (!*filter) { return RIG_OK; }
 
-    if (relative == 1) { return write_other_mode(rig, buf); }
+    if (reg == MAIN_OTHER) { return write_other_mode(rig, buf); }
 
     ret = check_target_routing(rig, target);
 
     if (ret != RIG_OK) { return ret; }
 
-    ret = relative == 0 ? send_command(rig, C_SEND_SEL_MODE, 0, buf, 3)
+    ret = reg == MAIN_SELECTED ? send_command(rig, C_SEND_SEL_MODE, 0, buf, 3)
           : send_command(rig, C_SET_MODE, buf[0], filter, 1);
 
     if (ret != RIG_OK) { return ret; }
 
-    if (relative < 0 && (buf[0] == S_USB || buf[0] == S_LSB
-                         || buf[0] == S_AM || buf[0] == S_FM))
+    if (reg == ACTIVE_REGISTER && (buf[0] == S_USB || buf[0] == S_LSB
+                                   || buf[0] == S_AM || buf[0] == S_FM))
     {
         ret = check_target_routing(rig, target);
 
@@ -1682,20 +1708,19 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
 
 int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
-    struct rig_vfo_scope target;
-    int relative;
-    int ret = prepare_write(rig, vfo, &relative, &target);
+    struct ic9700_transfer transfer;
+    int ret = prepare_transfer(rig, vfo, true, &transfer);
 
     unsigned char buf[3];
 
-    if (ret == RIG_OK) { ret = encode_mode(rig, relative, &mode, width, buf); }
+    if (ret == RIG_OK) { ret = encode_mode(rig, transfer.reg, &mode, width, buf); }
 
     if (ret == RIG_OK)
     {
-        ret = write_mode(rig, &target, relative, mode, width, buf);
+        ret = write_mode(rig, &transfer.scope, transfer.reg, mode, width, buf);
     }
 
-    return finish_target(rig, &target, ret);
+    return finish_target(rig, &transfer.scope, ret);
 }
 
 /* Ordinary split uses the unselected Main register, even when the knobs
@@ -1735,7 +1760,7 @@ static int ic9700_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
 
     if (routing.satmode) { return ic9700_get_mode(rig, RIG_VFO_SUB, mode, width); }
 
-    return read_mode(rig, 1, mode, width, &filter);
+    return read_mode(rig, MAIN_OTHER, mode, width, &filter);
 }
 
 static int ic9700_set_split_vfo(RIG *rig, vfo_t rx, split_t split, vfo_t tx)
@@ -1929,16 +1954,16 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (!split && active != RIG_VFO_MAIN) { return -RIG_ENAVAIL; }
 
-    int relative = tx == RIG_VFO_SUB ? -1 : 1;
+    enum ic9700_register reg = tx == RIG_VFO_SUB ? ACTIVE_REGISTER : MAIN_OTHER;
 
-    if (relative < 0)
+    if (reg == ACTIVE_REGISTER)
     {
         ret = prepare_target(rig, RIG_VFO_SUB, NULL, &target);
     }
 
     if (ret == RIG_OK && set_mode)
     {
-        ret = encode_mode(rig, relative, &mode, width, buf);
+        ret = encode_mode(rig, reg, &mode, width, buf);
     }
     else if (!split)
     {
@@ -1967,16 +1992,16 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
         if (ret != RIG_OK) { return finish_target(rig, &target, ret); }
 
-        ret = write_frequency(rig, relative, freq);
+        ret = write_frequency(rig, reg, freq);
 
-        if (relative < 0) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
+        if (reg == ACTIVE_REGISTER) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
     }
 
     if (ret == RIG_OK && set_mode)
     {
-        ret = write_mode(rig, &target, relative, mode, width, buf);
+        ret = write_mode(rig, &target, reg, mode, width, buf);
 
-        if (relative < 0) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
+        if (reg == ACTIVE_REGISTER) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
     }
 
     if (!split && ret != RIG_OK)
