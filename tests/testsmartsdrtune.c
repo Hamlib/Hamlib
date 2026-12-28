@@ -63,10 +63,19 @@ static const struct
         "uency=7.076000\nR7|0|\nR8|5000000C|\n", -RIG_ERJCTED, 7076000
     },
     {
-        14074000, "C9|slice tune 1 14.074000 autopan=1\n",
+        70156000, "C9|slice tune 1 70.156000 autopan=1\n",
+        "S1234|slice 1 RF_freq", -RIG_ETIMEOUT, 7076000
+    },
+    /* A status that started before this tune cannot correct its frequency. */
+    {
+        14075000, "C10|slice tune 1 14.075000 autopan=1\n",
+        "uency=7.077000\nR9|0|\nR10|0|\n", RIG_OK, 14075000
+    },
+    {
+        14074000, "C11|slice tune 1 14.074000 autopan=1\n",
         "S1234|slice 1 mode=USB tx=1\nS1234|interlock state=TRANSMITTING\n"
         "S1234|radio oscillator state=tcxo\nS1234|slice 0 tx=0\n"
-        "R9|0|\n", RIG_OK, 14074000
+        "R11|0|\n", RIG_OK, 14074000
     }
 };
 
