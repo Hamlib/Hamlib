@@ -70,13 +70,44 @@ selected VFO on each receiver. In ordinary VFO mode, `VFOA` and `VFOB` refer
 to A and B on the active receiver. Use `MainA`, `MainB`, `SubA` or `SubB` to
 specify both. The radio can reject a Sub selection with Dualwatch off.
 
+Each live poll resolves a bare letter against the receiver observed on
+that attempt. In satellite mode A and B instead mean Main and Sub.
+Explicit frequency and mode reads of bare letters check the radio even
+with a warm cache. If Morse activity prevents that check, they return
+`-RIG_ENAVAIL`. Ordinary reads of `currVFO`, `Main` and `Sub` can still
+return cached values after a panel change until the cache expires.
+
+For a passive display, poll `currVFO` or use `get_rig_info`. Opening the
+radio and polling status leave the selections alone. Status uses two rows
+named `currVFO` and `otherVFO`. On Main in ordinary mode the second row
+can show the unselected Main register. On Sub its alternate is unavailable
+and neither row identifies the Main split pair. A zero RX or TX flag on
+both rows means the role could not be assigned. A frequency or width of
+zero and a mode of `None` indicate unavailable values.
+
 CI-V can identify the active receiver but cannot report its A/B letter.
-Even a read of a specific letter can stop a scan. Hamlib switches back to
-the original receiver and restores the last letter it selected there if
-known. A front-panel change can make that letter stale. With no selection
-history, the requested letter stays selected. Hamlib checks for a readable
-alternate Main VFO before accessing a Main letter. Sub has no equivalent
-check, so a letter request there can also leave memory mode.
+In satellite mode `rig_get_vfo_info` can read the active receiver by name
+without switching. Both `rig_get_vfo_info` and `rig_get_rig_info` check
+receiver and satellite mode around live reads. A live current poll also
+checks mode and width on both sides of the frequency read. A two-row
+summary rechecks the alternate register when available. If these change, Hamlib
+discards the sample and retries the entire poll once. A second detected
+change returns `-RIG_EPROTO`. If the receiver cannot be identified,
+`rig_get_rig_info` can still report the display values without caching
+them. A cached status reply requires no radio I/O.
+
+For targets that require selection, a passive poll returns the last cached
+values, if still available, even after the cache timeout. A satellite mode
+change discards values from the previous mode. A fresh `currVFO` read can
+also invalidate cached Main and Sub values that may overlap it.
+
+An explicit frequency or mode read of a specific letter can stop a scan.
+Hamlib switches back to the original receiver and restores the last letter
+it selected there if known. A front-panel change can make that letter stale.
+With no selection history, the requested letter stays selected. Hamlib
+checks for a readable alternate Main VFO before accessing a Main letter.
+Sub has no equivalent check, so a letter request there can also leave
+memory mode.
 
 On a band exchange (`G Sub XCHG` or `G currVFO XCHG`), each band's A/B
 selection moves with it. Hamlib moves its remembered selections only after
@@ -119,7 +150,9 @@ retrying. A frequency change can survive a mode failure. Hamlib tries to
 undo split activation if it enabled split for the failed operation.
 
 Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
-on the whole radio regardless of the supplied VFO.
+on the whole radio regardless of the supplied VFO. The current status
+row carries TX when Sub is active. The alternate row can identify a role
+even when reading its values would require a receiver switch.
 
 #### Memory access
 

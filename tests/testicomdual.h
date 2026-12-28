@@ -9,6 +9,7 @@ enum dual_fault
     DUAL_NORMAL,
     DUAL_BAD_BAND,
     DUAL_BAD_SAT,
+    DUAL_TUNING,
     DUAL_DUPLEX,
     DUAL_REFUSE_MODE_WRITE,
     DUAL_DROP_FREQ_ACK,
@@ -39,6 +40,13 @@ struct dual_peer
     atomic_int memory[2];
     atomic_int scanning;
     atomic_int satmode;
+    atomic_int panel_after_cmd;
+    atomic_int panel_skip;
+    atomic_int panel_events_left;
+    atomic_int switch_receiver;
+    atomic_int switch_letter;
+    atomic_int exchange_bands;
+    atomic_int fault_after_event;
     atomic_int split;
     atomic_int freq[2][2];
     atomic_int mode[2][2];

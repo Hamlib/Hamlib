@@ -3258,6 +3258,14 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 }
 
 
+/* A bare letter needs a live receiver and satellite-mode observation.
+ * Only a passive poll has already established that context. */
+static bool receiver_relative_letter(const RIG *rig, vfo_t vfo)
+{
+    return (vfo == RIG_VFO_A || vfo == RIG_VFO_B)
+           && rig_has_independent_main_sub_vfos(rig);
+}
+
 static freq_t compensate_frequency(const struct rig_state *rs, freq_t freq)
 {
     return rs->vfo_comp == 0.0 ? freq :
@@ -3372,6 +3380,10 @@ static int read_vfo_frequency(RIG *rig, vfo_t vfo, freq_t *freq,
 
     if (vfo == RIG_VFO_CURR && !independent) { vfo = curr_vfo; }
 
+    bool relative_letter = receiver_relative_letter(rig, vfo);
+
+    if (use_cache && relative_letter) { RETURNFUNC(-RIG_ENAVAIL); }
+
     // we ignore get_freq for the uplink VFO for gpredict to behave better
     if ((rs->uplink == 1 && vfo == RIG_VFO_SUB)
             || (rs->uplink == 2 && vfo == RIG_VFO_MAIN)
@@ -3444,7 +3456,8 @@ static int read_vfo_frequency(RIG *rig, vfo_t vfo, freq_t *freq,
     int wsjtx_special = last_two_digits == 55 || last_two_digits == 56;
     int rig_special = rig->caps->rig_model == RIG_MODEL_IC9100;
 
-    if (!(independent && vfo == RIG_VFO_TX) && !rig_special && !wsjtx_special
+    if (!relative_letter
+            && !(independent && vfo == RIG_VFO_TX) && !rig_special && !wsjtx_special
             && *freq != 0 && (cache_ms_freq < cache_timeout_ms
                                          || (cache_timeout_ms == HAMLIB_CACHE_ALWAYS
                                                  || rs->use_cached_freq)))
@@ -4050,14 +4063,15 @@ static int read_vfo_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
     use_cache = morse_busy_load(rs);
 
     bool complete = !independent || (*mode != RIG_MODE_NONE && *width > 0);
+    bool cacheable = !receiver_relative_letter(rig, vfo);
 
-    if (use_cache && !complete)
+    if (use_cache && (!cacheable || !complete))
     {
         ELAPSED2;
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if ((cache_timeout_ms == HAMLIB_CACHE_ALWAYS || use_cache
+    if (cacheable && (cache_timeout_ms == HAMLIB_CACHE_ALWAYS || use_cache
             || rs->use_cached_mode) && complete)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age mode=%dms, width=%dms\n",
@@ -4067,7 +4081,7 @@ static int read_vfo_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
         RETURNFUNC(RIG_OK);
     }
 
-    if ((*mode != RIG_MODE_NONE && cache_ms_mode < cache_timeout_ms)
+    if (cacheable && (*mode != RIG_MODE_NONE && cache_ms_mode < cache_timeout_ms)
             && cache_ms_width < cache_timeout_ms)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: cache hit age mode=%dms, width=%dms\n",
@@ -9404,7 +9418,51 @@ struct pending_poll
 {
     vfo_t target;
     bool freq, mode;
+    bool changed;
 };
+
+/* A letter change or band exchange need not change the receiver. Bracket
+ * frequency with mode and width so tuning alone does not spoil the poll. */
+static int read_current_poll(RIG *rig, struct rig_passive_status *status,
+                             struct pending_poll *pending, bool allow_missing_mode)
+{
+    int ret = read_vfo_mode(rig, RIG_VFO_CURR, &status->mode, &status->width,
+                            &pending->mode);
+
+    if (ret != RIG_OK)
+    {
+        if (!allow_missing_mode) { return ret; }
+
+        status->mode = RIG_MODE_NONE;
+        status->width = 0;
+    }
+
+    if (!pending->mode)
+    {
+        ret = read_vfo_frequency(rig, RIG_VFO_CURR, &status->freq, &pending->freq,
+                                 __func__);
+
+        /* Never attach a fresh field to a different cached observation. */
+        pending->changed = pending->freq && status->mode != RIG_MODE_NONE;
+        return ret;
+    }
+
+    /* Dial broadcasts can refill the cache during the first mode query.
+     * Keep both remaining reads live even when the cache never expires. */
+    ret = rig->caps->get_freq(rig, RIG_VFO_CURR, &status->freq);
+
+    if (ret != RIG_OK) { return ret; }
+
+    pending->freq = true;
+    rmode_t mode;
+    pbwidth_t width;
+    ret = rig->caps->get_mode(rig, RIG_VFO_CURR, &mode, &width);
+
+    if (ret != RIG_OK) { return ret; }
+
+    pending->changed = mode != status->mode || width != status->width;
+    return RIG_OK;
+}
 
 static int read_poll_fields(RIG *rig, vfo_t requested,
                             struct rig_passive_status *status,
@@ -9422,6 +9480,11 @@ static int read_poll_fields(RIG *rig, vfo_t requested,
                                         &routing, __func__, __LINE__);
 
     if (pending) { pending->target = vfo; }
+
+    if (pending && vfo == RIG_VFO_CURR)
+    {
+        return read_current_poll(rig, status, pending, allow_missing_mode);
+    }
 
     if (rig->caps->rig_model == RIG_MODEL_ID5100
             && (routing.current_vfo == RIG_VFO_CURR || routing.current_vfo == RIG_VFO_NONE)
@@ -9509,6 +9572,24 @@ static int read_poll_fields(RIG *rig, vfo_t requested,
     return RIG_OK;
 }
 
+static vfo_t poll_target(vfo_t requested, const struct rig_passive_status *status)
+{
+    if (requested != RIG_VFO_A && requested != RIG_VFO_B) { return requested; }
+
+    bool a = requested == RIG_VFO_A;
+
+    if (status->satmode) { return a ? RIG_VFO_MAIN : RIG_VFO_SUB; }
+
+    if (status->active == RIG_VFO_MAIN)
+    {
+        return a ? RIG_VFO_MAIN_A : RIG_VFO_MAIN_B;
+    }
+
+    if (status->active == RIG_VFO_SUB) { return a ? RIG_VFO_SUB_A : RIG_VFO_SUB_B; }
+
+    return RIG_VFO_NONE;
+}
+
 /* The API mutex excludes other callers, but the panel can change the
  * receiver or satellite mode between any two reads. Only publish fields
  * from an attempt whose routing still agrees at the end. */
@@ -9527,10 +9608,14 @@ static int poll_independent_vfos(RIG *rig, vfo_t requested, bool include_other,
 
         if (requested == RIG_VFO_CURR)
         {
-            rig_prepare_current_poll(rig, status->active, include_other);
+            rig_prepare_current_poll(rig, status->active, include_other || attempt);
         }
 
-        int ret = read_poll_fields(rig, requested, status, &pending, include_other);
+        vfo_t target = poll_target(requested, status);
+
+        if (target == RIG_VFO_NONE && requested != RIG_VFO_NONE) { return -RIG_ENAVAIL; }
+
+        int ret = read_poll_fields(rig, target, status, &pending, include_other);
 
         /* A target that became invalid may be the first evidence of a
          * transition. Never replay an unrelated transport or framing error. */
@@ -9539,6 +9624,8 @@ static int poll_independent_vfos(RIG *rig, vfo_t requested, bool include_other,
 
         /* A partial summary can report the display without identifying
          * its receiver. Do not let that sample seed the current cache. */
+        if (pending.changed) { continue; }
+
         if (!status->active)
         {
             if (pending.freq)
@@ -9556,12 +9643,18 @@ static int poll_independent_vfos(RIG *rig, vfo_t requested, bool include_other,
 
         struct rig_passive_status end = { 0 };
 
-        int check = observe(rig, &end, false);
+        bool verify_other = include_other && routing == RIG_OK
+                            && (status->other_freq || status->other_mode);
+        int check = observe(rig, &end, verify_other);
 
         if (check != RIG_OK) { return check; }
 
         if (status->satmode != end.satmode || status->active != end.active
                 || status->split != end.split) { continue; }
+
+        if (verify_other && (status->other_freq != end.other_freq
+                             || status->other_mode != end.other_mode
+                             || status->other_width != end.other_width)) { continue; }
 
         if (ret != RIG_OK) { return ret; }
 

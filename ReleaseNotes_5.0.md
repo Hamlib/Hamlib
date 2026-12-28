@@ -31,6 +31,10 @@ changes to the Application Binary Interface(ABI).
   `otherVFO` mode writes reject programmable DSP widths with
   `-RIG_ENAVAIL` before writing. Use a filter preset (1–3), the default
   or no change. FM and PKTFM also accept 15000, 10000 and 7000 Hz.
+- Parsers of `get_rig_info` must accept `currVFO` and `otherVFO` in place of
+  `VFOA` and `VFOB`. The two rows and CRC are unchanged in structure.
+  Unavailable fields can be zero or `None`. In satellite mode the current
+  row carries TX when Sub is active. See [IC-9700 targeting](rigs/icom/ICOM.md#ic-9700-main-and-sub).
 
 ### Structure renovation
 

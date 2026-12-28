@@ -19,6 +19,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "misc.h"
 #include "icom.h"
 #include "icom_defs.h"
 #include "frame.h"
@@ -567,11 +568,12 @@ static int check_split(RIG *rig, struct dual_peer *peer)
                                        RIG_MODE_FM, 9000) != -RIG_ENAVAIL
             || peer->freq_writes != 3 || peer->mode_writes != 3
             || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435300000,
-                                       RIG_MODE_USB, RIG_PASSBAND_NOCHANGE) != RIG_OK
-            || peer->freq[1][1] != 435300000 || peer->mode[1][1] != S_USB
+                                       RIG_MODE_LSB, RIG_PASSBAND_NOCHANGE) != RIG_OK
+            || peer->freq[1][1] != 435200000 || peer->mode[1][1] != S_CWR
             || peer->freq[1][0] != 435100000 || peer->mode[1][0] != S_CW
             || rig_get_split_freq_mode(rig, RIG_VFO_CURR, &freq, &mode, &width)
-            != RIG_OK || freq != 435300000 || mode != RIG_MODE_USB || peer->band)
+            != RIG_OK || freq != 435300000 || mode != RIG_MODE_LSB || peer->band
+            || !peer->letter[1])
     {
         fprintf(stderr, "Satellite split lost the selected Sub VFO\n");
         return 1;
@@ -581,7 +583,8 @@ static int check_split(RIG *rig, struct dual_peer *peer)
     peer->fault = DUAL_DROP_FREQ_ACK;
 
     return rig_set_split_freq(rig, RIG_VFO_CURR, 435310000) != -RIG_ETIMEOUT
-           || peer->freq_writes != 5 || peer->freq[1][1] != 435310000 || peer->band;
+           || peer->freq_writes != 5 || peer->band
+           || expect_frequency(rig, RIG_VFO_SUB, 435310000) || peer->band;
 }
 
 /* Satellite startup and panel changes adapted from DL2CC's PR #2431. */
@@ -595,11 +598,11 @@ static int check_satellite_open(RIG *rig, struct dual_peer *peer)
     if (rig_get_powerstat(rig, &power) != RIG_OK || power != RIG_POWER_ON
             || rig->caps->rig_open(rig) != RIG_OK || peer->band != 1
             || peer->band_selections || peer->letter_selections
-            || expect_frequency(rig, RIG_VFO_MAIN, 145100000)
-            || expect_frequency(rig, RIG_VFO_SUB, 435100000)
+            || expect_frequency(rig, RIG_VFO_MAIN, 145900000)
+            || expect_frequency(rig, RIG_VFO_SUB, 435900000)
             || rig_set_freq(rig, RIG_VFO_SUB, 435300000) != RIG_OK
             || expect_frequency(rig, RIG_VFO_SUB, 435300000)
-            || expect_frequency(rig, RIG_VFO_MAIN, 145100000)
+            || expect_frequency(rig, RIG_VFO_MAIN, 145900000)
             || peer->band != 1 || peer->sat_rejections || peer->freq_writes != 1)
     {
         fprintf(stderr, "Satellite startup or Sub tuning failed\n");
@@ -607,6 +610,368 @@ static int check_satellite_open(RIG *rig, struct dual_peer *peer)
     }
 
     return 0;
+}
+
+static int expect_poll(RIG *rig, vfo_t vfo, int satellite, freq_t frequency,
+                       rmode_t mode, pbwidth_t width)
+{
+    freq_t actual_freq = 0;
+    rmode_t actual_mode = RIG_MODE_NONE;
+    pbwidth_t actual_width = 0;
+    split_t split = RIG_SPLIT_OFF;
+    int satmode = 0;
+    int ret = rig_get_vfo_info(rig, vfo, &actual_freq, &actual_mode,
+                               &actual_width, &split, &satmode);
+
+    if (ret == RIG_OK && actual_freq == frequency && actual_mode == mode
+            && actual_width == width && satmode == satellite
+            && split == (satellite ? RIG_SPLIT_ON : RIG_SPLIT_OFF))
+    {
+        return 0;
+    }
+
+    fprintf(stderr, "%s poll returned %d, %.0f %s %ld split %d satellite %d\n",
+            rig_strvfo(vfo), ret, actual_freq, rig_strrmode(actual_mode),
+            (long)actual_width, split, satmode);
+    return 1;
+}
+
+static int check_letter_reads(RIG *rig, struct dual_peer *peer)
+{
+    static const struct
+    {
+        vfo_t letter, source;
+        int band;
+        freq_t freq;
+        rmode_t mode;
+        pbwidth_t width;
+    } cases[] =
+    {
+        { RIG_VFO_A, RIG_VFO_MAIN_A, 1, 435100000, RIG_MODE_CW, 500 },
+        { RIG_VFO_B, RIG_VFO_SUB_B, 0, 145200000, RIG_MODE_LSB, 2100 }
+    };
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int failed = 0;
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        vfo_t source = cases[i].source, letter = cases[i].letter;
+        rig_invalidate_cache(rig);
+
+        if (rig_set_vfo(rig, source) || rig_get_freq(rig, source, &freq)
+                || rig_get_mode(rig, source, &mode, &width)) { return 1; }
+
+        peer->scanning = 1;
+        int bands = peer->band_selections, letters = peer->letter_selections;
+        peer->band = cases[i].band;
+        int requests = peer->requests;
+        split_t split;
+        int satmode;
+        freq_t unused_freq;
+        rmode_t unused_mode;
+        pbwidth_t unused_width;
+        STATE(rig)->morse_busy = true;
+        failed |= rig_get_freq(rig, letter, &unused_freq) != -RIG_ENAVAIL;
+        failed |= rig_get_mode(rig, letter, &unused_mode, &unused_width) != -RIG_ENAVAIL;
+        failed |= rig_get_vfo_info(rig, letter, &unused_freq, &unused_mode,
+                                   &unused_width, &split, &satmode) != -RIG_ENAVAIL;
+        STATE(rig)->morse_busy = false;
+        failed |= peer->requests != requests;
+        failed |= expect_poll(rig, letter, 0, 0, RIG_MODE_NONE, 0);
+
+        /* The discarded attempt has a complete cache hit on the old band. */
+        peer->band = !cases[i].band;
+        failed |= expect_poll(rig, letter, 0, freq, mode, width);
+        peer->switch_receiver = 1;
+        peer->panel_after_cmd = C_SET_VFO;
+        peer->panel_events_left = 1;
+        failed |= expect_poll(rig, letter, 0, 0, RIG_MODE_NONE, 0);
+        failed |= peer->panel_events_left || !peer->scanning
+                  || bands != peer->band_selections || letters != peer->letter_selections;
+        peer->scanning = 0;
+
+        /* Prime each field separately so a live read cannot repair the
+         * remembered receiver before the other field is exercised. */
+        if (rig_set_vfo(rig, source) || rig_get_freq(rig, source, &freq)) { return 1; }
+
+        peer->band = cases[i].band;
+        failed |= expect_frequency(rig, letter, cases[i].freq);
+
+        if (rig_set_vfo(rig, source)
+                || rig_get_mode(rig, source, &mode, &width)) { return 1; }
+
+        peer->band = cases[i].band;
+
+        if (rig_get_mode(rig, letter, &mode, &width)
+                || mode != cases[i].mode || width != cases[i].width)
+        {
+            fprintf(stderr, "%s used the previous receiver's mode or width\n",
+                    rig_strvfo(letter));
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
+static int check_letter_satellite(RIG *rig, struct dual_peer *peer)
+{
+    rmode_t mode;
+    pbwidth_t width;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || expect_frequency(rig, RIG_VFO_MAIN_A, 145100000)) { return 1; }
+
+    peer->satmode = 1;
+
+    if (expect_frequency(rig, RIG_VFO_A, 145900000)
+            || rig_get_mode(rig, RIG_VFO_A, &mode, &width)
+            || mode != RIG_MODE_LSB) { return 1; }
+
+    peer->satmode = 0;
+
+    return rig_get_mode(rig, RIG_VFO_A, &mode, &width)
+           || mode != RIG_MODE_USB || expect_frequency(rig, RIG_VFO_A, 145100000);
+}
+
+static int check_panel_poll(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    int satmode;
+    peer->scanning = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_USB, 2400))
+    {
+        return 1;
+    }
+
+    peer->satmode = 1;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 1, 145900000, RIG_MODE_LSB, 2100))
+    {
+        return 1;
+    }
+
+    peer->satmode = 0;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_USB, 2400)
+            || !peer->scanning || peer->band_selections || peer->letter_selections)
+    {
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (expect_frequency(rig, RIG_VFO_SUB, 435100000)
+            || rig_get_mode(rig, RIG_VFO_SUB, &mode, &width)) { return 1; }
+
+    peer->satmode = 1;
+    peer->scanning = 1;
+    int selections = peer->band_selections;
+
+    peer->fault = DUAL_BAD_SAT;
+
+    if (rig_get_vfo_info(rig, RIG_VFO_SUB, &freq, &mode, &width, &split,
+                         &satmode) != -RIG_EPROTO) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+
+    if (expect_poll(rig, RIG_VFO_SUB, 1, 0, RIG_MODE_NONE, 0)
+            || expect_poll(rig, RIG_VFO_SUB, 1, 0, RIG_MODE_NONE, 0)
+            || peer->band_selections != selections || !peer->scanning
+            || peer->letter_selections || peer->band) { return 1; }
+
+    return expect_frequency(rig, RIG_VFO_SUB, 435900000) || peer->band;
+}
+
+static int check_mid_poll_change(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    int satmode;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->scanning = 1;
+    peer->panel_after_cmd = C_CTL_SPLT;
+    peer->panel_events_left = 1;
+
+    if (expect_poll(rig, RIG_VFO_MAIN, 1, 145900000, RIG_MODE_LSB, 2100))
+    {
+        return 1;
+    }
+
+    peer->panel_after_cmd = C_SET_VFO;
+    peer->panel_events_left = 1;
+
+    if (expect_poll(rig, RIG_VFO_MAIN, 0, 145100000, RIG_MODE_USB, 0))
+    {
+        return 1;
+    }
+
+    /* A current frequency read can succeed on either side of a change. */
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 1;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 1, 145900000, RIG_MODE_LSB, 2100))
+    {
+        return 1;
+    }
+
+    /* The mode reply can still belong to the old receiver configuration
+     * when the filter width is read. */
+    peer->panel_after_cmd = C_RD_MODE;
+    peer->panel_events_left = 1;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_USB, 2400)
+            || peer->panel_events_left) { return 1; }
+
+    peer->panel_events_left = 1;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 1, 145900000, RIG_MODE_LSB, 2100)
+            || peer->panel_events_left) { return 1; }
+
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 2;
+
+    if (rig_get_vfo_info(rig, RIG_VFO_CURR, &freq, &mode, &width, &split,
+                         &satmode) != -RIG_EPROTO || peer->panel_events_left)
+    {
+        fprintf(stderr, "Unstable satellite poll did not stop after one retry\n");
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    return expect_poll(rig, RIG_VFO_CURR, 1, 145900000, RIG_MODE_LSB, 2100)
+           || peer->band_selections || peer->letter_selections || !peer->scanning
+           || expect_frequency(rig, RIG_VFO_SUB, 435900000) || peer->band;
+}
+
+static int check_poll_target_change(RIG *rig, struct dual_peer *peer)
+{
+    const vfo_t targets[] = { RIG_VFO_MAIN_B, RIG_VFO_SUB_A, RIG_VFO_OTHER };
+    int failed = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->scanning = 1;
+
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++)
+    {
+        peer->satmode = 0;
+        /* otherVFO resolves relative to Main at the second 07 D2. */
+        peer->panel_after_cmd = targets[i] == RIG_VFO_OTHER ? C_SET_VFO : C_CTL_SPLT;
+        peer->panel_skip = targets[i] == RIG_VFO_OTHER;
+        peer->panel_events_left = 1;
+        failed |= expect_poll(rig, targets[i], 1, 0, RIG_MODE_NONE, 0);
+        failed |= peer->panel_events_left;
+        failed |= expect_poll(rig, targets[i], 1, 0, RIG_MODE_NONE, 0);
+    }
+
+    return failed || peer->band_selections || peer->letter_selections
+           || !peer->scanning || peer->band;
+}
+
+static int check_mid_poll_receiver(RIG *rig, struct dual_peer *peer)
+{
+    peer->scanning = 1;
+    peer->switch_receiver = 1;
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    int failed = expect_poll(rig, RIG_VFO_CURR, 0, 435100000, RIG_MODE_CW, 500);
+    failed |= peer->panel_events_left;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 435100000, RIG_MODE_CW, 500);
+
+    peer->band = 0;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_USB, 2400);
+
+    /* Switch after the named receiver check, just before the current read.
+     * A contaminated Main entry would survive even at timeout zero. */
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->band = 0;
+    peer->satmode = 1;
+    peer->panel_after_cmd = C_SET_VFO;
+    peer->panel_skip = 1;
+    peer->panel_events_left = 1;
+    failed |= expect_poll(rig, RIG_VFO_MAIN, 1, 0, RIG_MODE_NONE, 0);
+    failed |= peer->panel_events_left;
+    failed |= expect_poll(rig, RIG_VFO_MAIN, 1, 0, RIG_MODE_NONE, 0);
+    failed |= expect_poll(rig, RIG_VFO_SUB, 1, 435900000, RIG_MODE_USB, 2400);
+    peer->band = 0;
+    failed |= expect_poll(rig, RIG_VFO_MAIN, 1, 145900000, RIG_MODE_LSB, 2100);
+    return failed || peer->letter_selections || peer->band_selections
+           || !peer->scanning || peer->freq_writes || peer->mode_writes;
+}
+
+static int check_poll_verification(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    split_t split;
+    int satmode;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 1;
+    peer->fault_after_event = DUAL_BAD_SAT;
+
+    if (rig_get_vfo_info(rig, RIG_VFO_CURR, &freq, &mode, &width, &split,
+                         &satmode) != -RIG_EPROTO || peer->panel_events_left
+            || peer->freq_reads != 1) { return 1; }
+
+    /* An ordinary cache hit here would expose the unverified frequency. */
+    peer->fault = DUAL_NORMAL;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (expect_frequency(rig, RIG_VFO_CURR, 145900000)) { return 1; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->fault = DUAL_REFUSE_MODE;
+
+    if (rig_get_vfo_info(rig, RIG_VFO_CURR, &freq, &mode, &width, &split,
+                         &satmode) != -RIG_ERJCTED) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+    return expect_poll(rig, RIG_VFO_CURR, 1, 145900000, RIG_MODE_LSB, 2100)
+           || peer->band_selections || peer->letter_selections;
+}
+
+static int check_receiver_poll(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 1)) { return 1; }
+
+    peer->scanning = 1;
+    int selections = peer->band_selections;
+    int letters = peer->letter_selections;
+
+    if (expect_poll(rig, RIG_VFO_MAIN, 1, 145900000, RIG_MODE_LSB, 2100)
+            || expect_poll(rig, RIG_VFO_A, 1, 145900000, RIG_MODE_LSB, 2100)
+            || expect_poll(rig, RIG_VFO_SUB, 1, 0, RIG_MODE_NONE, 0)) { return 1; }
+
+    peer->band = 1;
+
+    if (expect_poll(rig, RIG_VFO_SUB, 1, 435900000, RIG_MODE_USB, 2400)
+            || expect_poll(rig, RIG_VFO_B, 1, 435900000, RIG_MODE_USB, 2400))
+    {
+        return 1;
+    }
+
+    peer->satmode = 0;
+
+    return expect_poll(rig, RIG_VFO_SUB, 0, 435100000, RIG_MODE_CW, 500)
+           || peer->band_selections != selections || !peer->scanning
+           || peer->letter_selections != letters || !peer->band;
 }
 
 static int check_satellite(RIG *rig, struct dual_peer *peer)
@@ -622,10 +987,10 @@ static int check_satellite(RIG *rig, struct dual_peer *peer)
 
     peer->satmode = 1;
 
-    if (expect_frequency(rig, RIG_VFO_MAIN, 145100000)
+    if (expect_frequency(rig, RIG_VFO_MAIN, 145900000)
             || rig_set_freq(rig, RIG_VFO_MAIN, 145300000) != RIG_OK
             || expect_frequency(rig, RIG_VFO_MAIN, 145300000)
-            || expect_frequency(rig, RIG_VFO_SUB, 435100000)
+            || expect_frequency(rig, RIG_VFO_SUB, 435900000)
             || peer->sat_rejections != 1 || peer->freq_writes != 1
             || peer->band != 1 || peer->letter_selections)
     {
@@ -647,7 +1012,7 @@ static int check_satellite(RIG *rig, struct dual_peer *peer)
     peer->satmode = 1;
 
     if (rig_get_mode(rig, RIG_VFO_MAIN, &mode, &width) != RIG_OK
-            || mode != RIG_MODE_USB || width <= 0 || peer->band != 1
+            || mode != RIG_MODE_LSB || width != 2100 || peer->band != 1
             || peer->sat_rejections != 2)
     {
         fprintf(stderr, "Main mode lost on satellite entry\n");
@@ -682,7 +1047,7 @@ static int check_satellite(RIG *rig, struct dual_peer *peer)
     peer->satmode = 1;
 
     if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
-            || freq != 435300000) { return 1; }
+            || freq != 435900000) { return 1; }
 
     peer->satmode = 0;
 
@@ -707,7 +1072,7 @@ static int check_satellite(RIG *rig, struct dual_peer *peer)
     return rig_set_vfo(rig, RIG_VFO_MAIN_B)
            || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 1)
            || !peer->satmode || rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 0)
-           || peer->satmode || expect_frequency(rig, RIG_VFO_MAIN_A, 145300000)
+           || peer->satmode || expect_frequency(rig, RIG_VFO_MAIN_A, 145100000)
            || !peer->letter[0] || peer->band;
 }
 
@@ -1186,6 +1551,205 @@ cleanup:
     return failed;
 }
 
+static int expect_status(RIG *rig, struct dual_peer *peer, const char *rows)
+{
+    char info[1024] = { 0 }, expected[1024];
+    int length = snprintf(expected, sizeof(expected),
+                          "%sRig=%s\nApp=%s\nVersion=20241103 1.1.0\nModel=%u\n",
+                          rows, rig->caps->model_name, STATE(rig)->client_version,
+                          rig->caps->rig_model);
+
+    if (length < 0 || (size_t)length + 16 > sizeof(expected)) { return 1; }
+
+    unsigned long crc = CRC32_function((const uint8_t *)expected, length);
+    snprintf(expected + length, sizeof(expected) - length, "CRC=0x%08lx\n", crc);
+
+    if (rig_get_rig_info(rig, info, sizeof(info)) != RIG_OK
+            || strcmp(info, expected) || peer->band_selections
+            || peer->letter_selections || peer->memory_selections
+            || peer->exchanges || peer->split_writes || peer->sat_rejections)
+    {
+        fprintf(stderr, "Unexpected or intrusive status poll:\n%s", info);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int check_poll_while_tuning(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    peer->fault = DUAL_TUNING;
+
+    if (expect_poll(rig, RIG_VFO_CURR, 0, 145100010, RIG_MODE_USB, 2400)
+            || peer->injected != 2 || peer->freq_reads != 1) { return 1; }
+
+    return expect_status(rig, peer,
+                         "VFO=currVFO Freq=145100030 Mode=USB Width=2400 RX=1 TX=1\n"
+                         "VFO=otherVFO Freq=145200000 Mode=LSB Width=0 RX=0 TX=0\n"
+                         "Split=0 SatMode=0\n")
+           || peer->injected != 4;
+}
+
+static int check_poll_letter_change(RIG *rig, struct dual_peer *peer)
+{
+    int failed = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->switch_letter = 1;
+    peer->scanning = 1;
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 1;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 145200000, RIG_MODE_LSB, 2100);
+    failed |= peer->panel_events_left;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    failed |= expect_frequency(rig, RIG_VFO_CURR, 145200000);
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->panel_after_cmd = C_SEND_SEL_MODE;
+    peer->panel_events_left = 1;
+    failed |= expect_status(rig, peer,
+                            "VFO=currVFO Freq=145100000 Mode=USB Width=2400 RX=1 TX=1\n"
+                            "VFO=otherVFO Freq=145200000 Mode=LSB Width=0 RX=0 TX=0\n"
+                            "Split=0 SatMode=0\n");
+    failed |= peer->panel_events_left || !peer->scanning;
+
+    peer->switch_letter = 0;
+    peer->exchange_bands = 1;
+    peer->panel_after_cmd = C_RD_FREQ;
+    peer->panel_events_left = 1;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 435100000, RIG_MODE_CW, 500);
+    failed |= peer->panel_events_left;
+    peer->panel_events_left = 1;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_USB, 2400);
+    failed |= peer->panel_events_left;
+    peer->exchange_bands = 0;
+    peer->switch_letter = 1;
+
+    /* Frequency alone cannot distinguish two registers tuned alike. */
+    if (rig_set_freq(rig, RIG_VFO_OTHER, 145100000)) { return 1; }
+
+    peer->panel_after_cmd = C_RD_MODE;
+    peer->panel_events_left = 1;
+    failed |= expect_poll(rig, RIG_VFO_CURR, 0, 145100000, RIG_MODE_LSB, 2100);
+    return failed || peer->panel_events_left;
+}
+
+static int check_status(RIG *rig, struct dual_peer *peer)
+{
+    const char *simplex =
+        "VFO=currVFO Freq=145100000 Mode=USB Width=2400 RX=1 TX=1\n"
+        "VFO=otherVFO Freq=145200000 Mode=LSB Width=0 RX=0 TX=0\n"
+        "Split=0 SatMode=0\n";
+
+    peer->scanning = 1;
+    peer->band = 1;
+
+    if (expect_frequency(rig, RIG_VFO_CURR, 435100000)) { return 1; }
+
+    peer->band = 0;
+
+    if (expect_status(rig, peer, simplex) || !peer->band_queries) { return 1; }
+
+    int requests = peer->requests;
+
+    if (expect_status(rig, peer, simplex) || peer->requests != requests
+            || !peer->scanning) { return 1; }
+
+    const char *satellite =
+        "VFO=currVFO Freq=145900000 Mode=LSB Width=2100 RX=1 TX=0\n"
+        "VFO=otherVFO Freq=0 Mode=None Width=0 RX=0 TX=1\n"
+        "Split=1 SatMode=1\n";
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->panel_after_cmd = C_SEND_SEL_MODE;
+    peer->panel_events_left = 1;
+
+    if (expect_status(rig, peer, satellite) || peer->panel_events_left) { return 1; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    requests = peer->requests;
+
+    if (expect_status(rig, peer, satellite) || peer->requests != requests)
+    {
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->panel_after_cmd = C_SET_VFO;
+    peer->panel_events_left = 1;
+
+    if (expect_status(rig, peer, simplex) || peer->panel_events_left
+            || !peer->scanning) { return 1; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    peer->scanning = 0;
+
+    if (rig_set_freq(rig, RIG_VFO_OTHER, 145300000) != RIG_OK
+            || expect_status(rig, peer,
+                             "VFO=currVFO Freq=145100000 Mode=USB Width=2400 RX=1 TX=1\n"
+                             "VFO=otherVFO Freq=145300000 Mode=LSB Width=0 RX=0 TX=0\n"
+                             "Split=0 SatMode=0\n")) { return 1; }
+
+    if (rig_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, 1) != RIG_OK)
+    {
+        return 1;
+    }
+
+    if (expect_status(rig, peer, satellite)) { return 1; }
+
+    requests = peer->requests;
+
+    if (expect_status(rig, peer, satellite) || peer->requests != requests)
+    {
+        return 1;
+    }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    peer->band = 1;
+
+    if (expect_status(rig, peer,
+                      "VFO=currVFO Freq=435900000 Mode=USB Width=2400 RX=0 TX=1\n"
+                      "VFO=otherVFO Freq=0 Mode=None Width=0 RX=1 TX=0\n"
+                      "Split=1 SatMode=1\n")) { return 1; }
+
+    peer->fault = DUAL_BAD_BAND;
+
+    if (expect_status(rig, peer,
+                      "VFO=currVFO Freq=435900000 Mode=USB Width=2400 RX=0 TX=0\n"
+                      "VFO=otherVFO Freq=0 Mode=None Width=0 RX=0 TX=0\n"
+                      "Split=1 SatMode=1\n")) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+    peer->satmode = 0;
+
+    if (expect_status(rig, peer,
+                      "VFO=currVFO Freq=435100000 Mode=CW Width=500 RX=0 TX=0\n"
+                      "VFO=otherVFO Freq=0 Mode=None Width=0 RX=0 TX=0\n"
+                      "Split=0 SatMode=0\n")) { return 1; }
+
+    peer->band = 0;
+    peer->split = 1;
+    peer->letter[0] = 1;
+
+    if (expect_status(rig, peer,
+                      "VFO=currVFO Freq=145300000 Mode=LSB Width=2100 RX=1 TX=0\n"
+                      "VFO=otherVFO Freq=145100000 Mode=USB Width=0 RX=0 TX=1\n"
+                      "Split=1 SatMode=0\n")) { return 1; }
+
+    peer->fault = DUAL_BAD_BAND;
+
+    if (expect_status(rig, peer,
+                      "VFO=currVFO Freq=145300000 Mode=LSB Width=2100 RX=0 TX=0\n"
+                      "VFO=otherVFO Freq=0 Mode=None Width=0 RX=0 TX=0\n"
+                      "Split=0 SatMode=0\n")) { return 1; }
+
+    /* A partial status with no receiver identity cannot seed currVFO. */
+    peer->fault = DUAL_NORMAL;
+    peer->band = 1;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    return expect_frequency(rig, RIG_VFO_CURR, 435100000);
+}
+
 static int check_open(int memory)
 {
     struct dual_peer peer =
@@ -1368,14 +1932,36 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_off);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_off);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_while_tuning);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_recovery);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_memory);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_memory);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_exchange);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_satellite_open);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_letter_reads);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_letter_reads);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_letter_satellite);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_letter_satellite);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_panel_poll);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_panel_poll);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_mid_poll_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_mid_poll_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_target_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_target_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_mid_poll_receiver);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_mid_poll_receiver);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_verification);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_letter_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_letter_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_verification);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_receiver_poll);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_receiver_poll);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_satellite);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_satellite);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_status);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_status);
     rig = rig_init(RIG_MODEL_IC9700);
 
     if (rig == NULL)

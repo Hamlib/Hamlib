@@ -74,6 +74,21 @@ static void record_registers(struct dual_peer *peer,
     }
 }
 
+static void exchange_bands(struct dual_peer *peer,
+                           struct dual_channel *channels[2], int *sub_split)
+{
+    struct dual_channel *main = channels[0];
+    int letter = peer->letter[0];
+    int split = peer->split;
+    channels[0] = channels[1];
+    channels[1] = main;
+    peer->letter[0] = peer->letter[1];
+    peer->letter[1] = letter;
+    peer->split = *sub_split;
+    *sub_split = split;
+    record_registers(peer, channels);
+}
+
 static void serve(struct dual_peer *peer)
 {
     struct dual_channel registers[2][2] =
@@ -86,6 +101,11 @@ static void serve(struct dual_peer *peer)
         }
     };
     struct dual_channel *channels[2] = { registers[0], registers[1] };
+    struct dual_channel satellite[2] =
+    {
+        { { 0, 0, 0x90, 0x45, 0x01 }, 0x00, 0x25, 0, 1 },
+        { { 0, 0, 0x90, 0x35, 0x04 }, 0x01, 0x28, 0, 1 }
+    };
     int sub_split = 0;
     struct dual_channel memory[2] =
     {
@@ -104,6 +124,8 @@ static void serve(struct dual_peer *peer)
         int band = peer->band;
         struct dual_channel *channel = peer->memory[band] ? &memory[band] :
                                            &channels[band][peer->letter[band]];
+
+        if (peer->satmode) { channel = &satellite[band]; }
 
         if (length < 6 || frame[0] != 0xfe || frame[1] != 0xfe) { continue; }
 
@@ -149,18 +171,8 @@ static void serve(struct dual_peer *peer)
             {
                 if (peer->fault == DUAL_REFUSE_EXCHANGE) { break; }
 
-                struct dual_channel *main = channels[0];
-
-                int letter = peer->letter[0];
-                int split = peer->split;
-                channels[0] = channels[1];
-                channels[1] = main;
-                peer->letter[0] = peer->letter[1];
-                peer->letter[1] = letter;
-                peer->split = sub_split;
-                sub_split = split;
+                exchange_bands(peer, channels, &sub_split);
                 peer->exchanges++;
-                record_registers(peer, channels);
 
                 if (peer->fault == DUAL_DROP_EXCHANGE_ACK) { continue; }
 
@@ -304,6 +316,20 @@ static void serve(struct dual_peer *peer)
 
         case 0x04:
             if (peer->fault == DUAL_REFUSE_MODE) { break; }
+
+            if (peer->fault == DUAL_TUNING)
+            {
+                unsigned char dial[] = { 0xfe, 0xfe, 0, frame[2], 0,
+                                         0, 0, 0, 0, 0, 0xfd
+                                       };
+                to_bcd(channel->freq, from_bcd(channel->freq, 10) + 10, 10);
+                record_registers(peer, channels);
+                memcpy(dial + 5, channel->freq, 5);
+
+                if (write_all(peer->fd, dial, sizeof(dial))) { return; }
+
+                peer->injected++;
+            }
 
             reply[4] = 0x04;
             reply[5] = channel->mode;
@@ -458,6 +484,31 @@ static void serve(struct dual_peer *peer)
             reply[5] = frame[5];
             count = 3;
             break;
+        }
+
+        /* Change the panel after capturing the reply for this command. */
+        if (peer->panel_events_left && frame[4] == peer->panel_after_cmd
+                && (frame[4] != 0x07 || frame[5] == 0xd2)
+                && (frame[4] != 0x26 || frame[5] == 1))
+        {
+            if (peer->panel_skip) { peer->panel_skip--; }
+            else
+            {
+                if (peer->switch_receiver) { peer->band = !peer->band; }
+                else if (peer->switch_letter)
+                {
+                    peer->letter[band] = !peer->letter[band];
+                }
+                else if (peer->exchange_bands)
+                {
+                    exchange_bands(peer, channels, &sub_split);
+                }
+                else { peer->satmode = !peer->satmode; }
+
+                if (peer->fault_after_event) { peer->fault = peer->fault_after_event; }
+
+                peer->panel_events_left--;
+            }
         }
 
         reply[4 + count] = 0xfd;
