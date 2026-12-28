@@ -416,7 +416,7 @@ static int test_k3_agc_and_nb(void)
     return failed || peer.status != 0;
 }
 
-static int run_ptt_case(const char *name, const char *const *commands,
+static int run_cat_case(const char *name, const char *const *commands,
                         const char *const *replies, size_t count,
                         int (*exercise)(RIG *))
 {
@@ -646,22 +646,22 @@ static int test_k4_ptt(void)
         NULL, "ID017;", "TQ0;", "ID017;"
     };
 
-    if (run_ptt_case("ptt-deadline", edge_commands, edge_replies,
+    if (run_cat_case("ptt-deadline", edge_commands, edge_replies,
                      sizeof(edge_commands) / sizeof(edge_commands[0]),
                      check_ptt_deadline)) { return 1; }
 
-    return run_ptt_case("invalid-ptt", commands, replies,
+    return run_cat_case("invalid-ptt", commands, replies,
                         sizeof(commands) / sizeof(commands[0]), check_invalid_ptt)
-           || run_ptt_case("ptt-timeout", timeout_commands, timeout_replies,
+           || run_cat_case("ptt-timeout", timeout_commands, timeout_replies,
                            sizeof(timeout_commands) / sizeof(timeout_commands[0]),
                            check_ptt_timeout)
-           || run_ptt_case("ptt-routing", route_commands, route_replies,
+           || run_cat_case("ptt-routing", route_commands, route_replies,
                            sizeof(route_commands) / sizeof(route_commands[0]),
                            check_ptt_routing)
-           || run_ptt_case("ptt-recovery", recover_commands, recover_replies,
+           || run_cat_case("ptt-recovery", recover_commands, recover_replies,
                            sizeof(recover_commands) / sizeof(recover_commands[0]),
                            check_ptt_recovery)
-           || run_ptt_case("band-release", band_commands, band_replies,
+           || run_cat_case("band-release", band_commands, band_replies,
                            sizeof(band_commands) / sizeof(band_commands[0]),
                            check_band_release);
 }
@@ -4781,6 +4781,36 @@ static int test_smeter_after_open(void)
     return failed;
 }
 
+static int check_keyer_speed(RIG *rig)
+{
+    value_t saved;
+    const value_t low = { .i = 7 }, high = { .i = 101 };
+    const value_t minimum = { .i = 8 }, maximum = { .i = 100 };
+
+    return rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, &saved) != RIG_OK
+           || saved.i != 61
+           || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, low) != -RIG_EINVAL
+           || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, minimum) != RIG_OK
+           || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, maximum) != RIG_OK
+           || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, high) != -RIG_EINVAL
+           || rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_KEYSPD, saved) != RIG_OK;
+}
+
+static int test_k4_keyer_speed(void)
+{
+    static const char *commands[] =
+    {
+        "KS;", "ID;", "KS008;", "ID;", "KS100;", "ID;", "KS061;", "ID;"
+    };
+    static const char *replies[] =
+    {
+        "KS061;", "ID017;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
+    };
+
+    return run_cat_case("keyer-speed", commands, replies,
+                        sizeof(commands) / sizeof(commands[0]), check_keyer_speed);
+}
+
 int main(void)
 {
     int failed = 0;
@@ -4808,7 +4838,7 @@ int main(void)
         goto cleanup;
     }
 
-    if (test_k4_ptt())
+    if (test_k4_keyer_speed() || test_k4_ptt())
     {
         failed = 1;
         goto cleanup;

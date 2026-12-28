@@ -582,11 +582,14 @@ struct rig_caps k4_caps =
 #define NO_LVL_CWPITCH
 #define NO_LVL_VOXDELAY
 #define NO_LVL_PREAMP
+#define NO_LVL_KEYSPD
 #include "level_gran_elecraft.h"
 #undef NO_LVL_ATT
 #undef NO_LVL_CWPITCH
 #undef NO_LVL_VOXDELAY
 #undef NO_LVL_PREAMP
+#undef NO_LVL_KEYSPD
+        [LVL_KEYSPD]   = { .min = { .i = 8 },   .max = { .i = 100 }, .step = { .i = 1 } },
         [LVL_CWPITCH]  = { .min = { .i = 250 }, .max = { .i = 950 }, .step = { .i = 10 } },
         [LVL_ATT]      = { .min = { .i = 0 },   .max = { .i = 15 },  .step = { .i = 5 }  },
         [LVL_VOXDELAY] = { .min = { .i = 0 },   .max = { .i = 255 }, .step = { .i = 10 } },
