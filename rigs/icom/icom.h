@@ -269,6 +269,13 @@ struct icom_priv_caps
     const struct icom_clock_cmds *clock_cmds; /*!< Pointer to clock ops commands */
 };
 
+/* Both the restore hint and the split guard travel with the band. */
+struct ic9700_selection
+{
+    vfo_t letter;
+    bool rx_uncertain;
+};
+
 struct icom_priv_data
 {
     unsigned char re_civ_addr;  /*!< The remote equipment's CI-V address */
@@ -299,7 +306,7 @@ struct icom_priv_data
     freq_t vfob_freq_deprecated; /*!< @deprecated Use rig_cache.freqMainB - Track last setting of vfob -- used to return last freq when ptt is asserted */
     int x25cmdfails; /*!< This will get set if the 0x25 command fails so we try just once */
     vfo_t memory_receiver;
-    vfo_t selected_letter[2]; /* IC-9700 Main/Sub recovery hints only */
+    struct ic9700_selection selection[2]; /* Main, Sub */
     int selecting_vfo; /* Also observed by the LAN receive thread */
     int selection_lost; /* Cleared by the next foreground transaction */
     int x26cmdfails; /*!< This will get set if the 0x26 command fails so we try just once */
@@ -360,6 +367,7 @@ extern const pbwidth_t
 rtty_fil[];  /* rtty filter passband width; available on 746pro and 756pro rigs */
 
 pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode);
+pbwidth_t icom_quantize_dsp_width(rmode_t mode, pbwidth_t width);
 int icom_read_split(RIG *rig, split_t *split, int reject_duplex);
 int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
                       int writing);

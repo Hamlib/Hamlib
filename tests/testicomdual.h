@@ -10,10 +10,15 @@ enum dual_fault
     DUAL_BAD_BAND,
     DUAL_BAD_SAT,
     DUAL_TUNING,
+    DUAL_DIAL_STEP,
+    DUAL_KEY_AFTER_FREQ,
     DUAL_KEY_ON_SEND,
     DUAL_BAD_PTT_AFTER_SEND,
     DUAL_DROP_SEND_ACK,
     DUAL_BAD_SECOND_ACK,
+    DUAL_TOGGLE_AT_WRITE,
+    DUAL_SWITCH_AT_MODE,
+    DUAL_IGNORE_DSP,
     DUAL_SWITCH_AFTER_MAIN,
     DUAL_DUPLEX,
     DUAL_REFUSE_MODE_WRITE,
@@ -25,6 +30,7 @@ enum dual_fault
     DUAL_REFUSE_MAIN,
     DUAL_DUALWATCH_OFF,
     DUAL_REFUSE_FREQ,
+    DUAL_REFUSE_THEN_SWITCH,
     DUAL_DROP_SUB_ACK,
     DUAL_REFUSE_SPLIT,
     DUAL_REFUSE_EXCHANGE,
@@ -49,6 +55,7 @@ struct dual_peer
     atomic_int ptt;
     atomic_int satmode;
     atomic_int panel_after_cmd;
+    atomic_int panel_after_letter;
     atomic_int panel_skip;
     atomic_int panel_events_left;
     atomic_int switch_receiver;

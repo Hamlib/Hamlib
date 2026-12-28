@@ -8196,7 +8196,7 @@ int HAMLIB_API rig_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
              * only the original receiver can safely be restored. */
             if (op == RIG_OP_XCHG && retcode != -RIG_ERJCTED)
             {
-                scope.saved_letter = RIG_VFO_NONE;
+                rig_restore_receiver_only(&scope);
             }
 
             retcode = finish_vfo(rig, &scope, retcode);
@@ -8343,7 +8343,7 @@ int HAMLIB_API rig_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
              * to restore it would immediately stop the scan. */
             if (scan != RIG_SCAN_STOP)
             {
-                scope.saved_letter = RIG_VFO_NONE;
+                rig_restore_receiver_only(&scope);
 
                 if (scope.saved_vfo)
                 {

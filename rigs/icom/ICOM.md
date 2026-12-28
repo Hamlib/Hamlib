@@ -109,6 +109,14 @@ checks for a readable alternate Main VFO before accessing a Main letter.
 Sub has no equivalent check, so a letter request there can also leave
 memory mode.
 
+For a live frequency or mode read of a specific letter, Hamlib selects
+that letter again and compares two observations before caching the result.
+On Main, a distinct, unchanged alternate frequency lets Hamlib follow
+the moving dial. Sub has no alternate readback. Tuning Sub or starting
+with equal Main frequencies can therefore cause a named read to return
+`-RIG_EPROTO`. The extra commands can add latency on a network
+connection. Passive display polls never perform this check.
+
 Ordinary Main frequency and mode writes use the selected Main register
 even if the panel switches to Sub. Hamlib checks the receiver before
 accepting a targeted transfer or restoring a letter. A detected switch
@@ -116,10 +124,22 @@ can return an error after a write took effect. Check the radio before
 retrying. Sub, satellite and programmable filter writes require the
 active receiver and cannot be made atomic with panel changes.
 
+For a named letter, Hamlib skips redundant frequency and mode writes,
+checks the selected frequency before each change and verifies the result
+after selecting the letter again. On Main it also checks the corresponding
+setting on the alternate register. A conflicting observation invalidates
+the affected cache entries. After a conflicting read or write, Hamlib
+still attempts to restore the letter when both observations are on the
+same band. It does not attempt to undo the write.
+
 Temporary receiver and letter selections require a live receive indication.
-Starting a named scan can leave the target in memory mode. Restoring its
-previous letter would cancel the scan. Morse text requires a live CW or CWR
-mode check, including when queued text reaches the radio.
+Starting a scan or selecting a memory channel on a named letter can
+leave the receiver in memory mode. Restoring the previous letter would
+exit memory mode. After leaving memory, select the intended RX letter
+before writing the split frequency or mode.
+
+Morse text requires a live CW or CWR mode check, including when
+queued text reaches the radio.
 If transmission starts or PTT cannot be verified during cleanup, Hamlib
 leaves the selection alone. A fully acknowledged voice or direct Morse
 message still succeeds if restoration fails. An acknowledgement confirms
@@ -150,7 +170,23 @@ Ordinary split transmits on Main's unselected register. A split frequency
 or mode write on Main can enable split directly, even just after open.
 `otherVFO` on Main accesses the same register without enabling split.
 Changing A/B on the panel changes the target of the next relative command.
+An intervening named read can restore the last letter selected by
+Hamlib, even if the operator has since selected a different one.
 Use `S MainA 1 MainB` to deliberately select Main A for receive.
+If an interrupted temporary selection leaves the Main letter uncertain,
+ordinary split writes return `-RIG_ENAVAIL`. This also applies after a
+temporary Main letter selection without prior letter history. A fresh
+session can use relative split commands directly until such a selection
+occurs. Select the intended RX letter with `V MainA` or `V MainB`,
+or set the split pair explicitly. Selecting
+`Main` alone cannot establish the letter. The restriction moves with the
+band on an acknowledged exchange. If the exchange result is unknown,
+either receiver could hold the affected band. When Main's alternate
+frequency is readable, Hamlib also checks the Main band before and
+after temporary letter selections, including settings and restoration.
+A band change during a temporary selection requires explicit RX
+selection before another ordinary split write, even if the bands are
+exchanged back.
 
 With Sub active, the radio reports Sub's own split flag. Passive status
 can only report the last known Main split state. Before using a remembered

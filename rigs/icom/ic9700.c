@@ -752,7 +752,7 @@ void ic9700_invalidate_routing(RIG *rig)
 void ic9700_forget_selection(RIG *rig)
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
-    priv->selected_letter[0] = priv->selected_letter[1] = RIG_VFO_NONE;
+    priv->selection[0].letter = priv->selection[1].letter = RIG_VFO_NONE;
     ic9700_invalidate_routing(rig);
 }
 
@@ -769,7 +769,7 @@ static void check_session(RIG *rig)
 int ic9700_exchange(RIG *rig)
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
-    vfo_t *letter = priv->selected_letter;
+    struct ic9700_selection *band = priv->selection;
     check_session(rig);
     int ret = send_command(rig, C_SET_VFO, S_XCHNG, NULL, 0);
 
@@ -777,15 +777,24 @@ int ic9700_exchange(RIG *rig)
 
     /* A/B travels with the band. A lost reply leaves both assignments
      * uncertain, and a memory selection is not an A/B recovery hint. */
-    if (ret == RIG_OK && letter[0] != RIG_VFO_MEM && letter[1] != RIG_VFO_MEM)
+    if (ret == RIG_OK)
     {
-        vfo_t main = letter[0];
-        letter[0] = letter[1];
-        letter[1] = main;
-        ic9700_invalidate_routing(rig);
-    }
-    else { ic9700_forget_selection(rig); }
+        struct ic9700_selection main = band[0];
+        band[0] = band[1];
+        band[1] = main;
 
+        if (band[0].letter != RIG_VFO_MEM && band[1].letter != RIG_VFO_MEM)
+        {
+            ic9700_invalidate_routing(rig);
+            return RIG_OK;
+        }
+    }
+    else if (band[0].rx_uncertain || band[1].rx_uncertain)
+    {
+        band[0].rx_uncertain = band[1].rx_uncertain = true;
+    }
+
+    ic9700_forget_selection(rig);
     return ret;
 }
 
@@ -851,7 +860,7 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
 
         if (ret == RIG_OK)
         {
-            priv->selected_letter[receiver == RIG_VFO_SUB] =
+            priv->selection[receiver == RIG_VFO_SUB].letter =
                 vfo == RIG_VFO_MEM ? RIG_VFO_MEM : RIG_VFO_NONE;
         }
     }
@@ -884,7 +893,12 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
             }
         }
 
-        if (ret == RIG_OK) { priv->selected_letter[receiver == RIG_VFO_SUB] = letter; }
+        if (ret == RIG_OK)
+        {
+            struct ic9700_selection *band = &priv->selection[receiver == RIG_VFO_SUB];
+            band->letter = letter;
+            band->rx_uncertain = false;
+        }
     }
     else if (!receiver) { return -RIG_EINVAL; }
 
@@ -898,7 +912,7 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
 
         if (ret != -RIG_ERJCTED)
         {
-            priv->selected_letter[receiver == RIG_VFO_SUB] = RIG_VFO_NONE;
+            priv->selection[receiver == RIG_VFO_SUB].letter = RIG_VFO_NONE;
         }
 
         ic9700_invalidate_routing(rig);
@@ -1018,6 +1032,8 @@ struct ic9700_transfer
     struct rig_vfo_scope scope;
     enum ic9700_register reg;
     vfo_t letter;
+    freq_t initial_freq;
+    freq_t alternate_freq;
 };
 
 /* 07 D2 identifies a receiver only. 25 and 26 address the selected and
@@ -1067,7 +1083,7 @@ static int prepare_target(RIG *rig, vfo_t vfo, enum ic9700_register *reg,
 
         if (ret == -RIG_ERJCTED) { return RIG_OK; }
 
-        priv->selected_letter[0] = RIG_VFO_NONE;
+        priv->selection[0].letter = RIG_VFO_NONE;
         ic9700_invalidate_routing(rig);
         return ret == RIG_OK ? -RIG_ENAVAIL : ret;
     }
@@ -1147,14 +1163,16 @@ static int prepare_target(RIG *rig, vfo_t vfo, enum ic9700_register *reg,
         if (ret != RIG_OK) { return ret; }
     }
 
-    previous = priv->selected_letter[receiver == RIG_VFO_SUB];
+    struct ic9700_selection *band = &priv->selection[receiver == RIG_VFO_SUB];
+
+    previous = band->letter;
 
     if (letter && receiver == RIG_VFO_MAIN)
     {
         /* Main Memory, Call and DR can reject 25 01. Do not select a
          * letter on any inconclusive reply: doing so exits those modes. */
-        freq_t unused;
-        ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &unused);
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER,
+                             &target->main_before);
 
         if (ret != RIG_OK) { return ret == -RIG_ERJCTED ? -RIG_ENAVAIL : ret; }
 
@@ -1170,6 +1188,14 @@ static int prepare_target(RIG *rig, vfo_t vfo, enum ic9700_register *reg,
         }
     }
     else if (letter && previous == RIG_VFO_MEM) { return -RIG_ENAVAIL; }
+    else if (letter)
+    {
+        /* Main memory can hide the band without preventing Sub access. */
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER,
+                             &target->main_before);
+
+        if (ret != RIG_OK && ret != -RIG_ERJCTED) { return ret; }
+    }
 
     target->target_receiver = receiver;
     __atomic_add_fetch(&priv->selecting_vfo, 1, __ATOMIC_ACQ_REL);
@@ -1195,11 +1221,32 @@ static int prepare_target(RIG *rig, vfo_t vfo, enum ic9700_register *reg,
          * frequency. Invalidate contextual observations even on a read. */
         rig_set_current_vfo_state(rig, routing.current_vfo);
         ret = select_register(rig, letter);
-        priv->selected_letter[receiver == RIG_VFO_SUB] =
-            ret == RIG_OK ? letter : RIG_VFO_NONE;
+        band->letter = ret == RIG_OK ? letter : RIG_VFO_NONE;
+
+        /* With no history the first letter selection can move RX without
+         * leaving us a way to put it back. */
+        if (!previous && ret != -RIG_ERJCTED)
+        {
+            band->rx_uncertain = true;
+        }
     }
 
     return ret;
+}
+
+static bool same_band(freq_t a, freq_t b)
+{
+    /* Use the full receiver bands. Regional limits can split a band. */
+    const freq_range_t *band = rig_get_range(ic9700_caps.rx_range_list1, a,
+        RIG_MODE_ALL);
+    return band && b >= band->startf && b <= band->endf;
+}
+
+static void forget_band_assignment(RIG *rig)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    priv->selection[0].rx_uncertain = priv->selection[1].rx_uncertain = true;
+    ic9700_forget_selection(rig);
 }
 
 static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
@@ -1207,6 +1254,9 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
     int restore = RIG_OK;
+    bool restoring_letter = target->saved_letter != RIG_VFO_NONE;
+    struct ic9700_selection *band =
+            &priv->selection[target->target_receiver == RIG_VFO_SUB];
 
     if (!target->target_receiver) { return result; }
 
@@ -1234,8 +1284,15 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
     if (restore == RIG_OK && target->saved_letter)
     {
         restore = select_register(rig, target->saved_letter);
-        priv->selected_letter[target->target_receiver == RIG_VFO_SUB] =
-            restore == RIG_OK ? target->saved_letter : RIG_VFO_NONE;
+
+        /* The ACK does not identify which receiver accepted the letter. */
+        if (restore == RIG_OK) { restore = check_target_routing(rig, target); }
+
+        if (restore != RIG_OK) { ic9700_forget_selection(rig); }
+
+        if (restore == RIG_OK) { restoring_letter = false; }
+
+        band->letter = restore == RIG_OK ? target->saved_letter : RIG_VFO_NONE;
     }
 
     if (target->saved_vfo)
@@ -1246,6 +1303,27 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
     }
 
 done:
+
+    /* 07 D2 stays unchanged across an exchange. A temporary letter
+     * can travel with the band even if every selection was ACKed. */
+    if (target->main_before)
+    {
+        freq_t after;
+        int status = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, &after);
+
+        if (status != RIG_OK || !same_band(target->main_before, after))
+        {
+            forget_band_assignment(rig);
+
+            if (restore == RIG_OK)
+            {
+                restore = status == RIG_OK ? -RIG_EPROTO : status;
+            }
+        }
+    }
+
+    /* 07 D2 cannot tell a later split write which letter was left on RX. */
+    if (restoring_letter) { band->rx_uncertain = true; }
 
     if (restore != RIG_OK)
     {
@@ -1324,9 +1402,89 @@ static int prepare_transfer(RIG *rig, vfo_t vfo, bool writing,
     return ret;
 }
 
+static int discard_letter(RIG *rig, struct ic9700_transfer *transfer, int error)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+
+    /* A band exchange can move the saved letter to the other receiver. */
+    bool sub = transfer->scope.target_receiver == RIG_VFO_SUB;
+    priv->selection[sub].rx_uncertain = true;
+
+    transfer->scope.saved_letter = RIG_VFO_NONE;
+    ic9700_forget_selection(rig);
+    return error;
+}
+
+/* Two observations after a single selection can agree on the wrong VFO. */
+static int reselect_letter(RIG *rig, struct ic9700_transfer *transfer)
+{
+    struct rig_vfo_scope *scope = &transfer->scope;
+    int ret = check_target_routing(rig, scope);
+
+    if (ret == RIG_OK && scope->target_receiver == RIG_VFO_MAIN)
+    {
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER,
+                             &transfer->alternate_freq);
+    }
+
+    if (ret == RIG_OK)
+    {
+        ret = require_receive(rig);
+
+        /* An operator keying the already selected letter did not move RX. */
+        if (ret == -RIG_ENAVAIL && !scope->saved_letter) { return ret; }
+    }
+
+    if (ret == RIG_OK) { ret = check_target_routing(rig, scope); }
+
+    if (ret == RIG_OK) { ret = select_register(rig, transfer->letter); }
+
+    if (ret == RIG_OK) { ret = check_target_routing(rig, scope); }
+
+    return ret == RIG_OK ? ret : discard_letter(rig, transfer, ret);
+}
+
+/* A conflicting sample invalidates both letters' values. Only a change
+ * of band prevents the usual guarded restoration of the RX letter. */
+static int reject_sample(RIG *rig, struct ic9700_transfer *transfer,
+                         freq_t before, freq_t after)
+{
+    if (!same_band(before, after))
+    {
+        transfer->scope.saved_letter = RIG_VFO_NONE;
+        forget_band_assignment(rig);
+        return -RIG_EPROTO;
+    }
+
+    rig_invalidate_cache(rig);
+
+    if (!transfer->scope.saved_letter)
+    {
+        transfer->scope.saved_letter = transfer->letter;
+    }
+
+    return -RIG_EPROTO;
+}
+
+/* If the dial moved, the other Main frequency stays distinct and fixed.
+ * A/B switches can instead put that frequency in either sample. */
+static bool main_dial_moved(RIG *rig, const struct ic9700_transfer *transfer,
+                            freq_t first, freq_t second)
+{
+    freq_t other;
+
+    return transfer->scope.target_receiver == RIG_VFO_MAIN
+           && first != transfer->alternate_freq
+           && second != transfer->alternate_freq
+           && same_band(first, second)
+           && read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, &other) == RIG_OK
+           && other == transfer->alternate_freq;
+}
+
 int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 {
     struct ic9700_transfer transfer;
+    freq_t first;
     int ret;
 
     if (vfo == RIG_VFO_TX)
@@ -1340,17 +1498,38 @@ int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     {
         ret = read_frequency(rig,
                              transfer.reg == ACTIVE_REGISTER ? C_RD_FREQ : C_SEND_SEL_FREQ,
-                             transfer.reg, freq);
+                             transfer.reg, &first);
 
         if (ret == -RIG_ERJCTED && transfer.reg == MAIN_SELECTED)
         {
             ret = prepare_satellite_main(rig, &transfer.scope);
 
-            if (ret == RIG_OK) { ret = read_frequency(rig, C_RD_FREQ, -1, freq); }
+            if (ret == RIG_OK) { ret = read_frequency(rig, C_RD_FREQ, -1, &first); }
+        }
+
+        if (ret == RIG_OK && transfer.letter)
+        {
+            freq_t verify;
+            ret = reselect_letter(rig, &transfer);
+
+            if (ret == RIG_OK) { ret = read_frequency(rig, C_RD_FREQ, -1, &verify); }
+
+            if (ret == RIG_OK && verify != first)
+            {
+                if (main_dial_moved(rig, &transfer, first, verify))
+                {
+                    first = verify;
+                }
+                else { ret = reject_sample(rig, &transfer, first, verify); }
+            }
         }
     }
 
-    return finish_target(rig, &transfer.scope, ret);
+    ret = finish_target(rig, &transfer.scope, ret);
+
+    if (ret == RIG_OK) { *freq = first; }
+
+    return ret;
 }
 
 /* 25 01 and 26 01 change register contents without selecting a letter.
@@ -1382,6 +1561,89 @@ static int write_frequency(RIG *rig, enum ic9700_register reg, freq_t freq)
     return send_command(rig, C_SET_FREQ, -1, data, sizeof(data));
 }
 
+/* A frequency change between mode, DATA and DSP commands is evidence
+ * of a moved dial or register, even if the receiver still matches. */
+static int check_write_target(RIG *rig, struct ic9700_transfer *transfer)
+{
+    int ret = check_target_routing(rig, &transfer->scope);
+
+    if (ret == RIG_OK && transfer->letter)
+    {
+        freq_t current;
+        ret = read_frequency(rig, C_RD_FREQ, -1, &current);
+
+        if (ret == RIG_OK && current != transfer->initial_freq)
+        {
+            if (!main_dial_moved(rig, transfer, transfer->initial_freq, current))
+            {
+                return reject_sample(rig, transfer, transfer->initial_freq, current);
+            }
+
+            rig_set_cache_freq(rig, RIG_VFO_MAIN, 0);
+        }
+    }
+
+    return ret;
+}
+
+static int write_named_frequency(RIG *rig, struct ic9700_transfer *transfer,
+                                 freq_t freq)
+{
+    freq_t actual, other = 0, alternate;
+    bool main = transfer->reg == MAIN_SELECTED;
+    int ret = read_frequency(rig, C_RD_FREQ, -1, &transfer->initial_freq);
+
+    if (ret == RIG_OK && main)
+    {
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, &other);
+    }
+
+    if (ret != RIG_OK) { return ret; }
+
+    ret = reselect_letter(rig, transfer);
+
+    if (ret != RIG_OK) { return ret; }
+
+    /* CI-V encodes whole Hz. A redundant write could change the other
+     * letter and still pass a readback of the requested one. */
+    freq = trunc(freq);
+
+    if (transfer->initial_freq != freq)
+    {
+        ret = check_write_target(rig, transfer);
+
+        if (ret != RIG_OK) { return ret; }
+
+        rig_set_cache_freq(rig, transfer->scope.target_receiver, 0);
+        ret = write_frequency(rig, transfer->reg, freq);
+
+        if (ret != RIG_OK) { return ret; }
+
+        ret = reselect_letter(rig, transfer);
+
+        if (ret != RIG_OK) { return ret; }
+    }
+
+    ret = read_frequency(rig, C_RD_FREQ, -1, &actual);
+
+    if (ret == RIG_OK && actual != freq)
+    {
+        return reject_sample(rig, transfer, transfer->initial_freq, actual);
+    }
+
+    if (ret == RIG_OK && main)
+    {
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, &alternate);
+
+        if (ret == RIG_OK && other != alternate)
+        {
+            return reject_sample(rig, transfer, other, alternate);
+        }
+    }
+
+    return ret == RIG_OK ? ret : discard_letter(rig, transfer, ret);
+}
+
 int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
     struct ic9700_transfer transfer;
@@ -1389,7 +1651,11 @@ int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     if (ret == RIG_OK) { ret = check_target_routing(rig, &transfer.scope); }
 
-    if (ret == RIG_OK)
+    if (ret == RIG_OK && transfer.letter)
+    {
+        ret = write_named_frequency(rig, &transfer, freq);
+    }
+    else if (ret == RIG_OK)
     {
         ret = write_frequency(rig, transfer.reg, freq);
 
@@ -1562,30 +1828,83 @@ static int read_poll_routing(RIG *rig, struct rig_passive_status *status,
     return ret == RIG_OK ? mode_ret : ret;
 }
 
+struct mode_sample
+{
+    rmode_t mode;
+    pbwidth_t width;
+    unsigned char filter;
+};
+
+static int sample_mode(RIG *rig, enum ic9700_register reg,
+                       struct mode_sample *sample)
+{
+    return read_mode(rig, reg, &sample->mode, &sample->width, &sample->filter);
+}
+
+static bool same_mode(const struct mode_sample *a, const struct mode_sample *b)
+{
+    return a->mode == b->mode && a->width == b->width && a->filter == b->filter;
+}
+
+static int reject_mode_sample(RIG *rig, struct ic9700_transfer *transfer)
+{
+    freq_t current;
+    int ret = read_frequency(rig, C_RD_FREQ, -1, &current);
+
+    if (ret != RIG_OK) { return discard_letter(rig, transfer, ret); }
+
+    return reject_sample(rig, transfer, transfer->initial_freq, current);
+}
+
 int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
     struct ic9700_transfer transfer;
-    unsigned char filter;
+    struct mode_sample first, second;
     int ret = prepare_transfer(rig, vfo, false, &transfer);
+
+    if (ret == RIG_OK && transfer.letter)
+    {
+        ret = read_frequency(rig, C_RD_FREQ, -1, &transfer.initial_freq);
+    }
 
     if (ret == RIG_OK)
     {
-        ret = read_mode(rig, transfer.reg, mode, width, &filter);
+        ret = sample_mode(rig, transfer.reg, &first);
 
         if (ret == -RIG_ERJCTED && transfer.reg == MAIN_SELECTED)
         {
             ret = prepare_satellite_main(rig, &transfer.scope);
 
-            if (ret == RIG_OK) { ret = read_mode(rig, ACTIVE_REGISTER, mode, width, &filter); }
+            if (ret == RIG_OK) { ret = sample_mode(rig, ACTIVE_REGISTER, &first); }
         }
     }
 
-    return finish_target(rig, &transfer.scope, ret);
+    if (ret == RIG_OK && transfer.letter)
+    {
+        ret = reselect_letter(rig, &transfer);
+
+        if (ret == RIG_OK) { ret = sample_mode(rig, ACTIVE_REGISTER, &second); }
+
+        if (ret == RIG_OK && !same_mode(&first, &second))
+        {
+            ret = reject_mode_sample(rig, &transfer);
+        }
+    }
+
+    ret = finish_target(rig, &transfer.scope, ret);
+
+    if (ret == RIG_OK)
+    {
+        *mode = first.mode;
+        *width = first.width;
+    }
+
+    return ret;
 }
 
 static int encode_mode(RIG *rig, enum ic9700_register reg, rmode_t *requested,
-                       pbwidth_t width,
-                       unsigned char buf[3])
+                       pbwidth_t width, unsigned char buf[3],
+                       const struct mode_sample *sample)
 {
     const struct icom_priv_data *priv = STATE(rig)->priv;
     unsigned char *filter = &buf[2];
@@ -1596,9 +1915,17 @@ static int encode_mode(RIG *rig, enum ic9700_register reg, rmode_t *requested,
 
     /* Stay on the selected target for all filter and data operations. A
      * frontend get_mode here could hit a different cached current VFO. */
-    ret = read_mode(rig, reg, &current, &current_width, filter);
+    if (sample)
+    {
+        current = sample->mode;
+        *filter = sample->filter;
+    }
+    else
+    {
+        ret = read_mode(rig, reg, &current, &current_width, filter);
 
-    if (ret != RIG_OK) { return ret; }
+        if (ret != RIG_OK) { return ret; }
+    }
 
     if (mode == RIG_MODE_NONE) { *requested = mode = current; }
 
@@ -1609,6 +1936,10 @@ static int encode_mode(RIG *rig, enum ic9700_register reg, rmode_t *requested,
     }
 
     if (width < RIG_PASSBAND_NOCHANGE) { return -RIG_EINVAL; }
+
+    /* 1A 03 encodes AM widths as 00 through 49 in 200 Hz steps. */
+    if (width > 3 && (mode == RIG_MODE_AM || mode == RIG_MODE_PKTAM)
+            && (width < 200 || width > 10000)) { return -RIG_ENAVAIL; }
 
     if (width > 3 && ((mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM)
                       ? width != 15000 && width != 10000 && width != 7000
@@ -1659,10 +1990,10 @@ static int write_other_mode(RIG *rig, const unsigned char buf[3])
     return send_command(rig, C_SEND_SEL_MODE, 1, buf, 3);
 }
 
-static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
-                      enum ic9700_register reg, rmode_t mode, pbwidth_t width,
-                      unsigned char buf[3])
+static int write_mode(RIG *rig, struct ic9700_transfer *transfer,
+                      rmode_t mode, pbwidth_t width, unsigned char buf[3])
 {
+    enum ic9700_register reg = transfer->reg;
     unsigned char *filter = &buf[2];
     int ret;
 
@@ -1670,7 +2001,7 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
 
     if (reg == MAIN_OTHER) { return write_other_mode(rig, buf); }
 
-    ret = check_target_routing(rig, target);
+    ret = check_write_target(rig, transfer);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1682,13 +2013,12 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
     if (reg == ACTIVE_REGISTER && (buf[0] == S_USB || buf[0] == S_LSB
                                    || buf[0] == S_AM || buf[0] == S_FM))
     {
-        ret = check_target_routing(rig, target);
+        ret = check_write_target(rig, transfer);
 
         if (ret != RIG_OK) { return ret; }
 
-        if (!buf[1]) { *filter = 0; }
-
-        ret = send_command(rig, C_CTL_MEM, S_MEM_DATA_MODE, &buf[1], 2);
+        unsigned char data[] = { buf[1], buf[1] ? *filter : 0 };
+        ret = send_command(rig, C_CTL_MEM, S_MEM_DATA_MODE, data, 2);
 
         if (ret != RIG_OK) { return ret; }
     }
@@ -1698,7 +2028,7 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
         return RIG_OK;
     }
 
-    ret = check_target_routing(rig, target);
+    ret = check_write_target(rig, transfer);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -1706,18 +2036,87 @@ static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
                             mode == RIG_MODE_PKTAM ? RIG_MODE_AM : mode, width);
 }
 
+static int write_named_mode(RIG *rig, struct ic9700_transfer *transfer,
+                            rmode_t mode, pbwidth_t width)
+{
+    struct mode_sample initial, actual, other, alternate;
+    bool main = transfer->reg == MAIN_SELECTED;
+    unsigned char buf[3];
+    int ret = read_frequency(rig, C_RD_FREQ, -1, &transfer->initial_freq);
+
+    if (ret == RIG_OK) { ret = sample_mode(rig, ACTIVE_REGISTER, &initial); }
+
+    if (ret == RIG_OK)
+    {
+        ret = encode_mode(rig, transfer->reg, &mode, width, buf, &initial);
+    }
+
+    if (ret == RIG_OK && main) { ret = sample_mode(rig, MAIN_OTHER, &other); }
+
+    if (ret != RIG_OK) { return ret; }
+
+    ret = reselect_letter(rig, transfer);
+
+    if (ret != RIG_OK) { return ret; }
+
+    pbwidth_t expected = width > 3 ? icom_quantize_dsp_width(mode, width) : 0;
+
+    if (mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM) { expected = 0; }
+
+    if (buf[2] && (initial.mode != mode || initial.filter != buf[2]
+                   || (expected && initial.width != expected)))
+    {
+        rig_invalidate_cache_mode(rig, transfer->scope.target_receiver);
+        ret = write_mode(rig, transfer, mode, width, buf);
+
+        if (ret != RIG_OK) { return ret; }
+
+        ret = reselect_letter(rig, transfer);
+
+        if (ret != RIG_OK) { return ret; }
+    }
+
+    ret = sample_mode(rig, ACTIVE_REGISTER, &actual);
+
+    if (ret != RIG_OK) { return discard_letter(rig, transfer, ret); }
+
+    if (actual.mode != mode || actual.filter != (buf[2] ? buf[2] : initial.filter)
+            || (expected && actual.width != expected))
+    {
+        return reject_mode_sample(rig, transfer);
+    }
+
+    ret = check_write_target(rig, transfer);
+
+    if (ret != RIG_OK || !main) { return ret; }
+
+    ret = sample_mode(rig, MAIN_OTHER, &alternate);
+
+    if (ret != RIG_OK) { return discard_letter(rig, transfer, ret); }
+
+    if (!same_mode(&other, &alternate)) { return reject_mode_sample(rig, transfer); }
+
+    return RIG_OK;
+}
+
 int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     struct ic9700_transfer transfer;
     int ret = prepare_transfer(rig, vfo, true, &transfer);
 
-    unsigned char buf[3];
-
-    if (ret == RIG_OK) { ret = encode_mode(rig, transfer.reg, &mode, width, buf); }
-
-    if (ret == RIG_OK)
+    if (ret == RIG_OK && transfer.letter)
     {
-        ret = write_mode(rig, &transfer.scope, transfer.reg, mode, width, buf);
+        ret = write_named_mode(rig, &transfer, mode, width);
+    }
+    else if (ret == RIG_OK)
+    {
+        unsigned char buf[3];
+        ret = encode_mode(rig, transfer.reg, &mode, width, buf, NULL);
+
+        if (ret == RIG_OK)
+        {
+            ret = write_mode(rig, &transfer, mode, width, buf);
+        }
     }
 
     return finish_target(rig, &transfer.scope, ret);
@@ -1930,7 +2329,7 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                       rmode_t mode, pbwidth_t width)
 {
     struct rig_cache_routing_snapshot routing;
-    struct rig_vfo_scope target = { 0 };
+    struct ic9700_transfer transfer = { 0 };
     unsigned char buf[3];
     split_t split;
     vfo_t active, tx;
@@ -1954,16 +2353,20 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (!split && active != RIG_VFO_MAIN) { return -RIG_ENAVAIL; }
 
-    enum ic9700_register reg = tx == RIG_VFO_SUB ? ACTIVE_REGISTER : MAIN_OTHER;
+    struct icom_priv_data *priv = STATE(rig)->priv;
 
-    if (reg == ACTIVE_REGISTER)
+    if (tx != RIG_VFO_SUB && priv->selection[0].rx_uncertain) { return -RIG_ENAVAIL; }
+
+    transfer.reg = tx == RIG_VFO_SUB ? ACTIVE_REGISTER : MAIN_OTHER;
+
+    if (transfer.reg == ACTIVE_REGISTER)
     {
-        ret = prepare_target(rig, RIG_VFO_SUB, NULL, &target);
+        ret = prepare_target(rig, RIG_VFO_SUB, NULL, &transfer.scope);
     }
 
     if (ret == RIG_OK && set_mode)
     {
-        ret = encode_mode(rig, reg, &mode, width, buf);
+        ret = encode_mode(rig, transfer.reg, &mode, width, buf, NULL);
     }
     else if (!split)
     {
@@ -1971,7 +2374,7 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
         ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &unused);
     }
 
-    if (ret != RIG_OK) { return finish_target(rig, &target, ret); }
+    if (ret != RIG_OK) { return finish_target(rig, &transfer.scope, ret); }
 
     if (!split)
     {
@@ -1988,20 +2391,20 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (ret == RIG_OK && freq != RIG_FREQ_NONE)
     {
-        ret = check_target_routing(rig, &target);
+        ret = check_target_routing(rig, &transfer.scope);
 
-        if (ret != RIG_OK) { return finish_target(rig, &target, ret); }
+        if (ret != RIG_OK) { return finish_target(rig, &transfer.scope, ret); }
 
-        ret = write_frequency(rig, reg, freq);
+        ret = write_frequency(rig, transfer.reg, freq);
 
-        if (reg == ACTIVE_REGISTER) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
+        if (transfer.reg == ACTIVE_REGISTER) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
     }
 
     if (ret == RIG_OK && set_mode)
     {
-        ret = write_mode(rig, &target, reg, mode, width, buf);
+        ret = write_mode(rig, &transfer, mode, width, buf);
 
-        if (reg == ACTIVE_REGISTER) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
+        if (transfer.reg == ACTIVE_REGISTER) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
     }
 
     if (!split && ret != RIG_OK)
@@ -2022,5 +2425,5 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
         else { ic9700_invalidate_routing(rig); }
     }
 
-    return finish_target(rig, &target, ret);
+    return finish_target(rig, &transfer.scope, ret);
 }

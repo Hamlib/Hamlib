@@ -122,6 +122,13 @@ static void serve(struct dual_peer *peer)
         unsigned char reply[16] = { 0xfe, 0xfe, 0, 0, 0xfa };
         size_t count = 1;
         int band = peer->band;
+
+        if (peer->fault == DUAL_SWITCH_AT_MODE && length == 8 && frame[4] == 6)
+        {
+            peer->band = band = !band;
+            peer->injected++;
+        }
+
         struct dual_channel *channel = peer->memory[band] ? &memory[band] :
                                            &channels[band][peer->letter[band]];
 
@@ -214,7 +221,11 @@ static void serve(struct dual_peer *peer)
             break;
 
         case 0x08:
-            if (length != 6) { break; }
+            /* Select memory mode or the first program scan edge (0100). */
+            if (length != 6 && !(length == 8 && frame[5] == 1 && frame[6] == 0))
+            {
+                break;
+            }
 
             peer->memory_selections++;
             peer->memory[band] = 1;
@@ -239,11 +250,25 @@ static void serve(struct dual_peer *peer)
 
             if (peer->memory[0] && frame[5]) { break; }
 
+            if (peer->fault == DUAL_TOGGLE_AT_WRITE && length > 7)
+            {
+                peer->letter[0] = !peer->letter[0];
+                peer->injected++;
+            }
+
             channel = peer->memory[0] ? &memory[0] :
                       &channels[0][peer->letter[0] ^ frame[5]];
 
             if (length == 12)
             {
+                if (peer->fault == DUAL_REFUSE_THEN_SWITCH)
+                {
+                    peer->switch_receiver = 1;
+                    peer->panel_after_cmd = 0x07;
+                    peer->panel_events_left = 1;
+                    break;
+                }
+
                 if (frame[10] != channel->freq[4]
                         || peer->fault == DUAL_REFUSE_FREQ) { break; }
 
@@ -318,6 +343,15 @@ static void serve(struct dual_peer *peer)
 
             memcpy(reply + 5, channel->freq, 5);
             count = 6;
+
+            if (peer->fault == DUAL_DIAL_STEP && !peer->injected)
+            {
+                to_bcd(channel->freq, from_bcd(channel->freq, 10) + 10, 10);
+                record_registers(peer, channels);
+                peer->injected++;
+            }
+            else if (peer->fault == DUAL_KEY_AFTER_FREQ) { peer->ptt = 1; }
+
             break;
 
         case 0x04:
@@ -515,7 +549,10 @@ static void serve(struct dual_peer *peer)
                     peer->satmode = frame[6];
                     peer->split = 0;
                 }
-                else if (frame[4] == 0x1a && frame[5] == 0x03) { channel->width = frame[6]; }
+                else if (frame[4] == 0x1a && frame[5] == 0x03)
+                {
+                    if (peer->fault != DUAL_IGNORE_DSP) { channel->width = frame[6]; }
+                }
                 else if (frame[4] == 0x1a && frame[5] == 0x06 && length == 9)
                 {
                     channel->data = frame[6];
@@ -546,7 +583,9 @@ static void serve(struct dual_peer *peer)
 
         /* Change the panel after capturing the reply for this command. */
         if (peer->panel_events_left && frame[4] == peer->panel_after_cmd
-                && (frame[4] != 0x07 || frame[5] == 0xd2)
+                && (frame[4] != 0x07 || (peer->panel_after_letter
+                                         ? length == 7 && frame[5] <= 1
+                                         : frame[5] == 0xd2))
                 && (frame[4] != 0x26 || frame[5] == 1))
         {
             if (peer->panel_skip) { peer->panel_skip--; }

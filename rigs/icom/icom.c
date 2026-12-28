@@ -1088,7 +1088,11 @@ int icom_rig_open(RIG *rig)
 
     priv->no_1a_03_cmd = ENUM_1A_03_UNK;
 
-    if (RIG_IS_IC9700) { ic9700_forget_selection(rig); }
+    if (RIG_IS_IC9700)
+    {
+        memset(priv->selection, 0, sizeof(priv->selection));
+        ic9700_forget_selection(rig);
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: %s v%s\n", __func__, rig->caps->model_name,
               rig->caps->version);
@@ -2079,6 +2083,24 @@ pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode)
     RETURNFUNC2(RIG_OK);
 }
 
+static int dsp_filter_index(pbwidth_t width)
+{
+    if (width == 0) { width = 1; }
+
+    if (width >= 3600) { return 40; }
+
+    return width <= 500 ? ((width + 49) / 50) - 1 : ((width + 99) / 100) + 4;
+}
+
+pbwidth_t icom_quantize_dsp_width(rmode_t mode, pbwidth_t width)
+{
+    if (width <= 3) { return width; }
+
+    if (mode & (RIG_MODE_AM | RIG_MODE_PKTAM)) { return width / 200 * 200; }
+
+    return filtericom[dsp_filter_index(width)];
+}
+
 int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     int retval, rfstatus;
@@ -2134,14 +2156,7 @@ int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     else if (mode & (RIG_MODE_CW | RIG_MODE_CWR | RIG_MODE_USB | RIG_MODE_LSB |
                      RIG_MODE_RTTY | RIG_MODE_RTTYR | RIG_MODE_PKTUSB | RIG_MODE_PKTLSB))
     {
-        if (width == 0)
-        {
-            width = 1;
-        }
-
-        flt_idx = width <= 500 ? ((width + 49) / 50) - 1 : ((width + 99) / 100) + 4;
-
-        if (flt_idx > 40) { flt_idx = 40; }
+        flt_idx = dsp_filter_index(width);
     }
     else
     {

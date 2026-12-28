@@ -100,6 +100,14 @@ int HAMLIB_API rig_set_mem(RIG *rig, vfo_t vfo, int ch)
     }
 
     retcode = caps->set_mem(rig, vfo, ch);
+
+    /* Selecting a letter would leave memory mode. The alternate VFO
+     * used to verify a temporary selection can also be unavailable. */
+    if (retcode == RIG_OK && rig_has_independent_main_sub_vfos(rig))
+    {
+        rig_restore_receiver_only(&scope);
+    }
+
     return rig_finish_setting(rig, &scope, retcode);
 }
 

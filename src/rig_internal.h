@@ -20,10 +20,17 @@ struct rig_vfo_scope
     vfo_t saved_vfo;
     vfo_t target_receiver;
     vfo_t saved_letter;
+    freq_t main_before;
     bool message_accepted;
     bool check_satmode;
     bool satmode;
 };
+
+static inline void rig_restore_receiver_only(struct rig_vfo_scope *scope)
+{
+    scope->saved_letter = RIG_VFO_NONE;
+    scope->main_before = RIG_FREQ_NONE;
+}
 
 /* RX/TX identify rows (CURR or OTHER), or NONE if unobservable. */
 struct rig_passive_status
