@@ -658,6 +658,8 @@ are available and will be used to assist in improving Hamlib.
 
          Per-backend Makefiles and make -C rigs/dummy are not supported.
 
+    2.8a Add an entry in the NEWS file.
+
     2.9. Commit your work to your local repository. (developer access to
          Hamlib Git required for pushing to the canonical Hamlib repository
          (origin))  Provide patches to the mailing list:
@@ -714,6 +716,8 @@ are available and will be used to assist in improving Hamlib.
     3.7. Run ./bootstrap after changing the fragment, then rebuild from the
          configured build root with make -j4. To build only the backend, use
          its library path as shown in Section 2.8.
+
+    3.7a Add an entry in the NEWS file.
 
     3.8. Commit your work (once tests are satisfactory):
          $ git add .
