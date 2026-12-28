@@ -487,6 +487,39 @@ static int check_split_off(RIG *rig, struct dual_peer *peer)
     return 0;
 }
 
+static int check_panel_split(RIG *rig, struct dual_peer *peer)
+{
+    int failed = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (rig_set_split_vfo(rig, RIG_VFO_MAIN_A, RIG_SPLIT_ON, RIG_VFO_MAIN_B)
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000)) { return 1; }
+
+    peer->letter[0] = 1;
+    failed |= expect_frequency(rig, RIG_VFO_TX, 145100000);
+    peer->letter[0] = 0;
+    peer->band = 1;
+    peer->fault = DUAL_REFUSE_MAIN;
+
+    if (rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_CW, 0) != -RIG_ERJCTED
+            || peer->mode_writes || !peer->split || !peer->band) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+    peer->split = 0;
+
+    if (rig_set_split_freq(rig, RIG_VFO_CURR, 145400000) != -RIG_ENAVAIL
+            || peer->freq_writes || peer->split_writes != 1 || peer->split
+            || !peer->band || peer->freq[0][1] != 145200000)
+    {
+        fprintf(stderr, "Stale Main split authorized a write from Sub\n");
+        failed = 1;
+    }
+
+    peer->band = 0;
+    return failed || rig_set_split_freq(rig, RIG_VFO_CURR, 145410000)
+           || !peer->split || peer->freq[0][1] != 145410000;
+}
+
 static int check_split(RIG *rig, struct dual_peer *peer)
 {
     freq_t freq;
@@ -546,6 +579,7 @@ static int check_split(RIG *rig, struct dual_peer *peer)
 
     int selections = peer->band_selections + peer->letter_selections;
     rig_set_cache_ptt(rig, RIG_PTT_ON);
+    peer->ptt = 1;
 
     if (rig_get_split_freq(rig, RIG_VFO_CURR, &freq) != RIG_OK
             || freq != 145525000
@@ -557,6 +591,7 @@ static int check_split(RIG *rig, struct dual_peer *peer)
     }
 
     rig_set_cache_ptt(rig, RIG_PTT_OFF);
+    peer->ptt = 0;
 
     if (rig_set_vfo(rig, RIG_VFO_SUB_B) != RIG_OK
             || rig_set_vfo(rig, RIG_VFO_MAIN) != RIG_OK
@@ -1932,6 +1967,8 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_off);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_off);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_panel_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_panel_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split);

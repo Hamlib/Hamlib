@@ -39,6 +39,7 @@ struct dual_peer
     atomic_int letter[2];
     atomic_int memory[2];
     atomic_int scanning;
+    atomic_int ptt;
     atomic_int satmode;
     atomic_int panel_after_cmd;
     atomic_int panel_skip;

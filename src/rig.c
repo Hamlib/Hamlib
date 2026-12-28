@@ -3382,12 +3382,15 @@ static int read_vfo_frequency(RIG *rig, vfo_t vfo, freq_t *freq,
 
     bool relative_letter = receiver_relative_letter(rig, vfo);
 
-    if (use_cache && relative_letter) { RETURNFUNC(-RIG_ENAVAIL); }
+    if (use_cache && (relative_letter || (independent && vfo == RIG_VFO_TX)))
+    {
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
 
     // we ignore get_freq for the uplink VFO for gpredict to behave better
     if ((rs->uplink == 1 && vfo == RIG_VFO_SUB)
             || (rs->uplink == 2 && vfo == RIG_VFO_MAIN)
-            || (vfo == RIG_VFO_TX && routing.ptt == 0)
+            || (vfo == RIG_VFO_TX && routing.ptt == 0 && !independent)
             || use_cache)
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: uplink=%d, ignoring get_freq\n", __func__,

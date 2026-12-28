@@ -128,10 +128,13 @@ or mode write on Main can enable split directly, even just after open.
 Changing A/B on the panel changes the target of the next relative command.
 Use `S MainA 1 MainB` to deliberately select Main A for receive.
 
-With Sub active, the radio reports Sub's own split flag. Hamlib can keep
-using a Main split established earlier in the session. Otherwise, a split
-frequency or mode write returns `-RIG_ENAVAIL`. Select Main to refresh
-split after a panel change. Disabling split temporarily selects Main and
+With Sub active, the radio reports Sub's own split flag. Passive status
+can only report the last known Main split state. Before using a remembered
+split for a frequency or mode write, Hamlib temporarily selects Main to
+verify it. Without a confirmed Main split the write returns `-RIG_ENAVAIL`.
+Select Main to refresh split after a panel change. A TX frequency query
+uses the radio's live TX readback even during receive.
+Disabling split temporarily selects Main and
 returns to Sub without selecting a letter. Bare A/B split selection on
 Sub and implicit split activation over a repeater shift are also refused.
 

@@ -5696,6 +5696,12 @@ int icom_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         RETURNFUNC(-RIG_ERJCTED);
     }
 
+    if (RIG_IS_IC9700
+            && (pttbuf[0] != C_CTL_PTT || pttbuf[1] != S_PTT || pttbuf[2] > 1))
+    {
+        RETURNFUNC(-RIG_EPROTO);
+    }
+
     *ptt = pttbuf[2] == 1 ? RIG_PTT_ON : RIG_PTT_OFF;
 
     RETURNFUNC(RIG_OK);

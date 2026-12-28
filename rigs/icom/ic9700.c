@@ -955,6 +955,16 @@ int ic9700_check_memory_receiver(RIG *rig, vfo_t *active)
     return RIG_OK;
 }
 
+static int require_receive(RIG *rig)
+{
+    ptt_t ptt;
+    int ret = icom_get_ptt(rig, RIG_VFO_CURR, &ptt);
+
+    if (ret != RIG_OK) { return ret; }
+
+    return ptt == RIG_PTT_OFF ? RIG_OK : -RIG_ENAVAIL;
+}
+
 /* 07 D2 identifies a receiver only. 25 and 26 address the selected and
  * unselected Main registers even when the active receiver is Sub. */
 static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
@@ -1646,6 +1656,10 @@ static int ic9700_set_split_vfo(RIG *rig, vfo_t rx, split_t split, vfo_t tx)
 
     if (ret != RIG_OK) { return ret; }
 
+    ret = require_receive(rig);
+
+    if (ret != RIG_OK) { return ret; }
+
     if (satellite != satmode)
     {
         ret = icom_set_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, satellite);
@@ -1734,6 +1748,21 @@ int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
             rig_get_cache_routing_snapshot(rig, &routing);
             *split = routing.split && routing.tx_vfo != RIG_VFO_SUB
                      ? RIG_SPLIT_ON : RIG_SPLIT_OFF;
+
+            /* Sub cannot confirm that the operator left Main split on.
+             * Verify it on Main before allowing a relative write. */
+            if (writing && *split)
+            {
+                struct rig_vfo_scope target;
+                ret = prepare_setting(rig, RIG_VFO_MAIN, &target);
+
+                if (ret != RIG_OK) { return ret; }
+
+                ret = icom_read_split(rig, split, writing);
+                ret = finish_target(rig, &target, ret);
+
+                if (ret != RIG_OK) { return ret; }
+            }
         }
 
         *tx = *split ? RIG_VFO_OTHER : RIG_VFO_MAIN;
@@ -1760,6 +1789,10 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (!isfinite(freq) || freq < 0 || freq > 9999999999.0
             || (!freq && !set_mode)) { return -RIG_EINVAL; }
+
+    ret = require_receive(rig);
+
+    if (ret != RIG_OK) { return ret; }
 
     ret = ic9700_read_split(rig, &active, &split, &tx, 1);
 

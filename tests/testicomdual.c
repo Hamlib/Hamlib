@@ -432,15 +432,19 @@ static void serve(struct dual_peer *peer)
             {
                 reply[4] = 0x1c;
                 reply[5] = 0;
-                reply[6] = 0;
+                reply[6] = peer->ptt;
                 count = 3;
             }
             else if (length == 7 && frame[5] == 0x03)
             {
-                /* A distinct TX reading exposes cache hits and RX reads. */
-                const unsigned char tx[] = { 0x1c, 0x03, 0, 0x50, 0x52, 0x45, 1 };
-                memcpy(reply + 4, tx, sizeof(tx));
-                count = sizeof(tx);
+                /* Use a distinct keyed reading to expose accidental RX reads. */
+                const unsigned char keyed[] = { 0, 0x50, 0x52, 0x45, 1 };
+                int tx = peer->letter[0] ^ peer->split;
+                reply[4] = 0x1c;
+                reply[5] = 3;
+                memcpy(reply + 6, peer->ptt ? keyed : peer->satmode ? satellite[1].freq
+                       : channels[0][tx].freq, 5);
+                count = 7;
             }
 
             break;
