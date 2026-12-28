@@ -116,6 +116,17 @@ can return an error after a write took effect. Check the radio before
 retrying. Sub, satellite and programmable filter writes require the
 active receiver and cannot be made atomic with panel changes.
 
+Temporary receiver and letter selections require a live receive indication.
+Starting a named scan can leave the target in memory mode. Restoring its
+previous letter would cancel the scan. Morse text requires a live CW or CWR
+mode check, including when queued text reaches the radio.
+If transmission starts or PTT cannot be verified during cleanup, Hamlib
+leaves the selection alone. A fully acknowledged voice or direct Morse
+message still succeeds if restoration fails. An acknowledgement confirms
+acceptance only. A lost send reply can mean the message was accepted.
+Hamlib does not replay an uncertain submission. Check before resending.
+Stopping Morse operates the single keyer without selecting a receiver.
+
 The radio offers no atomic named-letter transfer. Changing A/B or
 exchanging bands between a selection and a command can redirect even
 a successful read or write. Equal register values can conceal a switch.

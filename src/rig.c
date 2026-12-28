@@ -8330,8 +8330,7 @@ int HAMLIB_API rig_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (scan == RIG_SCAN_STOP && rig_has_independent_main_sub_vfos(rig)
-            && named_vfo_target(vfo))
+    if (rig_has_independent_main_sub_vfos(rig) && named_vfo_target(vfo))
     {
         struct rig_vfo_scope scope;
         retcode = prepare_vfo(rig, vfo, &scope);
@@ -8339,6 +8338,19 @@ int HAMLIB_API rig_scan(RIG *rig, vfo_t vfo, scan_t scan, int ch)
         if (retcode == RIG_OK)
         {
             retcode = caps->scan(rig, vfo, scan, ch);
+
+            /* Starting a scan can enter memory mode. Selecting a letter
+             * to restore it would immediately stop the scan. */
+            if (scan != RIG_SCAN_STOP)
+            {
+                scope.saved_letter = RIG_VFO_NONE;
+
+                if (scope.saved_vfo)
+                {
+                    rig_set_current_vfo_state(rig, scope.saved_vfo);
+                }
+            }
+
             retcode = finish_vfo(rig, &scope, retcode);
         }
 
@@ -8534,6 +8546,18 @@ int HAMLIB_API rig_recv_dtmf(RIG *rig, vfo_t vfo, char *digits, int *length)
 }
 
 
+/* The panel can change receiver while text is waiting in the queue. */
+static int check_live_morse_mode(RIG *rig)
+{
+    rmode_t mode;
+    pbwidth_t width;
+    int ret = rig->caps->get_mode(rig, RIG_VFO_CURR, &mode, &width);
+
+    if (ret != RIG_OK) { return ret; }
+
+    return mode & (RIG_MODE_CW | RIG_MODE_CWR) ? RIG_OK : -RIG_EINVAL;
+}
+
 /* The most text a backend takes in one send_morse() call. */
 static int morse_chunk_size(const RIG *rig)
 {
@@ -8641,20 +8665,15 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
     // Switch back only from a VFO the rig is known to be on.
     switch_vfo = switch_vfo && retcode == RIG_OK;
 
-    if (switch_vfo && rig_has_independent_main_sub_vfos(rig))
-    {
-        rmode_t mode;
-        pbwidth_t width;
-        retcode = caps->get_mode(rig, RIG_VFO_CURR, &mode, &width);
-
-        if (retcode == RIG_OK && !(mode & (RIG_MODE_CW | RIG_MODE_CWR)))
-        {
-            retcode = -RIG_EINVAL;
-        }
-    }
-
     while (len > 0 && retcode == RIG_OK && !rig_morse_abort_requested(rig))
     {
+        if (rig_has_independent_main_sub_vfos(rig))
+        {
+            retcode = check_live_morse_mode(rig);
+
+            if (retcode != RIG_OK || rig_morse_abort_requested(rig)) { break; }
+        }
+
         int n = morse_next_chunk(len, chunk);
         char next = piece[n];
 
@@ -8665,7 +8684,11 @@ static int morse_send_direct(RIG *rig, vfo_t vfo, const char *msg, int seq)
         len -= n;
     }
 
-    if (switch_vfo) { retcode = finish_vfo(rig, &scope, retcode); }
+    if (switch_vfo)
+    {
+        scope.message_accepted = retcode == RIG_OK && len == 0;
+        retcode = finish_vfo(rig, &scope, retcode);
+    }
 
     LOCK(0);
     free(text);
@@ -8725,7 +8748,7 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     // radio: a stop that comes meanwhile drops this text.
     int seq = morse_send_issued(rig);
 
-    if (vfo == RIG_VFO_CURR || !rig_has_independent_main_sub_vfos(rig))
+    if (!rig_has_independent_main_sub_vfos(rig))
     {
         rmode_t mode = RIG_MODE_NONE;
         pbwidth_t width;
@@ -8747,6 +8770,19 @@ int HAMLIB_API rig_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     if (vfo == RIG_VFO_CURR)
     {
         enum morse_queue_result queue_res;
+
+        if (rig_has_independent_main_sub_vfos(rig)
+                && morse_handler_is_running(STATE(rig)))
+        {
+            retcode = morse_send_lock(rig, seq);
+
+            if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+
+            retcode = check_live_morse_mode(rig);
+            LOCK(0);
+
+            if (retcode != RIG_OK) { RETURNFUNC(retcode); }
+        }
 
         morse_checkpoint(rig, MORSE_BEFORE_QUEUE_PUSH);
         queue_res = morse_try_queue_issued(rig, msg, seq, &retcode);
@@ -8774,7 +8810,9 @@ static int morse_stop_backend(RIG *rig, vfo_t vfo)
     struct rig_vfo_scope scope;
     int retcode;
 
-    if (vfo == RIG_VFO_CURR
+    /* The IC-9700 has one keyer. Stopping it must work while keyed,
+     * when a temporary receiver selection would be refused. */
+    if (rig_has_independent_main_sub_vfos(rig) || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
         return caps->stop_morse(rig, vfo);
@@ -9057,8 +9095,8 @@ int HAMLIB_API rig_wait_morse(RIG *rig, vfo_t vfo)
 int HAMLIB_API rig_send_voice_mem(RIG *rig, vfo_t vfo, int ch)
 {
     const struct rig_caps *caps;
-    int retcode, rc2;
-    vfo_t curr_vfo;
+    int retcode;
+    struct rig_vfo_scope scope;
 
     if CHECK_RIG_ARG(rig)
     {
@@ -9075,36 +9113,19 @@ int HAMLIB_API rig_send_voice_mem(RIG *rig, vfo_t vfo, int ch)
         RETURNFUNC(-RIG_ENAVAIL);
     }
 
-    if (vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+    if (rig_vfo_is_current(rig, vfo))
     {
         retcode = caps->send_voice_mem(rig, vfo, ch);
         RETURNFUNC(retcode);
     }
 
-    if (!caps->set_vfo)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    HAMLIB_TRACE;
-    retcode = caps->set_vfo(rig, vfo);
-
-    if (retcode != RIG_OK)
-    {
-        RETURNFUNC(retcode);
-    }
-
-    retcode = caps->send_voice_mem(rig, vfo, ch);
-    /* try and revert even if we had an error above */
-    HAMLIB_TRACE;
-    rc2 = caps->set_vfo(rig, curr_vfo);
+    retcode = prepare_vfo(rig, vfo, &scope);
 
     if (RIG_OK == retcode)
     {
-        /* Return the first error code */
-        retcode = rc2;
+        retcode = caps->send_voice_mem(rig, vfo, ch);
+        scope.message_accepted = retcode == RIG_OK && ch != 0;
+        retcode = finish_vfo(rig, &scope, retcode);
     }
 
     RETURNFUNC(retcode);
@@ -10555,6 +10576,17 @@ static void *morse_data_handler(void *arg)
             {
                 do
                 {
+                    if (rig_has_independent_main_sub_vfos(rig))
+                    {
+                        result = check_live_morse_mode(rig);
+
+                        if (result != RIG_OK || rig_morse_abort_requested(rig))
+                        {
+                            morse_empty_queue_unless_stopped(rig, seq);
+                            break;
+                        }
+                    }
+
                     result = rig->caps->send_morse(rig, RIG_VFO_CURR, c);
 
                     if (result != RIG_OK)
@@ -10562,7 +10594,11 @@ static void *morse_data_handler(void *arg)
                         rig_debug(RIG_DEBUG_ERR, "%s: error: %.23971s\n", __func__,
                                   rigerror(result));
 
-                        if (result == -RIG_EINVAL)
+                        /* A lost CI-V ACK can hide delivery of the entire
+                         * chunk. Only a refusal permits another attempt. */
+                        if (result == -RIG_EINVAL
+                                || (rig_has_independent_main_sub_vfos(rig)
+                                    && result != -RIG_ERJCTED))
                         {
                             // severe error -- so flush it and stop
                             morse_empty_queue_unless_stopped(rig, seq);

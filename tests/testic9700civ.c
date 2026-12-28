@@ -1385,6 +1385,140 @@ static int check_copy_after_open(RIG *rig, struct dual_peer *peer)
            || expect_frequency(rig, RIG_VFO_CURR, 145100000);
 }
 
+static int check_keyer_ack(RIG *rig, struct dual_peer *peer)
+{
+    RIGPORT(rig)->retry = 2;
+
+    for (int voice = 0; voice <= 1; voice++)
+    {
+        for (int lost = 0; lost <= 1; lost++)
+        {
+            if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+            peer->fault = lost ? DUAL_DROP_SEND_ACK : DUAL_BAD_PTT_AFTER_SEND;
+            int before = voice ? peer->voice[1] : peer->morse;
+            int ret = voice ? rig_send_voice_mem(rig, RIG_VFO_SUB_A, 1)
+                      : rig_send_morse(rig, RIG_VFO_SUB_A, "CQ");
+            int sent = (voice ? peer->voice[1] : peer->morse) - before;
+
+            if (ret != (lost ? -RIG_ETIMEOUT : RIG_OK) || sent != 1
+                    || (!lost && (!peer->ptt || !peer->band)))
+            {
+                fprintf(stderr, "Keyer voice=%d lost=%d ret=%d sent=%d\n",
+                        voice, lost, ret, sent);
+                return 1;
+            }
+
+            ret = voice ? rig_stop_voice_mem(rig, RIG_VFO_SUB_A)
+                  : rig_stop_morse(rig, RIG_VFO_SUB_A);
+            if (ret || (!lost && !peer->band)) { return 1; }
+
+            peer->fault = DUAL_NORMAL;
+            peer->ptt = 0;
+        }
+    }
+
+    peer->fault = DUAL_BAD_SECOND_ACK;
+    peer->morse = 0;
+    return rig_send_morse(rig, RIG_VFO_SUB_A,
+                          "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != -RIG_EPROTO
+           || peer->morse != 2;
+}
+
+static int check_keyer_restore(RIG *rig, struct dual_peer *peer)
+{
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_B)
+            || rig_set_vfo(rig, RIG_VFO_SUB)) { return 1; }
+
+    peer->fault = DUAL_KEY_ON_SEND;
+    int ret = rig_send_voice_mem(rig, RIG_VFO_MAIN_A, 1);
+
+    if (ret != RIG_OK || !peer->ptt || peer->voice[0] != 1
+            || peer->voice[1] || peer->band || peer->letter[0])
+    {
+        fprintf(stderr, "Voice playback restored a selection during TX\n");
+        return 1;
+    }
+
+    peer->ptt = 0;
+
+    if (rig_send_morse(rig, RIG_VFO_SUB_A, "E") || !peer->ptt
+            || peer->morse != 1 || !peer->band) { return 1; }
+
+    peer->fault = DUAL_NORMAL;
+    peer->ptt = 0;
+    return expect_frequency(rig, RIG_VFO_MAIN, 145100000) || !peer->band;
+}
+
+static int check_panel_controls(RIG *rig, struct dual_peer *peer)
+{
+    int failed = 0;
+    rmode_t mode;
+    pbwidth_t width;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    peer->band = 1;
+
+    if (rig_get_mode(rig, RIG_VFO_CURR, &mode, &width)
+            || mode != RIG_MODE_CW) { return 1; }
+
+    peer->band = 0;
+
+    if (rig_send_morse(rig, RIG_VFO_CURR, "E") != -RIG_EINVAL || peer->morse)
+    {
+        fprintf(stderr, "Cached CW mode authorized a Morse command\n");
+        failed = 1;
+    }
+
+    peer->ptt = 1;
+
+    if (rig_stop_morse(rig, RIG_VFO_SUB_B) || peer->morse_stops != 1
+            || peer->letter_selections || peer->band_selections)
+    {
+        fprintf(stderr, "Named Morse stop attempted a selection during TX\n");
+        failed = 1;
+    }
+
+    if (rig_set_freq(rig, RIG_VFO_SUB_B, 435300000) != -RIG_ENAVAIL
+            || peer->band_selections || peer->letter_selections || peer->freq_writes)
+    {
+        fprintf(stderr, "Target selection during panel PTT\n");
+        failed = 1;
+    }
+
+    peer->ptt = 2;
+
+    if (rig_set_freq(rig, RIG_VFO_MAIN_B, 145300000) != -RIG_EPROTO
+            || peer->letter_selections || peer->freq_writes) { return 1; }
+
+    peer->ptt = 0;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->band = 1;
+
+    if (rig_send_voice_mem(rig, RIG_VFO_MAIN_A, 1)
+            || peer->voice[0] != 1 || peer->voice[1] || !peer->band)
+    {
+        fprintf(stderr, "Voice command used a stale receiver\n");
+        failed = 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->band = 1;
+
+    if (rig_scan(rig, RIG_VFO_MAIN_A, RIG_SCAN_MEM, 0)
+            || peer->scan_starts[0] != 1 || peer->scan_starts[1] || !peer->band
+            || !peer->memory[0] || peer->memory[1] || !peer->scanning)
+    {
+        fprintf(stderr, "Scan command used a stale receiver\n");
+        failed = 1;
+    }
+
+    return failed || rig_scan(rig, RIG_VFO_MAIN, RIG_SCAN_STOP, 0)
+           || !peer->band || peer->scanning || peer->scan_stops[0] != 1;
+}
+
 static int check_targeted_operations(RIG *rig, struct dual_peer *peer)
 {
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
@@ -2076,10 +2210,16 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_panel_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_panel_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_panel_controls);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_keyer_restore);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_keyer_restore);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_keyer_ack);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_keyer_ack);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_named_routing_change);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_named_routing_change);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_while_tuning);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_panel_controls);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_recovery);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_memory);

@@ -1194,6 +1194,18 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
 
     if (!target->target_receiver) { return result; }
 
+    /* A keyer command can start transmission before the ACK arrives. */
+    if (target->saved_vfo || target->saved_letter)
+    {
+        restore = require_receive(rig);
+
+        if (restore != RIG_OK)
+        {
+            ic9700_forget_selection(rig);
+            goto done;
+        }
+    }
+
     /* A panel change can mislabel a successful read and redirect the
      * restore itself. Never restore a letter on an unverified receiver. */
     if (result == RIG_OK || target->saved_letter)
@@ -1217,14 +1229,20 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
         if (restore == RIG_OK) { restore = status; }
     }
 
+done:
     if (restore != RIG_OK)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: transfer status %d, restore failed %d\n",
+        rig_debug(target->message_accepted ? RIG_DEBUG_WARN : RIG_DEBUG_ERR,
+                  "%s: transfer status %d, restore failed %d\n",
                   __func__, result, restore);
-        ic9700_invalidate_routing(rig);
+        if (target->message_accepted) { ic9700_forget_selection(rig); }
+        else { ic9700_invalidate_routing(rig); }
     }
 
     __atomic_sub_fetch(&priv->selecting_vfo, 1, __ATOMIC_ACQ_REL);
+    /* A cleanup failure must not invite resubmission of an accepted message. */
+    if (target->message_accepted) { return result; }
+
     return result == RIG_OK ? restore : result;
 }
 

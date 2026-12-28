@@ -380,6 +380,14 @@ static void serve(struct dual_peer *peer)
             break;
 
         case 0x0e:
+            if (length == 7 && frame[5] == 1)
+            {
+                peer->scan_starts[band]++;
+                peer->scanning = 1;
+                reply[4] = 0xfb;
+                break;
+            }
+
             if (length != 7 || frame[5]) { break; }
 
             peer->scan_stops[band]++;
@@ -419,8 +427,47 @@ static void serve(struct dual_peer *peer)
 
             break;
 
+        case 0x28:
+            if (length == 8 && frame[5] == 0 && frame[6] == 0)
+            {
+                reply[4] = 0xfb;
+                break;
+            }
+
+            if (length != 8 || frame[5] != 0 || frame[6] != 1) { break; }
+
+            peer->voice[band]++;
+
+            if (peer->fault == DUAL_DROP_SEND_ACK) { continue; }
+
+            if (peer->fault == DUAL_KEY_ON_SEND
+                    || peer->fault == DUAL_BAD_PTT_AFTER_SEND) { peer->ptt = 1; }
+
+            reply[4] = 0xfb;
+            break;
+
         case 0x17:
+            if (length == 7 && frame[5] == 0xff)
+            {
+                peer->morse_stops++;
+                reply[4] = 0xfb;
+                break;
+            }
+
             peer->morse++;
+
+            if (peer->fault == DUAL_BAD_SECOND_ACK && peer->morse == 2)
+            {
+                reply[4] = 0xfb;
+                reply[5] = 0;
+                count = 2;
+                break;
+            }
+
+            if (peer->fault == DUAL_DROP_SEND_ACK) { continue; }
+
+            if (peer->fault == DUAL_KEY_ON_SEND
+                    || peer->fault == DUAL_BAD_PTT_AFTER_SEND) { peer->ptt = 1; }
 
             if (channel->mode != 3 && channel->mode != 7) { peer->invalid_target = 1; }
 
@@ -438,7 +485,8 @@ static void serve(struct dual_peer *peer)
             {
                 reply[4] = 0x1c;
                 reply[5] = 0;
-                reply[6] = peer->ptt;
+                reply[6] = peer->ptt && peer->fault == DUAL_BAD_PTT_AFTER_SEND
+                           ? 2 : peer->ptt;
                 count = 3;
             }
             else if (length == 7 && frame[5] == 0x03)

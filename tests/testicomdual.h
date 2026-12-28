@@ -10,6 +10,10 @@ enum dual_fault
     DUAL_BAD_BAND,
     DUAL_BAD_SAT,
     DUAL_TUNING,
+    DUAL_KEY_ON_SEND,
+    DUAL_BAD_PTT_AFTER_SEND,
+    DUAL_DROP_SEND_ACK,
+    DUAL_BAD_SECOND_ACK,
     DUAL_SWITCH_AFTER_MAIN,
     DUAL_DUPLEX,
     DUAL_REFUSE_MODE_WRITE,
@@ -40,6 +44,8 @@ struct dual_peer
     atomic_int letter[2];
     atomic_int memory[2];
     atomic_int scanning;
+    atomic_int scan_starts[2];
+    atomic_int voice[2];
     atomic_int ptt;
     atomic_int satmode;
     atomic_int panel_after_cmd;
@@ -69,6 +75,7 @@ struct dual_peer
     atomic_int freq_writes;
     atomic_int mode_writes;
     atomic_int morse;
+    atomic_int morse_stops;
     atomic_int injected;
     atomic_int requests;
     atomic_int invalid_target;
