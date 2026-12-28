@@ -4865,6 +4865,12 @@ int HAMLIB_API rig_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *rptr_offs)
 }
 
 
+static bool rig_is_smartsdr(const struct rig_caps *caps)
+{
+    return caps->rig_model >= RIG_MODEL_SMARTSDR_A
+           && caps->rig_model <= RIG_MODEL_SMARTSDR;
+}
+
 static bool rig_has_fixed_k3_split(const struct rig_caps *caps)
 {
     return caps->rig_model == RIG_MODEL_K3 || caps->rig_model == RIG_MODEL_K3S;
@@ -6129,7 +6135,9 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
     // Check if RX VFO is the currently active VFO and we don't need to change the VFO
     if (rx_vfo == RIG_VFO_CURR || rx_vfo == routing.current_vfo)
     {
-        if (routing.split == split && routing.split_vfo == tx_vfo)
+        /* SmartSDR must confirm a reported split before using it for PTT. */
+        if (routing.split == split && routing.split_vfo == tx_vfo
+                && !rig_is_smartsdr(caps))
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split already on, ignoring\n", __func__,
                       __LINE__);

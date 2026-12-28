@@ -219,7 +219,7 @@ static void smartsdr_reply_deliver(struct smartsdr_priv_data *priv,
 
 
 /* Route one line from the radio: status is absorbed here and now, a reply
- * goes to its caller, and the connect banner is only noted. */
+ * goes to its caller, and the H banner identifies our station. */
 static void smartsdr_control_dispatch(RIG *rig, char *line)
 {
     struct smartsdr_priv_data *priv =
@@ -233,7 +233,23 @@ static void smartsdr_control_dispatch(RIG *rig, char *line)
     {
         smartsdr_reply_deliver(priv, line);
     }
-    else if (line[0] == 'V' || line[0] == 'H' || line[0] == 'M')
+    else if (line[0] == 'H')
+    {
+        char *end = NULL;
+        unsigned long long h = strtoull(line + 1, &end, 16);
+
+        if (end != line + 1 && h <= UINT32_MAX
+                && (*end == '\0' || *end == '\r' || *end == '\n'
+                    || *end == ' ' || *end == '.'))
+        {
+            smartsdr_state_lock(priv);
+            priv->client_handle = (uint32_t)h;
+            smartsdr_state_unlock(priv);
+        }
+
+        rig_debug(RIG_DEBUG_TRACE, "%s: banner %s\n", __func__, line);
+    }
+    else if (line[0] == 'V' || line[0] == 'M')
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: banner %s\n", __func__, line);
     }
@@ -363,6 +379,18 @@ int smartsdr_control_start(RIG *rig)
     {
         return RIG_OK;
     }
+
+    smartsdr_state_lock(priv);
+    priv->client_handle = 0;
+    priv->split_tx_slice = priv->split_slice_override;
+    priv->selected_sub = -1;
+    priv->split_created_slice = -1;
+    priv->opened_slice = -1;
+    priv->tx_order = 0;
+    memset(priv->slices, 0, sizeof(priv->slices));
+    smartsdr_props_clear_slice(priv);
+    smartsdr_state_unlock(priv);
+    rig_invalidate_cache(rig);
 
     /* Whatever was half-read belonged to a connection that is gone. */
     priv->tcp_asm_len = 0;
@@ -1299,7 +1327,8 @@ static void smartsdr_absorb_meter_status(struct smartsdr_priv_data *priv,
 static int smartsdr_parse_S(RIG *rig, char *s)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    char slice_tag[24];
+    char *end;
+    long slice;
     const char *slicep;
     const char *p;
     freq_t cache_freq = 0;
@@ -1307,6 +1336,8 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     pbwidth_t cache_width = 0;
     int mirror_freq = 0;
     int mirror_mode = 0;
+    int main_slice, routed, invalidate, reset_route = 0;
+    uint64_t incarnation;
 
     smartsdr_state_lock(priv);
 
@@ -1354,21 +1385,38 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
     slicep = strstr(s, "|slice ");
 
-    if (slicep != NULL)
-    {
-        /* Slices belong to the radio, so track every slice well enough to
-         * answer split queries, not just the one this rig is bound to. */
-        smartsdr_slice_info_absorb(priv, (int)strtol(slicep + 7, NULL, 10), s);
-    }
-
-    snprintf(slice_tag, sizeof(slice_tag), "|slice %d ", priv->slicenum);
-
-    if (strstr(s, slice_tag) == NULL)
+    if (!slicep)
     {
         smartsdr_state_unlock(priv);
         return RIG_OK;
     }
 
+    slice = strtol(slicep + 7, &end, 10);
+    if (end == slicep + 7 || *end != ' ' || slice < 0 || slice >= SMARTSDR_MAX_SLICES)
+    {
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
+    main_slice = slice == priv->slicenum;
+    routed = priv->slices[slice].in_use
+             && (main_slice || slice == smartsdr_effective_tx_slice(priv));
+    incarnation = priv->slices[slice].incarnation;
+    smartsdr_slice_info_absorb(priv, (int)slice, s);
+    invalidate = routed && incarnation != priv->slices[slice].incarnation;
+    if (invalidate)
+    {
+        int tx = smartsdr_effective_tx_slice(priv);
+        reset_route = tx < 0 || tx == priv->slicenum;
+    }
+    if (!priv->slices[slice].in_use && smartsdr_status_find(s, "in_use"))
+    {
+        goto mirror_cache;
+    }
+
+    if (!main_slice)
+    {
+        goto mirror_cache;
+    }
     smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE, s);
 
     /* Use " pan=" so audio_pan=... is not mistaken for pan=. */
@@ -1386,13 +1434,6 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         priv->slice_pan_id = np;
     }
 
-    p = strstr(s, "client_handle=");
-
-    if (p != NULL)
-    {
-        priv->client_handle = (uint32_t)strtoul(p + 14, NULL, 0);
-    }
-
     if (priv->props[SMARTSDR_P_RF_FREQUENCY].seen)
     {
         mirror_freq = 1;
@@ -1406,9 +1447,24 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         cache_width = smartsdr_slice_width(priv);
     }
 
+mirror_cache:
     smartsdr_state_unlock(priv);
 
-    /* Mirror into the frontend cache so cached reads agree with the backend. */
+    /* A released slice number can immediately name a different receiver. */
+    if (invalidate)
+    {
+        rig_invalidate_cache(rig);
+        if (main_slice)
+        {
+            rig_set_cache_freq(rig, RIG_VFO_MAIN, RIG_FREQ_NONE);
+        }
+        rig_set_cache_freq(rig, RIG_VFO_SUB, RIG_FREQ_NONE);
+        if (reset_route)
+        {
+            rig_observe_current_vfo(rig, RIG_VFO_MAIN);
+            rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_MAIN, RIG_VFO_MAIN);
+        }
+    }
     if (mirror_freq)
     {
         rig_set_cache_freq(rig, RIG_VFO_A, cache_freq);

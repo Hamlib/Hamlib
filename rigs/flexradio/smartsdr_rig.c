@@ -297,6 +297,11 @@ int smartsdr_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     }
 
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
     *freq = smartsdr_slice_freq(priv);
     smartsdr_state_unlock(priv);
 
@@ -322,11 +327,11 @@ int smartsdr_tx_prepare(RIG *rig)
      * transmit slice set up by someone else is not followed; split_slice
      * pins one. */
     smartsdr_state_lock(priv);
-    tx_slice = smartsdr_own_split_slice(priv);
-
+    tx_slice = smartsdr_ptt_slice(priv);
     if (tx_slice < 0)
     {
-        tx_slice = priv->slicenum;
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
     }
 
     holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);

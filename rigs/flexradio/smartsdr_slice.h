@@ -36,9 +36,11 @@ extern void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv,
 /* The slice currently designated to transmit, or -1 if none is known. */
 extern int smartsdr_tx_slice(const struct smartsdr_priv_data *priv);
 
-/* The transmit slice of a split this rig set up -- the slice it created, or
- * the one split_slice names -- or -1. Caller holds the state lock. */
+/* Slice lookups are snapshots taken under the state lock. */
+extern int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv);
 extern int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv);
+extern int smartsdr_effective_tx_slice(const struct smartsdr_priv_data *priv);
+extern int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv);
 
 /* Whether freq lies in the rig's receive range. */
 extern int smartsdr_freq_in_range(RIG *rig, freq_t freq);

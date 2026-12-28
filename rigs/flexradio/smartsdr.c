@@ -235,6 +235,8 @@ int smartsdr_init(RIG *rig)
     priv->rfgain_low = -8;
     priv->rfgain_high = 32;
     priv->rfgain_step = 8;
+    priv->split_tx_slice = -1;
+    priv->selected_sub = -1;
     priv->split_created_slice = -1;
     /* calloc's 0 is stdin, which is a real fd to close by mistake. */
     priv->udp_sock = -1;
@@ -259,6 +261,7 @@ int smartsdr_init(RIG *rig)
     /* A per-slice model names its slice as surely as the setting does. */
     priv->slice_explicit = (rs->rig_model != RIG_MODEL_SMARTSDR);
 
+    pthread_mutex_init(&priv->split_mutex, NULL);
     pthread_mutex_init(&priv->tcp_mutex, NULL);
     pthread_mutex_init(&priv->stream_lock, NULL);
     pthread_mutex_init(&priv->state_lock, NULL);
@@ -297,6 +300,7 @@ int smartsdr_init(RIG *rig)
     default:
         rig_debug(RIG_DEBUG_ERR, "%s: unknown rig model=%s\n", __func__,
                   rs->model_name);
+        pthread_mutex_destroy(&priv->split_mutex);
         pthread_mutex_destroy(&priv->tcp_mutex);
         pthread_mutex_destroy(&priv->stream_lock);
         pthread_mutex_destroy(&priv->state_lock);
@@ -457,6 +461,7 @@ int smartsdr_cleanup(RIG *rig)
 
     if (priv)
     {
+        pthread_mutex_destroy(&priv->split_mutex);
         pthread_mutex_destroy(&priv->tcp_mutex);
         pthread_mutex_destroy(&priv->stream_lock);
         pthread_mutex_destroy(&priv->state_lock);

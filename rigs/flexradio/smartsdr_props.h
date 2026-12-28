@@ -55,6 +55,8 @@ extern const char *smartsdr_status_find(const char *line, const char *key);
 extern int smartsdr_status_as_double(const char *v, double *out);
 extern int smartsdr_status_as_long(const char *v, long *out);
 
+extern void smartsdr_props_clear_slice(struct smartsdr_priv_data *priv);
+
 /* Update tracked properties from one status line of the given object. */
 extern void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
                                   const char *line);

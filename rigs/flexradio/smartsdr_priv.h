@@ -168,16 +168,16 @@ struct smartsdr_prop_value
 };
 
 
-/* Enough of every slice to find the transmit slice and report split. Slices
- * belong to the radio, not to a client, so any of them may be the one
- * transmitting. */
+/* Slice selection and TX flags are local to a station. */
 #define SMARTSDR_MAX_SLICES 8
 
 struct smartsdr_slice_info
 {
     uint8_t in_use;
-    uint8_t tx;             /* exactly one slice has this set */
-    uint8_t active;         /* radio's selected slice; also exclusive */
+    uint8_t active;
+    uint32_t client_handle;
+    uint64_t incarnation;   /* Changes when the radio reuses a slice number. */
+    uint64_t tx_order;      /* TX and owner can arrive in separate status lines. */
     uint8_t mode_seen;
     double  freq_hz;
     rmode_t mode;
@@ -202,11 +202,14 @@ struct smartsdr_priv_data
     HAMLIB_ATOMIC uint32_t slice_pan_id; /* From slice status pan= (0 if none) */
     HAMLIB_ATOMIC uint32_t slice_waterfall_id; /* display pan status waterfall= */
     HAMLIB_ATOMIC uint32_t pan_waterfall_bind_pan_id; /* awaiting waterfall */
-    uint32_t client_handle;             /* From slice status client_handle= (TCP API) */
+    HAMLIB_ATOMIC uint32_t client_handle; /* Connection handle from the H banner */
     uint8_t nat_traversal;              /* Radio must learn a NAT-translated UDP address */
     /* Values tracked from radio status, indexed by SMARTSDR_P_*. */
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
     struct smartsdr_slice_info slices[SMARTSDR_MAX_SLICES];
+    uint64_t tx_order;
+    int split_tx_slice;                 /* TX selection for this split, else -1 */
+    int selected_sub;                   /* Explicit VFO choice across stations */
     int split_created_slice;            /* slice we created for split, else -1 */
     int opened_slice;                   /* slice we created at open, else -1 */
     uint8_t slice_explicit;             /* the slice was named, not defaulted */
@@ -245,6 +248,7 @@ struct smartsdr_priv_data
     pthread_t keepalive_thread;         /* Sends ping every 10s */
     HAMLIB_ATOMIC int wan_register_running;
     pthread_t wan_register_thread;      /* WAN: client udp_register + ping */
+    pthread_mutex_t split_mutex;        /* Serializes slice creation and release */
     pthread_mutex_t tcp_mutex;          /* Serializes writers to the socket */
 
     /* One thread owns the read side of the control connection: it absorbs

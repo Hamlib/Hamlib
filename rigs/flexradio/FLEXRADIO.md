@@ -80,7 +80,7 @@ connects.
 | `spectrum` | 0/1 | 0 | Deliver panadapter FFT as Hamlib spectrum lines. See §8. |
 | `nat_traversal` | 0/1 | 0 | Ask the radio to learn the client's NAT-translated UDP address (`client udp_register`) instead of being told a local port (`client udpport`). Needed **only** when reaching the radio through manual port forwarding. Leave 0 on a LAN. |
 | `auto_reconnect` | 0/1 | 0 | Rebuild the control session after the radio stops answering. See §10. |
-| `split_slice` | A–H | *(empty)* | Treat this slice as the transmit slice for split instead of whichever slice the radio has marked with `tx=1`. Empty follows the radio. |
+| `split_slice` | A–H | *(empty)* | Select a transmit slice for split. Turning split off returns to Main and remembers this choice for the next split. |
 | `status_timeout` | ms | 0 | Treat a value the radio reported as stale after this long, so reads report it unavailable. 0 keeps values indefinitely, which suits a radio that pushes status changes. |
 | `liveness_timeout` | ms, 500–3600000 | 20000 | Silence from the radio for this long declares the session lost. See §10. |
 | `vita_port` | 1–65535 | 4991 | UDP port the radio receives transmit data on, and the port the client prefers for its own socket. Every radio uses 4991; change it only where something else on the host holds that port. |
@@ -152,8 +152,7 @@ radio's meter stream. See §7.
 
 SmartSDR has **no second VFO**. A slice is a complete receiver with exactly one
 `RF_frequency`; what other radios call VFO B, FlexRadio expresses as *another
-slice*. Exactly one slice at a time carries `tx=1`, and setting it on one slice
-clears it on every other — the radio does that itself.
+slice*. Each station can have its own transmit slice and active slice.
 
 So **split means the transmit slice is not the one you are receiving on**, and
 the radio's own SPLIT button works by creating a second slice and moving `tx`
@@ -170,16 +169,18 @@ aliases.**
 | Main (or A) | this model's slice |
 | Sub (or B) | the transmit slice |
 | `set_vfo` | `slice set <n> active=1` |
-| `set_split_vfo` ON | create a slice, set `tx=1` on it |
+| `set_split_vfo` ON | use the configured slice, reuse a separate TX slice owned by the same client as Main, or create a split slice |
 | `set_split_vfo` OFF | `tx=1` back on this slice, remove the created slice |
 | `set_split_freq` / `set_split_mode` | tune / set the transmit slice |
 | `RIG_OP_CPY` | copy this slice's frequency to the transmit slice |
 | `RIG_OP_TOGGLE` | exchange the two slices' frequencies |
 
-The Sub VFO resolves to `split_slice` if set, else the slice carrying `tx=1`,
-else a slice created on demand — **only when writing**. Reading a Sub VFO that
-does not exist reports unavailable rather than creating a slice as a side
-effect.
+When the generic SmartSDR model or a named slice uses another station's receiver,
+the slice assigned to Hamlib at login is independent. Both can report `tx=1` and
+`active=1`. Main stays current until the application selects Sub. Use `split_slice`
+to name an existing split transmitter or enable split to create a separate slice.
+This requires a free receiver and copies Main's known TX antenna to the new slice.
+Reading an absent Sub VFO reports unavailable without creating a slice.
 
 ```sh
 rigctl -m 23005 -r 192.168.0.252:4992
@@ -196,11 +197,9 @@ radio and may be in use by the operator or another client, so one made in the
 SmartSDR GUI is never deleted. If another program moves the transmit slice
 somewhere unexpected, `split_slice` pins it.
 
-**PTT follows the split this rig set up.** Keying transmits on the slice
-`set_split_vfo` created or the one `split_slice` names; without either, it
-takes `tx=1` for this rig's own slice, so programs running on different
-slices (one per model A–H) each transmit on their own. A transmit slice set
-up by another client is not followed — set `split_slice` to use it.
+**PTT follows the split this rig set up.** Hamlib uses the transmit slice
+selected by `set_split_vfo` or `split_slice`. In simplex it requests TX on
+Main if the radio has not already reported TX there.
 Unkeying only sends `xmit 0`: it is never refused and never moves the
 transmitter. `get_ptt` reports transmitting when the radio transmits on this
 rig's slice or on its split slice.

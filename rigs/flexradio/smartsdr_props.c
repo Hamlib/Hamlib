@@ -201,6 +201,20 @@ static const struct
 };
 
 
+void smartsdr_props_clear_slice(struct smartsdr_priv_data *priv)
+{
+    int i;
+
+    for (i = 0; i < SMARTSDR_PROP_COUNT; i++)
+    {
+        if (smartsdr_props[i].object == SMARTSDR_OBJ_SLICE)
+        {
+            memset(&priv->props[i], 0, sizeof(priv->props[i]));
+        }
+    }
+}
+
+
 void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
                            const char *line)
 {
