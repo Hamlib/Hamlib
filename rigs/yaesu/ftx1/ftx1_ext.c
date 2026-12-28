@@ -231,12 +231,14 @@ static const char *const ftx1_ex_markers[] =
 };
 
 /*
- * Every exchange opens with the same AI reply and closes with the same ID
- * reply, so after one that stopped before its last reply, its replies could
- * still come and pass for the next one's. Before the next one, read a marker
- * item and skip everything up to its reply: the radio answers in order, so
- * every late reply to an earlier command comes before it. A marker reply
- * holds no AI or ID reply, so a late one can't open or close an exchange.
+ * Every checked EX setting (ftx1_ex_exchange()) and every PC setting
+ * (ftx1_power_exchange() in ftx1_audio.c) opens with the same AI reply and
+ * closes with the same ID reply, so after one that stopped before its last
+ * reply, its replies could still come and pass for the next one's. Before
+ * the next one, read a marker item and skip everything up to its reply: the
+ * radio answers in order, so every late reply to an earlier command comes
+ * before it. A marker reply is not an AI, ID or PC reply, so a late one can't
+ * open or close an exchange or pass for a PC read-back.
  */
 static int ftx1_ex_resync(RIG *rig)
 {
@@ -285,9 +287,10 @@ static int ftx1_ex_resync(RIG *rig)
 }
 
 /*
- * If an exchange stopped before its last reply, bring the replies back in
- * step before the next command: its late EX read-back would otherwise answer
- * a read of another menu item.
+ * If an EX or PC exchange stopped before its last reply, bring the replies
+ * back in step before the next command: its late replies would otherwise pass
+ * for the next exchange's, and a late EX read-back would answer a read of
+ * another menu item.
  */
 int ftx1_ex_settle(RIG *rig)
 {
