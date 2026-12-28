@@ -56,6 +56,7 @@ struct dual_peer
     atomic_int satmode;
     atomic_int panel_after_cmd;
     atomic_int panel_after_letter;
+    atomic_int panel_after_write;
     atomic_int panel_skip;
     atomic_int panel_events_left;
     atomic_int switch_receiver;

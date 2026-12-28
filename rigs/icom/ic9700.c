@@ -1782,7 +1782,7 @@ static int read_poll_routing(RIG *rig, struct rig_passive_status *status,
     vfo_t active, tx = RIG_VFO_NONE;
     split_t split;
     unsigned char filter;
-    int ret = ic9700_read_split(rig, &active, &split, &tx, 0);
+    int ret = ic9700_read_split(rig, &active, &split, &tx, NULL);
 
     if (tx == RIG_VFO_SUB)
     {
@@ -2267,8 +2267,9 @@ static int ic9700_set_split_vfo(RIG *rig, vfo_t rx, split_t split, vfo_t tx)
 }
 
 int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
-                      int writing)
+                      freq_t *write_target)
 {
+    bool writing = write_target != NULL;
     int satmode, ret;
     check_session(rig);
     ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
@@ -2295,6 +2296,15 @@ int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
 
     if (!satmode)
     {
+        /* A band exchange can leave focus unchanged while moving the
+         * split flag. Observe Main before interpreting 0F for a write. */
+        if (writing)
+        {
+            ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, write_target);
+
+            if (ret != RIG_OK) { return ret; }
+        }
+
         if (*active == RIG_VFO_MAIN)
         {
             ret = icom_read_split(rig, split, writing);
@@ -2393,15 +2403,121 @@ static int write_satellite_split(RIG *rig, freq_t freq, rmode_t mode,
     return finish_target(rig, &transfer.scope, ret);
 }
 
+static int check_split_frequency(RIG *rig, enum ic9700_register reg,
+                                 freq_t expected)
+{
+    freq_t actual;
+    int ret = read_frequency(rig, C_SEND_SEL_FREQ, reg, &actual);
+
+    if (ret != RIG_OK) { return ret; }
+
+    return actual == expected ? RIG_OK : -RIG_EPROTO;
+}
+
+/* 25 and 26 both address the register unselected at execution time.
+ * Check the first change before making the second, then verify the pair. */
+static int write_split_pair(RIG *rig, freq_t before, freq_t freq,
+                            const struct mode_sample *initial, rmode_t mode,
+                            const unsigned char buf[3])
+{
+    struct mode_sample actual;
+    bool change_mode = initial->mode != mode || initial->filter != buf[2];
+    bool mode_first = false;
+    int ret = RIG_OK;
+
+    if (change_mode && freq != before)
+    {
+        freq_t rx;
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_SELECTED, &rx);
+
+        if (ret != RIG_OK) { return ret; }
+
+        /* If RX already has this frequency, writing it first can erase
+         * the only distinction between the registers. Keep the old TX
+         * frequency observable until the mode has been set. */
+        mode_first = rx == freq && same_band(before, freq);
+    }
+
+    if (mode_first) { ret = write_other_mode(rig, buf); }
+    else if (freq != before) { ret = write_frequency(rig, MAIN_OTHER, freq); }
+
+    if (ret == RIG_OK && change_mode)
+    {
+        ret = check_split_frequency(rig, MAIN_OTHER, mode_first ? before : freq);
+
+        if (ret != RIG_OK) { return ret; }
+
+        ret = mode_first ? write_frequency(rig, MAIN_OTHER, freq)
+              : write_other_mode(rig, buf);
+    }
+
+    if (ret == RIG_OK) { ret = check_split_frequency(rig, MAIN_OTHER, freq); }
+
+    if (ret == RIG_OK) { ret = sample_mode(rig, MAIN_OTHER, &actual); }
+
+    if (ret != RIG_OK) { return ret; }
+
+    if (actual.mode != mode || actual.filter != buf[2]) { return -RIG_EPROTO; }
+
+    if (mode_first)
+    {
+        /* A late switch puts the old TX frequency on RX. Allow an
+         * unrelated dial step. */
+        freq_t rx;
+        ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_SELECTED, &rx);
+
+        if (ret == RIG_OK && rx == before) { return -RIG_EPROTO; }
+    }
+
+    return ret;
+}
+
+static int check_split_band(RIG *rig, freq_t before)
+{
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    freq_t after;
+    int ret = read_frequency(rig, C_SEND_SEL_FREQ, MAIN_OTHER, &after);
+
+    if (ret == RIG_OK && same_band(before, after)) { return RIG_OK; }
+
+    /* Relative commands never select a letter. Only an existing
+     * uncertainty on Sub can move to Main with an exchange. */
+    if (priv->selection[1].rx_uncertain) { forget_band_assignment(rig); }
+    else { ic9700_forget_selection(rig); }
+
+    return ret == RIG_OK ? -RIG_EPROTO : ret;
+}
+
+static void recover_split(RIG *rig, split_t was_split, freq_t before)
+{
+    /* Even an enable whose ACK was lost can have taken effect. Never
+     * send split-off to a different band or over a repeater shift. */
+    if (check_split_band(rig, before) != RIG_OK || was_split) { return; }
+
+    split_t split;
+
+    if (require_receive(rig) == RIG_OK
+            && check_receiver(rig, RIG_VFO_MAIN) == RIG_OK
+            && icom_read_split(rig, &split, 1) == RIG_OK
+            && check_split_band(rig, before) == RIG_OK
+            && (!split || send_command(rig, C_CTL_SPLT, S_SPLT_OFF, NULL, 0) == RIG_OK))
+    {
+        rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_MAIN, RIG_VFO_MAIN);
+    }
+    else { ic9700_invalidate_routing(rig); }
+}
+
 static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
                                       rmode_t mode, pbwidth_t width)
 {
     struct rig_cache_routing_snapshot routing;
+    struct mode_sample initial;
     unsigned char buf[3];
+    freq_t before = RIG_FREQ_NONE;
     split_t split;
     vfo_t active, tx;
     int ret;
-    int set_mode = mode != RIG_MODE_NONE || width != RIG_PASSBAND_NOCHANGE;
+    bool set_mode = mode != RIG_MODE_NONE || width != RIG_PASSBAND_NOCHANGE;
 
     rig_get_cache_routing_snapshot(rig, &routing);
 
@@ -2414,7 +2530,7 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (ret != RIG_OK) { return ret; }
 
-    ret = ic9700_read_split(rig, &active, &split, &tx, 1);
+    ret = ic9700_read_split(rig, &active, &split, &tx, &before);
 
     if (ret != RIG_OK) { return ret; }
 
@@ -2428,18 +2544,21 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (set_mode)
     {
-        ret = encode_mode(rig, MAIN_OTHER, &mode, width, buf, NULL);
-    }
-    else if (!split)
-    {
-        freq_t unused;
-        ret = read_frequency(rig, C_SEND_SEL_FREQ, 1, &unused);
-    }
+        ret = sample_mode(rig, MAIN_OTHER, &initial);
 
-    if (ret != RIG_OK) { return ret; }
+        if (ret != RIG_OK) { return ret; }
+
+        ret = encode_mode(rig, MAIN_OTHER, &mode, width, buf, &initial);
+
+        if (ret != RIG_OK) { return ret; }
+    }
 
     if (!split)
     {
+        ret = check_split_band(rig, before);
+
+        if (ret != RIG_OK) { return ret; }
+
         ret = send_command(rig, C_CTL_SPLT, S_SPLT_ON, NULL, 0);
 
         if (ret == -RIG_ERJCTED) { return ret; }
@@ -2451,30 +2570,22 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
         }
     }
 
-    if (ret == RIG_OK && freq != RIG_FREQ_NONE)
+    if (ret == RIG_OK && set_mode && freq != RIG_FREQ_NONE)
     {
-        ret = write_frequency(rig, MAIN_OTHER, freq);
+        ret = write_split_pair(rig, before, trunc(freq), &initial, mode, buf);
     }
-
-    if (ret == RIG_OK && set_mode) { ret = write_other_mode(rig, buf); }
-
-    if (!split && ret != RIG_OK)
+    else if (ret == RIG_OK && set_mode)
     {
-        /* Even an enable whose ACK was lost can have taken effect. */
-        int cleanup = icom_get_vfo(rig, &active);
+        /* A mode alone has no frequency to constrain its destination. */
+        ret = check_split_band(rig, before);
 
-        if (cleanup == RIG_OK && active == RIG_VFO_MAIN)
-        {
-            cleanup = send_command(rig, C_CTL_SPLT, S_SPLT_OFF, NULL, 0);
-        }
+        if (ret == RIG_OK) { ret = write_other_mode(rig, buf); }
 
-        if (cleanup == RIG_OK && active == RIG_VFO_MAIN)
-        {
-            rig_set_split_routing_state(rig, RIG_SPLIT_OFF,
-                                        RIG_VFO_MAIN, RIG_VFO_MAIN);
-        }
-        else { ic9700_invalidate_routing(rig); }
+        if (ret == RIG_OK) { ret = check_split_band(rig, before); }
     }
+    else if (ret == RIG_OK) { ret = write_frequency(rig, MAIN_OTHER, freq); }
+
+    if (ret != RIG_OK) { recover_split(rig, split, before); }
 
     return ret;
 }

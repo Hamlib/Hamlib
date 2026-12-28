@@ -370,7 +370,7 @@ pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode);
 pbwidth_t icom_quantize_dsp_width(rmode_t mode, pbwidth_t width);
 int icom_read_split(RIG *rig, split_t *split, int reject_duplex);
 int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
-                      int writing);
+                      freq_t *write_target);
 void ic9700_init_vfos(RIG *rig);
 void ic9700_forget_selection(RIG *rig);
 void ic9700_invalidate_routing(RIG *rig);

@@ -207,10 +207,14 @@ A programmable preset can have a different bandwidth for each mode.
 CI-V cannot report or program its DSP width through a relative command.
 Hamlib rejects such a width before starting a combined split write.
 
-Frequency and mode travel in separate commands. Avoid changing the panel
-between them. After an error, read back both values and split before
-retrying. A frequency change can survive a mode failure. Hamlib tries to
-undo split activation if it enabled split for the failed operation.
+Frequency and mode travel in separate commands. A combined Main write
+skips unchanged fields and verifies the pair, including DATA and the
+filter preset. When RX already has the requested frequency, Hamlib can
+set mode first so the old TX frequency still distinguishes the registers.
+Avoid panel changes during the call. A change can take effect even when
+the call fails. Hamlib only tries to undo its own split activation when
+it can still confirm the Main band and receive state. Read back both
+values and split before retrying.
 
 Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
 on the whole radio regardless of the supplied VFO. The current status

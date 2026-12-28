@@ -7180,7 +7180,7 @@ int icom_get_split_vfo(RIG *rig, vfo_t rx_vfo, split_t *split, vfo_t *tx_vfo)
     if (RIG_IS_IC9700)
     {
         vfo_t active;
-        RETURNFUNC(ic9700_read_split(rig, &active, split, tx_vfo, 0));
+        RETURNFUNC(ic9700_read_split(rig, &active, split, tx_vfo, NULL));
     }
 
     retval = icom_read_split(rig, split, 0);

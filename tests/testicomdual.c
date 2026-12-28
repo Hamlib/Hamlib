@@ -583,6 +583,7 @@ static void serve(struct dual_peer *peer)
 
         /* Change the panel after capturing the reply for this command. */
         if (peer->panel_events_left && frame[4] == peer->panel_after_cmd
+                && (!peer->panel_after_write || length > 7)
                 && (frame[4] != 0x07 || (peer->panel_after_letter
                                          ? length == 7 && frame[5] <= 1
                                          : frame[5] == 0xd2))

@@ -756,6 +756,142 @@ static int check_split_satellite_exit(RIG *rig, struct dual_peer *peer)
                                       RIG_MODE_PKTUSB, 1800) || peer->band;
 }
 
+static int check_split_pair(RIG *rig, struct dual_peer *peer)
+{
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    RIGPORT(rig)->retry = 2;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->panel_after_cmd = C_SEND_SEL_FREQ;
+    peer->panel_after_write = 1;
+    peer->switch_letter = 1;
+    peer->panel_events_left = 1;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145325000,
+                                RIG_MODE_PKTUSB, 3) != -RIG_EPROTO
+            || peer->panel_events_left || !peer->letter[0]
+            || peer->freq[0][1] != 145325000 || peer->freq_writes != 1
+            || peer->mode_writes || peer->split)
+    {
+        fprintf(stderr, "A/B switch separated split frequency and mode\n");
+        return 1;
+    }
+
+    /* A change of focus alone leaves 25 and 26 on Main. */
+    peer->switch_letter = 0;
+    peer->switch_receiver = 1;
+    peer->panel_events_left = 1;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145425000,
+                                RIG_MODE_PKTUSB, 3)
+            || peer->panel_events_left || !peer->band || !peer->split
+            || peer->freq[0][0] != 145425000 || peer->mode[0][0] != S_USB
+            || !peer->data[0][0] || peer->filter[0][0] != 3
+            || peer->freq[0][1] != 145325000 || peer->mode[0][1] != S_LSB)
+    {
+        fprintf(stderr, "Receiver change disrupted a Main split pair\n");
+        return 1;
+    }
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145425000,
+                                RIG_MODE_PKTUSB, 3)
+            || peer->mode_writes != 1 || peer->freq_writes != 2
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_CURR)) { return 1; }
+
+    peer->switch_receiver = 0;
+    peer->exchange_bands = 1;
+    peer->panel_events_left = 1;
+    int split_writes = peer->split_writes;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145525000, RIG_MODE_FM, 2)
+            != -RIG_EPROTO || peer->panel_events_left
+            || peer->freq[1][1] != 145525000 || peer->mode_writes != 1
+            || peer->split_writes != split_writes + 1)
+    {
+        fprintf(stderr, "Split mode or cleanup followed an exchanged band\n");
+        return 1;
+    }
+
+    /* The original band still has split enabled. A mode-only call
+     * must leave it alone if it returns to Main during activation. */
+    peer->panel_after_cmd = C_CTL_SPLT;
+    peer->panel_after_write = 0;
+    peer->panel_skip = 1;
+    peer->panel_events_left = 1;
+    return rig_set_split_mode(rig, RIG_VFO_CURR, RIG_MODE_FM, 2) != -RIG_EPROTO
+           || peer->panel_events_left || !peer->split || peer->mode_writes != 1
+           || peer->split_writes != split_writes + 2;
+}
+
+static int check_split_before_enable(RIG *rig, struct dual_peer *peer)
+{
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->panel_after_cmd = C_SEND_SEL_MODE;
+    peer->exchange_bands = 1;
+    peer->panel_events_left = 1;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145325000, RIG_MODE_FM, 1)
+            != -RIG_EPROTO || peer->panel_events_left
+            || peer->split_writes || peer->freq_writes || peer->mode_writes)
+    {
+        return 1;
+    }
+
+    /* No letter moved. After exchanging back, relative split is safe. */
+    return rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_XCHG)
+           || rig_set_split_freq(rig, RIG_VFO_CURR, 145325000)
+           || peer->freq[0][0] != 145100000 || peer->freq[0][1] != 145325000;
+}
+
+static int check_equal_split(RIG *rig, struct dual_peer *peer)
+{
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_LSB, 1)) { return 1; }
+
+    /* Both modes match and RX already has the requested frequency.
+     * An A/B switch must stop the second write. */
+    peer->split = 1;
+    peer->panel_after_write = 1;
+    peer->panel_after_cmd = C_SEND_SEL_MODE;
+    peer->switch_letter = 1;
+    peer->panel_events_left = 1;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145100000, RIG_MODE_FM, 2)
+            != -RIG_EPROTO || peer->panel_events_left || !peer->split
+            || peer->freq_writes || peer->freq[0][1] != 145200000
+            || peer->mode[0][0] != S_LSB || peer->mode[0][1] != S_FM)
+    {
+        fprintf(stderr, "Matching RX frequency concealed an A/B switch\n");
+        return 1;
+    }
+
+    /* Switch just after the intermediate frequency check. The new TX
+     * already has the entire pair, but the old TX only got the mode. */
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)
+            || rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_PKTUSB, 3)) { return 1; }
+
+    peer->panel_after_cmd = C_SEND_SEL_FREQ;
+    peer->panel_after_write = 0;
+    peer->panel_skip = 2;
+    peer->panel_events_left = 1;
+
+    if (rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145100000, RIG_MODE_PKTUSB, 3)
+            != -RIG_EPROTO || peer->panel_events_left || !peer->letter[0]
+            || peer->freq[0][1] != 145200000 || !peer->data[0][1]) { return 1; }
+
+    return rig_set_vfo(rig, RIG_VFO_MAIN_A)
+           || rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_LSB, 1)
+           || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 145100000,
+                                      RIG_MODE_PKTUSB, 3)
+           || peer->freq[0][1] != 145100000 || peer->mode[0][1] != S_USB
+           || !peer->data[0][1] || peer->filter[0][1] != 3
+           || peer->mode[0][0] != S_LSB || peer->data[0][0];
+}
+
 static int check_split_errors(RIG *rig, struct dual_peer *peer)
 {
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
@@ -940,7 +1076,7 @@ static int check_split(RIG *rig, struct dual_peer *peer)
                                            tx_mode, RIG_PASSBAND_NOCHANGE) != RIG_OK
                 || peer->freq[0][!rx] != target || peer->mode[0][!rx] != (rx ? S_CW : S_RTTY)
                 || peer->freq[0][rx] != (rx ? 145300000 : 145100000)
-                || peer->freq_writes != rx + 2 || peer->mode_writes != rx + 2
+                || peer->freq_writes != rx + 1 || peer->mode_writes != rx + 2
                 || rig_get_split_freq_mode(rig, RIG_VFO_CURR, &freq, &mode, &width)
                 != RIG_OK || freq != target || mode != tx_mode
                 || !peer->band || peer->letter[0] != rx)
@@ -974,7 +1110,7 @@ static int check_split(RIG *rig, struct dual_peer *peer)
             || split != RIG_SPLIT_ON || tx != RIG_VFO_SUB
             || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435400000,
                                        RIG_MODE_FM, 9000) != -RIG_ENAVAIL
-            || peer->freq_writes != 3 || peer->mode_writes != 3
+            || peer->freq_writes != 2 || peer->mode_writes != 3
             || rig_set_split_freq_mode(rig, RIG_VFO_CURR, 435300000,
                                        RIG_MODE_LSB, RIG_PASSBAND_NOCHANGE) != RIG_OK
             || peer->freq[1][1] != 435200000 || peer->mode[1][1] != S_CWR
@@ -991,7 +1127,7 @@ static int check_split(RIG *rig, struct dual_peer *peer)
     peer->fault = DUAL_DROP_FREQ_ACK;
 
     return rig_set_split_freq(rig, RIG_VFO_CURR, 435310000) != -RIG_ETIMEOUT
-           || peer->freq_writes != 5 || peer->band
+           || peer->freq_writes != 4 || peer->band
            || expect_frequency(rig, RIG_VFO_SUB, 435310000) || peer->band;
 }
 
@@ -2603,6 +2739,12 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_setting_exchange);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_satellite_exit);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_satellite_exit);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_pair);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_pair);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_before_enable);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_before_enable);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_equal_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_equal_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split_errors);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split_off);
