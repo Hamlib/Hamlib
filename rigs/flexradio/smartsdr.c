@@ -90,7 +90,7 @@ struct smartsdr_priv_data
 
 #define SMARTSDR_ANTS 3
 
-static int smartsdr_parse_S(RIG *rig, char *s);
+static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune);
 
 int smartsdr_parse_status_value(const char *token, const char *prefix,
                                 char *value, size_t value_size)
@@ -289,6 +289,7 @@ static int smartsdr_receive(RIG *rig, int seq, int wait)
     char prefix[24];
     size_t len = snprintf(prefix, sizeof(prefix), "R%d|", seq);
     int result = -RIG_ETIMEOUT;
+    int partial = priv->used != 0;
 
     if (port->fd < 0) { return -RIG_EIO; }
 
@@ -319,6 +320,10 @@ static int smartsdr_receive(RIG *rig, int seq, int wait)
                 continue;
             }
 
+            /* A buffered status still describes the slice on rejection,
+             * but it started too early to correct the pending tune. */
+            int count_for_tune = wait && !partial;
+            partial = 0;
             size_t used = priv->used;
             priv->used = 0;
 
@@ -340,7 +345,7 @@ static int smartsdr_receive(RIG *rig, int seq, int wait)
 
             if (priv->line[0] == 'S')
             {
-                smartsdr_parse_S(rig, priv->line);
+                smartsdr_parse_S(rig, priv->line, count_for_tune);
             }
             else if (result == -RIG_ETIMEOUT && !strncmp(priv->line, prefix, len))
             {
@@ -553,7 +558,7 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     return ret;
 }
 
-static int smartsdr_parse_S(RIG *rig, char *s)
+static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     freq_t freq;
@@ -606,7 +611,9 @@ static int smartsdr_parse_S(RIG *rig, char *s)
             }
 
             priv->freqA = freq * 1e6;
-            ++priv->freq_updates;
+
+            if (count_for_tune) { ++priv->freq_updates; }
+
             rig_debug(RIG_DEBUG_VERBOSE, "%s: got freq=%.0f\n", __func__, priv->freqA);
             gotFreq = 1;
             /* The core applies LO and calibration offsets on readback. */
