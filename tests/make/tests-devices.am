@@ -29,7 +29,7 @@ check_PROGRAMS += testsmartsdrstatus
 TESTS += testsmartsdrstatus
 testsmartsdrstatus_CPPFLAGS = $(AM_CPPFLAGS) \
 	-I$(top_srcdir)/rigs/flexradio
-testsmartsdrstatus_LDADD = \
+testsmartsdrstatus_LDADD = $(NET_LIBS) \
 	$(top_builddir)/rigs/flexradio/libhamlib-flexradio.la $(LDADD)
 
 check_PROGRAMS += testtrusdx

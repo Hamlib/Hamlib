@@ -194,6 +194,11 @@ const char hamlib_copyright[231] = /* hamlib 1.2 ABI specifies 231 bytes */
 // Rig lock for all front side thread control
 #define LOCK(n) rig_lock(rig,n)
 
+static bool is_smartsdr_slice(rig_model_t model)
+{
+    return model >= RIG_MODEL_SMARTSDR_A && model <= RIG_MODEL_SMARTSDR_H;
+}
+
 static bool morse_busy_load(const struct rig_state *rs)
 {
     return __atomic_load_n(&rs->morse_busy, __ATOMIC_RELAXED);
@@ -1823,15 +1828,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
                   rp->pathname);
         rp->type.rig = RIG_PORT_NETWORK;
 
-        if (rig->caps->rig_model == RIG_MODEL_SMARTSDR_A
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_B
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_C
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_D
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_E
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_F
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_G
-                || rig->caps->rig_model == RIG_MODEL_SMARTSDR_H
-           )
+        if (is_smartsdr_slice(rig->caps->rig_model))
         {
             /* Allow 127.0.0.1:<port> for local TCP simulators (e.g. simflex). */
             if (strstr(rp->pathname, "127.0.0.1") != NULL
@@ -3101,10 +3098,13 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     if (retcode == RIG_OK && caps->get_freq != NULL)
     {
 
-        // verify our freq to ensure HZ mods are seen
-        // some rigs truncate or round e.g. 1,2,5,10,20,100Hz intervals
-        // we'll try this all the time and if it works out OK eliminate the #else
-        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0)
+        /* Some rigs round the requested frequency. SmartSDR can report
+         * a correction before the reply even on a 100 Hz boundary.
+         * Its getter reads that state without sending another query. */
+        bool slice = is_smartsdr_slice(rs->rig_model);
+
+        if (freq > 100e6 || freq_last_two_digits(freq) != 0.0
+                || slice)
         {
             // some rigs we can skip this check for speed sake
             if (rs->rig_model == RIG_MODEL_MALACHITE)
@@ -3116,7 +3116,7 @@ int rig_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             }
 
             // Unidirectional rigs do not reset cache
-            if (independent)
+            if (independent || slice)
             {
                 rig_set_cache_freq(rig, vfo, 0);
             }
