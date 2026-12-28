@@ -789,6 +789,16 @@ int ic9700_exchange(RIG *rig)
     return ret;
 }
 
+static int check_receiver(RIG *rig, vfo_t receiver)
+{
+    vfo_t active;
+    int ret = icom_get_vfo(rig, &active);
+
+    if (ret != RIG_OK) { return ret; }
+
+    return active == receiver ? RIG_OK : -RIG_EPROTO;
+}
+
 static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
 {
     struct icom_priv_data *priv = STATE(rig)->priv;
@@ -847,13 +857,25 @@ static int ic9700_select_vfo(RIG *rig, vfo_t vfo)
     }
     else if (letter)
     {
+        if (receiver)
+        {
+            ret = check_receiver(rig, receiver);
+
+            if (ret != RIG_OK)
+            {
+                ic9700_invalidate_routing(rig);
+                return ret;
+            }
+        }
+
         ret = select_register(rig, letter);
 
         /* Keep the public A/B name relative. A later operation must
          * still query the receiver before using this recovery hint. */
-        if (!receiver && ret == RIG_OK)
+        if (ret == RIG_OK)
         {
-            ret = icom_get_vfo(rig, &receiver);
+            ret = receiver ? check_receiver(rig, receiver)
+                  : icom_get_vfo(rig, &receiver);
 
             if (ret != RIG_OK)
             {
@@ -955,6 +977,23 @@ int ic9700_check_memory_receiver(RIG *rig, vfo_t *active)
     return RIG_OK;
 }
 
+static int check_target_routing(RIG *rig, const struct rig_vfo_scope *target)
+{
+    if (!target->target_receiver) { return RIG_OK; }
+
+    if (target->check_satmode)
+    {
+        int satmode;
+        int ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+
+        if (ret != RIG_OK) { return ret; }
+
+        if (satmode != target->satmode) { return -RIG_EPROTO; }
+    }
+
+    return check_receiver(rig, target->target_receiver);
+}
+
 static int require_receive(RIG *rig)
 {
     ptt_t ptt;
@@ -1019,6 +1058,9 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
     if (vfo & (vfo - 1)) { return -RIG_EINVAL; }
 
+    target->check_satmode = letter_of(vfo) || vfo == RIG_VFO_OTHER;
+    target->satmode = routing.satmode;
+
     if (routing.satmode)
     {
         if (vfo == RIG_VFO_A) { vfo = RIG_VFO_MAIN; }
@@ -1072,11 +1114,22 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
     if (!receiver) { receiver = active; }
 
-    if (receiver == active && !letter) { return RIG_OK; }
+    bool selecting = receiver != active || letter;
 
-    if (rig_is_passive_vfo_poll(rig)) { return -RIG_ENTARGET; }
+    /* Passive polling verifies the whole sample and can retry a change. */
+    if (rig_is_passive_vfo_poll(rig))
+    {
+        return selecting ? -RIG_ENTARGET : RIG_OK;
+    }
 
-    if (routing.ptt) { return -RIG_ENAVAIL; }
+    if (selecting)
+    {
+        if (routing.ptt) { return -RIG_ENAVAIL; }
+
+        ret = require_receive(rig);
+
+        if (ret != RIG_OK) { return ret; }
+    }
 
     previous = priv->selected_letter[receiver == RIG_VFO_SUB];
 
@@ -1116,6 +1169,10 @@ static int prepare_target(RIG *rig, vfo_t vfo, int *relative,
 
     if (letter)
     {
+        ret = check_target_routing(rig, target);
+
+        if (ret != RIG_OK) { return ret; }
+
         if (previous != letter) { target->saved_letter = previous; }
 
         /* Selecting a letter can change the observed mode as well as the
@@ -1137,8 +1194,16 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
 
     if (!target->target_receiver) { return result; }
 
-    /* A letter selection applies to whichever receiver is still active. */
-    if (target->saved_letter)
+    /* A panel change can mislabel a successful read and redirect the
+     * restore itself. Never restore a letter on an unverified receiver. */
+    if (result == RIG_OK || target->saved_letter)
+    {
+        restore = check_target_routing(rig, target);
+
+        if (restore != RIG_OK) { ic9700_forget_selection(rig); }
+    }
+
+    if (restore == RIG_OK && target->saved_letter)
     {
         restore = select_register(rig, target->saved_letter);
         priv->selected_letter[target->target_receiver == RIG_VFO_SUB] =
@@ -1166,6 +1231,9 @@ static int finish_target(RIG *rig, const struct rig_vfo_scope *target,
 static int prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope)
 {
     int ret = prepare_target(rig, vfo, NULL, scope);
+
+    if (ret == RIG_OK) { ret = check_target_routing(rig, scope); }
+
     return ret == RIG_OK ? ret : finish_target(rig, scope, ret);
 }
 
@@ -1237,21 +1305,46 @@ static int write_frequency(RIG *rig, int relative, freq_t freq)
     unsigned char data[5];
     to_bcd(data, freq, 10);
 
-    if (relative == 1)
+    if (relative >= 0)
     {
-        invalidate_other_contents(rig);
-        return send_command(rig, C_SEND_SEL_FREQ, 1, data, sizeof(data));
+        if (relative == 1) { invalidate_other_contents(rig); }
+
+        return send_command(rig, C_SEND_SEL_FREQ, relative, data, sizeof(data));
     }
 
     return send_command(rig, C_SET_FREQ, -1, data, sizeof(data));
 }
 
+/* 25/26 00 stay on Main even if the panel switches to Sub between the
+ * receiver check and the write. Satellite mode rejects both commands. */
+static int prepare_write(RIG *rig, vfo_t vfo, int *relative,
+                         struct rig_vfo_scope *target)
+{
+    *relative = -1;
+    int ret = prepare_target(rig, vfo, vfo == RIG_VFO_OTHER ? relative : NULL,
+                             target);
+
+    if (ret != RIG_OK || target->target_receiver != RIG_VFO_MAIN) { return ret; }
+
+    int satmode = rig_get_cache_satmode(rig);
+
+    if (vfo == RIG_VFO_MAIN)
+    {
+        ret = icom_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+    }
+
+    if (!satmode) { *relative = 0; }
+
+    return ret;
+}
+
 int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
     struct rig_vfo_scope target;
-    int relative = -1;
-    int ret = prepare_target(rig, vfo, vfo == RIG_VFO_OTHER ? &relative : NULL,
-                             &target);
+    int relative;
+    int ret = prepare_write(rig, vfo, &relative, &target);
+
+    if (ret == RIG_OK) { ret = check_target_routing(rig, &target); }
 
     if (ret == RIG_OK)
     {
@@ -1465,7 +1558,7 @@ static int encode_mode(RIG *rig, int relative, rmode_t *requested,
 
     if (mode == RIG_MODE_NONE) { *requested = mode = current; }
 
-    if (relative < 0 && mode == current && width == RIG_PASSBAND_NOCHANGE)
+    if (relative != 1 && mode == current && width == RIG_PASSBAND_NOCHANGE)
     {
         *filter = 0;
         return RIG_OK;
@@ -1475,7 +1568,7 @@ static int encode_mode(RIG *rig, int relative, rmode_t *requested,
 
     if (width > 3 && ((mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM)
                       ? width != 15000 && width != 10000 && width != 7000
-                      : relative >= 0 || mode == RIG_MODE_DSTAR || mode == RIG_MODE_DD))
+                      : relative == 1 || mode == RIG_MODE_DSTAR || mode == RIG_MODE_DD))
     {
         return -RIG_ENAVAIL;
     }
@@ -1522,7 +1615,8 @@ static int write_other_mode(RIG *rig, const unsigned char buf[3])
     return send_command(rig, C_SEND_SEL_MODE, 1, buf, 3);
 }
 
-static int write_mode(RIG *rig, rmode_t mode, pbwidth_t width,
+static int write_mode(RIG *rig, const struct rig_vfo_scope *target,
+                      int relative, rmode_t mode, pbwidth_t width,
                       unsigned char buf[3])
 {
     unsigned char *filter = &buf[2];
@@ -1530,12 +1624,24 @@ static int write_mode(RIG *rig, rmode_t mode, pbwidth_t width,
 
     if (!*filter) { return RIG_OK; }
 
-    ret = send_command(rig, C_SET_MODE, buf[0], filter, 1);
+    if (relative == 1) { return write_other_mode(rig, buf); }
+
+    ret = check_target_routing(rig, target);
 
     if (ret != RIG_OK) { return ret; }
 
-    if (buf[0] == S_USB || buf[0] == S_LSB || buf[0] == S_AM || buf[0] == S_FM)
+    ret = relative == 0 ? send_command(rig, C_SEND_SEL_MODE, 0, buf, 3)
+          : send_command(rig, C_SET_MODE, buf[0], filter, 1);
+
+    if (ret != RIG_OK) { return ret; }
+
+    if (relative < 0 && (buf[0] == S_USB || buf[0] == S_LSB
+                         || buf[0] == S_AM || buf[0] == S_FM))
     {
+        ret = check_target_routing(rig, target);
+
+        if (ret != RIG_OK) { return ret; }
+
         if (!buf[1]) { *filter = 0; }
 
         ret = send_command(rig, C_CTL_MEM, S_MEM_DATA_MODE, &buf[1], 2);
@@ -1543,7 +1649,14 @@ static int write_mode(RIG *rig, rmode_t mode, pbwidth_t width,
         if (ret != RIG_OK) { return ret; }
     }
 
-    if (width <= 3) { return RIG_OK; }
+    if (width <= 3 || mode == RIG_MODE_FM || mode == RIG_MODE_PKTFM)
+    {
+        return RIG_OK;
+    }
+
+    ret = check_target_routing(rig, target);
+
+    if (ret != RIG_OK) { return ret; }
 
     return icom_set_dsp_flt(rig, RIG_VFO_CURR,
                             mode == RIG_MODE_PKTAM ? RIG_MODE_AM : mode, width);
@@ -1552,9 +1665,8 @@ static int write_mode(RIG *rig, rmode_t mode, pbwidth_t width,
 int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     struct rig_vfo_scope target;
-    int relative = -1;
-    int ret = prepare_target(rig, vfo, vfo == RIG_VFO_OTHER ? &relative : NULL,
-                             &target);
+    int relative;
+    int ret = prepare_write(rig, vfo, &relative, &target);
 
     unsigned char buf[3];
 
@@ -1562,8 +1674,7 @@ int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     if (ret == RIG_OK)
     {
-        ret = relative == 1 ? write_other_mode(rig, buf)
-              : write_mode(rig, mode, width, buf);
+        ret = write_mode(rig, &target, relative, mode, width, buf);
     }
 
     return finish_target(rig, &target, ret);
@@ -1834,6 +1945,10 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (ret == RIG_OK && freq != RIG_FREQ_NONE)
     {
+        ret = check_target_routing(rig, &target);
+
+        if (ret != RIG_OK) { return finish_target(rig, &target, ret); }
+
         ret = write_frequency(rig, relative, freq);
 
         if (relative < 0) { rig_set_cache_freq(rig, RIG_VFO_SUB, 0); }
@@ -1841,12 +1956,9 @@ static int ic9700_set_split_freq_mode(RIG *rig, vfo_t vfo, freq_t freq,
 
     if (ret == RIG_OK && set_mode)
     {
-        if (relative < 0)
-        {
-            ret = write_mode(rig, mode, width, buf);
-            rig_invalidate_cache_mode(rig, RIG_VFO_SUB);
-        }
-        else { ret = write_other_mode(rig, buf); }
+        ret = write_mode(rig, &target, relative, mode, width, buf);
+
+        if (relative < 0) { rig_invalidate_cache_mode(rig, RIG_VFO_SUB); }
     }
 
     if (!split && ret != RIG_OK)

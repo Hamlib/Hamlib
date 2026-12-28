@@ -109,6 +109,19 @@ checks for a readable alternate Main VFO before accessing a Main letter.
 Sub has no equivalent check, so a letter request there can also leave
 memory mode.
 
+Ordinary Main frequency and mode writes use the selected Main register
+even if the panel switches to Sub. Hamlib checks the receiver before
+accepting a targeted transfer or restoring a letter. A detected switch
+can return an error after a write took effect. Check the radio before
+retrying. Sub, satellite and programmable filter writes require the
+active receiver and cannot be made atomic with panel changes.
+
+The radio offers no atomic named-letter transfer. Changing A/B or
+exchanging bands between a selection and a command can redirect even
+a successful read or write. Equal register values can conceal a switch.
+Avoid simultaneous panel or second-client changes during targeted
+operations.
+
 On a band exchange (`G Sub XCHG` or `G currVFO XCHG`), each band's A/B
 selection moves with it. Hamlib moves its remembered selections only after
 an acknowledgement. A refusal leaves them in place. If the reply is lost

@@ -20,6 +20,8 @@ struct rig_vfo_scope
     vfo_t saved_vfo;
     vfo_t target_receiver;
     vfo_t saved_letter;
+    bool check_satmode;
+    bool satmode;
 };
 
 /* RX/TX identify rows (CURR or OTHER), or NONE if unobservable. */

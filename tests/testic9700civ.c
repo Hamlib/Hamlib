@@ -261,6 +261,76 @@ static int check_mode_target(RIG *rig, struct dual_peer *peer)
     return 0;
 }
 
+static int check_named_receiver_change(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    rmode_t mode;
+    pbwidth_t width;
+    int failed = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+
+    if (rig_set_vfo(rig, RIG_VFO_SUB_A)
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->switch_receiver = 1;
+    peer->panel_after_cmd = C_SET_VFO;
+    peer->panel_events_left = 1;
+    int ret = rig_get_freq(rig, RIG_VFO_MAIN_B, &freq);
+
+    if (ret != -RIG_EPROTO || peer->panel_events_left || !peer->band
+            || expect_frequency(rig, RIG_VFO_MAIN_B, 145200000))
+    {
+        fprintf(stderr, "Receiver switch contaminated the Main B frequency\n");
+        failed = 1;
+    }
+
+    /* A letter restore here would select A on Sub, where B is active. */
+    if (rig_set_vfo(rig, RIG_VFO_SUB_B)
+            || rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->panel_after_cmd = C_RD_MODE;
+    peer->panel_events_left = 1;
+    ret = rig_get_mode(rig, RIG_VFO_MAIN_B, &mode, &width);
+
+    if (ret != -RIG_EPROTO || peer->panel_events_left || !peer->band
+            || !peer->letter[1] || rig_get_mode(rig, RIG_VFO_MAIN_B, &mode, &width)
+            || mode != RIG_MODE_LSB || width != 2100)
+    {
+        fprintf(stderr, "Receiver switch leaked mode or restored the wrong letter\n");
+        failed = 1;
+    }
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->panel_after_cmd = C_SET_VFO;
+    peer->panel_events_left = 1;
+    ret = rig_set_mode(rig, RIG_VFO_MAIN_B, RIG_MODE_FM, RIG_PASSBAND_NOCHANGE);
+
+    if (ret != -RIG_EPROTO || peer->panel_events_left || peer->mode_writes
+            || peer->mode[1][1] != S_CWR || peer->mode[0][1] != S_LSB)
+    {
+        fprintf(stderr, "Mode write followed the panel to Sub\n");
+        failed = 1;
+    }
+
+    /* Switch just after the last receiver check before the write. */
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    peer->panel_skip = 1;
+    peer->panel_events_left = 1;
+    ret = rig_set_mode(rig, RIG_VFO_MAIN, RIG_MODE_FM, RIG_PASSBAND_NOCHANGE);
+
+    if (ret != -RIG_EPROTO || peer->panel_events_left || peer->mode_writes != 1
+            || peer->mode[0][0] != S_FM || peer->mode[0][1] != S_LSB
+            || peer->mode[1][0] != S_CW || peer->mode[1][1] != S_CWR)
+    {
+        fprintf(stderr, "Late receiver change redirected a Main write\n");
+        failed = 1;
+    }
+
+    return failed;
+}
+
 static int check_relative(RIG *rig, struct dual_peer *peer)
 {
     const int timeouts[] = { 0, 1000, HAMLIB_CACHE_ALWAYS };
@@ -1611,6 +1681,41 @@ static int expect_status(RIG *rig, struct dual_peer *peer, const char *rows)
     return 0;
 }
 
+static int check_named_routing_change(RIG *rig, struct dual_peer *peer)
+{
+    freq_t freq;
+    int failed = 0;
+    peer->band = 1;
+    peer->fault = DUAL_SWITCH_AFTER_MAIN;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_B) != -RIG_EPROTO
+            || peer->injected != 1 || peer->letter_selections)
+    {
+        fprintf(stderr, "Main selection changed the Sub letter\n");
+        failed = 1;
+    }
+
+    peer->fault = DUAL_NORMAL;
+
+    if (rig_set_vfo(rig, RIG_VFO_MAIN_A)) { return 1; }
+
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    /* Switch after the alternate Main probe has already succeeded. */
+    peer->panel_after_cmd = C_SEND_SEL_FREQ;
+    peer->panel_events_left = 1;
+
+    if (rig_get_freq(rig, RIG_VFO_MAIN_A, &freq) != -RIG_EPROTO
+            || peer->panel_events_left || !peer->satmode)
+    {
+        fprintf(stderr, "Named read crossed a satellite transition\n");
+        failed = 1;
+    }
+
+    peer->satmode = 0;
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
+    return failed || expect_frequency(rig, RIG_VFO_MAIN_A, 145100000);
+}
+
 static int check_poll_while_tuning(RIG *rig, struct dual_peer *peer)
 {
     rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, HAMLIB_CACHE_ALWAYS);
@@ -1950,6 +2055,8 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_routing);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_routing);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_mode_target);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_named_receiver_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_named_receiver_change);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_relative);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_relative);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_relative_recovery);
@@ -1969,6 +2076,8 @@ int main(void)
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_panel_split);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_panel_split);
+    failed |= check_dual_rig(RIG_MODEL_IC9700, check_named_routing_change);
+    failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_named_routing_change);
     failed |= check_dual_rig(RIG_MODEL_IC9700, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_poll_while_tuning);
     failed |= check_dual_rig(RIG_MODEL_IC9700NET, check_split);

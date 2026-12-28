@@ -190,6 +190,12 @@ static void serve(struct dual_peer *peer)
 
                 peer->band = frame[5] - 0xd0;
 
+                if (!peer->band && peer->fault == DUAL_SWITCH_AFTER_MAIN)
+                {
+                    peer->band = 1;
+                    peer->injected++;
+                }
+
                 if (peer->band && peer->fault == DUAL_DROP_SUB_ACK) { continue; }
 
                 reply[4] = 0xfb;
