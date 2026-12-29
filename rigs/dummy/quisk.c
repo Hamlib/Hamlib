@@ -739,19 +739,21 @@ static int quisk_open(RIG *rig)
 
     do
     {
-        char setting[32], value[1024];
+        char line_buf[4096];
+        char setting[32], value[4096];
         hamlib_port_t *pttp = PTTPORT(rig);
-        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-        strtok(buf, "\r\n"); // chop the EOL
+        ret = read_string(rp, (unsigned char *) line_buf, sizeof(line_buf), "\n", 1, 0,
+                          1);
+        strtok(line_buf, "\r\n"); // chop the EOL
 
         if (ret <= 0)
         {
             RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
         }
 
-        if (strncmp(buf, "done", 4) == 0) { RETURNFUNC(RIG_OK); }
+        if (strncmp(line_buf, "done", 4) == 0) { RETURNFUNC(RIG_OK); }
 
-        if (sscanf(buf, "%31[^=]=%1023[^\t\n]", setting, value) == 2)
+        if (sscanf(line_buf, "%31[^=]=%4095[^\t\n]", setting, value) == 2)
         {
             if (strcmp(setting, "vfo_ops") == 0)
             {
@@ -884,7 +886,7 @@ static int quisk_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring invalid ctcss_list field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     continue;
                 }
 
@@ -902,7 +904,7 @@ static int quisk_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring out-of-range ctcss_list field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     continue;
                 }
 
@@ -939,7 +941,7 @@ static int quisk_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring invalid agc_levels field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     dummy_reset_agc_levels(rig->caps->agc_levels,
                                            &rig->caps->agc_level_count);
                     dummy_reset_agc_levels(rs->agc_levels,
@@ -961,7 +963,7 @@ static int quisk_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring invalid level_gran field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     continue;
                 }
 
@@ -978,7 +980,7 @@ static int quisk_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring invalid parm_gran field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     continue;
                 }
 
@@ -989,14 +991,14 @@ static int quisk_open(RIG *rig)
             else
             {
                 // not an error -- just a warning for backward compatibility
-                rig_debug(RIG_DEBUG_ERR, "%s: unknown setting='%s'\n", __func__, buf);
+                rig_debug(RIG_DEBUG_ERR, "%s: unknown setting='%s'\n", __func__, line_buf);
             }
         }
         else
         {
             rig_debug(RIG_DEBUG_ERR,
                       "%s: invalid dumpcaps line, expected 'setting=value', got '%s'\n", __func__,
-                      buf);
+                      line_buf);
         }
 
 
