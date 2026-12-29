@@ -3462,6 +3462,13 @@ struct close_order_fixture
     int command_received;
     int wait_result;
     int reply_result;
+    int reply_status;
+    int reply_sent;
+    int hold_reply;
+    int reply_allowed;
+    int hold_receiver;
+    int receiver_allowed;
+    int receiver_exited;
     struct timespec command_at;
     HAMLIB_ATOMIC int send_running;
     int udp_sender;
@@ -3474,15 +3481,19 @@ static void *wait_for_remote_close(void *arg)
     struct close_order_fixture *fixture = arg;
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 2;
+    deadline.tv_sec += 4;
     pthread_mutex_lock(&fixture->mutex);
 
-    while (!fixture->command_received && !fixture->wait_result)
+    while ((!fixture->command_received ||
+            (fixture->hold_receiver && !fixture->receiver_allowed)) &&
+           !fixture->wait_result)
     {
         fixture->wait_result = pthread_cond_timedwait(&fixture->received,
                                                       &fixture->mutex, &deadline);
     }
 
+    fixture->receiver_exited = 1;
+    pthread_cond_broadcast(&fixture->received);
     pthread_mutex_unlock(&fixture->mutex);
     return NULL;
 }
@@ -3503,7 +3514,28 @@ static void *serve_remote_close(void *arg)
     fixture->command_received = 1;
     clock_gettime(CLOCK_MONOTONIC, &fixture->command_at);
     fixture->send_running = 0;
-    pthread_cond_signal(&fixture->received);
+    pthread_cond_broadcast(&fixture->received);
+    if (fixture->hold_reply)
+    {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 4;
+        int result = 0;
+
+        while (!fixture->reply_allowed && !result)
+        {
+            result = pthread_cond_timedwait(&fixture->received,
+                                            &fixture->mutex, &deadline);
+        }
+
+        if (result)
+        {
+            fixture->reply_result = -1;
+            pthread_mutex_unlock(&fixture->mutex);
+            return NULL;
+        }
+    }
+
     pthread_mutex_unlock(&fixture->mutex);
     if (fixture->wake_receiver)
     {
@@ -3515,12 +3547,14 @@ static void *serve_remote_close(void *arg)
             return NULL;
         }
     }
-    const char reply[] = "stream_close: 6\nRPRT 0\n";
+    char reply[64];
+    int reply_len = snprintf(reply, sizeof(reply), "stream_close: 6\nRPRT %d\n",
+                             fixture->reply_status);
     size_t sent = 0;
 
-    while (sent < sizeof(reply) - 1)
+    while (sent < (size_t)reply_len)
     {
-        int count = send(fixture->peer, reply + sent, sizeof(reply) - 1 - sent, 0);
+        int count = send(fixture->peer, reply + sent, (size_t)reply_len - sent, 0);
 
         if (count <= 0)
         {
@@ -3531,6 +3565,55 @@ static void *serve_remote_close(void *arg)
         sent += count;
     }
 
+    pthread_mutex_lock(&fixture->mutex);
+    fixture->reply_sent = 1;
+    pthread_cond_broadcast(&fixture->received);
+    pthread_mutex_unlock(&fixture->mutex);
+    return NULL;
+}
+
+static int wait_for_close_flag(struct close_order_fixture *fixture, int *flag,
+                               int timeout_ms)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L)
+    {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&fixture->mutex);
+    int result = 0;
+    while (!*flag && !result)
+    {
+        result = pthread_cond_timedwait(&fixture->received, &fixture->mutex, &deadline);
+    }
+    int set = *flag;
+    pthread_mutex_unlock(&fixture->mutex);
+    return set;
+}
+
+struct net_close_call
+{
+    RIG *rig;
+    struct rig_stream *stream;
+    struct close_order_fixture *fixture;
+    int result;
+    int done;
+};
+
+static void *run_net_close(void *arg)
+{
+    struct net_close_call *call = arg;
+    int result = call->rig->caps->stream_close(call->rig, call->stream);
+    pthread_mutex_lock(&call->fixture->mutex);
+    call->result = result;
+    call->done = 1;
+    pthread_cond_broadcast(&call->fixture->received);
+    pthread_mutex_unlock(&call->fixture->mutex);
     return NULL;
 }
 
@@ -3559,6 +3642,168 @@ void test_net_stream_close_before_receiver_join(void)
     TEST_MSG("Receiver wait returned %d; remote close must precede receiver join",
              fixture.wait_result);
     TEST_CHECK(stream.backend_priv == NULL);
+    pthread_cond_destroy(&fixture.received);
+    pthread_mutex_destroy(&fixture.mutex);
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+}
+
+/* An error response must not bypass the receiver join or session cleanup. */
+void test_net_stream_close_error_joins_receiver(void)
+{
+    struct close_order_fixture fixture = { .reply_status = -RIG_EIO, .hold_receiver = 1 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 3000;
+    TEST_ASSERT(pthread_mutex_init(&fixture.mutex, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&fixture.received, NULL) == 0);
+    struct rig_stream_net_session *session = calloc(1, sizeof(*session));
+    TEST_ASSERT(session != NULL);
+    session->udp_sock = -1;
+    session->remote_stream_id = 6;
+    session->rx_running = 1;
+    struct rig_stream stream = { .backend_priv = session, .type = RIG_STREAM_TYPE_AUDIO_TX };
+    TEST_ASSERT(pthread_create(&session->rx_thread, NULL,
+                               wait_for_remote_close, &fixture) == 0);
+    pthread_t receiver = session->rx_thread;
+    pthread_t server, closer;
+    struct net_close_call call = { .rig = rig, .stream = &stream, .fixture = &fixture };
+    TEST_ASSERT(pthread_create(&server, NULL, serve_remote_close, &fixture) == 0);
+    TEST_ASSERT(pthread_create(&closer, NULL, run_net_close, &call) == 0);
+
+    TEST_CHECK(wait_for_close_flag(&fixture, &fixture.reply_sent, 3000));
+    int returned_early = wait_for_close_flag(&fixture, &call.done, 200);
+    TEST_CHECK(!returned_early);
+    TEST_MSG("Close must wait for the receiver even after the remote error");
+    pthread_mutex_lock(&fixture.mutex);
+    fixture.receiver_allowed = 1;
+    pthread_cond_broadcast(&fixture.received);
+    pthread_mutex_unlock(&fixture.mutex);
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+    if (returned_early)
+    {
+        TEST_CHECK(pthread_join(receiver, NULL) == 0);
+    }
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(call.result == -RIG_EIO);
+    TEST_CHECK(fixture.receiver_exited && fixture.wait_result == 0);
+    TEST_CHECK(fixture.command_received && fixture.reply_result == 0);
+    TEST_CHECK(stream.backend_priv == NULL);
+    pthread_cond_destroy(&fixture.received);
+    pthread_mutex_destroy(&fixture.mutex);
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+}
+
+static int send_rx_sample(int sender, const struct sockaddr_in *target,
+                          uint32_t seq, const unsigned char sample[4])
+{
+    struct rig_stream_packet_header header =
+    {
+        .version = RIG_STREAM_PROTOCOL_VERSION,
+        .type = RIG_STREAM_TYPE_AUDIO_RX,
+        .stream_id = 7,
+        .subscribe_token = 0x12345678,
+        .seq = seq,
+        .timestamp = 2 * seq,
+        .sample_rate = 48000,
+        .format = RIG_STREAM_FMT_ID_PCM_S16,
+        .channels = 1,
+        .payload_len = 4,
+    };
+    unsigned char packet[RIG_STREAM_HEADER_SIZE + 4];
+    stream_packet_header_pack(&header, packet);
+    memcpy(packet + RIG_STREAM_HEADER_SIZE, sample, 4);
+    return sendto(sender, (const char *)packet, sizeof(packet), 0,
+                  (const struct sockaddr *)target, sizeof(*target)) == sizeof(packet);
+}
+
+static void check_rx_sample(struct rig_stream *rx, int sender,
+                            const struct sockaddr_in *target, uint32_t seq)
+{
+    const unsigned char sample[4] = { (unsigned char)seq, 0x31, 0x42, 0x53 };
+    unsigned char received[4] = { 0 };
+    TEST_CHECK(send_rx_sample(sender, target, seq, sample));
+    TEST_CHECK(stream_ringbuf_read(&rx->ringbuf, received, sizeof(received), 1000)
+               == sizeof(received));
+    TEST_CHECK(memcmp(received, sample, sizeof(sample)) == 0);
+}
+
+/* A separate RX receiver must keep delivering fresh audio while TX closes. */
+void test_net_tx_close_preserves_rx(void)
+{
+    struct close_order_fixture fixture = { .hold_reply = 1 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 3000;
+    TEST_ASSERT(pthread_mutex_init(&fixture.mutex, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&fixture.received, NULL) == 0);
+
+    struct rig_stream_net_session rx_session = { 0 };
+    rx_session.udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    TEST_ASSERT(rx_session.udp_sock >= 0);
+    struct sockaddr_in target = { 0 };
+    target.sin_family = AF_INET;
+    target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_ASSERT(bind(rx_session.udp_sock, (struct sockaddr *)&target, sizeof(target)) == 0);
+    socklen_t address_length = sizeof(target);
+    TEST_ASSERT(getsockname(rx_session.udp_sock, (struct sockaddr *)&target,
+                            &address_length) == 0);
+    memcpy(&rx_session.server_addr, &target, sizeof(target));
+    rx_session.server_addr_len = sizeof(target);
+    rx_session.remote_stream_id = 7;
+    rx_session.subscribe_token = 0x12345678;
+    rx_session.rx_first = 1;
+    rx_session.rx_running = 1;
+    struct rig_stream rx = { .type = RIG_STREAM_TYPE_AUDIO_RX, .frame_bytes = 2,
+                             .backend_priv = &rx_session };
+    rx.config.sample_rate = 48000;
+    rx.config.channels = 1;
+    rx.config.format = RIG_STREAM_FORMAT_PCM_S16;
+    TEST_ASSERT(stream_ringbuf_init(&rx.ringbuf, 1024) == 0);
+    int sender = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    TEST_ASSERT(sender >= 0);
+    TEST_ASSERT(pthread_create(&rx_session.rx_thread, NULL,
+                               rig_stream_net_rx_thread, &rx) == 0);
+    check_rx_sample(&rx, sender, &target, 0);
+
+    struct rig_stream_net_session *tx_session = calloc(1, sizeof(*tx_session));
+    TEST_ASSERT(tx_session != NULL);
+    tx_session->udp_sock = -1;
+    tx_session->remote_stream_id = 6;
+    tx_session->rx_running = 1;
+    struct rig_stream tx = { .backend_priv = tx_session, .type = RIG_STREAM_TYPE_AUDIO_TX };
+    TEST_ASSERT(pthread_create(&tx_session->rx_thread, NULL,
+                               wait_for_remote_close, &fixture) == 0);
+    pthread_t server, closer;
+    struct net_close_call call = { .rig = rig, .stream = &tx, .fixture = &fixture };
+    TEST_ASSERT(pthread_create(&server, NULL, serve_remote_close, &fixture) == 0);
+    TEST_ASSERT(pthread_create(&closer, NULL, run_net_close, &call) == 0);
+    TEST_CHECK(wait_for_close_flag(&fixture, &fixture.command_received, 3000));
+    TEST_CHECK(!wait_for_close_flag(&fixture, &call.done, 0));
+    check_rx_sample(&rx, sender, &target, 1);
+    TEST_CHECK(!wait_for_close_flag(&fixture, &call.done, 0));
+    pthread_mutex_lock(&fixture.mutex);
+    fixture.reply_allowed = 1;
+    pthread_cond_broadcast(&fixture.received);
+    pthread_mutex_unlock(&fixture.mutex);
+    TEST_CHECK(pthread_join(closer, NULL) == 0);
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(call.result == RIG_OK);
+    TEST_CHECK(tx.backend_priv == NULL);
+    TEST_CHECK(fixture.command_received && fixture.reply_result == 0);
+    check_rx_sample(&rx, sender, &target, 2);
+
+    rx_session.rx_running = 0;
+    const char wake = 0;
+    TEST_CHECK(sendto(sender, &wake, 1, 0, (struct sockaddr *)&target,
+                      sizeof(target)) == 1);
+    TEST_CHECK(pthread_join(rx_session.rx_thread, NULL) == 0);
+    socket_close(sender);
+    socket_close(rx_session.udp_sock);
+    stream_ringbuf_destroy(&rx.ringbuf);
     pthread_cond_destroy(&fixture.received);
     pthread_mutex_destroy(&fixture.mutex);
     socket_close(RIGPORT(rig)->fd);
@@ -3914,6 +4159,8 @@ TEST_LIST =
     { "net_send_data_packet_format",   test_net_send_data_packet_format },
     { "net_session_cleanup",           test_net_session_cleanup },
     { "net_stream_close_before_receiver_join", test_net_stream_close_before_receiver_join },
+    { "net_stream_close_error_joins_receiver", test_net_stream_close_error_joins_receiver },
+    { "net_tx_close_preserves_rx", test_net_tx_close_preserves_rx },
     { "net_stream_close_real_receiver_latency", test_net_stream_close_real_receiver_latency },
 
     /* stream_caps line parser */
