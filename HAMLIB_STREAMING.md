@@ -906,14 +906,16 @@ exceed the signed-char range used by the short-form parser:
    RATE   = sample rate in Hz (0 < rate <= 20000000)
 
    key=value options:
-     metadata_interval=<ms>   change-poll interval, clamped 25..1000 (0 = default 100)
-     metadata_refresh=<ms>    unconditional refresh in ms of stream data
+     metadata_interval=<0..60000>  change-poll interval in ms, clamped
+                              25..1000 (0 = default 100)
+     metadata_refresh=<0..60000>   unconditional refresh in ms of stream data
                               (default 100; 0 = every data packet)
-     transport_buffer_ms=<ms>          socket buffer as ms of stream data (default 250)
-     transport_buffer_bytes=<n>        socket buffer size override (0 = derive from rate)
-     mtu=<bytes>              sender path MTU for datagram sizing (0 = default
-                              1500; clamped to [576, 9216], see 6.8)
-     multicast=<ADDR:PORT>    RX only, multicast group (see 6.4)
+     transport_buffer_ms=<0..60000>    socket buffer as ms of stream data (default 250)
+     transport_buffer_bytes=<0..8388608>  socket buffer size override (0 = derive from rate)
+     mtu=<0..65535>           sender path MTU in bytes for datagram sizing
+                              (0 = default 1500; clamped to [576, 9216],
+                              see 6.8)
+     multicast=<ADDR:PORT>    RX only, multicast group, port 1..65535 (see 6.4)
      ttl=<1..255>             multicast TTL/hops
 
      channels=<1..255>        stream channel count (default 1; validated
@@ -927,17 +929,21 @@ exceed the signed-char range used by the short-form parser:
                               with RPRT -RIG_ENAVAIL; stages left out still
                               convert, so require_native=RATE demands the
                               native sample rate but accepts a format
-                              conversion. An unknown stage name fails the
-                              open with RPRT -RIG_EINVAL rather than being
-                              ignored
-     time_stale_coarse=<ms>   staleness → COARSE threshold (see details below)
-     time_stale_invalidate=<ms> staleness → time-invalid threshold (see details below)
-     keepalive_timeout=<s>    silence before the client is dropped, clamped
-                              5..3600 (0 = default 30; see 6.3)
+                              conversion
+     time_stale_coarse=<0..3600000>  staleness → COARSE threshold in ms (see details below)
+     time_stale_invalidate=<0..3600000> staleness → time-invalid threshold in ms (see details below)
+     keepalive_timeout=<s>    silence before the client is dropped,
+                              0 or 5..3600 (0 = default 30; see 6.3)
 ```
 
 `\stream_open` accepts up to 16 key=value pairs, counting repeated keys.
-Extra options cause `-RIG_EINVAL` before the daemon opens a stream.
+If `multicast` is repeated, only the last address is checked and used.
+Extra options, unknown keys, malformed options and invalid values cause
+`-RIG_EINVAL` before the daemon opens a stream.
+
+Options added in later releases are advertised in `\stream_caps`. A client
+sends such an option only when the server advertises it, and the server does
+not enable one the client did not request.
 
 Without the `channels=` key the command opens with channels = 1, so a
 stereo-only backend needs `channels=2` for a correctly-labeled stream.

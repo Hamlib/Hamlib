@@ -1545,6 +1545,10 @@ void test_multicast_addr_parse_invalid(void)
 
     /* Port only */
     TEST_CHECK(rigctld_stream_multicast_addr_parse(":5000", &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("239.1.2.3:0",
+            &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("[ff02::1]:65536",
+            &addr, &addrlen) == -1);
 }
 
 

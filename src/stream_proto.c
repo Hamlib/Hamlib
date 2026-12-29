@@ -1162,6 +1162,13 @@ int stream_native_req_parse(const char *text, uint32_t *mask)
         return -1;
     }
 
+    /* Legacy peers may send an empty value for NONE. A nonempty list
+     * must contain at least one stage name. */
+    if (*text && text[strspn(text, " ,")] == '\0')
+    {
+        return -1;
+    }
+
     while (*tok != '\0')
     {
         while (*tok == ' ' || *tok == ',')
