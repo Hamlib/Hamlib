@@ -21,7 +21,9 @@
  */
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +63,12 @@ static int smartsdr_send_morse(RIG *rig, vfo_t vfo, const char *msg);
 static int smartsdr_stop_morse(RIG *rig, vfo_t vfo);
 //static int smartsdr_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
 
+struct smartsdr_edge
+{
+    int hz;
+    bool known;
+};
+
 struct smartsdr_priv_data
 {
     int slicenum; // slice 0-7 maps to A-H
@@ -73,7 +81,7 @@ struct smartsdr_priv_data
     double freqA;
     rmode_t modeA;
     rmode_t modeB;
-    int widthA;
+    struct smartsdr_edge filter_lo, filter_hi;
     int widthB;
 };
 
@@ -391,6 +399,14 @@ static int smartsdr_transaction(RIG *rig, const char *command)
     return smartsdr_receive(rig, seq, 0);
 }
 
+static void smartsdr_reset_mode(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    priv->modeA = RIG_MODE_NONE;
+    priv->filter_lo.known = priv->filter_hi.known = false;
+    rig_invalidate_cache_mode(rig, RIG_VFO_A);
+}
+
 int smartsdr_open(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -399,6 +415,7 @@ int smartsdr_open(RIG *rig)
     ENTERFUNC;
     priv->used = 0;
     priv->freqA = 0;
+    smartsdr_reset_mode(rig);
     // Once we've connected and hit here we should have two messages queued from the initial connect
 
     sprintf(cmd, "sub slice %d", priv->slicenum);
@@ -558,9 +575,37 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     return ret;
 }
 
+static struct smartsdr_edge smartsdr_parse_edge(const char *value)
+{
+    char *end;
+    errno = 0;
+    long hz = strtol(value, &end, 10);
+
+    if (end == value || *end || errno == ERANGE || hz < INT_MIN || hz > INT_MAX)
+    {
+        return (struct smartsdr_edge){0};
+    }
+
+    return (struct smartsdr_edge){(int)hz, true};
+}
+
+static pbwidth_t smartsdr_width(const struct smartsdr_priv_data *priv)
+{
+    if (!priv->filter_lo.known || !priv->filter_hi.known)
+    {
+        return RIG_PASSBAND_NORMAL;
+    }
+
+    int64_t width = (int64_t)priv->filter_hi.hz - priv->filter_lo.hz;
+    return width > 0 && width <= LONG_MAX ? (pbwidth_t)width : RIG_PASSBAND_NORMAL;
+}
+
 static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_edge lo = {0}, hi = {0};
+    bool released = false;
+    rmode_t previous_mode = priv->modeA;
     freq_t freq;
     char mode[16];
     char state[16];
@@ -607,7 +652,8 @@ static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
             if (rigctl_parse_double(p + 13, RIGCTL_DECIMAL_DOT_ONLY, &freq) != RIG_OK
                     || freq <= 0 || !isfinite(freq * 1e6))
             {
-                return -RIG_EPROTO;
+                retval = -RIG_EPROTO;
+                break;
             }
 
             priv->freqA = freq * 1e6;
@@ -619,10 +665,17 @@ static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
             /* The core applies LO and calibration offsets on readback. */
             rig_set_cache_freq(rig, RIG_VFO_A, 0);
         }
-        else if (sscanf(p, "filter_hi=%d\n", &priv->widthA) == 1)
+        else if (strncmp(p, "filter_lo=", 10) == 0)
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: got width=%d\n", __func__, priv->widthA);
-            rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, priv->widthA);
+            lo = smartsdr_parse_edge(p + 10);
+        }
+        else if (strncmp(p, "filter_hi=", 10) == 0)
+        {
+            hi = smartsdr_parse_edge(p + 10);
+        }
+        else if (strcmp(p, "in_use=0") == 0)
+        {
+            released = true;
         }
         else if ((parsed = smartsdr_parse_status_value(p, "mode=", mode,
             sizeof(mode))) != 0)
@@ -651,7 +704,6 @@ static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
                 break;
             }
 
-            rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, priv->widthA);
             gotMode = 1;
             rig_debug(RIG_DEBUG_VERBOSE, "%s: got mode=%s\n", __func__,
                       rig_strrmode(priv->modeA));
@@ -660,6 +712,22 @@ static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s: tx=%d\n", __func__, priv->tx);
         }
+    }
+
+    bool changed = previous_mode != RIG_MODE_NONE && previous_mode != priv->modeA;
+
+    if (released || (changed && priv->modeA == RIG_MODE_NONE))
+    {
+        smartsdr_reset_mode(rig);
+    }
+    else if (lo.known || hi.known || gotMode)
+    {
+        /* Mode can follow the edges on the same line. A new mode recalls
+         * its own filter, so never borrow an edge from the previous one. */
+        if (lo.known || changed) { priv->filter_lo = lo; }
+        if (hi.known || changed) { priv->filter_hi = hi; }
+
+        rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, smartsdr_width(priv));
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s gotFreq=%d, gotMode=%d\n", __func__, gotFreq,
@@ -776,8 +844,9 @@ int smartsdr_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     ENTERFUNC;
+    smartsdr_transaction(rig, NULL);
     *mode = priv->modeA;
-    *width = priv->widthA;
+    *width = smartsdr_width(priv);
     RETURNFUNC(RIG_OK);
 }
 
