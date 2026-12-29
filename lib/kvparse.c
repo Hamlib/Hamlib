@@ -1,6 +1,7 @@
 /* Generic key=value argument parser for Hamlib daemon command protocols. */
 
 #include "kvparse.h"
+#include <ctype.h>
 #include <string.h>
 
 
@@ -13,26 +14,39 @@ int hamlib_parse_kv_args(FILE *fin, struct hamlib_kv_pair *pairs,
     while (count < max_pairs
             && (ch = fgetc(fin)) != EOF && ch != '\n' && ch != '\r')
     {
-        char buf[576];  /* 64 key + '=' + 511 value */
+        char buf[sizeof(pairs[0].key) + sizeof(pairs[0].value)];
+        size_t len = 0;
         char *eq;
 
-        if (ch == ' ' || ch == '\t')
+        if (isspace((unsigned char)ch))
         {
             continue;
         }
 
-        ungetc(ch, fin);
-
-        if (fscanf(fin, "%575s", buf) < 1)
+        do
         {
-            break;
+            if (ch == '\0' || len == sizeof(buf) - 1)
+            {
+                return -1;
+            }
+
+            buf[len++] = (char)ch;
+            ch = fgetc(fin);
+        }
+        while (ch != EOF && !isspace((unsigned char)ch));
+
+        /* The caller drains to the line ending on error or at capacity. */
+        if (ch != EOF && ungetc(ch, fin) == EOF)
+        {
+            return -1;
         }
 
+        buf[len] = '\0';
         eq = strchr(buf, '=');
 
         if (!eq)
         {
-            break;  /* not a key=value token */
+            return -1;
         }
 
         *eq = '\0';
@@ -40,14 +54,11 @@ int hamlib_parse_kv_args(FILE *fin, struct hamlib_kv_pair *pairs,
         if (strlen(buf) >= sizeof(pairs[0].key)
                 || strlen(eq + 1) >= sizeof(pairs[0].value))
         {
-            break;  /* key or value too long */
+            return -1;
         }
 
-        strncpy(pairs[count].key, buf, sizeof(pairs[0].key) - 1);
-        pairs[count].key[sizeof(pairs[0].key) - 1] = '\0';
-        strncpy(pairs[count].value, eq + 1, sizeof(pairs[0].value) - 1);
-        pairs[count].value[sizeof(pairs[0].value) - 1] = '\0';
-
+        strcpy(pairs[count].key, buf);
+        strcpy(pairs[count].value, eq + 1);
         count++;
     }
 
