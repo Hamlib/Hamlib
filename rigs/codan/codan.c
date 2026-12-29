@@ -386,8 +386,10 @@ int codan_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 
     retval = sscanf(response, "FREQ: %lg", freq);
 
-    if (retval == 0)
-    retval = sscanf(response, "CHAN: %lg", freq);
+    if (retval != 1)
+    {
+        retval = sscanf(response, "CHAN: %lg", freq);
+    }
 
     if (retval != 1)
     {
