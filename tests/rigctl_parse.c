@@ -1537,6 +1537,23 @@ static int rigctl_command_has_trailing_input(unsigned char cmd,
                && rig_parse_vfo(arg1) == RIG_VFO_NONE);
 }
 
+/* At the option limit only whitespace may follow. If the command already
+ * failed, discard the remaining input without replacing its error. */
+static int finish_stream_open_line(FILE *fin, int status)
+{
+    int c;
+
+    while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r')
+    {
+        if (status == RIG_OK && !isspace((unsigned char)c))
+        {
+            status = -RIG_EINVAL;
+        }
+    }
+
+    return ferror(fin) ? RIGCTL_PARSE_ERROR : status;
+}
+
 static int rigctl_prepare_command_input(RIG *rig, FILE *fin, FILE *fout,
                                         int interactive, int prompt,
                                         int ext_resp, unsigned char cmd,
@@ -1564,28 +1581,19 @@ static int rigctl_prepare_command_input(RIG *rig, FILE *fin, FILE *fout,
                                           fin, prepared->stream_open.pairs,
                                           STREAM_OPEN_MAX_KV);
 
-        /* At capacity the parser leaves the rest of this line unread. */
+        if (ferror(fin))
+        {
+            return RIGCTL_PARSE_ERROR;
+        }
+
+        if (prepared->stream_open.count < 0)
+        {
+            return finish_stream_open_line(fin, -RIG_EINVAL);
+        }
+
         if (prepared->stream_open.count == STREAM_OPEN_MAX_KV)
         {
-            int c, overflow = 0;
-
-            while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r')
-            {
-                if (!isspace((unsigned char)c))
-                {
-                    overflow = 1;
-                }
-            }
-
-            if (ferror(fin))
-            {
-                return RIGCTL_PARSE_ERROR;
-            }
-
-            if (overflow)
-            {
-                return -RIG_EINVAL;
-            }
+            return finish_stream_open_line(fin, RIG_OK);
         }
     }
 
@@ -2752,7 +2760,6 @@ readline_repeat:
 
     if (password_missing)
     {
-        fflush(fin);
         retcode = -RIG_ESECURITY;
     }
     else
@@ -2760,7 +2767,24 @@ readline_repeat:
         retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
                                         preauth_command, *ext_resp_ptr,
                                         &open_retcode);
+    }
 
+    if (retcode != RIG_OK && cmd == 0xb1 && interactive && !prompt)
+    {
+        if (lock_held)
+        {
+            sync_cb(0);
+            lock_held = 0;
+        }
+
+        retcode = finish_stream_open_line(fin, retcode);
+    }
+    else if (password_missing)
+    {
+        fflush(fin);
+    }
+    else
+    {
         if (retcode == RIG_OK
                 && rigctl_command_has_trailing_input(cmd, p1))
         {

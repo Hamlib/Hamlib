@@ -496,6 +496,12 @@ static int check_client_wait_lock_scope(RIG *rig)
             "require_native=BOGUS\n",
             -RIG_EINVAL
         },
+        {
+            "rejected stream_open",
+            "\\stream_open AUDIO_RX PCM_S16 48000 ",
+            "channels=2\n",
+            -RIG_EPROTO
+        },
         { "pause", "\\pause 1\n", NULL, RIG_OK }
     };
     int saved_is_rigctld = is_rigctld;
