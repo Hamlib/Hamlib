@@ -439,7 +439,7 @@ static int vfo2chan_num(RIG *rig, vfo_t vfo)
 	case RIG_VFO_B:
 		return 1;
 	}
-  	rig_debug(RIG_DEBUG_WARN,"%s unknown vfo: %d\n", vfo);
+	rig_debug(RIG_DEBUG_WARN,"%s unknown vfo: %d\n", __FUNCTION__, vfo);
 	return 0;
 }
 
