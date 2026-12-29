@@ -1961,7 +1961,7 @@ arguments:
 .I mtu
 (bytes, for datagram sizing),
 .I multicast=ADDR:PORT
-(RX only, publish to a multicast group),
+(RX only, port 1\(en65535, only the last address is checked and used),
 .I ttl
 (1\(en255),
 .I channels
@@ -1972,13 +1972,16 @@ exceed stereo),
 ALL for every stage, or NONE; a request that would need a listed stage is
 refused with \-RIG_ENAVAIL instead of converted, while stages left out are
 still converted, so \(aqrequire_native=RATE\(aq demands a hardware-native
-sample rate but accepts a format conversion.  An unknown stage name is
-rejected with \-RIG_EINVAL rather than ignored, so a demand this server
-cannot honour never passes silently),
+sample rate but accepts a format conversion),
 .I time_stale_coarse
-(ms), and
+(ms),
 .I time_stale_invalidate
-(ms).
+(ms), and
+.I keepalive_timeout
+(seconds, 5\(en3600, or 0 for the default).
+.IP
+An unknown key, a malformed option or an invalid value is rejected with
+\-RIG_EINVAL and no stream is opened.
 .IP
 The response reports
 .IR stream_id ,

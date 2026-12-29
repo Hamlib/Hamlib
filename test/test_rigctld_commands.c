@@ -6141,6 +6141,76 @@ static void test_cmd_stream_open_malformed_option(void)
 }
 
 
+static void test_cmd_stream_open_unsupported_option(void)
+{
+    static const struct
+    {
+        const char *option;
+        int accepted;
+    } cases[] =
+    {
+        { "unknown=1", 0 },
+        { "chanels=2", 0 },
+        { "channels=2 unknown=1", 0 },
+        { "channels=abc", 0 },
+        { "channels=256", 0 },
+        { "channels=0 channels=2", 0 },
+        { "require_native=,", 0 },
+        { "require_native=,,,", 0 },
+        { "require_native=", 1 },
+        { "require_native=NONE", 1 },
+        { "mtu=-1", 0 },
+        { "mtu=1500x", 0 },
+        { "mtu=", 0 },
+        { "ttl=0", 0 },
+        { "metadata_interval=60001", 0 },
+        { "metadata_refresh=-1", 0 },
+        { "transport_buffer_ms=60001", 0 },
+        { "transport_buffer_bytes=8388609", 0 },
+        { "time_stale_coarse=3600001", 0 },
+        { "time_stale_invalidate=3600001", 0 },
+        { "keepalive_timeout=4", 0 },
+        { "keepalive_timeout=3601", 0 },
+        { "keepalive_timeout=0", 1 },
+        { "keepalive_timeout=5 keepalive_timeout=00", 1 },
+        { "keepalive_timeout=3600 keepalive_timeout=+0", 1 },
+        { "metadata_interval=0 mtu=0 transport_buffer_bytes=0", 1 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        RIG *rig = stream_test_begin();
+        TEST_ASSERT(rig != NULL);
+        char command[160], response[1024] = "";
+        int expected = cases[i].accepted ? RIG_OK : -RIG_EINVAL;
+        int code;
+
+        TEST_CASE(cases[i].option);
+        snprintf(command, sizeof(command),
+                 "\\stream_open AUDIO_RX PCM_S16 48000 %s", cases[i].option);
+        int ret = run_cmd(rig, command, response, sizeof(response));
+        TEST_CHECK(ret == expected);
+        TEST_MSG("ret: got %d", ret);
+        TEST_CHECK(parse_rprt_code(response, &code) == 0 && code == expected);
+        TEST_MSG("response: %s", response);
+        TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry)
+                   == cases[i].accepted);
+
+        if (cases[i].accepted)
+        {
+            int id, port;
+            TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+            struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                           &g_stream_registry, id);
+            TEST_ASSERT(s != NULL);
+            TEST_CHECK(s->subscribe_timeout_s == g_stream_registry.keepalive_timeout_s);
+        }
+
+        stream_test_end(rig);
+    }
+}
+
+
 #ifndef _WIN32
 static void test_cmd_stream_open_read_error(void)
 {
@@ -6865,8 +6935,15 @@ void test_cmd_stream_open_multicast_bad_addr(void)
     int ret = run_cmd(rig,
                       "\\stream_open AUDIO_RX PCM_S16 48000 multicast=192.168.1.1:5000",
                       buf, sizeof(buf));
-    TEST_CHECK(ret != 0);
+    TEST_CHECK(ret == -RIG_EINVAL);
     TEST_MSG("non-multicast address should be rejected, got ret=%d", ret);
+
+    /* Dummy needs a format conversion, so opening it first returns ENAVAIL. */
+    ret = run_cmd(rig, "\\stream_open AUDIO_RX PCM_S16 48000 "
+                       "require_native=ALL multicast=192.168.1.1:5000",
+                  buf, sizeof(buf));
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_MSG("invalid address should take precedence, got ret=%d", ret);
 
     TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
 
@@ -8338,6 +8415,7 @@ TEST_LIST =
 #ifndef _WIN32
     { "cmd_stream_open_read_error",         test_cmd_stream_open_read_error },
 #endif
+    { "cmd_stream_open_unsupported_option", test_cmd_stream_open_unsupported_option },
     { "cmd_stream_open_kv_transport_buffer", test_cmd_stream_open_kv_transport_buffer },
     { "cmd_stream_open_audio",              test_cmd_stream_open_audio },
     { "cmd_stream_open_iq",                 test_cmd_stream_open_iq },

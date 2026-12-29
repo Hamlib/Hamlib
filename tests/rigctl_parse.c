@@ -7317,14 +7317,12 @@ struct stream_open_opts
     int keepalive_timeout;
 };
 
-/* Returns 0, or -1 if a parameter was rejected outright (only require_native
- * is that strict — see below); the whole argument line is consumed either
- * way, so the caller can simply fail the command. */
+/* Returns 0, or -1 for an unknown key or invalid value. The argument line has
+ * already been consumed, so the caller can simply fail the command. */
 static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
                                   struct rig_stream_config *cfg,
                                   struct stream_open_opts *opts)
 {
-    int err = 0;
     int i;
 
     for (i = 0; i < nkv; i++)
@@ -7340,86 +7338,96 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
             uint32_t mask;
 
             /* Comma-separated stage names (FORMAT, RATE, CHANNELS), ALL or
-             * NONE. Unlike every other key here, a bad value fails the open
-             * instead of falling back to the default: silently ignoring it
-             * would serve a converted stream to a client that asked for a
-             * guarantee. */
+             * NONE. */
             if (stream_native_req_parse(kv[i].value, &mask) < 0)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: invalid require_native '%s'\n",
                           __func__, kv[i].value);
-                err = -1;
+                return -1;
             }
-            else
-            {
-                cfg->require_native = mask;
-            }
+
+            cfg->require_native = mask;
         }
         else if (strcmp(kv[i].key, "ttl") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 1, 255, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 1, 255, &val) < 0)
             {
-                opts->ttl = (int)val;
+                return -1;
             }
+
+            opts->ttl = (int)val;
         }
         else if (strcmp(kv[i].key, "metadata_interval") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 0, 60000, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 60000, &val) < 0)
             {
-                opts->meta_interval = (int)val;
+                return -1;
             }
+
+            opts->meta_interval = (int)val;
         }
         else if (strcmp(kv[i].key, "keepalive_timeout") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], RIGCTLD_SUBSCRIBE_TIMEOUT_MIN,
-                                    RIGCTLD_SUBSCRIBE_TIMEOUT_MAX, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, RIGCTLD_SUBSCRIBE_TIMEOUT_MAX,
+                                    &val) < 0
+                    || (val != 0 && val < RIGCTLD_SUBSCRIBE_TIMEOUT_MIN))
             {
-                opts->keepalive_timeout = (int)val;
+                return -1;
             }
+
+            opts->keepalive_timeout = (int)val;
         }
         else if (strcmp(kv[i].key, "metadata_refresh") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 0, 60000, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 60000, &val) < 0)
             {
-                opts->meta_refresh = (int)val;
+                return -1;
             }
+
+            opts->meta_refresh = (int)val;
         }
         else if (strcmp(kv[i].key, "transport_buffer_ms") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 0, 60000, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 60000, &val) < 0)
             {
-                opts->transport_buffer_ms = (int)val;
+                return -1;
             }
+
+            opts->transport_buffer_ms = (int)val;
         }
         else if (strcmp(kv[i].key, "transport_buffer_bytes") == 0)
         {
             long val;
 
             if (stream_open_kv_long(&kv[i], 0, RIG_STREAM_TRANSPORT_BUFFER_MAX,
-                                    &val) == 0)
+                                    &val) < 0)
             {
-                opts->transport_buffer_bytes = (int)val;
+                return -1;
             }
+
+            opts->transport_buffer_bytes = (int)val;
         }
         else if (strcmp(kv[i].key, "mtu") == 0)
         {
             long val;
 
             /* 0 = default; the library clamps to its supported range. */
-            if (stream_open_kv_long(&kv[i], 0, 65535, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 65535, &val) < 0)
             {
-                cfg->mtu = (unsigned int)val;
+                return -1;
             }
+
+            cfg->mtu = (unsigned int)val;
         }
         else if (strcmp(kv[i].key, "channels") == 0)
         {
@@ -7428,43 +7436,52 @@ static int stream_open_parse_opts(const struct hamlib_kv_pair *kv, int nkv,
             /* Only the wire limit (uint8 header field) is enforced here;
              * rig_stream_open() validates the count against the caps
              * entry, which for coherent I/Q can exceed stereo. */
-            if (stream_open_kv_long(&kv[i], 1, 255, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 1, 255, &val) < 0)
             {
-                cfg->channels = (int)val;
+                return -1;
             }
+
+            cfg->channels = (int)val;
         }
         else if (strcmp(kv[i].key, "time_stale_coarse") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 0, 3600000, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 3600000, &val) < 0)
             {
-                cfg->time_stale_coarse_ms = (unsigned int)val;
+                return -1;
             }
+
+            cfg->time_stale_coarse_ms = (unsigned int)val;
         }
         else if (strcmp(kv[i].key, "time_stale_invalidate") == 0)
         {
             long val;
 
-            if (stream_open_kv_long(&kv[i], 0, 3600000, &val) == 0)
+            if (stream_open_kv_long(&kv[i], 0, 3600000, &val) < 0)
             {
-                cfg->time_stale_invalidate_ms = (unsigned int)val;
+                return -1;
             }
+
+            cfg->time_stale_invalidate_ms = (unsigned int)val;
         }
         else
         {
-            rig_debug(RIG_DEBUG_WARN, "%s: unknown param '%s'\n",
+            rig_debug(RIG_DEBUG_ERR, "%s: unknown param '%s'\n",
                       __func__, kv[i].key);
+            return -1;
         }
     }
 
-    return err;
+    return 0;
 }
 
 
 declare_proto_rig(stream_open)
 {
     struct rig_stream_config cfg;
+    struct sockaddr_storage mcast_addr;
+    socklen_t mcast_addrlen;
     rig_stream_t *backend_stream = NULL;
     struct rigctld_stream *stream = NULL;
     int stream_id;
@@ -7497,14 +7514,22 @@ declare_proto_rig(stream_open)
         }
     }
 
-    /* TX multicast not supported */
-    if (opts.multicast_spec
-            && (cfg.type == RIG_STREAM_TYPE_AUDIO_TX
-                || cfg.type == RIG_STREAM_TYPE_IQ_TX))
+    if (opts.multicast_spec)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: multicast not supported for TX streams\n",
-                  __func__);
-        RETURNFUNC2(-RIG_EINVAL);
+        if (stream_type_is_tx(cfg.type))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: multicast not supported for TX streams\n",
+                      __func__);
+            RETURNFUNC2(-RIG_EINVAL);
+        }
+
+        if (rigctld_stream_multicast_addr_parse(opts.multicast_spec, &mcast_addr,
+                                                &mcast_addrlen) < 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: invalid multicast address '%s'\n",
+                      __func__, opts.multicast_spec);
+            RETURNFUNC2(-RIG_EINVAL);
+        }
     }
 
     /* Allocate stream_id */
@@ -7529,18 +7554,7 @@ declare_proto_rig(stream_open)
     /* Create UDP socket — multicast or unicast */
     if (opts.multicast_spec)
     {
-        struct sockaddr_storage mcast_addr;
-        socklen_t mcast_addrlen;
         int mcast_ttl;
-
-        if (rigctld_stream_multicast_addr_parse(opts.multicast_spec, &mcast_addr,
-                                                &mcast_addrlen) < 0)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: invalid multicast address '%s'\n",
-                      __func__, opts.multicast_spec);
-            rig_stream_close(rig, backend_stream);
-            RETURNFUNC2(-RIG_EINVAL);
-        }
 
         if (rigctld_stream_registry_multicast_in_use(&g_stream_registry,
                 &mcast_addr))

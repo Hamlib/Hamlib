@@ -908,7 +908,10 @@ int rigctld_stream_multicast_addr_parse(const char *spec,
         port_str = colon + 1;
     }
 
-    if (*host == '\0' || *port_str == '\0')
+    char *end;
+    long port = strtol(port_str, &end, 10);
+
+    if (*host == '\0' || *end != '\0' || port < 1 || port > 65535)
     {
         return -1;
     }
