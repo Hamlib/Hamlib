@@ -203,6 +203,38 @@ int rig_stream_net_udp_connect(struct rig_stream_net_session *sess,
             continue;
         }
 
+        /* Bind an ephemeral local port upfront so getsockname() always yields
+         * a concrete port for self-wakeup on close (and so Winsock select()
+         * never sees an unbound socket on an idle TX stream). */
+        if (rp->ai_family == AF_INET)
+        {
+            struct sockaddr_in local4;
+            memset(&local4, 0, sizeof(local4));
+            local4.sin_family = AF_INET;
+            local4.sin_addr.s_addr = htonl(INADDR_ANY);
+            local4.sin_port = 0;
+
+            if (bind(sock, (struct sockaddr *)&local4, sizeof(local4)) != 0)
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: ephemeral IPv4 bind failed: %s\n",
+                          __func__, strerror(errno));
+            }
+        }
+        else if (rp->ai_family == AF_INET6)
+        {
+            struct sockaddr_in6 local6;
+            memset(&local6, 0, sizeof(local6));
+            local6.sin6_family = AF_INET6;
+            local6.sin6_addr = in6addr_any;
+            local6.sin6_port = 0;
+
+            if (bind(sock, (struct sockaddr *)&local6, sizeof(local6)) != 0)
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: ephemeral IPv6 bind failed: %s\n",
+                          __func__, strerror(errno));
+            }
+        }
+
         /* Store the server address for sendto() */
         memcpy(&sess->server_addr, rp->ai_addr, rp->ai_addrlen);
         sess->server_addr_len = rp->ai_addrlen;
@@ -827,6 +859,68 @@ static void maybe_keepalive(struct rig_stream_net_session *sess,
 }
 
 
+void rig_stream_net_wake_rx(struct rig_stream_net_session *sess)
+{
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    unsigned char wake = 0;
+
+    if (sess == NULL)
+    {
+        return;
+    }
+
+    sess->rx_running = 0;
+
+    if (sess->udp_sock < 0)
+    {
+        return;
+    }
+
+    memset(&local, 0, sizeof(local));
+
+    if (getsockname(sess->udp_sock, (struct sockaddr *)&local, &local_len) != 0)
+    {
+        return;
+    }
+
+    if (local.ss_family == AF_INET)
+    {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&local;
+
+        if (a4->sin_port == 0)
+        {
+            return;
+        }
+
+        if (a4->sin_addr.s_addr == htonl(INADDR_ANY))
+        {
+            a4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+
+        (void)sendto(sess->udp_sock, (const char *)&wake, 1, 0,
+                     (struct sockaddr *)a4, sizeof(*a4));
+    }
+    else if (local.ss_family == AF_INET6)
+    {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&local;
+
+        if (a6->sin6_port == 0)
+        {
+            return;
+        }
+
+        if (IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr))
+        {
+            a6->sin6_addr = in6addr_loopback;
+        }
+
+        (void)sendto(sess->udp_sock, (const char *)&wake, 1, 0,
+                     (struct sockaddr *)a6, sizeof(*a6));
+    }
+}
+
+
 void *rig_stream_net_rx_thread(void *arg)
 {
     struct rig_stream *stream = (struct rig_stream *)arg;
@@ -837,7 +931,16 @@ void *rig_stream_net_rx_thread(void *arg)
 
     while (sess->rx_running)
     {
-        if (wait_readable(sess->udp_sock, 1000) <= 0)
+        int ready = wait_readable(sess->udp_sock, 1000);
+
+        /* Check stop flag before recv_from_server() so a self-wakeup datagram
+         * exits immediately without triggering a bad-source warning. */
+        if (!sess->rx_running)
+        {
+            break;
+        }
+
+        if (ready <= 0)
         {
             /* Timeout or error — check keepalive */
             maybe_keepalive(sess, stream);

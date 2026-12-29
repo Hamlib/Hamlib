@@ -5477,6 +5477,52 @@ void test_long_parm_gran_dump_state(void)
     stop_rigctld(&proc);
 }
 
+/* Closing an idle TX stream must wake rig_stream_net_rx_thread() promptly
+ * rather than waiting out the remaining ~850 ms of its 1-second select(). */
+void test_idle_tx_close_wakes_promptly(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_model(RIG_MODEL_NETRIGCTL, proc.port);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+
+    /* Let rx_thread settle inside its 1-second wait_readable() */
+    usleep(150000);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L
+                      + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    TEST_CHECK_(elapsed_ms < 400,
+                "idle TX stream close took %ld ms (expected prompt wakeup)",
+                elapsed_ms);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     {
@@ -5484,6 +5530,7 @@ TEST_LIST =
         test_immediate_disconnect_preserves_daemon
     },
     { "long_parm_gran_dump_state", test_long_parm_gran_dump_state },
+    { "idle_tx_close_wakes_promptly", test_idle_tx_close_wakes_promptly },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
     { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
     { "reopen_discards_omitted_vfo_operations", test_reopen_discards_omitted_vfo_operations },
