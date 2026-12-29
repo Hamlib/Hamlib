@@ -20,6 +20,8 @@ static const struct
     const char *reply;
     int result;
     freq_t observed;
+    rmode_t mode;
+    pbwidth_t width;
 } tunes[] =
 {
     {
@@ -76,6 +78,62 @@ static const struct
         "S1234|slice 1 mode=USB tx=1\nS1234|interlock state=TRANSMITTING\n"
         "S1234|radio oscillator state=tcxo\nS1234|slice 0 tx=0\n"
         "R11|0|\n", RIG_OK, 14074000
+    },
+    {
+        14075000, "C12|slice tune 1 14.075000 autopan=1\n",
+        "S1234|slice 1 mode=USB filter_lo=100 filter_hi=2800\nR12|0|\n",
+        RIG_OK, 14075000, RIG_MODE_USB, 2700
+    },
+    {
+        14076000, "C13|slice tune 1 14.076000 autopan=1\n",
+        "S1234|slice 1 filter_hi=-100 filter_lo=-2800 mode=LSB\nR13|0|\n",
+        RIG_OK, 14076000, RIG_MODE_LSB, 2700
+    },
+    {
+        14077000, "C14|slice tune 1 14.077000 autopan=1\n",
+        "S1234|slice 1 mode=DIGL filter_hi=0\nR14|0|\n",
+        RIG_OK, 14077000, RIG_MODE_PKTLSB, RIG_PASSBAND_NORMAL
+    },
+    {
+        14078000, "C15|slice tune 1 14.078000 autopan=1\n",
+        "S1234|slice 1 filter_lo=-3000\nR15|0|\n",
+        RIG_OK, 14078000, RIG_MODE_PKTLSB, 3000
+    },
+    {
+        14079000, "C16|slice tune 1 14.079000 autopan=1\n",
+        "S1234|slice 1 mode=DIGU filter_lo=0 filter_hi=3000\nR16|0|\n",
+        RIG_OK, 14079000, RIG_MODE_PKTUSB, 3000
+    },
+    {
+        14080000, "C17|slice tune 1 14.080000 autopan=1\n",
+        "S1234|slice 1 filter_lo=200\nS1234|slice 0 filter_hi=5000\nR17|0|\n",
+        RIG_OK, 14080000, RIG_MODE_PKTUSB, 2800
+    },
+    {
+        14081000, "C18|slice tune 1 14.081000 autopan=1\n",
+        "S1234|slice 1 filter_hi=2600\nR18|0|\n",
+        RIG_OK, 14081000, RIG_MODE_PKTUSB, 2400
+    },
+    {
+        14082000, "C19|slice tune 1 14.082000 autopan=1\n",
+        "S1234|slice 1 filter_lo=999999999999999999999 filter_hi=4500Hz\nR19|0|\n",
+        RIG_OK, 14082000, RIG_MODE_PKTUSB, 2400
+    },
+    {
+        14083000, "C20|slice tune 1 14.083000 autopan=1\n",
+        "S1234|slice 1 filter_hi=100\nR20|0|\n",
+        RIG_OK, 14083000, RIG_MODE_PKTUSB, RIG_PASSBAND_NORMAL
+    },
+    {
+        14084000, "C21|slice tune 1 14.084000 autopan=1\n",
+        "S1234|slice 1 filter_hi=2900\nR21|0|\n",
+        RIG_OK, 14084000, RIG_MODE_PKTUSB, 2700
+    },
+    {
+        14085000, "C22|slice tune 1 14.085000 autopan=1\n",
+        "S1234|slice 1 in_use=0\n"
+        "S1234|slice 1 in_use=1 mode=DIGU filter_lo=0\nR22|0|\n",
+        RIG_OK, 14085000, RIG_MODE_PKTUSB, RIG_PASSBAND_NORMAL
     }
 };
 
@@ -121,8 +179,9 @@ static void *answer_tunes(void *arg)
     return NULL;
 }
 
-static int check_frequency(RIG *rig, freq_t expected)
+static int check_readback(RIG *rig, size_t i)
 {
+    freq_t expected = tunes[i].observed;
     freq_t actual = 0;
     int ret = rig_get_freq(rig, RIG_VFO_CURR, &actual);
 
@@ -133,7 +192,48 @@ static int check_frequency(RIG *rig, freq_t expected)
         return 1;
     }
 
+    if (tunes[i].mode != RIG_MODE_NONE)
+    {
+        rmode_t mode = RIG_MODE_NONE;
+        pbwidth_t width = 0;
+        ret = rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
+
+        if (ret != RIG_OK || mode != tunes[i].mode || width != tunes[i].width)
+        {
+            fprintf(stderr, "Tune %zu expected %s %ld Hz, got %s %ld Hz (result %d)\n",
+                    i, rig_strrmode(tunes[i].mode), tunes[i].width,
+                    rig_strrmode(mode), width, ret);
+            return 1;
+        }
+    }
+
     return 0;
+}
+
+/* A mode poll alone must pick up a filter change made in SmartSDR. */
+static int check_filter_update(RIG *rig, int fd)
+{
+    static const unsigned char update[] = "S1234|slice 1 filter_hi=3200\n";
+    struct timespec start;
+    rmode_t mode;
+    pbwidth_t width;
+
+    if (write_all(fd, update, sizeof(update) - 1) != 0) { return 1; }
+
+    elapsed_ms(&start, HAMLIB_ELAPSED_SET);
+
+    do
+    {
+        if (rig_get_mode(rig, RIG_VFO_CURR, &mode, &width) != RIG_OK) { return 1; }
+
+        if (mode == RIG_MODE_PKTUSB && width == 3200) { return 0; }
+
+        hl_usleep(1000);
+    }
+    while (elapsed_ms(&start, HAMLIB_ELAPSED_GET) < 3000);
+
+    fprintf(stderr, "Mode polling missed the new upper edge\n");
+    return 1;
 }
 
 int main(void)
@@ -183,9 +283,9 @@ int main(void)
             break;
         }
 
-        failed |= check_frequency(rig, tunes[i].observed);
+        failed |= check_readback(rig, i);
         rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
-        failed |= check_frequency(rig, tunes[i].observed);
+        failed |= check_readback(rig, i);
 
         if (tunes[i].result == -RIG_ERJCTED
                 && (rig_set_freq(rig, RIG_VFO_CURR, 0) != -RIG_EINVAL
@@ -202,6 +302,8 @@ int main(void)
         fprintf(stderr, "Lost interlock update during tune\n");
         failed = 1;
     }
+
+    if (!failed) { failed = check_filter_update(rig, peer.fd); }
 
     stop_test_peer(sockets, thread);
     RIGPORT(rig)->fd = -1;
