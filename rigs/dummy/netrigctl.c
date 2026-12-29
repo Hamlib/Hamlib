@@ -3512,10 +3512,10 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
         return -RIG_EINVAL;
     }
 
-    /* Stop RX thread if running */
+    /* Stop RX thread if running, waking it immediately out of select() */
     if (sess->rx_running)
     {
-        sess->rx_running = 0;
+        rig_stream_net_wake_rx(sess);
         pthread_join(sess->rx_thread, NULL);
     }
 
