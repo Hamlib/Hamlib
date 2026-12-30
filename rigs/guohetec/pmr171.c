@@ -87,6 +87,10 @@ static int pmr171_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 static int pmr171_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
                                  vfo_t tx_vfo);
 static int pmr171_set_powerstat(RIG *rig, powerstat_t status);
+static int pmr171_transact(RIG *rig, unsigned char cmd,
+                           const unsigned char *data, int data_len,
+                           unsigned char *reply, size_t reply_size,
+                           const char *func_name);
 #if 0
 
 #endif
@@ -163,7 +167,7 @@ struct rig_caps pmr171_caps =
     RIG_MODEL(RIG_MODEL_PMR171),
     .model_name =          "PMR-171",
     .mfg_name =            "GUOHETEC",
-    .version =             "20250611.0",
+    .version =             "20261221.0",
     .copyright =           "LGPL",
     .status =              RIG_STATUS_STABLE,
     .rig_type =            RIG_TYPE_TRANSCEIVER,
@@ -690,15 +694,15 @@ static int pmr171_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
  {
      rig_debug(RIG_DEBUG_VERBOSE, "%s: called\n", __func__);
  
-     switch (split)
+     /* 0x1C, data 0 off, 1 on; the radio echoes it.  The radio transmits
+        on the VFO it is not receiving on, so tx_vfo is not sent. */
+     unsigned char on = split == RIG_SPLIT_ON ? 1 : 0;
+     unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+     int ret = pmr171_transact(rig, 0x1c, &on, 1, reply, sizeof(reply), __func__);
+
+     if (ret < 0)
      {
-     case RIG_SPLIT_ON:
-         pmr171_send_cmd2(rig, 0x07, 0x1c, 1);
-         break;
- 
-     case RIG_SPLIT_OFF:
-         pmr171_send_cmd2(rig, 0x07, 0x1c, 0);
-         break;
+         return ret;
      }
  
      rig_set_cache_split(rig, split, tx_vfo);
@@ -708,3 +712,66 @@ static int pmr171_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
  }
  
  /* ---------------------------------------------------------------------- */
+
+/* One command and its reply: A5 A5 A5 A5, LEN (command + data + CRC), the
+ * command, the data, CRC16 over LEN to the last data byte.  The reply must
+ * carry the same command and a good CRC.  Returns the reply's length. */
+static int pmr171_transact(RIG *rig, unsigned char cmd,
+                           const unsigned char *data, int data_len,
+                           unsigned char *reply, size_t reply_size,
+                           const char *func_name)
+{
+    unsigned char buf[16] = { 0xa5, 0xa5, 0xa5, 0xa5 };
+    hamlib_port_t *rp = RIGPORT(rig);
+    uint16_t crc;
+    int ret, i;
+
+    if (data_len < 0 || data_len > 8)
+    {
+        return -RIG_EINVAL;
+    }
+
+    buf[4] = (unsigned char)(data_len + 3);
+    buf[5] = cmd;
+
+    for (i = 0; i < data_len; i++)
+    {
+        buf[6 + i] = data[i];
+    }
+
+    crc = CRC16Check(&buf[4], data_len + 2);
+    buf[6 + data_len] = crc >> 8;
+    buf[7 + data_len] = crc & 0xff;
+
+    rig_flush(rp);
+    ret = write_block(rp, buf, data_len + 8);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    ret = guohetec_read_response(rig, reply, reply_size, func_name);
+
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (reply[4] < 3 || reply[5] != cmd)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: reply 0x%02X, length %d, to command 0x%02X\n",
+                  func_name, reply[5], reply[4], cmd);
+        return -RIG_EPROTO;
+    }
+
+    crc = CRC16Check(&reply[4], reply[4] - 1);
+
+    if (((reply[ret - 2] << 8) | reply[ret - 1]) != crc)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: bad CRC in the reply to 0x%02X\n", func_name, cmd);
+        return -RIG_EPROTO;
+    }
+
+    return ret;
+}
