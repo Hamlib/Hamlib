@@ -52,6 +52,7 @@ check_PROGRAMS = \
 noinst_PROGRAMS = rigstreamtest
 
 DAEMONCLIENTSRC = daemon_client.c daemon_client.h
+DNSSDSRC = dnssd_announce.c dnssd_announce.h
 RIGCOMMONSRC = rigctl_parse.c rigctl_parse.h rigctld_stream.c rigctld_stream.h rigctld_client.c rigctld_client.h $(DAEMONCLIENTSRC) dumpcaps.c dumpstate.c uthash.h rig_tests.c rig_tests.h dumpcaps.h
 DMSSRC = dms_display.c dms_display.h
 ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_rot.h $(DMSSRC)
