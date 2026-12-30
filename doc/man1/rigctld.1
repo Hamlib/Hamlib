@@ -5,7 +5,7 @@
 .\"
 .\" Note: Please keep this page in sync with the source, rigctld.c
 .\"
-.TH RIGCTLD "1" "2026-07-31" "Hamlib" "Hamlib Utilities"
+.TH RIGCTLD "1" "2026-12-30" "Hamlib" "Hamlib Utilities"
 .
 .
 .SH NAME
@@ -32,6 +32,7 @@ rigctld \- TCP radio control daemon
 .OP \-C parm=val
 .OP \-X seconds
 .OP \-A password
+.RB [ \-\-announce [ =\fIname\fP ]]
 .RB [ \-v [ \-Z ]]
 .YS
 .
@@ -582,6 +583,53 @@ takes precedence over this option.  The effective value is reported by
 .B \\\\stream_open
 and
 .B \\\\stream_list.
+.
+.TP
+.BR \-\-announce [ =\fIname\fP ]
+Announce the daemon on the local network by DNS\-SD over multicast DNS,
+through the system's responder (Bonjour on macOS, Avahi on Linux; on Windows
+Hamlib has to be built with Apple's Bonjour SDK),
+so that a client can list the daemons on the local network and connect without
+an address and a port being typed.
+.IP
+The service type is
+.BR _rigctld._tcp ,
+and the port is the listening port.
+.IP
+The default instance name is the radio's maker and model followed by the short
+host name in parentheses, for example
+.RI \(lq "QRP Labs QMX (shack\-pi)" \(rq.
+.BI = name
+replaces it and must be written with the equals sign.
+.IP
+A name longer than 63 bytes is cut to 63 bytes.  The name must be valid UTF\-8;
+one that is not is refused, and the daemon serves without the announcement.
+If another service of the same type on the network already has the name, the
+responder changes it, for example to
+.RI \(lq "Name (2)" \(rq
+with Bonjour or
+.RI \(lq "Name #2" \(rq
+with Avahi.
+.IP
+The TXT record has four keys:
+.B txtvers=1
+(the version of the record);
+.B protocol=
+(the protocol's name, then Hamlib's major and minor version, for example
+.BR protocol=hamlib,5.0 );
+.B model=
+(the model number); and
+.B rig=
+(maker and model).
+.IP
+Nothing is announced when the daemon listens on a loopback address only.
+.IP
+Announcing is off by default, since an announcement tells the local network that
+the daemon is there.  The announcement is no access control: it opens the daemon
+to nobody and closes it to nobody.
+The listening address and the password decide who may connect, announced or not.
+.IP
+A Hamlib built without a DNS\-SD library says so and serves without announcing.
 .
 .TP
 .BR \-h ", " \-\-help

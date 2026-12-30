@@ -59,15 +59,15 @@ ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_ro
 AMPCOMMONSRC = ampctl_parse.c ampctl_parse.h dumpcaps_amp.c uthash.h 
 
 rigctl_SOURCES = rigctl.c $(RIGCOMMONSRC)
-rigctld_SOURCES = rigctld.c $(RIGCOMMONSRC)
+rigctld_SOURCES = rigctld.c $(RIGCOMMONSRC) $(DNSSDSRC)
 rigctlcom_SOURCES = rigctlcom.c $(RIGCOMMONSRC)
 rigctltcp_SOURCES = rigctltcp.c $(RIGCOMMONSRC)
 rigctlsync_SOURCES = rigctlsync.c $(RIGCOMMONSRC)
 rotctl_SOURCES = rotctl.c $(ROTCOMMONSRC)
-rotctld_SOURCES = rotctld.c $(ROTCOMMONSRC) $(DAEMONCLIENTSRC)
+rotctld_SOURCES = rotctld.c $(ROTCOMMONSRC) $(DAEMONCLIENTSRC) $(DNSSDSRC)
 testloc_SOURCES = testloc.c $(DMSSRC)
 ampctl_SOURCES = ampctl.c $(AMPCOMMONSRC)
-ampctld_SOURCES = ampctld.c $(AMPCOMMONSRC) $(DAEMONCLIENTSRC)
+ampctld_SOURCES = ampctld.c $(AMPCOMMONSRC) $(DAEMONCLIENTSRC) $(DNSSDSRC)
 rigmem_SOURCES = rigmem.c memsave.c memload.c memcsv.c
 rigstreamtest_SOURCES = rigstreamtest.c rigstreamtest_util.c rigstreamtest_util.h
 if TESTS_HAVE_LIBUSB
@@ -167,6 +167,7 @@ EXTRA_DIST = \
 	rigstreamtest-dummy.sh \
 	rigstreamtest-hw.sh \
 	rigstreamtest-hw-loss.sh \
+	testannounce.sh \
 	testcaps.sh \
 	testctlbounds.sh \
 	testctld.pl \
@@ -180,6 +181,7 @@ EXTRA_DIST = \
 check_SCRIPTS = \
 	amptest.sh \
 	rigstreamtest-dummy.sh \
+	testannounce.sh \
 	testcaps.sh \
 	testctlbounds.sh \
 	testctlptt.sh \

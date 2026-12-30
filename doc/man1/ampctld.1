@@ -5,7 +5,7 @@
 .\"
 .\" Note: Please keep this page in sync with the source, ampctld.c
 .\"
-.TH AMPCTLD "1" "2026-02-21" "Hamlib" "Hamlib Utilities"
+.TH AMPCTLD "1" "2026-12-30" "Hamlib" "Hamlib Utilities"
 .
 .
 .SH NAME
@@ -24,6 +24,7 @@ ampctld \- TCP amplifier control daemon
 .OP \-t number
 .OP \-N number
 .OP \-C parm=val
+.RB [ \-\-announce [ =\fIname\fP ]]
 .RB [ \-v [ \-Z ]]
 .YS
 .
@@ -225,6 +226,53 @@ Enable time stamps for the debug messages.
 Use only in combination with the
 .B -v
 option as it generates no output on its own.
+.
+.TP
+.BR \-\-announce [ =\fIname\fP ]
+Announce the daemon on the local network by DNS\-SD over multicast DNS,
+through the system's responder (Bonjour on macOS, Avahi on Linux; on Windows
+Hamlib has to be built with Apple's Bonjour SDK),
+so that a client can list the daemons on the local network and connect without
+an address and a port being typed.
+.IP
+The service type is
+.BR _ampctld._tcp ,
+and the port is the listening port.
+.IP
+The default instance name is the amplifier's maker and model followed by the
+short host name in parentheses, for example
+.RI \(lq "Hamlib Dummy (shack\-pi)" \(rq.
+.BI = name
+replaces it and must be written with the equals sign.
+.IP
+A name longer than 63 bytes is cut to 63 bytes.  The name must be valid UTF\-8;
+one that is not is refused, and the daemon serves without the announcement.
+If another service of the same type on the network already has the name, the
+responder changes it, for example to
+.RI \(lq "Name (2)" \(rq
+with Bonjour or
+.RI \(lq "Name #2" \(rq
+with Avahi.
+.IP
+The TXT record has four keys:
+.B txtvers=1
+(the version of the record);
+.B protocol=
+(the protocol's name, then Hamlib's major and minor version, for example
+.BR protocol=hamlib,5.0 );
+.B model=
+(the model number); and
+.B amp=
+(maker and model).
+.IP
+Nothing is announced when the daemon listens on a loopback address only.
+.IP
+Announcing is off by default, since an announcement tells the local network that
+the daemon is there.  The announcement is no access control: whoever can reach
+the port can use the daemon, announced or not.
+The listening address decides who can reach it.
+.IP
+A Hamlib built without a DNS\-SD library says so and serves without announcing.
 .
 .TP
 .BR \-h ", " \-\-help
