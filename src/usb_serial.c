@@ -52,12 +52,14 @@
 
 #define USBSER_MAX 4                    /* adapters open at once */
 #define MAX_IF 32                       /* interface numbers we track (bitmask width) */
-#define PUMP_POLL_MS 100                /* how often the TX pump looks at run */
+#define PUMP_POLL_MS 100                /* how often TX looks for close */
 /* Close waits for the bytes the chip took to go out on the line.  The chip
  * only takes what its buffer holds, so that wait is short; this bounds it
  * for a line held by flow control: a CP2102's 640-byte buffer at 300 baud
  * is 21 s. */
+#ifndef TX_DRAIN_MAX_NS
 #define TX_DRAIN_MAX_NS 30000000000ULL
+#endif
 #define TX_DRAIN_MARGIN_NS 5000000ULL   /* past the last stop bit */
 #define DRAIN_POLL_US 1000              /* a live setup's look at the queue */
 #define XOFF_POLL_US 1000               /* how often a held TX looks for XON */
@@ -116,6 +118,8 @@ struct usbser
      * waits for the queue to go out at the old settings; it covers char_ns
      * and tx_done_ns, and the master's close once the pumps stop */
     pthread_mutex_t tx_lock;
+    pthread_mutex_t control_lock;       /* UART settings, status and modem lines */
+    uint64_t close_deadline;            /* published by setting closing */
     uint64_t char_ns;                   /* one character on the line */
     uint64_t tx_done_ns;                /* when the chip has sent what it took */
     unsigned int dev_class, mps0;       /* from the device descriptor */
@@ -128,14 +132,14 @@ struct usbser
     int rts, dtr;
     int run;                            /* these are shared with the pumps: */
     int gone;                           /* the adapter went away */
-    int failed;                         /* or stopped taking our output */
+    int failed;                         /* a pump stopped on an I/O failure */
     int xonxoff;                        /* software flow control is on */
     int held;                           /* the rig sent XOFF, and no XON yet */
     int pumps;                          /* pump threads still running */
     /* under usbser_lock: */
     int ready;                          /* open finished: by_fd() finds it */
-    int closing;                        /* usb_serial_close() is tearing it down */
-    int inuse;                          /* usb_serial_setup() calls working on it */
+    int closing;                        /* atomic: also tells the pumps to drain */
+    int inuse;                          /* operations holding a reference */
     pthread_t rx, tx;
 };
 
@@ -155,7 +159,7 @@ static struct usbser *by_fd(int fd)
     for (i = 0; i < USBSER_MAX; i++)
     {
         /* not one still opening: its fields are being set outside the lock */
-        if (usbser[i].used && usbser[i].ready && !usbser[i].closing
+        if (usbser[i].used && usbser[i].ready && !FLAG_GET(usbser[i].closing)
                 && usbser[i].slave == fd)
         {
             return &usbser[i];
@@ -1081,8 +1085,8 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
     u->bcd_device = (unsigned int)(d[12] | d[13] << 8);
     u->ninterfaces = 0;
 
-    /* every interface with a bulk IN and OUT is a candidate (the first
-     * alternate setting that has them); which one is the serial function is
+    /* Only use the default alternate setting. We never switch settings on
+     * the caller's interface. Which one is the serial function is
      * decided below, once the Union and IAD descriptors are all known */
     for (i = d[0]; ; i += d[i])
     {
@@ -1113,10 +1117,13 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
             cur = d[i + 2];
             in = out = mps = out_mps = 0;
 
-            if (d[i + 3] == 0)                          /* alternate setting 0 */
+            if (d[i + 3] != 0)
             {
-                u->ninterfaces++;
+                cur = -1;
+                continue;
             }
+
+            u->ninterfaces++;
 
             if (cur < MAX_IF)
             {
@@ -1133,7 +1140,7 @@ static int find_endpoints(struct usbser *u, int want, unsigned int *vid,
                 iad_count = d[i + 3];
             }
         }
-        else if (d[i + 1] == 0x24 && d[i] >= 5 && d[i + 2] == 0x06)
+        else if (cur >= 0 && d[i + 1] == 0x24 && d[i] >= 5 && d[i + 2] == 0x06)
         {
             /* CDC Union: bMasterInterface, then its bSlaveInterfaces */
             for (k = 4; k < d[i]; k++)
@@ -1279,6 +1286,7 @@ static void *rx_pump(void *arg)
 {
     struct usbser *u = arg;
     uint8_t b[1024];
+    unsigned int stalls = 0;
     /* One packet per transfer: usbfs hands back nothing of a transfer that
      * times out, so a longer one would drop the full packets that arrived
      * before the deadline. */
@@ -1303,13 +1311,32 @@ static void *rx_pump(void *arg)
                 break;
             }
 
-            if (errno != ETIMEDOUT)
+            if (errno == EPIPE)
+            {
+                unsigned int ep = u->ep_in;
+
+                if (++stalls > 3 || USBSER_IOCTL(u->usbfd, USBDEVFS_CLEAR_HALT, &ep) < 0)
+                {
+                    FLAG_SET(u->failed, 1);
+                    break;
+                }
+
+                continue;
+            }
+
+            if (errno == ETIMEDOUT)
+            {
+                stalls = 0;   /* the endpoint accepted an idle read */
+            }
+            else
             {
                 hl_usleep(20 * 1000);
             }
 
             continue;
         }
+
+        stalls = 0;
 
         if (u->chip->rx_filter)
         {
@@ -1320,7 +1347,8 @@ static void *rx_pump(void *arg)
 
         /* the master is non-blocking: with nobody reading the port, this
          * waits for room, but never past a close */
-        while (off < n && FLAG_GET(u->run) && !FLAG_GET(u->gone) && !FLAG_GET(u->failed))
+        while (off < n && FLAG_GET(u->run) && !FLAG_GET(u->closing)
+                && !FLAG_GET(u->gone) && !FLAG_GET(u->failed))
         {
             ssize_t w = write(u->master, b + off, (size_t)(n - off));
 
@@ -1362,28 +1390,18 @@ static int tx_send(struct usbser *u, const uint8_t *b, size_t n)
         size_t k = n - off < mps ? n - off : mps;
         int r;
 
+        /* One deadline for the entire drain, including multiple XOFFs. */
+        if (FLAG_GET(u->gone) || FLAG_GET(u->failed)
+                || (FLAG_GET(u->closing) && mono_ns() >= u->close_deadline))
+        {
+            return -1;
+        }
+
         if (FLAG_GET(u->held))
         {
-            uint64_t closed = 0;        /* when the close was seen */
-
-            while (FLAG_GET(u->held) && !FLAG_GET(u->gone))
-            {
-                if (!FLAG_GET(u->run) && !closed)
-                {
-                    closed = mono_ns();
-                }
-
-                if (closed && mono_ns() - closed > TX_DRAIN_MAX_NS)
-                {
-                    rig_debug(RIG_DEBUG_WARN, "%s: closed with output held by XOFF: %d "
-                              "bytes not sent\n", __func__, (int)(n - off));
-                    return -1;
-                }
-
-                hl_usleep(XOFF_POLL_US);
-            }
-
+            hl_usleep(XOFF_POLL_US);
             give_up = mono_ns() + 2000000000ULL;
+            continue;
         }
 
         r = bulk(u, u->ep_out, (void *)(b + off), k, 500);
@@ -1482,7 +1500,7 @@ static void *tx_pump(void *arg)
             break;
         }
 
-        if (!FLAG_GET(u->run))
+        if (FLAG_GET(u->closing))
         {
             closing = 1;
         }
@@ -1524,10 +1542,8 @@ static void give_back(struct usbser *u, int ifno)
         return;
     }
 
+    /* Keep holds until release() clears the slot, after driver reconnect. */
     u->claimed &= ~(1U << ifno);
-    pthread_mutex_lock(&usbser_lock);
-    u->holds &= ~(1U << ifno);
-    pthread_mutex_unlock(&usbser_lock);
     USBSER_IOCTL(u->usbfd, USBDEVFS_RELEASEINTERFACE, &i);
     c.ifno = ifno;
     c.ioctl_code = USBDEVFS_CONNECT;
@@ -1639,9 +1655,10 @@ static void release(struct usbser *u)
 
     if (FLAG_GET(u->run))
     {
+        /* RX must still be able to receive XON while TX drains. */
+        pthread_join(u->tx, NULL);
         FLAG_SET(u->run, 0);
         pthread_join(u->rx, NULL);
-        pthread_join(u->tx, NULL);
     }
 
     /* USB only says the chip took the bytes: they are still going out at the
@@ -1651,11 +1668,11 @@ static void release(struct usbser *u)
     {
         uint64_t t = mono_ns(), end = u->tx_done_ns + 2 * u->char_ns + TX_DRAIN_MARGIN_NS;
 
+        if (end > u->close_deadline) { end = u->close_deadline; }
+
         if (end > t)
         {
-            uint64_t w = end - t;
-
-            hl_usleep((w > TX_DRAIN_MAX_NS ? TX_DRAIN_MAX_NS : w) / 1000);
+            hl_usleep((end - t) / 1000);
         }
     }
 
@@ -1678,6 +1695,7 @@ static void release(struct usbser *u)
     if (u->slave >= 0) { close(u->slave); }
     if (u->master >= 0) { close(u->master); }
 
+    pthread_mutex_destroy(&u->control_lock);
     pthread_mutex_destroy(&u->tx_lock);
     pthread_mutex_lock(&usbser_lock);
     memset(u, 0, sizeof(*u));
@@ -1717,6 +1735,7 @@ int usb_serial_open(hamlib_port_t *rp)
     u->used = 1;
     u->usbfd = u->master = u->slave = u->ifno = u->ctl_if = u->holds_fd = -1;
     pthread_mutex_init(&u->tx_lock, NULL);
+    pthread_mutex_init(&u->control_lock, NULL);
     pthread_mutex_unlock(&usbser_lock);
 
     /* "...@N": interface N of a multi-port chip (the CP2105's second UART),
@@ -1777,7 +1796,7 @@ int usb_serial_open(hamlib_port_t *rp)
             int end = 0;
 
             /* vid:pid, then nothing or ":serial" */
-            if (*a && (sscanf(a, "%x:%x%n", &vid, &pid, &end) < 2
+            if (*a && (sscanf(a, "%4x:%4x%n", &vid, &pid, &end) < 2 || !vid
                        || (a[end] != '\0' && a[end] != ':')
                        || (a[end] == ':' && sscanf(a + end, ":%127[^\n]", serial) < 1)))
             {
@@ -1913,6 +1932,35 @@ fail:
     return err < 0 ? err : -RIG_EIO;
 }
 
+/* The registry protects lifetimes only. In particular a slow control
+ * transfer on one radio must never hold up PTT on another. */
+static struct usbser *retain_port(int fd)
+{
+    struct usbser *u;
+
+    pthread_mutex_lock(&usbser_lock);
+    u = by_fd(fd);
+
+    if (u) { u->inuse++; }
+
+    pthread_mutex_unlock(&usbser_lock);
+    return u;
+}
+
+static void drop_port(struct usbser *u)
+{
+    pthread_mutex_lock(&usbser_lock);
+
+    if (--u->inuse == 0) { pthread_cond_broadcast(&usbser_idle); }
+
+    pthread_mutex_unlock(&usbser_lock);
+}
+
+static int port_stopped(struct usbser *u)
+{
+    return FLAG_GET(u->closing) || FLAG_GET(u->gone) || FLAG_GET(u->failed);
+}
+
 /* serial_setup() runs on the pseudo-terminal too (raw mode, its termios
  * checks); this gives the chip the port's line settings.  The port is
  * running, so like tcsetattr(TCSADRAIN) on a tty this first lets what
@@ -1921,30 +1969,49 @@ fail:
  * the new settings tx_pump sends nothing. */
 static int live_setup(struct usbser *u, const hamlib_port_t *rp)
 {
-    uint64_t give_up = mono_ns() + TX_DRAIN_MAX_NS, t, end;
+    uint64_t give_up = mono_ns() + TX_DRAIN_MAX_NS;
     int r;
 
     for (;;)
     {
         struct pollfd p;
+        uint64_t end;
 
-        pthread_mutex_lock(&u->tx_lock);
+        if (port_stopped(u)) { return -RIG_EIO; }
+        if (mono_ns() >= give_up) { return -RIG_ETIMEOUT; }
 
-        if (u->master < 0 || FLAG_GET(u->gone) || FLAG_GET(u->failed))
+        /* XOFF can hold tx_lock indefinitely. Never block close behind it. */
+        r = pthread_mutex_trylock(&u->tx_lock);
+
+        if (r == EBUSY)
+        {
+            hl_usleep(DRAIN_POLL_US);
+            continue;
+        }
+
+        if (r) { return -RIG_EIO; }
+
+        p.fd = u->master;
+        p.events = POLLIN;
+        p.revents = 0;
+        r = poll(&p, 1, 0);
+
+        if (p.fd < 0 || (r < 0 && errno != EINTR) || (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
         {
             pthread_mutex_unlock(&u->tx_lock);
             return -RIG_EIO;
         }
 
-        /* Nothing left for tx_pump to read, and nothing being sent: it
-         * sends only with tx_lock, which this now holds.  poll(), not
-         * FIONREAD: it first moves on what the slave's write left in the
-         * pseudo-terminal's buffers. */
-        p.fd = u->master;
-        p.events = POLLIN;
-        p.revents = 0;
+        end = u->tx_done_ns ? u->tx_done_ns + 2 * u->char_ns + TX_DRAIN_MARGIN_NS : 0;
 
-        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN) || mono_ns() > give_up)
+        if (end > give_up)
+        {
+            pthread_mutex_unlock(&u->tx_lock);
+            return -RIG_ETIMEOUT;
+        }
+
+        /* Recheck the PTY after each wait. More output may have arrived. */
+        if (r == 0 && mono_ns() >= end && !pthread_mutex_trylock(&u->control_lock))
         {
             break;
         }
@@ -1953,20 +2020,27 @@ static int live_setup(struct usbser *u, const hamlib_port_t *rp)
         hl_usleep(DRAIN_POLL_US);
     }
 
-    t = mono_ns();
-    end = u->tx_done_ns ? u->tx_done_ns + 2 * u->char_ns + TX_DRAIN_MARGIN_NS : 0;
-
-    if (end > t)
-    {
-        uint64_t w = end - t;
-
-        hl_usleep((w > TX_DRAIN_MAX_NS ? TX_DRAIN_MAX_NS : w) / 1000);
-    }
-
-    r = u->chip->setup(u, rp, 1);
+    if (port_stopped(u)) { r = -RIG_EIO; }
+    else if (mono_ns() >= give_up) { r = -RIG_ETIMEOUT; }
+    else { r = u->chip->setup(u, rp, 1); }
 
     if (r == RIG_OK)
     {
+        /* Do not change the PTY's IXON on a failed drain. Keep the port
+         * reference and control lock until the PTY matches the UART. */
+        struct termios t;
+
+        if (tcgetattr(u->slave, &t) == 0)
+        {
+            cfmakeraw(&t);
+            if (rp->parm.serial.handshake == RIG_HANDSHAKE_XONXOFF)
+            {
+                t.c_iflag |= IXON;
+            }
+
+            tcsetattr(u->slave, TCSANOW, &t);
+        }
+
         line_time(u, rp);
         FLAG_SET(u->xonxoff, rp->parm.serial.handshake == RIG_HANDSHAKE_XONXOFF);
 
@@ -1976,6 +2050,7 @@ static int live_setup(struct usbser *u, const hamlib_port_t *rp)
         }
     }
 
+    pthread_mutex_unlock(&u->control_lock);
     pthread_mutex_unlock(&u->tx_lock);
     return r;
 }
@@ -1996,41 +2071,25 @@ int usb_serial_setup(hamlib_port_t *rp)
         return -RIG_EINVAL;
     }
 
-    /* found under usbser_lock, set up without it: the wait for the line
-     * holds up no other port; inuse keeps a close from freeing it */
-    pthread_mutex_lock(&usbser_lock);
-    u = by_fd(rp->fd);
+    u = retain_port(rp->fd);
 
-    if (u)
-    {
-        u->inuse++;
-    }
-
-    pthread_mutex_unlock(&usbser_lock);
-
-    if (!u)
-    {
-        return -RIG_EINVAL;
-    }
+    if (!u) { return -RIG_EINVAL; }
 
     r = live_setup(u, rp);
-
-    pthread_mutex_lock(&usbser_lock);
-    u->inuse--;
-    pthread_cond_broadcast(&usbser_idle);
-    pthread_mutex_unlock(&usbser_lock);
+    drop_port(u);
     return r;
 }
 
 static int set_line(int fd, int rts, int state)
 {
-    struct usbser *u;
-    int r = -RIG_EINVAL;
+    struct usbser *u = retain_port(fd);
+    int r = -RIG_EIO;
 
-    pthread_mutex_lock(&usbser_lock);
-    u = by_fd(fd);
+    if (!u) { return -RIG_EINVAL; }
 
-    if (u)
+    pthread_mutex_lock(&u->control_lock);
+
+    if (!port_stopped(u))
     {
         int old_rts = u->rts, old_dtr = u->dtr;
 
@@ -2048,7 +2107,8 @@ static int set_line(int fd, int rts, int state)
         }
     }
 
-    pthread_mutex_unlock(&usbser_lock);
+    pthread_mutex_unlock(&u->control_lock);
+    drop_port(u);
     return r;
 }
 
@@ -2058,18 +2118,24 @@ int usb_serial_set_dtr(int fd, int state) { return set_line(fd, 0, state); }
 static int get_line(int fd, int rts, int *state)
 {
     struct usbser *u;
-    int r = -RIG_EINVAL;
+    int r = -RIG_EIO;
 
-    pthread_mutex_lock(&usbser_lock);
-    u = by_fd(fd);
+    if (!state) { return -RIG_EINVAL; }
 
-    if (u && state)
+    u = retain_port(fd);
+
+    if (!u) { return -RIG_EINVAL; }
+
+    pthread_mutex_lock(&u->control_lock);
+
+    if (!port_stopped(u))
     {
         *state = rts ? u->rts : u->dtr;
         r = RIG_OK;
     }
 
-    pthread_mutex_unlock(&usbser_lock);
+    pthread_mutex_unlock(&u->control_lock);
+    drop_port(u);
     return r;
 }
 
@@ -2078,18 +2144,20 @@ int usb_serial_get_dtr(int fd, int *state) { return get_line(fd, 0, state); }
 
 int usb_serial_get_status(int fd, int *cts, int *dsr, int *car)
 {
-    struct usbser *u;
-    int r = -RIG_EINVAL;
+    struct usbser *u = retain_port(fd);
+    int r = -RIG_EIO;
 
-    pthread_mutex_lock(&usbser_lock);
-    u = by_fd(fd);
+    if (!u) { return -RIG_EINVAL; }
 
-    if (u)
+    pthread_mutex_lock(&u->control_lock);
+
+    if (!port_stopped(u))
     {
         r = u->chip->get_status ? u->chip->get_status(u, cts, dsr, car) : -RIG_ENIMPL;
     }
 
-    pthread_mutex_unlock(&usbser_lock);
+    pthread_mutex_unlock(&u->control_lock);
+    drop_port(u);
     return r;
 }
 
@@ -2102,7 +2170,8 @@ void usb_serial_close(int fd)
 
     if (u)
     {
-        u->closing = 1;                 /* by_fd() no longer finds it */
+        u->close_deadline = mono_ns() + TX_DRAIN_MAX_NS;
+        FLAG_SET(u->closing, 1);         /* stop new calls and cancel live setup */
     }
 
     pthread_mutex_unlock(&usbser_lock);

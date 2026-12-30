@@ -5002,6 +5002,14 @@ int HAMLIB_API rig_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         else
         {
             retcode = ser_get_rts(pttp, &status);
+
+            if (retcode != RIG_OK)
+            {
+                ELAPSED2;
+                LOCK(0);
+                RETURNFUNC(retcode);
+            }
+
             *ptt = status ? RIG_PTT_ON : RIG_PTT_OFF;
         }
 
@@ -5038,6 +5046,14 @@ int HAMLIB_API rig_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
         else
         {
             retcode = ser_get_dtr(pttp, &status);
+
+            if (retcode != RIG_OK)
+            {
+                ELAPSED2;
+                LOCK(0);
+                RETURNFUNC(retcode);
+            }
+
             *ptt = status ? RIG_PTT_ON : RIG_PTT_OFF;
         }
 

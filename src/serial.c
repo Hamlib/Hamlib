@@ -420,25 +420,6 @@ int HAMLIB_API serial_setup(hamlib_port_t *rp)
      * to the chip. */
     if (usb_serial_is_fd(rp->fd))
     {
-#if defined(HAVE_TERMIOS_H) && defined(HAVE_CFMAKERAW)
-        struct termios t;
-
-        if (tcgetattr(rp->fd, &t) == 0)
-        {
-            cfmakeraw(&t);
-
-            /* XON/XOFF as on a tty: the pseudo-terminal stops Hamlib's
-             * output on the rig's XOFF, and keeps both bytes from the
-             * reply parser */
-            if (rp->parm.serial.handshake == RIG_HANDSHAKE_XONXOFF)
-            {
-                t.c_iflag |= IXON;
-            }
-
-            tcsetattr(rp->fd, TCSANOW, &t);
-        }
-
-#endif
         return (usb_serial_setup(rp));
     }
 
