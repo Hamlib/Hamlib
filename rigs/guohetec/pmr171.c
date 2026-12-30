@@ -20,6 +20,8 @@
  */
 
 #include <stdint.h>
+#include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #ifdef HAVE_SYS_TIME_H
@@ -36,6 +38,7 @@
 #include "bandplan.h"
 #include "cal.h"
 #include "idx_builtin.h"
+#include "token.h"
 
 typedef struct pmr171_data_s
 {
@@ -57,10 +60,13 @@ typedef struct pmr171_data_s
     char stateline; 
     char S_PO;
     char SWR;
-    /* The radio does not read back its TX power setting: the driver keeps
-     * what it last set, and rfpower_known says whether it set one. */
+    /* The radio reads back neither its TX power nor its tuner state: the
+     * driver keeps what it last set (the tuner's also from the config
+     * "tuner"), and *_known says whether it has one. */
     int rfpower_known;
     float rfpower;
+    int tuner_known;
+    int tuner;
 } pmr171_data_t;
 
 static rmode_t pmr171_modes[GUOHE_MODE_TABLE_MAX] = 
@@ -78,6 +84,23 @@ static rmode_t pmr171_modes[GUOHE_MODE_TABLE_MAX] =
  
 static int pmr171_init(RIG *rig);
 static int pmr171_open(RIG *rig);
+static int pmr171_set_conf(RIG *rig, hamlib_token_t token, const char *val);
+static int pmr171_get_conf2(RIG *rig, hamlib_token_t token, char *val,
+                            int val_len);
+
+#define TOK_PMR171_TUNER TOKEN_BACKEND(1)
+
+/* The radio reports no tuner state and 0x21 toggles it, so the user tells
+ * the driver the state the radio shows before TUNER can be set. */
+static const struct confparams pmr171_cfg_params[] =
+{
+    {
+        TOK_PMR171_TUNER, "tuner", "Tuner state",
+        "The tuner state the radio shows (it reports none, and a TUNER set toggles it)",
+        "unknown", RIG_CONF_COMBO, { .c = {{ "unknown", "off", "on", NULL }} }
+    },
+    { RIG_CONF_END, NULL, }
+};
 static int pmr171_cleanup(RIG *rig);
 static int pmr171_close(RIG *rig);
 static int pmr171_set_vfo(RIG *rig, vfo_t vfo);
@@ -95,6 +118,8 @@ static int pmr171_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
 static int pmr171_set_powerstat(RIG *rig, powerstat_t status);
 static int pmr171_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
 static int pmr171_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
+static int pmr171_set_func(RIG *rig, vfo_t vfo, setting_t func, int status);
+static int pmr171_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status);
 static int pmr171_transact(RIG *rig, unsigned char cmd,
                            const unsigned char *data, int data_len,
                            unsigned char *reply, size_t reply_size,
@@ -184,7 +209,8 @@ struct rig_caps pmr171_caps =
     .post_write_delay =    0,
     .timeout =             200,
     .retry =               2,
-    .has_get_func =        RIG_FUNC_NONE,
+    .has_get_func =        RIG_FUNC_TUNER,
+    .has_set_func =        RIG_FUNC_TUNER,
     .has_get_level =       RIG_LEVEL_RFPOWER | RIG_LEVEL_RAWSTR |
                            RIG_LEVEL_STRENGTH | RIG_LEVEL_RFPOWER_METER |
                            RIG_LEVEL_SWR,
@@ -299,6 +325,11 @@ struct rig_caps pmr171_caps =
     .set_powerstat =    pmr171_set_powerstat,
     .set_level =        pmr171_set_level,
     .get_level =        pmr171_get_level,
+    .set_func =         pmr171_set_func,
+    .get_func =         pmr171_get_func,
+    .cfgparams =        pmr171_cfg_params,
+    .set_conf =         pmr171_set_conf,
+    .get_conf2 =        pmr171_get_conf2,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
  
@@ -929,4 +960,117 @@ static int pmr171_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     }
 
     return -RIG_EINVAL;
+}
+
+/* TUNER: 0x21 data 0 or 1.  The radio takes either as a short press of its
+ * TUNE key, which turns the tuner on or off, and reports the state in no
+ * reply.  A press from an unknown state could invert it, so the driver
+ * refuses a set until it knows the state (the config "tuner", or a set),
+ * then presses only when the state asked for differs, and reads back its
+ * own record.  A press on the radio itself makes that record stale. */
+static int pmr171_set_conf(RIG *rig, hamlib_token_t token, const char *val)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+
+    if (token != TOK_PMR171_TUNER)
+    {
+        return -RIG_EINVAL;
+    }
+
+    if (!strcmp(val, "on") || !strcmp(val, "1"))
+    {
+        p->tuner = 1;
+        p->tuner_known = 1;
+    }
+    else if (!strcmp(val, "off") || !strcmp(val, "0"))
+    {
+        p->tuner = 0;
+        p->tuner_known = 1;
+    }
+    else if (!strcmp(val, "unknown"))
+    {
+        p->tuner_known = 0;
+    }
+    else
+    {
+        return -RIG_EINVAL;
+    }
+
+    return RIG_OK;
+}
+
+static int pmr171_get_conf2(RIG *rig, hamlib_token_t token, char *val,
+                            int val_len)
+{
+    const pmr171_data_t *p = (const pmr171_data_t *)STATE(rig)->priv;
+
+    if (token != TOK_PMR171_TUNER)
+    {
+        return -RIG_EINVAL;
+    }
+
+    snprintf(val, val_len, "%s",
+             !p->tuner_known ? "unknown" : p->tuner ? "on" : "off");
+    return RIG_OK;
+}
+
+static int pmr171_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+    unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+    unsigned char d0 = status ? 1 : 0;
+    int ret;
+
+    if (func != RIG_FUNC_TUNER)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported func %s\n", __func__,
+                  rig_strfunc(func));
+        return -RIG_EINVAL;
+    }
+
+    if (!p->tuner_known)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: the radio reports no tuner state and "
+                  "TUNER toggles it: set the config tuner=on or tuner=off "
+                  "to the state the radio shows first\n", __func__);
+        return -RIG_ENAVAIL;
+    }
+
+    if (p->tuner == d0)
+    {
+        return RIG_OK;
+    }
+
+    ret = pmr171_transact(rig, 0x21, &d0, 1, reply, sizeof(reply), __func__);
+
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    p->tuner = d0;
+    p->tuner_known = 1;
+    return RIG_OK;
+}
+
+static int pmr171_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+
+    if (func != RIG_FUNC_TUNER)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported func %s\n", __func__,
+                  rig_strfunc(func));
+        return -RIG_EINVAL;
+    }
+
+    if (!p->tuner_known)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: tuner state not known: set the config tuner\n",
+                  __func__);
+        return -RIG_ENAVAIL;
+    }
+
+    *status = p->tuner;
+    return RIG_OK;
 }
