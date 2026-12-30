@@ -32,6 +32,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "iofunc.h"
+#include "misc.h"
 #include "guohetec.h"
 #include "cache.h"
 #include "tones.h"
@@ -195,7 +196,7 @@ struct rig_caps pmr171_caps =
     RIG_MODEL(RIG_MODEL_PMR171),
     .model_name =          "PMR-171",
     .mfg_name =            "GUOHETEC",
-    .version =             "20261221.0",
+    .version =             "20261228.0",
     .copyright =           "LGPL",
     .status =              RIG_STATUS_STABLE,
     .rig_type =            RIG_TYPE_TRANSCEIVER,
@@ -698,6 +699,51 @@ static int pmr171_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
      return RIG_OK;
  }
  
+/* The status command 0x0B until it reads TX on, for PMR171_PTT_WAIT_MS at most:
+ * RIG_OK with *ptt the last state read, or the error when none was read.
+ * OpenPMR firmware holds an HF key-up while its tuner relays move, for up to
+ * 630 ms, before the switch to TX. */
+#define PMR171_PTT_WAIT_MS 1000
+
+static int pmr171_wait_ptt_on(RIG *rig, ptt_t *ptt)
+{
+    struct guohetec_status status;
+    struct timespec start;
+    int ret, result = -RIG_ETIMEOUT;
+
+    elapsed_ms(&start, HAMLIB_ELAPSED_SET);
+
+    while (1)
+    {
+        ret = guohetec_get_status(rig, &status, __func__);
+
+        if (ret >= 0)
+        {
+            *ptt = status.ptt;
+            result = RIG_OK;
+
+            if (status.ptt != RIG_PTT_OFF)
+            {
+                return RIG_OK;
+            }
+        }
+        else if (result != RIG_OK)
+        {
+            result = ret;
+        }
+
+        if (elapsed_ms(&start, HAMLIB_ELAPSED_GET) >= PMR171_PTT_WAIT_MS)
+        {
+            return result;
+        }
+
+        hl_usleep(20 * 1000);
+    }
+}
+
+/* The radio answers 0x07 with an echo whether it keys or refuses, so the echo
+ * proves only that the frame arrived; the status command says whether it is in
+ * TX.  A key-up costs one status read once the radio shows TX. */
 static int pmr171_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 {
     unsigned char cmd[9] = {
@@ -712,12 +758,51 @@ static int pmr171_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     cmd[7] = crc >> 8;
     cmd[8] = crc & 0xff;
 
-    unsigned char reply[9];
+    unsigned char reply[9] = { 0 };
+    ptt_t now = RIG_PTT_OFF;
+    int ret;
+
     pmr171_send(rig, cmd, sizeof(cmd), reply, sizeof(reply));
 
-    rig_set_cache_ptt(rig, ptt);
+    if (ptt == RIG_PTT_OFF)
+    {
+        if (reply[0] == 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: no answer to PTT off\n", __func__);
+            rig_invalidate_cache_ptt(rig);
+            return -RIG_ETIMEOUT;
+        }
 
-    return RIG_OK;
+        rig_set_cache_ptt(rig, ptt);
+        return RIG_OK;
+    }
+
+    ret = pmr171_wait_ptt_on(rig, &now);
+
+    if (ret == RIG_OK && now != RIG_PTT_OFF)
+    {
+        rig_set_cache_ptt(rig, now);
+        return RIG_OK;
+    }
+
+    /* Refused, or not known: the caller is told there is no TX, so a key-up
+     * that is only late must not stay on. */
+    rig_debug(RIG_DEBUG_ERR, "%s: PTT on, but the radio %s: PTT off sent\n",
+              __func__, ret == RIG_OK ? "reads receive" : "gives no status");
+    cmd[6] = 0x01;
+    crc = CRC16Check(&cmd[4], 3);
+    cmd[7] = crc >> 8;
+    cmd[8] = crc & 0xff;
+    pmr171_send(rig, cmd, sizeof(cmd), reply, sizeof(reply));
+
+    if (ret != RIG_OK)
+    {
+        rig_invalidate_cache_ptt(rig);
+        return ret;
+    }
+
+    rig_set_cache_ptt(rig, RIG_PTT_OFF);
+    return -RIG_ERJCTED;
 }
  
  static int pmr171_set_powerstat(RIG *rig, powerstat_t status)
