@@ -33,6 +33,7 @@ extern const struct confparams icom_network_config_params[];
 /* set_conf/get_conf handlers; assign to rig_caps.set_conf/get_conf. They store
  * into the icom_priv_data net_* fields and fall through to icom_set_conf/
  * icom_get_conf for any other token. */
+int icom_network_check_tx_geometry(int lead_ms, int frame_ms);
 int icom_network_set_conf(RIG *rig, hamlib_token_t token, const char *val);
 int icom_network_get_conf(RIG *rig, hamlib_token_t token, char *val);
 

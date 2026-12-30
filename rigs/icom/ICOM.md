@@ -83,6 +83,7 @@ their ranges at runtime.
 | `net_tx_latency` | TX jitter buffer | 10–1000 ms | 150 |
 | `net_tx_enable` | Reserve a TX audio path | 0 / 1 | 1 |
 | `net_tx_frame_ms` | TX wire frame length | 5–100 ms | 20 |
+| `net_tx_lead_ms` | Experimental sender lead, latched at TX stream open for linear PCM. An expired packet fails the stream. | 0 (disabled), 100 or 200 ms | 0 |
 | `net_liveness_timeout` | Silence before the session is declared lost | 0 = never, else ≥ 1000 ms | 5000 |
 | `net_auto_reconnect` | Re-establish a lost session in the background | 0 / 1 | 0 |
 
@@ -349,9 +350,21 @@ fragment, to the local UDP socket. A successful drain establishes host-side
 submission. The radio does not acknowledge playout. The ring retains its
 normal overwrite policy.
 
-A partial frame can wait for up to 100 ms for more input. If the wait expires,
-the worker pads the frame with silence and records an underrun. A zero-time
-drain checks progress without forcing the worker to pad.
+With sender lead disabled, a partial frame can wait for up to 100 ms for more
+input. If the wait expires, the worker pads the frame with silence and records
+an underrun. A zero-time drain checks progress without forcing the worker to pad.
+
+With `net_tx_lead_ms` enabled, callers must write ahead (prefill) rather than
+feeding blocks at strict 1x real-time pace; a fragment whose delivery deadline
+passes fails the TX stream instead of drifting late. The worker sends a short
+tail without padding on drain or end-of-burst. A successful local drain, an
+ordered end-of-burst marker, or unmuting after an idle gap allows a new segment
+to start. Adjacent segments share the outstanding lead. A passive `rigctld`
+drain leaves the segment open, so a delayed continuation still has to meet the
+original delivery deadline. Transient socket busyness (`EAGAIN`/`ENOBUFS`) is
+retried until the fragment's delivery deadline; a hard send error fails the
+paced TX stream. Note that `net_tx_lead_ms=200` exceeds the default 150 ms
+`net_tx_latency` jitter buffer.
 
 If the local UDP socket is temporarily full, the worker retries the same
 audio datagram for up to 10 ms. Drain waits for those attempts subject to

@@ -659,8 +659,68 @@ void test_comm_reason_strings(void)
     TEST_CHECK(strcmp(rig_strcommreason(0x99), "") == 0);
 }
 
+static void test_tx_lead_config(void)
+{
+    RIG *rig = conf_rig_init();
+    char val[64];
+    hamlib_token_t token = rig_token_lookup(rig, "net_tx_lead_ms");
+    TEST_ASSERT(token == TOK_NET_TX_LEAD_MS);
+    TEST_CHECK(rig_get_conf2(rig, token, val, sizeof(val)) == RIG_OK);
+    TEST_CHECK(!strcmp(val, "0"));
+    const char *valid[] = {"100", "200", "0"};
+    const char *invalid[] = {"", "-100", "50", "100x", "100.0", "300"};
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, token, valid[i]) == RIG_OK);
+        TEST_CHECK(rig_get_conf2(rig, token, val, sizeof(val)) == RIG_OK);
+        TEST_CHECK(!strcmp(val, valid[i]));
+    }
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    { TEST_CHECK(rig_set_conf(rig, token, invalid[i]) == -RIG_EINVAL); }
+    rig_cleanup(rig);
+}
+
+static void test_tx_lead_frame_compatibility(void)
+{
+    static const struct { int lead, frame, valid; } cases[] =
+    {
+        {100, 5, 1}, {100, 20, 1}, {100, 46, 1}, {100, 47, 1},
+        {100, 50, 1}, {100, 79, 1}, {100, 80, 0}, {100, 100, 0},
+        {200, 5, 1}, {200, 47, 1}, {200, 48, 1}, {200, 60, 1},
+        {200, 66, 1}, {200, 80, 1}, {200, 99, 1}, {200, 100, 1}
+    };
+    RIG *rig = conf_rig_init();
+    char frame[16], lead[16], value[16];
+    for (int ms = 5; ms <= 100; ++ms)
+    {
+        snprintf(frame, sizeof(frame), "%d", ms);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == RIG_OK);
+    }
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        snprintf(frame, sizeof(frame), "%d", cases[i].frame);
+        snprintf(lead, sizeof(lead), "%d", cases[i].lead);
+        int expected = cases[i].valid ? RIG_OK : -RIG_ECONF;
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "0") == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == RIG_OK);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, lead) == expected);
+        TEST_MSG("frame first: lead=%s frame=%s", lead, frame);
+        TEST_ASSERT(rig_get_conf2(rig, TOK_NET_TX_LEAD_MS, value, sizeof(value)) == RIG_OK);
+        TEST_CHECK(!strcmp(value, cases[i].valid ? lead : "0"));
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, "20") == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, lead) == RIG_OK);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == expected);
+        TEST_MSG("lead first: lead=%s frame=%s", lead, frame);
+        TEST_ASSERT(rig_get_conf2(rig, TOK_NET_TX_FRAME_MS, value, sizeof(value)) == RIG_OK);
+        TEST_CHECK(!strcmp(value, cases[i].valid ? frame : "20"));
+    }
+    rig_cleanup(rig);
+}
+
 TEST_LIST =
 {
+    { "tx_lead_config", test_tx_lead_config },
+    { "tx_lead_frame_compatibility", test_tx_lead_frame_compatibility },
     { "defaults_after_init",          test_defaults_after_init },
     { "codec_index_roundtrip",        test_codec_index_roundtrip },
     { "adpcm_rejected",               test_adpcm_rejected },
