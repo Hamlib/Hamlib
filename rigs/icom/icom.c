@@ -10386,7 +10386,7 @@ DECLARE_PROBERIG_BACKEND(icom)
                 /* protocol error, unexpected reply.
                  * is this a CI-V device?
                  */
-                close(port->fd);
+                ser_close(port);
                 return (RIG_MODEL_NONE);
             }
             else if (buf[4] == NAK)
@@ -10490,7 +10490,7 @@ DECLARE_PROBERIG_BACKEND(icom)
             break;
         }
 
-        close(port->fd);
+        ser_close(port);
 
         /*
          * Assumes all the rigs on the bus are running at same speed.

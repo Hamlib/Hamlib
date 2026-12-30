@@ -828,7 +828,7 @@ DECLARE_PROBERIG_BACKEND(uniden)
 
         retval = write_block(port, (unsigned char *) "SI"EOM, 3);
         id_len = read_string(port, (unsigned char *) idbuf, IDBUFSZ, EOM, 1, 0, 1);
-        close(port->fd);
+        ser_close(port);
 
         if (retval != RIG_OK || id_len < 0)
         {

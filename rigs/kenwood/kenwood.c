@@ -7099,7 +7099,7 @@ DECLARE_PROBERIG_BACKEND(kenwood)
 
         retval = write_block(port, (unsigned char *) "ID;", 3);
         id_len = read_string(port, (unsigned char *) idbuf, IDBUFSZ, ";\r", 2, 0, 1);
-        close(port->fd);
+        ser_close(port);
 
         if (retval != RIG_OK || id_len < 0)
         {
@@ -7166,7 +7166,7 @@ DECLARE_PROBERIG_BACKEND(kenwood)
 
         retval = write_block(port, (unsigned char *) "K2;", 3);
         id_len = read_string(port, (unsigned char *) idbuf, IDBUFSZ, ";\r", 2, 0, 1);
-        close(port->fd);
+        ser_close(port);
 
         if (retval != RIG_OK)
         {

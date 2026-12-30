@@ -466,6 +466,13 @@ int HAMLIB_API amp_open(AMP *amp)
 
         if (status != RIG_OK)
         {
+            if (ap->type.rig == RIG_PORT_SERIAL)
+            {
+                ser_close(ap);
+                remove_opened_amp(amp);
+                rs->comm_state = 0;
+            }
+
             return status;
         }
     }

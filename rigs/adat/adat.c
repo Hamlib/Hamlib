@@ -3421,7 +3421,7 @@ DECLARE_PROBERIG_BACKEND(adat)
                           strlen(ADAT_CMD_DEF_STRING_GET_ID_CODE));
         nRead = read_string(port, (unsigned char *) acBuf, ADAT_RESPSZ,
                             ADAT_EOM, 1, 0, 1);
-        close(port->fd);
+        ser_close(port);
 
         if ((nRC != RIG_OK || nRead < 0))
         {
