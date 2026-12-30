@@ -67,6 +67,9 @@ typedef struct pmr171_data_s
     float rfpower;
     int tuner_known;
     int tuner;
+    /* The radio answered 0xF0 at open as OpenPMR firmware, layout 1 or
+     * later: 0x0B d21 bit 6 is its tuner state. */
+    int tuner_bit;
 } pmr171_data_t;
 
 static rmode_t pmr171_modes[GUOHE_MODE_TABLE_MAX] = 
@@ -364,9 +367,25 @@ static int pmr171_cleanup(RIG *rig)
  }
 
  
+/* 0xF0 has no handler in the stock firmware, which echoes the frame or sends
+ * nothing.  OpenPMR firmware (UHSDR-based, for the PMR-171) replies with
+ * "OPMR" and a layout version; from version 1, 0x0B d21 bit 6 is the tuner
+ * state, which the stock leaves 0.  Neither changes anything on the radio. */
 static int pmr171_open(RIG *rig)
 {
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+    unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+    int ret;
+
     rig_debug(RIG_DEBUG_VERBOSE, "%s: called \n", __func__);
+
+    ret = pmr171_transact(rig, 0xf0, NULL, 0, reply, sizeof(reply), __func__);
+    p->tuner_bit = ret >= 0 && reply[4] >= 3 + 5
+                   && !memcmp(&reply[6], "OPMR", 4) && reply[10] >= 1;
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: %s\n", __func__, p->tuner_bit ?
+              "OpenPMR firmware: the radio reports its tuner state" :
+              "no tuner state from the radio: TUNER needs the config tuner");
 
     return RIG_OK;
 }
@@ -962,12 +981,37 @@ static int pmr171_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     return -RIG_EINVAL;
 }
 
+/* On OpenPMR firmware (tuner_bit), the tuner state from 0x0B d21 bit 6. */
+static int pmr171_read_tuner(RIG *rig)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+    unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+    int ret = pmr171_transact(rig, 0x0b, NULL, 0, reply, sizeof(reply), __func__);
+
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (reply[4] < 3 + 22)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: status reply too short: %d\n", __func__, reply[4]);
+        return -RIG_EPROTO;
+    }
+
+    p->tuner = (reply[6 + 21] >> 6) & 1;
+    p->tuner_known = 1;
+    return RIG_OK;
+}
+
 /* TUNER: 0x21 data 0 or 1.  The radio takes either as a short press of its
  * TUNE key, which turns the tuner on or off, and reports the state in no
  * reply.  A press from an unknown state could invert it, so the driver
  * refuses a set until it knows the state (the config "tuner", or a set),
  * then presses only when the state asked for differs, and reads back its
- * own record.  A press on the radio itself makes that record stale. */
+ * own record.  A press on the radio itself makes that record stale.
+ * OpenPMR firmware reports the state (pmr171_open), so there the driver
+ * reads it before each set and get, and the config is not needed. */
 static int pmr171_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 {
     pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
@@ -1028,6 +1072,11 @@ static int pmr171_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         return -RIG_EINVAL;
     }
 
+    if (p->tuner_bit && (ret = pmr171_read_tuner(rig)) < 0)
+    {
+        return ret;
+    }
+
     if (!p->tuner_known)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: the radio reports no tuner state and "
@@ -1062,6 +1111,16 @@ static int pmr171_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         rig_debug(RIG_DEBUG_ERR, "%s: unsupported func %s\n", __func__,
                   rig_strfunc(func));
         return -RIG_EINVAL;
+    }
+
+    if (p->tuner_bit)
+    {
+        int ret = pmr171_read_tuner(rig);
+
+        if (ret < 0)
+        {
+            return ret;
+        }
     }
 
     if (!p->tuner_known)
