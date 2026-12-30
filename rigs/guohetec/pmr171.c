@@ -34,6 +34,8 @@
 #include "cache.h"
 #include "tones.h"
 #include "bandplan.h"
+#include "cal.h"
+#include "idx_builtin.h"
 
 typedef struct pmr171_data_s
 {
@@ -55,6 +57,10 @@ typedef struct pmr171_data_s
     char stateline; 
     char S_PO;
     char SWR;
+    /* The radio does not read back its TX power setting: the driver keeps
+     * what it last set, and rfpower_known says whether it set one. */
+    int rfpower_known;
+    float rfpower;
 } pmr171_data_t;
 
 static rmode_t pmr171_modes[GUOHE_MODE_TABLE_MAX] = 
@@ -87,6 +93,8 @@ static int pmr171_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 static int pmr171_set_split_vfo(RIG *rig, vfo_t vfo, split_t split,
                                  vfo_t tx_vfo);
 static int pmr171_set_powerstat(RIG *rig, powerstat_t status);
+static int pmr171_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
+static int pmr171_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val);
 static int pmr171_transact(RIG *rig, unsigned char cmd,
                            const unsigned char *data, int data_len,
                            unsigned char *reply, size_t reply_size,
@@ -110,24 +118,16 @@ static int pmr171_transact(RIG *rig, unsigned char cmd,
 #define PMR171_ANT_REAR          (RIG_ANT_2)
 #define PMR171_ANTS              (PMR171_ANT_FRONT | PMR171_ANT_REAR)
  
-#define PMR171_STR_CAL { 16, \
+/* The S-meter count in 0x2D d0 (and 0x0B d22): UHSDR's table (the radio's
+ * S_Meter_Cal_dbm), 1 below S1, then a count per half S-unit to 18 at S9,
+ * then 5 dB a count to 33 at S9+75.  Each count reads the bottom of its step. */
+#define PMR171_STR_CAL { 5, \
                  { \
-                     { 0x00, -54 }, /* S0 */ \
-                     { 0x01, -48 }, \
-                     { 0x02, -42 }, \
-                     { 0x03, -36 }, \
-                     { 0x04, -30 }, \
-                     { 0x05, -24 }, \
-                     { 0x06, -18 }, \
-                     { 0x07, -12 }, \
-                     { 0x08, -6 }, \
-                     { 0x09,  0 },  /* S9 */ \
-                     { 0x0A,  10 }, /* +10 */ \
-                     { 0x0B,  20 }, /* +20 */ \
-                     { 0x0C,  30 }, /* +30 */ \
-                     { 0x0D,  40 }, /* +40 */ \
-                     { 0x0E,  50 }, /* +50 */ \
-                     { 0x0F,  60 }  /* +60 */ \
+                     {  0, -54 }, /* S0 */ \
+                     {  1, -54 }, /* below S1 */ \
+                     {  2, -48 }, /* S1 */ \
+                     { 18,   0 }, /* S9 */ \
+                     { 33,  75 }  /* S9+75 */ \
                  } }
  
 // Thanks to Olivier Schmitt sc.olivier@gmail.com for these tables
@@ -185,6 +185,15 @@ struct rig_caps pmr171_caps =
     .timeout =             200,
     .retry =               2,
     .has_get_func =        RIG_FUNC_NONE,
+    .has_get_level =       RIG_LEVEL_RFPOWER | RIG_LEVEL_RAWSTR |
+                           RIG_LEVEL_STRENGTH | RIG_LEVEL_RFPOWER_METER |
+                           RIG_LEVEL_SWR,
+    .has_set_level =       RIG_LEVEL_RFPOWER,
+    .level_gran =
+    {
+        [LVL_RFPOWER] = { .min = { .f = 0 }, .max = { .f = 1.0f }, .step = { .f = 1.0f / 100 } },
+        [LVL_RAWSTR]  = { .min = { .i = 0 }, .max = { .i = 33 }, .step = { .i = 1 } },
+    },
 
     .has_get_parm =        RIG_PARM_NONE,
     .has_set_parm =        RIG_PARM_NONE,
@@ -288,6 +297,8 @@ struct rig_caps pmr171_caps =
     .set_split_vfo =    pmr171_set_split_vfo,
     .get_split_vfo =    pmr171_get_split_vfo, // TBD
     .set_powerstat =    pmr171_set_powerstat,
+    .set_level =        pmr171_set_level,
+    .get_level =        pmr171_get_level,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
  
@@ -298,7 +309,7 @@ static int pmr171_init(RIG *rig)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: called, version %s\n", __func__,
         rig->caps->version);
 
-    pmr171_data_t *data = (pmr171_data_t *)malloc(sizeof(pmr171_data_t));
+    pmr171_data_t *data = (pmr171_data_t *)calloc(1, sizeof(pmr171_data_t));
     if (data == NULL)
     {
         return -RIG_ENOMEM;
@@ -774,4 +785,148 @@ static int pmr171_transact(RIG *rig, unsigned char cmd,
     }
 
     return ret;
+}
+
+/* The meter command 0x2D: d0 the upper meter (bit 7 set in TX: the power bar,
+ * else the S-meter count, 1-33: PMR171_STR_CAL), d1 the lower meter's last TX value (bits 6-7 its
+ * kind: 0 SWR, 1 audio, 2 ALC; bits 0-5 the value, SWR x 4). */
+static int pmr171_get_meter(RIG *rig, unsigned char m[2])
+{
+    unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+    int ret = pmr171_transact(rig, 0x2d, NULL, 0, reply, sizeof(reply), __func__);
+
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (reply[4] < 5)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: meter reply too short: %d\n", __func__, reply[4]);
+        return -RIG_EPROTO;
+    }
+
+    m[0] = reply[6];
+    m[1] = reply[7];
+    return RIG_OK;
+}
+
+/* RFPOWER: 0x28 carries 0-100 (Hamlib's 0-1 x 100, rounded); the radio turns it
+ * into its own power step for the power range it is in. */
+static int pmr171_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+    unsigned char reply[GUOHE_MAX_FRAME_LENGTH];
+    unsigned char d0;
+    float f;
+    int ret;
+
+    switch (level)
+    {
+    case RIG_LEVEL_RFPOWER:
+        f = val.f < 0 ? 0 : val.f > 1 ? 1 : val.f;
+        d0 = (unsigned char)(f * 100 + 0.5f);
+        ret = pmr171_transact(rig, 0x28, &d0, 1, reply, sizeof(reply), __func__);
+
+        if (ret < 0)
+        {
+            return ret;
+        }
+
+        p->rfpower = d0 / 100.0f;
+        p->rfpower_known = 1;
+        return RIG_OK;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported level %s\n", __func__,
+                  rig_strlevel(level));
+        return -RIG_EINVAL;
+    }
+}
+
+static int pmr171_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
+{
+    pmr171_data_t *p = (pmr171_data_t *)STATE(rig)->priv;
+    unsigned char m[2];
+    int ret, raw;
+
+    if (level == RIG_LEVEL_RFPOWER)
+    {
+        /* no command reads the power setting back */
+        if (!p->rfpower_known)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: RFPOWER not set through this driver yet\n",
+                      __func__);
+            return -RIG_ENAVAIL;
+        }
+
+        val->f = p->rfpower;
+        return RIG_OK;
+    }
+
+    switch (level)
+    {
+    case RIG_LEVEL_RAWSTR:
+    case RIG_LEVEL_STRENGTH:
+    case RIG_LEVEL_RFPOWER_METER:
+    case RIG_LEVEL_SWR:
+        break;
+
+    default:
+        rig_debug(RIG_DEBUG_ERR, "%s: unsupported level %s\n", __func__,
+                  rig_strlevel(level));
+        return -RIG_EINVAL;
+    }
+
+    ret = pmr171_get_meter(rig, m);
+
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    switch (level)
+    {
+    case RIG_LEVEL_RAWSTR:
+    case RIG_LEVEL_STRENGTH:
+        /* in TX d0 carries the power bar: no S-meter, read as S0 */
+        raw = (m[0] & 0x80) ? 0 : (m[0] & 0x7f);
+
+        if (raw > 33)
+        {
+            raw = 33;
+        }
+
+        if (level == RIG_LEVEL_RAWSTR)
+        {
+            val->i = raw;
+        }
+        else
+        {
+            val->i = (int)rig_raw2val(raw, &rig->caps->str_cal);
+        }
+
+        return RIG_OK;
+
+    case RIG_LEVEL_RFPOWER_METER:
+        /* the power bar's share of its full scale, 127; 0 in receive.  Watts
+           are the bar / 16 in power range 0, / 70 in range 1, and the range
+           is not on the wire. */
+        val->f = (m[0] & 0x80) ? (m[0] & 0x7f) / 127.0f : 0.0f;
+        return RIG_OK;
+
+    case RIG_LEVEL_SWR:
+        /* the last TX value, held through receive */
+        if ((m[1] >> 6) != 0)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: the radio's TX meter shows %s, not SWR\n",
+                      __func__, (m[1] >> 6) == 1 ? "audio" : "ALC");
+            return -RIG_ENAVAIL;
+        }
+
+        val->f = (m[1] & 0x3f) / 4.0f;
+        return RIG_OK;
+    }
+
+    return -RIG_EINVAL;
 }
