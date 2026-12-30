@@ -37,8 +37,12 @@ What is left out
 
 * readline, so rigctl, rotctl and ampctl have no command history.
 
+* libsamplerate, so data streams are not resampled.
+
+* INDI, so rotctl and rotctld have no INDI rotator backend.
+
 * Signing.  macOS stops a program downloaded with a browser unless it is
   signed with a Developer ID and notarized by Apple.  Whoever publishes the
   binaries has to do that with their own certificate, or tell users to run:
 
-      xattr -d com.apple.quarantine <program>
+      xattr -dr com.apple.quarantine <directory>

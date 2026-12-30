@@ -65,6 +65,11 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 PKG_CONFIG=/usr/bin/false
 export PATH PKG_CONFIG
 
+# Without an SDK the compiler and the linker also search /usr/local, where
+# Homebrew lives on Intel.
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || exit ${EX_SOFTWARE}
+export SDKROOT
+
 # Both architectures are compiled in one pass.  Dependency tracking has to be
 # off, as the compiler cannot write dependencies for two architectures at once.
 ./configure --prefix="${INST_DIR}" \
@@ -74,12 +79,22 @@ export PATH PKG_CONFIG
  --without-cxx-binding \
  --without-libusb \
  --without-readline \
+ --without-indi \
+ --without-samplerate \
  CC="clang -arch arm64 -arch x86_64" \
  CFLAGS="-O2 -mmacosx-version-min=${MACOS_MIN}" || exit ${EX_SOFTWARE}
 
+# Objects from an earlier run may be for another MACOS_MIN, and without
+# dependency tracking make cannot tell.
+make --no-print-directory clean || exit ${EX_SOFTWARE}
+rm -rf "${INST_DIR}"
+
 make -j 4 --no-print-directory install || exit ${EX_SOFTWARE}
 
-rm -rf "${PKG_DIR}"
+# From here on any failure must stop the script before the archive is made.
+set -e
+
+rm -rf "${PKG_DIR}" "${HL_FILENAME}.tar.gz"
 mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/lib" "${PKG_DIR}/include" "${PKG_DIR}/man"
 cp -R "${INST_DIR}/include/hamlib" "${PKG_DIR}/include/"
 cp "${INST_DIR}/lib/libhamlib.a" "${PKG_DIR}/lib/"
@@ -101,6 +116,15 @@ do
     fi
 done
 
+for arch in arm64 x86_64
+do
+    if ! lipo "${PKG_DIR}/lib/libhamlib.a" -verify_arch ${arch}
+    then
+        echo "libhamlib.a is not built for ${arch}!"
+        exit ${EX_SOFTWARE}
+    fi
+done
+
 # Every program must hold both architectures and need nothing but macOS.
 for f in "${PKG_DIR}"/bin/*
 do
@@ -115,12 +139,13 @@ do
         fi
     done
 
-    if otool -L "${f}" | grep '^	' | grep -qv '^	/usr/lib/'
+    if otool -arch all -L "${f}" | grep '^	' | grep -qv '^	/usr/lib/'
     then
         echo "${f} needs a library that is not part of macOS!"
-        otool -L "${f}"
+        otool -arch all -L "${f}"
         exit ${EX_SOFTWARE}
     fi
 done
 
-tar czf "${HL_FILENAME}.tar.gz" "${HL_FILENAME}"
+# Leave out the ._* files and extended attributes that macOS tar adds.
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "${HL_FILENAME}.tar.gz" "${HL_FILENAME}"
