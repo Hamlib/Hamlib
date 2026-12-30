@@ -86,6 +86,14 @@ struct dnssd_announce_backend
     void (*stop)(void *handle);
 };
 
+/* The responder API that configure found, if any. */
+#ifdef HAVE_DNSSD_DNS_SD
+extern const struct dnssd_announce_backend dnssd_announce_backend_dns_sd;
+#endif
+#ifdef HAVE_DNSSD_AVAHI
+extern const struct dnssd_announce_backend dnssd_announce_backend_avahi;
+#endif
+
 struct dnssd_announce;       /* opaque: one running announcement */
 
 /*

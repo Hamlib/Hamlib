@@ -276,6 +276,7 @@ Optional, but highly recommended:
 * libnova devel
 * libusb-1.0 devel                  # 1.0.24 or newer
 * libreadline devel                 # ver 5.2 or newer
+* libavahi-client devel             # DNS-SD announcement (not on macOS)
 * zlib1g devel                      # (rigmatrix)
 
 N.B.:  The libusb-1.0 package is required for building most of the 'kit'

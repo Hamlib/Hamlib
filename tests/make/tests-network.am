@@ -16,9 +16,9 @@ TESTS += testdaemonclients
 
 check_PROGRAMS += testdnssdannounce
 TESTS += testdnssdannounce
-testdnssdannounce_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testdnssdannounce_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(DNSSD_CFLAGS)
 testdnssdannounce_SOURCES = testdnssdannounce.c $(DNSSDSRC)
-testdnssdannounce_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
+testdnssdannounce_LDADD = $(DNSSD_LIBS) $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD)
 
 check_PROGRAMS += testnetrigctl
 GENERATED_TEST_WRAPPERS += \

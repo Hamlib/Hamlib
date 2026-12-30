@@ -652,6 +652,95 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
 
+dnl DNS-SD announcement of the network daemons (--announce), by the system's
+dnl responder: the dns_sd.h API or Avahi's client library.
+dnl Default is to look for them.
+AC_MSG_CHECKING([whether to look for a DNS-SD responder API])
+AC_ARG_WITH([dnssd],
+    [AS_HELP_STRING([--without-dnssd],
+        [disable the DNS-SD (Bonjour, Avahi) announcement of rigctld, rotctld and ampctld @<:@default=check@:>@])],
+        [cf_with_dnssd=$with_dnssd],
+        [cf_with_dnssd=yes]
+    )
+
+AC_MSG_RESULT([$cf_with_dnssd])
+
+dnl HL_TRY_DNS_SD([LIBRARY]): does dns_sd.h's DNSServiceRegister link with it?
+dnl The header has to be included and the function called as declared: it is
+dnl __stdcall on 32 bit Windows, where AC_CHECK_LIB would not find it.
+AC_DEFUN([HL_TRY_DNS_SD], [
+    AC_MSG_CHECKING([for DNSServiceRegister ]m4_ifblank([$1], [[without a library]], [[in $1]]))
+    hamlib_saved_LIBS="$LIBS"
+    LIBS="$1 $LIBS"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <dns_sd.h>]],
+        [[DNSServiceRef ref;
+          return DNSServiceRegister(&ref, 0, 0, "test", "_test._tcp",
+                                    0, 0, 0, 0, 0, 0, 0) != 0;]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=dns_sd
+         DNSSD_LIBS="$1"],
+        [AC_MSG_RESULT([no])])
+    LIBS="$hamlib_saved_LIBS"
+])
+
+dnl HL_TRY_AVAHI: does the avahi-client that pkg-config found link?  In a cross
+dnl build it can be the build machine's.
+AC_DEFUN([HL_TRY_AVAHI], [
+    AC_MSG_CHECKING([whether avahi-client can be linked])
+    hamlib_saved_CFLAGS="$CFLAGS"
+    hamlib_saved_LIBS="$LIBS"
+    CFLAGS="$CFLAGS $AVAHI_CLIENT_CFLAGS"
+    LIBS="$AVAHI_CLIENT_LIBS $LIBS"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <avahi-client/client.h>
+#include <avahi-common/thread-watch.h>]],
+        [[int error = 0;
+          AvahiThreadedPoll *threaded = avahi_threaded_poll_new();
+          return !avahi_client_new(avahi_threaded_poll_get(threaded),
+                                   AVAHI_CLIENT_NO_FAIL, 0, 0, &error);]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=avahi
+         DNSSD_CFLAGS="$AVAHI_CLIENT_CFLAGS"
+         DNSSD_LIBS="$AVAHI_CLIENT_LIBS"],
+        [AC_MSG_RESULT([no])])
+    CFLAGS="$hamlib_saved_CFLAGS"
+    LIBS="$hamlib_saved_LIBS"
+])
+
+DNSSD_CFLAGS=""
+DNSSD_LIBS=""
+
+AS_IF([test x"${cf_with_dnssd}" != "xno"], [
+    cf_with_dnssd=no
+
+    dnl macOS has it in its system library
+    HL_TRY_DNS_SD([])
+
+    dnl before -ldns_sd, which can be Avahi's compatibility library
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [
+        PKG_CHECK_MODULES([AVAHI_CLIENT], [avahi-client],
+                          [HL_TRY_AVAHI], [:])
+        ])
+
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldns_sd])])
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldnssd])])
+
+    AS_IF([test x"${cf_with_dnssd}" = "xno"],
+          [AC_MSG_WARN([neither dns_sd.h nor avahi-client found, the --announce option of rigctld, rotctld and ampctld will not be available])])
+    ])
+
+AS_IF([test x"${cf_with_dnssd}" = "xdns_sd"],
+      [AC_DEFINE([HAVE_DNSSD_DNS_SD], [1],
+                 [Define if DNS-SD announcements use the dns_sd.h API])])
+AS_IF([test x"${cf_with_dnssd}" = "xavahi"],
+      [AC_DEFINE([HAVE_DNSSD_AVAHI], [1],
+                 [Define if DNS-SD announcements use Avahi's client library])])
+
+AC_SUBST([DNSSD_CFLAGS])
+AC_SUBST([DNSSD_LIBS])
+AM_CONDITIONAL([DNSSD_DNS_SD], [test x"${cf_with_dnssd}" = "xdns_sd"])
+AM_CONDITIONAL([DNSSD_AVAHI], [test x"${cf_with_dnssd}" = "xavahi"])
+
+
 dnl libxml2 required for rigmem XML support; make it build time optional.
 AC_MSG_CHECKING([whether to build rigmem XML support])
 AC_ARG_WITH([xml-support],
@@ -1092,6 +1181,7 @@ echo \
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
     With libsamplerate support      ${cf_with_samplerate}
+    With DNS-SD announcement        ${cf_with_dnssd}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}

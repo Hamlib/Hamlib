@@ -54,8 +54,14 @@ struct dnssd_announce
     void *handle;
 };
 
-/* no DNS-SD API yet */
-static const struct dnssd_announce_backend *current_backend = NULL;
+static const struct dnssd_announce_backend *current_backend =
+#if defined(HAVE_DNSSD_DNS_SD)
+    &dnssd_announce_backend_dns_sd;
+#elif defined(HAVE_DNSSD_AVAHI)
+    &dnssd_announce_backend_avahi;
+#else
+    NULL;       /* built without a DNS-SD API */
+#endif
 
 static void set_message(char *message, size_t size, const char *format, ...)
 {
