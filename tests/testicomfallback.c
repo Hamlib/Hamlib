@@ -615,6 +615,21 @@ int main(void)
     rig_register(&ic7300_caps);
     rig_register(&ic785x_caps);
 
+    /* A client enumerating the IC-7100 must not poll unsupported commands.
+     * Tuner support depends on the attached accessory. */
+    if (((ic7100_caps.has_get_level | ic7100_caps.has_set_level)
+            & (RIG_LEVEL_IF | RIG_LEVEL_APF))
+            || ((ic7100_caps.has_get_func | ic7100_caps.has_set_func)
+                & (RIG_FUNC_AFC | RIG_FUNC_SCOPE))
+            || ((ic7100_caps.has_get_parm | ic7100_caps.has_set_parm) & RIG_PARM_ANN)
+            || !(ic7100_caps.has_get_func & RIG_FUNC_TUNER)
+            || !(ic7100_caps.has_get_level & RIG_LEVEL_PBT_IN)
+            || !(ic7100_caps.has_get_level & RIG_LEVEL_PBT_OUT))
+    {
+        fprintf(stderr, "Incorrect IC-7100 CI-V capabilities\n");
+        status = 1;
+    }
+
     if (run_mode_case("optional 0x26 NAK", RIG_MODEL_IC7100,
                       old_mode_exchanges, ARRAY_SIZE(old_mode_exchanges),
                       RIG_OK, RIG_MODE_PKTUSB) != 0
