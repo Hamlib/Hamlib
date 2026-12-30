@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,9 @@ static char sysfs_root[256];
 #define USBSER_SYSFS sysfs_root
 #define USBSER_PTHREAD_CREATE fake_pthread_create
 
+/* Shorten the drain deadline only in the two tests that exercise it. */
+static uint64_t drain_ns = 30000000000ULL;
+#define TX_DRAIN_MAX_NS drain_ns
 #include "../src/usb_serial.c"
 #include "misc.h"
 #include "serial.h"
@@ -85,6 +89,9 @@ static struct
     int out_fail;                       /* fail the next N bulk OUTs */
     int out_errno;                      /* with this (ETIMEDOUT, EPIPE) */
     int out_short;                      /* take half of the next N bulk OUTs */
+    int stall_in, permanent_stall, cleared_in;
+    int pause_release, pause_status, pause_packet, entered;
+    int first_open_only;
     int halts;                          /* CLEAR_HALTs */
     int released;                       /* RELEASEINTERFACEs */
     double first_out, last_out;         /* when bulk OUT data arrived */
@@ -176,6 +183,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
     {
         struct usbdevfs_ctrltransfer *c = arg;
 
+        if (FAKE_GET(pause_status) && c->bRequestType == CP_IN)
+        {
+            FAKE_SET(entered, 1);
+            while (FAKE_GET(pause_status)) { usleep(1000); }
+        }
+
         if (F.ctl_fail || (F.rts_on_fail && c->bRequestType == CP_OUT
                            && c->bRequest == CP_SET_MHS && (c->wValue & 0x02)))
         {
@@ -230,6 +243,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
         {
             unsigned int len = b->len;
 
+            if (FAKE_GET(pause_packet))
+            {
+                FAKE_SET(entered, 1);
+                while (FAKE_GET(pause_packet)) { usleep(1000); }
+            }
+
             if (FAKE_GET(slow_out_ms)) { usleep((useconds_t)FAKE_GET(slow_out_ms) * 1000); }
 
             pthread_mutex_lock(&F.lock);
@@ -262,6 +281,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
             pthread_mutex_unlock(&F.lock);
             return (int)len;
+        }
+
+        if (FAKE_GET(stall_in))
+        {
+            errno = EPIPE;
+            return -1;
         }
 
         /* IN: packets until the buffer is full or one is short */
@@ -334,6 +359,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
     if (req == USBDEVFS_RELEASEINTERFACE)
     {
+        if (FAKE_GET(pause_release))
+        {
+            FAKE_SET(entered, 1);
+            while (FAKE_GET(pause_release)) { usleep(1000); }
+        }
+
         if (F.claim_fd[*(unsigned int *)arg & 7] == fd)
         {
             F.claimed[*(unsigned int *)arg & 7] = 0;
@@ -345,6 +376,12 @@ static int fake_ioctl(int fd, unsigned long req, void *arg)
 
     if (req == USBDEVFS_CLEAR_HALT)
     {
+        if (*(unsigned int *)arg == 0x81)
+        {
+            F.cleared_in++;
+            if (!F.permanent_stall) { FAKE_SET(stall_in, 0); }
+        }
+
         F.halts++;
         return 0;
     }
@@ -380,7 +417,7 @@ static int fake_open(const char *node, int flags)
 {
     (void)flags;
 
-    if (strcmp(node, F.node))
+    if (strcmp(node, F.node) || (F.first_open_only && F.opened))
     {
         errno = ENOENT;
         return -1;
@@ -699,6 +736,8 @@ static void test_path_forms(void)
     sysfs(0x10c4, 0xea70);
     CHECK(open_port("usb:10c4:ea70:WRONG") < 0, "a wrong serial number opened");
     CHECK(open_port("usb:0403:6001") < 0, "an absent vid:pid opened");
+    CHECK(open_port("usb:0000:abcd") == -RIG_EINVAL && !F.opened,
+          "zero VID fell back to automatic discovery");
     CHECK(open_port("usb:xyz") < 0, "a malformed path opened");
 
     /* @1: the second UART */
@@ -1278,6 +1317,9 @@ static void test_unplug_read(void)
     }
 
     CHECK(r == -RIG_EIO, "a one-byte read after unplug returned %d, not -RIG_EIO", r);
+    int state = -1;
+    CHECK(ser_get_rts(&rp, &state) == -RIG_EIO && state == -1, "stale RTS after unplug");
+    CHECK(ser_get_dtr(&rp, &state) == -RIG_EIO && state == -1, "stale DTR after unplug");
     usb_serial_close(rp.fd);
     CHECK(slots_free() == USBSER_MAX, "unplugged port: slot not freed");
 }
@@ -1750,6 +1792,248 @@ static void test_live_baud_change(void)
     ser_close(&rp);
 }
 
+static void test_probe_teardown(void)
+{
+    hamlib_port_t rp;
+    int fd;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(&rp, "usb:10c4:ea70");
+    rp.type.rig = RIG_PORT_SERIAL;
+    F.first_open_only = 1;      /* one unanswered probe, skip later baud rates */
+    CHECK(rig_probe(&rp) == RIG_MODEL_NONE, "identified an unresponsive rig");
+    CHECK(F.threads == 2 && F.closed == 1 && !F.claimed[0]
+          && slots_free() == USBSER_MAX, "probe left a USB port open");
+    F.first_open_only = 0;
+    fd = open_port("usb:10c4:ea70");
+    CHECK(fd >= 0, "could not reopen after probe");
+    usb_serial_close(fd);
+}
+
+static void test_inactive_alternate(void)
+{
+    size_t n;
+
+    fake_reset();
+    cdc_acm_dev();
+    sysfs(0x1209, 0x4321);
+    n = F.desc_len - 14;       /* put the two bulk endpoints in alternate 1 */
+    F.desc[n - 5] = 0;
+    n = interface(F.desc, n, 1, 2, 0x0a, 0);
+    F.desc[n - 6] = 1;
+    n = endpoint(F.desc, n, 0x81, 2);
+    F.desc_len = endpoint(F.desc, n, 0x01, 2);
+    CHECK(open_port("usb:1209:4321") < 0 && !F.threads && !F.claimed[1],
+          "opened inactive CDC endpoints");
+}
+
+static void test_in_stall(void)
+{
+    uint8_t b;
+    int fd, state;
+    double until;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    FAKE_SET(stall_in, 1);
+    fd = open_port("usb:10c4:ea70");
+    rx_queue((const uint8_t *)"x", 1);
+    CHECK(read_all(fd, &b, 1, 2) && b == 'x', "no data after clearing bulk IN");
+    usb_serial_close(fd);
+    CHECK(F.cleared_in == 1, "wrong endpoint or retry count");
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    F.permanent_stall = 1;
+    FAKE_SET(stall_in, 1);
+    fd = open_port("usb:10c4:ea70");
+    until = now() + 2;
+    while (usb_serial_get_rts(fd, &state) == RIG_OK && now() < until) { usleep(1000); }
+    CHECK(usb_serial_get_dtr(fd, &state) == -RIG_EIO, "permanent stall invisible");
+    usb_serial_close(fd);
+    CHECK(F.cleared_in == 3, "unbounded halt recovery");
+}
+
+static void wait_for_transfer(void)
+{
+    double until = now() + 2;
+
+    while (!FAKE_GET(entered) && now() < until) { usleep(1000); }
+    CHECK(FAKE_GET(entered), "did not enter blocked ioctl");
+}
+
+static void test_interface_teardown(void)
+{
+    struct closer c = {0};
+    pthread_t th;
+    int raw, fd;
+    char path[64];
+
+    fake_reset();
+    cp2105();
+    raw = open("/dev/null", O_RDWR);
+    snprintf(path, sizeof(path), "usbfd:%d@0", raw);
+    c.fd = open_port(path);
+    FAKE_SET(pause_release, 1);
+    pthread_create(&th, NULL, close_in_thread, &c);
+    wait_for_transfer();
+    CHECK(open_port(path) == -RIG_EACCESS, "reopened during RELEASEINTERFACE");
+    FAKE_SET(pause_release, 0);
+    pthread_join(th, NULL);
+    fd = open_port(path);
+    CHECK(fd >= 0 && F.claimed[0], "reopen after reconnect");
+    usb_serial_close(fd);
+    close(raw);
+}
+
+static void *read_lines(void *arg)
+{
+    int cts;
+    int *fd = arg;
+
+    usb_serial_get_status(*fd, &cts, NULL, NULL);
+    return NULL;
+}
+
+static void test_parallel_lines(void)
+{
+    int a, b;
+    pthread_t th;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    a = open_port("usb:10c4:ea70@0");
+    b = open_port("usb:10c4:ea70@1");
+    CHECK(usb_serial_set_rts(b, 1) == RIG_OK, "set RTS");
+    FAKE_SET(pause_status, 1);
+    pthread_create(&th, NULL, read_lines, &a);
+    wait_for_transfer();
+    CHECK(usb_serial_is_fd(b) && usb_serial_set_rts(b, 0) == RIG_OK,
+          "another port blocked RTS off");
+    FAKE_SET(pause_status, 0);
+    pthread_join(th, NULL);
+    usb_serial_close(b);
+    usb_serial_close(a);
+}
+
+/* Delay the first packet until the receive pump has seen XOFF. */
+static struct usbser *held_write(hamlib_port_t *rp)
+{
+    uint8_t out[XONXOFF_BYTES];
+    const uint8_t xoff = USBSER_XOFF;
+    double until;
+    struct usbser *u;
+
+    fake_reset();
+    cp2105();
+    sysfs(0x10c4, 0xea70);
+    port(rp, "usb:10c4:ea70");
+    rp->parm.serial.handshake = RIG_HANDSHAKE_XONXOFF;
+    CHECK(serial_open(rp) == RIG_OK, "XON/XOFF open");
+    u = by_fd(rp->fd);
+    if (!u) { return NULL; }
+
+    memset(out, 'X', sizeof(out));
+    FAKE_SET(pause_packet, 1);
+    CHECK(write(rp->fd, out, sizeof(out)) == (ssize_t)sizeof(out), "write");
+    wait_for_transfer();
+    rx_queue(&xoff, 1);
+    until = now() + 2;
+    while (!FLAG_GET(u->held) && now() < until) { usleep(1000); }
+    FAKE_SET(pause_packet, 0);
+    CHECK(FLAG_GET(u->held) && tx_has(MPS, 2), "missing XOFF or first packet");
+    return u;
+}
+
+static void test_drain_xon(void)
+{
+    hamlib_port_t rp;
+    struct closer c = {0};
+    pthread_t th;
+    const uint8_t xon = USBSER_XON;
+    struct usbser *u = held_write(&rp);
+    double until;
+
+    if (!u) { return; }
+    c.fd = rp.fd;
+    pthread_create(&th, NULL, close_in_thread, &c);
+    until = now() + 2;
+    while (!FLAG_GET(u->closing) && now() < until) { usleep(1000); }
+    CHECK(FLAG_GET(u->closing) && tx_len() == MPS, "close not draining");
+    rx_queue(&xon, 1);
+    pthread_join(th, NULL);
+    CHECK(tx_len() == XONXOFF_BYTES, "XON during close lost bytes");
+}
+
+struct setup_call { hamlib_port_t rp; int rc; };
+
+static void *setup_thread(void *arg)
+{
+    struct setup_call *call = arg;
+
+    call->rc = usb_serial_setup(&call->rp);
+    return NULL;
+}
+
+static void test_drain_timeout(void)
+{
+    struct setup_call call;
+    struct usbser *u = held_write(&call.rp);
+    double until;
+    int active;
+    pthread_t th;
+
+    if (!u) { return; }
+    drain_ns = 1000000000ULL;
+    pthread_create(&th, NULL, setup_thread, &call);
+    until = now() + 2;
+    do
+    {
+        usleep(1000);
+        pthread_mutex_lock(&usbser_lock);
+        active = u->inuse;
+        pthread_mutex_unlock(&usbser_lock);
+    }
+    while (!active && now() < until);
+
+    CHECK(active, "setup did not retain the port");
+    usb_serial_close(call.rp.fd);
+    pthread_join(th, NULL);
+    CHECK(call.rc == -RIG_EIO && !F.claimed[0] && slots_free() == USBSER_MAX,
+          "close did not interrupt setup, rc %d", call.rc);
+    drain_ns = 30000000000ULL;
+}
+
+static void test_live_timeout(void)
+{
+    hamlib_port_t rp;
+    const uint8_t xon = USBSER_XON;
+    struct usbser *u = held_write(&rp);
+    int before;
+
+    if (!u) { return; }
+    before = F.nctl;
+    drain_ns = 150000000ULL;
+    rp.parm.serial.rate = 9600;
+    CHECK(usb_serial_setup(&rp) == -RIG_ETIMEOUT && F.nctl == before,
+          "changed baud under XOFF");
+    rx_queue(&xon, 1);
+    CHECK(tx_has(XONXOFF_BYTES, 2), "data never drained");
+    pthread_mutex_lock(&u->tx_lock);
+    u->tx_done_ns = mono_ns() + 500000000ULL;
+    pthread_mutex_unlock(&u->tx_lock);
+    CHECK(usb_serial_setup(&rp) == -RIG_ETIMEOUT && F.nctl == before,
+          "changed baud while bytes still on the wire");
+    drain_ns = 30000000000ULL;
+    CHECK(usb_serial_setup(&rp) == RIG_OK && F.nctl > before, "retry after drain");
+    ser_close(&rp);
+}
+
 static int failing_open(RIG *rig)
 {
     (void)rig;
@@ -1835,6 +2119,14 @@ int main(void)
     RUN(test_xonxoff);
     RUN(test_live_baud_change);
     RUN(test_dcd_port_when_backend_open_fails);
+    RUN(test_probe_teardown);
+    RUN(test_inactive_alternate);
+    RUN(test_in_stall);
+    RUN(test_interface_teardown);
+    RUN(test_parallel_lines);
+    RUN(test_drain_xon);
+    RUN(test_drain_timeout);
+    RUN(test_live_timeout);
 
     {
         char cmd[300];
