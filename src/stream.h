@@ -88,6 +88,13 @@ struct rig_stream
                                      * and the ring, NULL on a native stream.
                                      * The ring always holds the CONSUMER's
                                      * format: requested for RX, native for TX. */
+    /* Protected by ringbuf.lock. Ownership serializes application operations
+     * across ring waits. The consumer can refill the ring between operations
+     * on the converter or while the owner waits for the backend. */
+    int pcm_busy;
+    int conv_sealed;                /* Refill must finish the current burst */
+    int tx_draining;
+    uint64_t drained_segments;      /* Identifies the segment joined by a drain */
     struct rig_stream_ringbuf ringbuf;
     HAMLIB_ATOMIC int active;          /* 1 = running, 0 = closed */
     HAMLIB_ATOMIC int paused;          /* 1 = backend I/O stopped */
@@ -104,6 +111,20 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Optional backend pre-write gate for ring-buffered TX streams.
+     * Runs outside the ring lock after admission checks, before any
+     * input is converted or queued. PCM ownership serializes writers. */
+    int (*tx_write_prepare)(struct rig_stream *stream, int timeout_ms,
+                            const struct rig_stream_write_info *info);
+    /* Wait for a daemon's TX backlog without ending the UDP producer's burst. */
+    int (*tx_drain_passive)(RIG *rig, struct rig_stream *stream, int timeout_ms);
+    /* Optional cooperative cancellation callback invoked with
+     * stream->ringbuf.lock held at most once on the first terminal transition
+     * (closing in stream_teardown() or failed in stream_mark_failed()), before
+     * waiters are woken and before backend stream_close() runs. Must be
+     * non-blocking and must not wait on backend I/O, join threads, or acquire
+     * any lock that can nest around ringbuf.lock. */
+    void (*cancel)(struct rig_stream *stream);
     HAMLIB_ATOMIC int
     gap_count;        /* Radio-side packet gaps detected by backend */
 
@@ -159,6 +180,9 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    int tx_burst_open;              /* A muted EOB can end an audible burst */
+    int tx_eob_pending;             /* A short final write may end via drain */
+    int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
      * Bounded, drop-oldest; consumers block on write_event_available. */
@@ -229,6 +253,32 @@ void rig_stream_state_cleanup(struct rig_stream_state *state);
  * declaration. Returns RIG_OK, or -RIG_EINVAL/-RIG_ENOMEM. */
 int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
                             int count);
+
+enum stream_tx_wait_result
+{
+    STREAM_TX_DATA,
+    STREAM_TX_TARGET,
+    STREAM_TX_PAUSED,
+    STREAM_TX_STOPPED,
+    STREAM_TX_TIMEOUT
+};
+
+/* Caller holds ringbuf.lock and requests min_bytes > 0. Nothing is consumed.
+ * With check_targets set, any bound target takes priority over data, even
+ * before its sample index is reached. Pop the next target and clear
+ * check_targets while holding it. Negative timeouts wait indefinitely,
+ * zero polls without counting underruns, and positive values are in ms. */
+enum stream_tx_wait_result stream_tx_wait_locked(struct rig_stream *stream,
+        size_t min_bytes, int check_targets, int timeout_ms);
+
+/* Wait for the ring and optional worker status under ringbuf.lock.
+ * The worker sets -RIG_ETIMEOUT while it owns a dequeued frame, then RIG_OK
+ * on completion or a delivery error. NULL waits for the ring alone. */
+int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
+                      const int *dispatch_status);
+
+/* rigctld's TCP drain request has no ordered end marker for its UDP samples. */
+int stream_drain_passive(RIG *rig, rig_stream_t *stream, int timeout_ms);
 
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring

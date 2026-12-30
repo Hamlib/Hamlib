@@ -42,6 +42,7 @@ enum wire_operation
     WIRE_GET_PARM,
     WIRE_MW2POWER,
     WIRE_POWER2MW,
+    WIRE_OPEN,
     WIRE_GET_INFO
 };
 
@@ -204,6 +205,16 @@ static void *run_wire_peer(void *arg)
 
     peer->status = -1;
 
+    if (strcmp(peer->expected_command, "\\dump_state\n") == 0)
+    {
+        if (read_line(peer->fd, command, sizeof(command)) != 0
+                || strcmp(command, "\\chk_vfo\n") != 0
+                || write_all(peer->fd, "0\n", 2) != 0)
+        {
+            return NULL;
+        }
+    }
+
     if (read_line(peer->fd, command, sizeof(command)) != 0) { return NULL; }
 
     command_matches = strcmp(command, peer->expected_command) == 0;
@@ -273,6 +284,9 @@ static int invoke_wire_operation(RIG *rig, enum wire_operation operation,
         *result = mwpower;
         return status;
 
+    case WIRE_OPEN:
+        return rig->caps->rig_open(rig);
+
     case WIRE_GET_INFO:
         return rig->caps->get_info(rig) == NULL ? -RIG_EPROTO : RIG_OK;
     }
@@ -280,8 +294,8 @@ static int invoke_wire_operation(RIG *rig, enum wire_operation operation,
     return -RIG_EINVAL;
 }
 
-static int run_wire_case(const struct wire_case *test, rig_model_t model,
-                         int check_locale)
+static int run_wire_on_rig(const struct wire_case *test, RIG *rig,
+                           int check_locale)
 {
     int sockets[2];
     pthread_t thread;
@@ -290,7 +304,7 @@ static int run_wire_case(const struct wire_case *test, rig_model_t model,
         .response = test->response,
         .status = -1
     };
-    RIG *rig;
+    rig_model_t model = rig->caps->rig_model;
     int retval;
     double result = 0.0;
 
@@ -309,23 +323,12 @@ static int run_wire_case(const struct wire_case *test, rig_model_t model,
         return 1;
     }
 
-    rig = rig_init(model);
-
-    if (rig == NULL)
-    {
-        close(sockets[0]);
-        close(sockets[1]);
-        pthread_join(thread, NULL);
-        return 1;
-    }
-
     RIGPORT(rig)->fd = sockets[0];
     RIGPORT(rig)->timeout = 500;
     RIGPORT(rig)->retry = 0;
     retval = invoke_wire_operation(rig, test->operation, &result);
 
     RIGPORT(rig)->fd = -1;
-    rig_cleanup(rig);
     close(sockets[0]);
     pthread_join(thread, NULL);
     close(sockets[1]);
@@ -351,6 +354,113 @@ static int run_wire_case(const struct wire_case *test, rig_model_t model,
     }
 
     return 0;
+}
+
+static int run_wire_case(const struct wire_case *test, rig_model_t model,
+                         int check_locale)
+{
+    RIG *rig = rig_init(model);
+
+    if (!rig) { return 1; }
+
+    int result = run_wire_on_rig(test, rig, check_locale);
+    rig_cleanup(rig);
+    return result;
+}
+
+static int open_with_masks(RIG *rig, const char *masks, int status)
+{
+    char response[2048];
+    const struct wire_case test =
+    {
+        "capability masks", WIRE_OPEN, "\\dump_state\n", response, status, 0, 0
+    };
+    /* Protocol 0 with empty ranges, tuning steps, filters and dB lists. */
+    snprintf(response, sizeof(response),
+             "0\n1\n2\n0 0 0 0 0 0 0\n0 0 0 0 0 0 0\n"
+             "0 0\n0 0\n0\n0\n0\n0\n0\n0\n%s", masks);
+    return run_wire_on_rig(&test, rig, 0);
+}
+
+static int check_masks(RIG *rig, const setting_t expected[6])
+{
+    const struct rig_caps *caps = rig->caps;
+    const struct rig_state *rs = HAMLIB_STATE(rig);
+    const setting_t advertised[] =
+    {
+        caps->has_get_func, caps->has_set_func, caps->has_get_level,
+        caps->has_set_level, caps->has_get_parm, caps->has_set_parm
+    };
+    const setting_t active[] =
+    {
+        rs->has_get_func, rs->has_set_func, rs->has_get_level,
+        rs->has_set_level, rs->has_get_parm, rs->has_set_parm
+    };
+
+    for (size_t i = 0; i < 6; ++i)
+    {
+        if (advertised[i] != expected[i] || active[i] != expected[i])
+        {
+            fprintf(stderr, "wrong capability mask at index %zu\n", i);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int test_session_masks(void)
+{
+    char oversized[1100];
+    memset(oversized, '0', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = '\0';
+    const char *invalid[] =
+    {
+        "-1", " +1", "0x", "", "0x10000000000000000", "42junk", oversized
+    };
+    const setting_t high[] =
+    {
+        UINT64_C(0x8000000000000002), 0, UINT64_C(0xfffeff7083ffffff),
+        UINT64_MAX, 17, 32
+    };
+    const setting_t empty[6] = { 0 };
+    const setting_t low[] = { 1, 2, 3, 4, 5, 6 };
+    const char *valid = " 0x8000000000000002 \r\n0\n0xfffeff7083ffffff\n"
+                        "0xffffffffffffffff\n17\n0x20\n";
+    RIG *first = rig_init(RIG_MODEL_NETRIGCTL);
+    RIG *second = rig_init(RIG_MODEL_NETRIGCTL);
+    int result = 1;
+
+    if (!first || !second || open_with_masks(first, valid, RIG_OK)
+            || check_masks(first, high) || check_masks(second, empty))
+    {
+        goto done;
+    }
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    {
+        char masks[sizeof(oversized) + 16];
+        snprintf(masks, sizeof(masks), "1\n2\n3\n4\n5\n%s\n", invalid[i]);
+
+        if (open_with_masks(first, masks, -RIG_EPROTO)
+                || check_masks(first, empty))
+        {
+            goto done;
+        }
+    }
+
+    result = open_with_masks(first, "1\n2\n3\n4\n5\n6\n", RIG_OK)
+             || open_with_masks(second, valid, RIG_OK)
+             || check_masks(first, low) || check_masks(second, high)
+             || netrigctl_caps.has_get_func != 0;
+
+done:
+
+    if (first) { rig_cleanup(first); }
+
+    if (second) { rig_cleanup(second); }
+
+    return result;
 }
 
 static int test_locale_output(void)
@@ -466,7 +576,7 @@ static int test_client_parsing(void)
         }
     }
 
-    return 0;
+    return test_session_masks();
 }
 #else
 static int test_locale_output(void)

@@ -203,6 +203,38 @@ int rig_stream_net_udp_connect(struct rig_stream_net_session *sess,
             continue;
         }
 
+        /* Bind an ephemeral local port upfront so getsockname() always yields
+         * a concrete port for self-wakeup on close (and so Winsock select()
+         * never sees an unbound socket on an idle TX stream). */
+        if (rp->ai_family == AF_INET)
+        {
+            struct sockaddr_in local4;
+            memset(&local4, 0, sizeof(local4));
+            local4.sin_family = AF_INET;
+            local4.sin_addr.s_addr = htonl(INADDR_ANY);
+            local4.sin_port = 0;
+
+            if (bind(sock, (struct sockaddr *)&local4, sizeof(local4)) != 0)
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: ephemeral IPv4 bind failed: %s\n",
+                          __func__, strerror(errno));
+            }
+        }
+        else if (rp->ai_family == AF_INET6)
+        {
+            struct sockaddr_in6 local6;
+            memset(&local6, 0, sizeof(local6));
+            local6.sin6_family = AF_INET6;
+            local6.sin6_addr = in6addr_any;
+            local6.sin6_port = 0;
+
+            if (bind(sock, (struct sockaddr *)&local6, sizeof(local6)) != 0)
+            {
+                rig_debug(RIG_DEBUG_WARN, "%s: ephemeral IPv6 bind failed: %s\n",
+                          __func__, strerror(errno));
+            }
+        }
+
         /* Store the server address for sendto() */
         memcpy(&sess->server_addr, rp->ai_addr, rp->ai_addrlen);
         sess->server_addr_len = rp->ai_addrlen;
@@ -348,6 +380,51 @@ static int wait_readable(int sock, int timeout_ms)
 }
 
 
+static int unpack_server_packet(const struct rig_stream_net_session *sess,
+                                const struct rig_stream *stream,
+                                const unsigned char *pkt, size_t n,
+                                struct rig_stream_packet_header *hdr)
+{
+    if (stream_packet_header_unpack(pkt, n, hdr) != 0
+            || !stream_packet_valid(hdr, n, stream->type, STREAM_FROM_SERVER))
+    {
+        return -1;
+    }
+
+    if (hdr->stream_id != (uint16_t)sess->remote_stream_id)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unexpected stream_id %d (expected %d)\n",
+                  __func__, hdr->stream_id, sess->remote_stream_id);
+        return -1;
+    }
+
+    if (hdr->subscribe_token != sess->subscribe_token)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: token mismatch on stream %d\n",
+                  __func__, hdr->stream_id);
+        return -1;
+    }
+
+    /* When the server advertised a source discriminator, the identity is the
+     * (source_id, stream_id) pair: drop frames bearing a different source_id
+     * so a second server sharing the stream_id namespace cannot be confused
+     * for this one. */
+    if (sess->remote_source_id != 0
+            && hdr->source_id != (uint16_t)sess->remote_source_id)
+    {
+        rig_debug(RIG_DEBUG_WARN,
+                  "%s: unexpected source_id %u (expected %d) on stream %d\n",
+                  __func__, hdr->source_id, sess->remote_source_id,
+                  hdr->stream_id);
+        return -1;
+    }
+
+    return 0;
+}
+
+
 int rig_stream_net_subscribe(struct rig_stream_net_session *sess,
                              struct rig_stream *stream, int timeout_ms)
 {
@@ -400,9 +477,9 @@ int rig_stream_net_subscribe(struct rig_stream_net_session *sess,
                  * short or malformed datagram — is discarded rather than
                  * treated as a failed handshake. */
                 if (n >= RIG_STREAM_HEADER_SIZE
-                        && stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0
-                        && (hdr.control & RIG_STREAM_CTRL_SUBSCRIBE_ACK)
-                        && hdr.stream_id == (uint16_t)sess->remote_stream_id)
+                        && unpack_server_packet(sess, stream, buf, (size_t)n,
+                                                &hdr) == 0
+                        && hdr.control == RIG_STREAM_CTRL_SUBSCRIBE_ACK)
                 {
                     return 0;
                 }
@@ -486,7 +563,10 @@ int rig_stream_net_send_data(struct rig_stream_net_session *sess,
         stream_time_block_pack(&blk, pkt + RIG_STREAM_HEADER_SIZE);
     }
 
-    memcpy(pkt + RIG_STREAM_HEADER_SIZE + block, data, len);
+    if (len > 0)
+    {
+        memcpy(pkt + RIG_STREAM_HEADER_SIZE + block, data, len);
+    }
 
     size_t total = RIG_STREAM_HEADER_SIZE + block + len;
     ssize_t sent = sendto(sess->udp_sock, (const char *)pkt, total, 0,
@@ -594,14 +674,6 @@ static int handle_write_status_frame(struct rig_stream_net_session *sess,
                                      const unsigned char *pkt,
                                      const struct rig_stream_packet_header *hdr)
 {
-    if (!stream_type_is_tx(stream->type))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: WRITE_STATUS on non-TX stream %d dropped\n",
-                  __func__, hdr->stream_id);
-        return 0;
-    }
-
     struct rig_stream_write_status st;
 
     if (hdr->payload_len >= RIG_STREAM_WRITE_STATUS_WIRE_SIZE
@@ -652,14 +724,6 @@ static int handle_data_frame(struct rig_stream_net_session *sess,
                              const unsigned char *pkt,
                              const struct rig_stream_packet_header *hdr)
 {
-    if (!stream_ctrl_time_valid(hdr->control))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: dropping packet with invalid TIME combination\n",
-                  __func__);
-        return -1;
-    }
-
     /* The server has reported this stream's source dead: a datagram still in
      * flight is neither data nor loss, and must not let a later read succeed
      * after the application has seen -RIG_EIO. */
@@ -723,56 +787,10 @@ int rig_stream_net_process_packet(struct rig_stream_net_session *sess,
                                   struct rig_stream *stream,
                                   const unsigned char *pkt, size_t n)
 {
-    if (n < RIG_STREAM_HEADER_SIZE)
-    {
-        return -1;
-    }
-
     struct rig_stream_packet_header hdr;
 
-    if (stream_packet_header_unpack(pkt, n, &hdr) != 0)
+    if (unpack_server_packet(sess, stream, pkt, n, &hdr) != 0)
     {
-        return -1;
-    }
-
-    /* Reject frames whose claimed payload exceeds the bytes received, so
-     * payload reads (metadata or data) stay within the datagram. */
-    if (hdr.payload_len > (uint16_t)(n - RIG_STREAM_HEADER_SIZE))
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: payload_len %u exceeds %zd received body bytes\n",
-                  __func__, hdr.payload_len,
-                  (ssize_t)(n - RIG_STREAM_HEADER_SIZE));
-        return -1;
-    }
-
-    if (hdr.stream_id != (uint16_t)sess->remote_stream_id)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: unexpected stream_id %d (expected %d)\n",
-                  __func__, hdr.stream_id, sess->remote_stream_id);
-        return -1;
-    }
-
-    if (hdr.subscribe_token != sess->subscribe_token)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: token mismatch on stream %d\n",
-                  __func__, hdr.stream_id);
-        return -1;
-    }
-
-    /* When the server advertised a source discriminator, the identity is the
-     * (source_id, stream_id) pair: drop frames bearing a different source_id
-     * so a second server sharing the stream_id namespace cannot be confused
-     * for this one. */
-    if (sess->remote_source_id != 0
-            && hdr.source_id != (uint16_t)sess->remote_source_id)
-    {
-        rig_debug(RIG_DEBUG_WARN,
-                  "%s: unexpected source_id %u (expected %d) on stream %d\n",
-                  __func__, hdr.source_id, sess->remote_source_id,
-                  hdr.stream_id);
         return -1;
     }
 
@@ -841,6 +859,68 @@ static void maybe_keepalive(struct rig_stream_net_session *sess,
 }
 
 
+void rig_stream_net_wake_rx(struct rig_stream_net_session *sess)
+{
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    unsigned char wake = 0;
+
+    if (sess == NULL)
+    {
+        return;
+    }
+
+    sess->rx_running = 0;
+
+    if (sess->udp_sock < 0)
+    {
+        return;
+    }
+
+    memset(&local, 0, sizeof(local));
+
+    if (getsockname(sess->udp_sock, (struct sockaddr *)&local, &local_len) != 0)
+    {
+        return;
+    }
+
+    if (local.ss_family == AF_INET)
+    {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&local;
+
+        if (a4->sin_port == 0)
+        {
+            return;
+        }
+
+        if (a4->sin_addr.s_addr == htonl(INADDR_ANY))
+        {
+            a4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+
+        (void)sendto(sess->udp_sock, (const char *)&wake, 1, 0,
+                     (struct sockaddr *)a4, sizeof(*a4));
+    }
+    else if (local.ss_family == AF_INET6)
+    {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&local;
+
+        if (a6->sin6_port == 0)
+        {
+            return;
+        }
+
+        if (IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr))
+        {
+            a6->sin6_addr = in6addr_loopback;
+        }
+
+        (void)sendto(sess->udp_sock, (const char *)&wake, 1, 0,
+                     (struct sockaddr *)a6, sizeof(*a6));
+    }
+}
+
+
 void *rig_stream_net_rx_thread(void *arg)
 {
     struct rig_stream *stream = (struct rig_stream *)arg;
@@ -851,7 +931,16 @@ void *rig_stream_net_rx_thread(void *arg)
 
     while (sess->rx_running)
     {
-        if (wait_readable(sess->udp_sock, 1000) <= 0)
+        int ready = wait_readable(sess->udp_sock, 1000);
+
+        /* Check stop flag before recv_from_server() so a self-wakeup datagram
+         * exits immediately without triggering a bad-source warning. */
+        if (!sess->rx_running)
+        {
+            break;
+        }
+
+        if (ready <= 0)
         {
             /* Timeout or error — check keepalive */
             maybe_keepalive(sess, stream);

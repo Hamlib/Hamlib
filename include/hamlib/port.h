@@ -24,6 +24,7 @@
 #ifndef _HL_PORT_H
 #define _HL_PORT_H 1
 
+#include <hamlib/rig.h>
 
 __BEGIN_DECLS
 

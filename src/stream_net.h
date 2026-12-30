@@ -130,6 +130,11 @@ int rig_stream_net_send_ping(struct rig_stream_net_session *sess,
  * arg is a pointer to struct rig_stream. */
 void *rig_stream_net_rx_thread(void *arg);
 
+/* Stop the RX receiver thread and wake it out of wait_readable() via a
+ * self-addressed loopback datagram so pthread_join() does not wait for the
+ * 1-second select() timeout. Safe on both POSIX and Winsock. */
+void rig_stream_net_wake_rx(struct rig_stream_net_session *sess);
+
 /* Process one received UDP packet (pkt, n bytes): validate the header,
  * route control/metadata/data frames, run seq/timestamp loss accounting,
  * and write samples to the ring buffer. Performs no socket I/O, so it is

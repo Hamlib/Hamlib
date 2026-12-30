@@ -12,7 +12,9 @@
         [LVL_STRENGTH]      = { .min = { .i = 0 },     .max = { .i = 60 },   .step = { .i = 0 } },
         [LVL_NB]            = { .min = { .f = 0 },     .max = { .f = 10 },   .step = { .f = 1 } },
         /* levels with WPM units */
+#if !defined(NO_LVL_KEYSPD)
         [LVL_KEYSPD]        = { .min = { .i = 8 },     .max = { .i = 50 },   .step = { .i = 1 } },
+#endif
         /* levels with Hz units */
 #if !defined(NO_LVL_CWPITCH)
         [LVL_CWPITCH]       = { .min = { .i = 300 },   .max = { .i = 800 }, .step = { .i = 10 } },

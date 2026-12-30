@@ -50,9 +50,10 @@ TEST_LIST =
 #else
 
 #include <hamlib/rig.h>
+#include <hamlib/rig_state.h>
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
-#include "../src/stream.h"
+#include "stream_fixture.h"
 #include "../src/stream_net.h"
 #include "../src/iofunc.h"
 #include "../src/stream_proto.h"
@@ -66,6 +67,8 @@ TEST_LIST =
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <time.h>
+#include "rigctld_loopback.h"
 
 
 /* --- Subprocess rigctld management --- */
@@ -84,41 +87,6 @@ struct rigctld_proc
     void *after_fork_data;
     char log_path[64];
 };
-
-
-/* Find an available TCP port by binding to port 0. */
-static int find_free_port(void)
-{
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    socklen_t addrlen = sizeof(addr);
-
-    if (sock < 0)
-    {
-        return -1;
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-    {
-        close(sock);
-        return -1;
-    }
-
-    if (getsockname(sock, (struct sockaddr *)&addr, &addrlen) < 0)
-    {
-        close(sock);
-        return -1;
-    }
-
-    int port = ntohs(addr.sin_port);
-    close(sock);
-    return port;
-}
 
 
 struct tcp_pause_proxy
@@ -748,64 +716,6 @@ static void tcp_pause_proxy_destroy(struct tcp_pause_proxy *proxy)
 }
 
 
-/* Wait until rigctld is accepting TCP connections. */
-static int wait_for_rigctld(int port, int timeout_ms)
-{
-    int elapsed = 0;
-
-    while (elapsed < timeout_ms)
-    {
-        int sock = socket(AF_INET, SOCK_STREAM, 0);
-        struct sockaddr_in addr;
-
-        if (sock < 0)
-        {
-            return -1;
-        }
-
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-
-        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0)
-        {
-            close(sock);
-            return 0;
-        }
-
-        close(sock);
-        usleep(50000);  /* 50ms */
-        elapsed += 50;
-    }
-
-    return -1;
-}
-
-
-/* Find the rigctld binary — check build tree first, then PATH. */
-static const char *find_rigctld(void)
-{
-    if (access("../tests/rigctld", X_OK) == 0)
-    {
-        return "../tests/rigctld";
-    }
-
-    if (access("./tests/rigctld", X_OK) == 0)
-    {
-        return "./tests/rigctld";
-    }
-
-    /* Try absolute path from build directory */
-    if (access("tests/rigctld", X_OK) == 0)
-    {
-        return "tests/rigctld";
-    }
-
-    return "rigctld";  /* Fallback to PATH */
-}
-
-
 /* Start rigctld; source_id_opt, when non-NULL, is passed as
  * --stream-source-id. A proc->port already > 0 is reused (daemon restart on
  * the same port), otherwise a free port is picked. set_conf_opt, when
@@ -1132,8 +1042,8 @@ static RIG *open_netrigctl(int port)
     /* A freshly spawned rigctld can stall for hundreds of ms on a loaded
      * CI runner between accepting the TCP connection and serving it, which
      * makes a single rig_open attempt time out and fail the whole test.
-     * Retry a few times before declaring the daemon unusable. */
-    for (int attempt = 0; attempt < 3; attempt++)
+     * Retry for several seconds before declaring the daemon unusable. */
+    for (int attempt = 0; attempt < 20; attempt++)
     {
         RIG *rig;
         char pathname[64];
@@ -1175,6 +1085,27 @@ static RIG *open_netrigctl(int port)
     }
 
     return NULL;
+}
+
+
+static int start_ready_rigctld(struct rigctld_proc *proc)
+{
+    if (start_rigctld(proc) < 0)
+    {
+        return -1;
+    }
+
+    RIG *rig = open_netrigctl(proc->port);
+
+    if (!rig)
+    {
+        stop_rigctld(proc);
+        return -1;
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    return 0;
 }
 
 
@@ -1239,6 +1170,50 @@ static int raw_control_command(int sock, const char *command, char *response,
 /* --- Tests --- */
 
 
+void test_immediate_disconnect_preserves_daemon(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    for (int attempt = 0; attempt < 16; attempt++)
+    {
+        int sock = raw_control_connect(proc.port);
+
+        if (!TEST_CHECK_(sock >= 0, "could not connect to rigctld"))
+        {
+            break;
+        }
+
+        shutdown(sock, SHUT_RDWR);
+        close(sock);
+
+        if (!TEST_CHECK_(rigctld_alive(&proc),
+                         "rigctld exited after disconnect"))
+        {
+            break;
+        }
+    }
+
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_CHECK(rig != NULL);
+
+    if (rig)
+    {
+        TEST_CHECK_(rig_stream_caps_count(rig) > 0,
+                    "next client did not receive stream capabilities");
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    stop_rigctld(&proc);
+}
+
+
 /* Startup capability probes must remain usable before authentication without
  * consuming the failure budget or closing the model-2 client connection. */
 void test_password_startup_and_stream_caps(void)
@@ -1254,7 +1229,7 @@ void test_password_startup_and_stream_caps(void)
     int preauth_commands;
     int ret;
 
-    if (start_rigctld(&upstream) < 0)
+    if (start_ready_rigctld(&upstream) < 0)
     {
         TEST_CHECK_(0, "could not start upstream rigctld");
         return;
@@ -1283,6 +1258,17 @@ void test_password_startup_and_stream_caps(void)
         return;
     }
 
+    /* Complete frontend startup before measuring pre-authentication traffic. */
+    rig = open_netrigctl(frontend.port);
+    TEST_CHECK(rig != NULL);
+
+    if (!rig)
+    {
+        goto cleanup;
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
     baseline_commands = tcp_pause_proxy_value(&proxy, &proxy.commands_seen);
     rig = open_netrigctl(frontend.port);
     TEST_CHECK(rig != NULL);
@@ -1362,7 +1348,7 @@ static void check_connection_power_refresh(int use_password)
     int raw_sock = -1;
     int ret;
 
-    if (start_rigctld(&upstream) < 0)
+    if (start_ready_rigctld(&upstream) < 0)
     {
         TEST_CHECK_(0, "could not start upstream rigctld");
         return;
@@ -1934,8 +1920,14 @@ void test_close_response_and_cleanup(void)
     rig_stream_t *stream = NULL;
     TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_stream_caps_count(rig) == 4);
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     rig_stream_config_free(cfg);
-    rig_close(rig);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(STATE(rig)->stream_state == NULL);
     rig_cleanup(rig);
     stop_rigctld(&proc);
 }
@@ -2069,7 +2061,13 @@ void test_write_tx_multi(void)
         half_frame[i] = (int16_t)(i & 0x7FFF);
     }
 
-    size_t written = 0;
+    size_t written = sizeof(half_frame);
+    ret = rig_stream_write(rig, stream, half_frame, 3, &written, 1000, NULL);
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 3);
+    TEST_CHECK(sess->tx_timestamp == 1440);
+
     ret = rig_stream_write(rig, stream, half_frame, sizeof(half_frame),
                            &written, 1000, NULL);
     TEST_CHECK(ret == RIG_OK);
@@ -2077,12 +2075,31 @@ void test_write_tx_multi(void)
     TEST_MSG("half frame: written=%zu, expected %zu",
              written, sizeof(half_frame));
 
-    /* After 4th write: seq=4, timestamp=1440+240=1680 */
+    /* After the fourth accepted write: seq=4, timestamp=1440+240=1680 */
     TEST_CHECK(sess->tx_seq == 4);
     TEST_MSG("tx_seq: got %u, expected 4", sess->tx_seq);
     TEST_CHECK(sess->tx_timestamp == 1680);
     TEST_MSG("tx_timestamp: got %llu, expected 1680",
              (unsigned long long)sess->tx_timestamp);
+
+    /* A muted end forwards just the marker for an already started burst. */
+    struct rig_stream_write_info info = { .flags = RIG_STREAM_TIME_FLAG_SOB };
+    TEST_ASSERT(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                 &info) == RIG_OK);
+    TEST_ASSERT(written == 2);
+    TEST_ASSERT(rig_stream_mute(rig, stream) == RIG_OK);
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                &info) == RIG_OK);
+    TEST_CHECK(written == 2);
+    TEST_CHECK(sess->tx_seq == 6);
+    TEST_CHECK(sess->tx_timestamp == 1681);
+    info.flags |= RIG_STREAM_TIME_FLAG_SOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 2, &written, 0,
+                                &info) == RIG_OK);
+    TEST_CHECK(written == 2);
+    TEST_CHECK(sess->tx_seq == 6);
+    TEST_CHECK(sess->tx_timestamp == 1681);
 
     ret = rig_stream_close(rig, stream);
     TEST_CHECK(ret == RIG_OK);
@@ -2092,6 +2109,63 @@ void test_write_tx_multi(void)
     stop_rigctld(&proc);
 }
 
+
+static void test_stream_mtu(void)
+{
+    struct rigctld_proc proc = { 0 };
+    TEST_ASSERT(start_rigctld(&proc) == 0);
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_config cfg = { 0 };
+    cfg.struct_size = sizeof(cfg);
+    cfg.format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg.sample_rate = 48000;
+    cfg.require_native = RIG_STREAM_CONV_ALL;
+    const struct
+    {
+        uint32_t mtu;
+        int channels;
+        int payload;
+    } cases[] =
+    {
+        { 0, 1, 1420 }, { 576, 1, 496 }, { 1500, 2, 1416 },
+        { UINT32_MAX, 1, 9136 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        cfg.mtu = cases[i].mtu;
+        cfg.channels = cases[i].channels;
+
+        for (int tx = 0; tx <= 1; ++tx)
+        {
+            cfg.type = tx ? RIG_STREAM_TYPE_AUDIO_TX : RIG_STREAM_TYPE_AUDIO_RX;
+            TEST_CASE_("mtu %u, tx %d", cfg.mtu, tx);
+            rig_stream_t *stream = NULL;
+            TEST_ASSERT(rig_stream_open(rig, &cfg, &stream) == RIG_OK);
+            TEST_CHECK(rig_stream_get_max_payload(stream) == cases[i].payload);
+
+            if (tx && cfg.mtu == 576)
+            {
+                struct rig_stream_net_session *session = stream->backend_priv;
+                float samples[125] = { 0 };
+                size_t written;
+                TEST_ASSERT(rig_stream_write(rig, stream, samples,
+                                             sizeof(samples), &written, 0,
+                                             NULL) == RIG_OK);
+                TEST_CHECK(written == sizeof(samples));
+                TEST_CHECK(session->tx_seq == 2);
+                TEST_CHECK(session->tx_timestamp == 125);
+            }
+
+            TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+        }
+    }
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
 
 /* Open an AUDIO_TX stream of 48 kHz float through rigctld. */
 static rig_stream_t *open_tx_f32(RIG *rig, int channels)
@@ -2143,9 +2217,18 @@ void test_write_tx_larger_than_payload(void)
                  sizeof(samples));
     unsigned expect_seq = (unsigned)((sizeof(samples) + budget - 1) / budget);
 
-    size_t written = 0;
-    int ret = rig_stream_write(rig, stream, samples, sizeof(samples), &written,
+    /* A missing stereo channel must reject even the first full datagram. */
+    size_t written = sizeof(samples);
+    int ret = rig_stream_write(rig, stream, samples,
+                               sizeof(samples) - sizeof(float), &written,
                                1000, NULL);
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 0);
+    TEST_CHECK(sess->tx_timestamp == 0);
+
+    ret = rig_stream_write(rig, stream, samples, sizeof(samples), &written,
+                           1000, NULL);
     TEST_CHECK_(ret == RIG_OK, "rig_stream_write returned %d", ret);
     TEST_CHECK_(written == sizeof(samples), "written=%zu, expected %zu",
                 written, sizeof(samples));
@@ -2179,15 +2262,31 @@ void test_tx_timed_burst_split_keeps_target(void)
     rig_stream_t *stream = open_tx_f32(rig, 2);
     TEST_ASSERT(stream != NULL);
 
+    struct rig_stream_net_session *sess = stream->backend_priv;
+    TEST_ASSERT(sess != NULL);
+    TEST_ASSERT(stream->tx_horizon_ms == 30000);
+    float samples[960 * 2] = { 0 };
+    size_t written = 1;
     struct rig_stream_write_info winfo;
     memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_DISCONTINUITY;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
+                                &written, 1000, &winfo) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+
+    /* Reject the entire 3,200-byte burst before sending its first packet. */
     winfo.time_valid = 1;
+    winfo.seconds = (int64_t)time(NULL) + 60;
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 400 * 2 * sizeof(float),
+                                &written, 1000, &winfo) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == 0);
+    TEST_CHECK(sess->tx_timestamp == 0);
+    TEST_CHECK(!stream->tx_burst_open);
+
     winfo.seconds = (int64_t)time(NULL) - 2;
     winfo.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
-
-    float samples[960 * 2];
-    memset(samples, 0, sizeof(samples));
-    size_t written = 0;
     TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
                                 &written, 1000, &winfo) == RIG_OK);
     TEST_CHECK_(written == sizeof(samples), "written=%zu", written);
@@ -2203,6 +2302,83 @@ void test_tx_timed_burst_split_keeps_target(void)
         TEST_CHECK_(ev.event == RIG_STREAM_WRITE_EVENT_LATE,
                     "event=%u (expected LATE)", ev.event);
     }
+
+    rig_stream_close(rig, stream);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
+/* A zero-length PCM write carrying EOB through netrigctl must emit a UDP
+ * marker datagram and release PTT on the server; a zero-length write without
+ * burst flags sends nothing. */
+void test_tx_zero_length_eob_sends_marker(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_netrigctl(proc.port);
+    TEST_ASSERT(rig != NULL);
+
+    rig_stream_t *stream = open_tx_f32(rig, 1);
+    TEST_ASSERT(stream != NULL);
+
+    struct rig_stream_net_session *sess =
+        (struct rig_stream_net_session *)stream->backend_priv;
+    TEST_ASSERT(sess != NULL);
+
+    float samples[480];
+    memset(samples, 0, sizeof(samples));
+    size_t written = 0;
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, stream, samples, sizeof(samples),
+                                 &written, 1000, &winfo) == RIG_OK);
+    TEST_ASSERT(written == sizeof(samples));
+
+    ptt_t ptt = RIG_PTT_OFF;
+
+    for (int i = 0; i < 100 && ptt == RIG_PTT_OFF; i++)
+    {
+        usleep(20000);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_CHECK_(ptt != RIG_PTT_OFF, "PTT never keyed after SOB");
+
+    /* Zero-length write without flags sends no datagram. */
+    uint32_t seq_before = sess->tx_seq;
+    uint64_t ts_before = sess->tx_timestamp;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 0, &written,
+                                1000, NULL) == RIG_OK);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(sess->tx_seq == seq_before);
+    TEST_CHECK(sess->tx_timestamp == ts_before);
+
+    /* Zero-length PCM write with EOB emits one marker datagram and releases PTT. */
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_CHECK(rig_stream_write(rig, stream, samples, 0, &written,
+                                1000, &winfo) == RIG_OK);
+    TEST_CHECK(written == 0);
+    TEST_CHECK_(sess->tx_seq == seq_before + 1,
+                "tx_seq=%u, expected %u after zero-length EOB",
+                sess->tx_seq, seq_before + 1);
+    TEST_CHECK(sess->tx_timestamp == ts_before);
+
+    for (int i = 0; i < 100 && ptt != RIG_PTT_OFF; i++)
+    {
+        usleep(20000);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_CHECK_(ptt == RIG_PTT_OFF, "PTT did not release after zero-length EOB");
 
     rig_stream_close(rig, stream);
     rig_close(rig);
@@ -2284,6 +2460,7 @@ void test_tx_write_status_e2e(void)
 void test_tx_underrun_e2e(void)
 {
     struct rigctld_proc proc = {0};
+    proc.trace = 1;
 
     if (start_rigctld(&proc) < 0)
     {
@@ -2308,20 +2485,47 @@ void test_tx_underrun_e2e(void)
     int16_t samples[480];
     memset(samples, 0, sizeof(samples));
     size_t written = 0;
-    TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples),
-                                &written, 1000, NULL) == RIG_OK);
+    int write_rc = rig_stream_write(rig, stream, samples, sizeof(samples),
+                                    &written, 1000, NULL);
+    TEST_CHECK_(write_rc == RIG_OK && written == sizeof(samples),
+                "write rc=%d, sent %zu of %zu bytes", write_rc, written,
+                sizeof(samples));
 
     int got_underrun = 0;
+    int wait_rc = RIG_OK;
+    int events = 0;
+    unsigned int last_event = 0;
+    unsigned int last_flags = 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 5;
 
-    for (int i = 0; i < 6 && !got_underrun; i++)
+    while (!got_underrun)
     {
         struct rig_stream_write_status ev;
-        memset(&ev, 0, sizeof(ev));
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remaining_ms = (deadline.tv_sec - now.tv_sec) * 1000
+                            + (deadline.tv_nsec - now.tv_nsec) / 1000000;
 
-        if (rig_stream_wait_write_status(rig, stream, &ev, 700) != RIG_OK)
+        if (remaining_ms <= 0)
         {
-            continue;
+            wait_rc = -RIG_ETIMEOUT;
+            break;
         }
+
+        memset(&ev, 0, sizeof(ev));
+        wait_rc = rig_stream_wait_write_status(rig, stream, &ev,
+                                               (int)remaining_ms);
+
+        if (wait_rc != RIG_OK)
+        {
+            break;
+        }
+
+        events++;
+        last_event = ev.event;
+        last_flags = ev.flags;
 
         if (ev.event == RIG_STREAM_WRITE_EVENT_UNDERRUN)
         {
@@ -2331,7 +2535,27 @@ void test_tx_underrun_e2e(void)
         }
     }
 
-    TEST_CHECK_(got_underrun, "no UNDERRUN event arrived over the wire");
+    if (!got_underrun)
+    {
+        struct rig_stream_stats stats;
+        int stats_rc = rig_stream_get_stats(rig, stream, &stats);
+
+        TEST_CHECK_(0, "no UNDERRUN: write rc=%d bytes=%zu/%zu, "
+                       "wait rc=%d, events=%d last=%u flags=0x%x",
+                    write_rc, written, sizeof(samples), wait_rc, events,
+                    last_event, last_flags);
+
+        if (stats_rc == RIG_OK)
+        {
+            TEST_MSG("client stats: remote_underruns=%u events_dropped=%u "
+                     "link_loss=%u fail_reason=%u", stats.remote_underruns,
+                     stats.write_events_dropped, stats.link_loss, stats.fail_reason);
+        }
+        else
+        {
+            TEST_MSG("client stats unavailable: rc=%d", stats_rc);
+        }
+    }
 
     rig_stream_close(rig, stream);
     rig_close(rig);
@@ -3637,6 +3861,46 @@ void test_rx_real_gap_counts_link_loss(void)
     stream_ringbuf_destroy(&s.ringbuf);
 }
 
+static void test_rx_invalid_controls(void)
+{
+    static const uint16_t controls[] =
+    {
+        0x0100, 0x8000 | RIG_STREAM_CTRL_TIME,
+        RIG_STREAM_CTRL_METADATA | RIG_STREAM_CTRL_TIME,
+        RIG_STREAM_CTRL_PING, RIG_STREAM_CTRL_SUBSCRIBE,
+        RIG_STREAM_CTRL_WRITE_STATUS
+    };
+    struct rig_stream s;
+    struct rig_stream_net_session sess;
+    unsigned char buf[256];
+    wb_setup(&s, &sess);
+    size_t n = wb_data(buf, 0, 0, 10, &sess);
+    TEST_ASSERT(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+
+    n = wb_meta(buf, 17, 100, &sess);
+    struct rig_stream_packet_header hdr;
+    TEST_ASSERT(stream_packet_header_unpack(buf, n, &hdr) == 0);
+
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
+    {
+        TEST_CASE_("control 0x%04x", controls[i]);
+        hdr.control = controls[i];
+        stream_packet_header_pack(&hdr, buf);
+        TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == -1);
+        TEST_CHECK(sess.rx_expected_seq == 1);
+        TEST_CHECK(sess.rx_expected_timestamp == 10);
+        TEST_CHECK(!s.last_metadata.field_mask);
+        TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 20);
+    }
+
+    n = wb_data(buf, 1, 10, 10, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    TEST_CHECK(s.link_loss == 0);
+    TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 40);
+    stream_write_event_destroy(&s);
+    stream_ringbuf_destroy(&s.ringbuf);
+}
+
 /* A reserved ERROR frame must be dropped, never written as sample data,
  * and must not disturb seq accounting. */
 void test_rx_error_frame_dropped(void)
@@ -3772,23 +4036,21 @@ void test_rx_write_status_frame(void)
     s.type = RIG_STREAM_TYPE_AUDIO_TX;   /* write-status events are TX-only */
 
     TEST_ASSERT(rig != NULL);
+    attach_test_stream(rig, &s);
 
     unsigned char buf[256];
 
-    rig_stream_net_process_packet(&sess, &s, buf, wb_data(buf, 0, 0, 10, &sess));
-    size_t avail_before = stream_ringbuf_available(&s.ringbuf);
-
-    TEST_CHECK(rig_stream_net_process_packet(&sess, &s,
-               buf, wb_write_status(buf, 1, RIG_STREAM_WRITE_EVENT_OVERRUN,
-                                    4242, &sess)) == 0);
-
-    rig_stream_net_process_packet(&sess, &s, buf, wb_data(buf, 2, 10, 10, &sess));
-
-    /* No false link loss; the status frame wrote nothing to the ring. */
-    TEST_CHECK_(s.link_loss == 0, "link_loss=%u (expected 0)", s.link_loss);
-    TEST_CHECK_(stream_ringbuf_available(&s.ringbuf) == avail_before + 20,
-                "avail=%zu (expected %zu)",
-                stream_ringbuf_available(&s.ringbuf), avail_before + 20);
+    size_t n = wb_write_status(buf, 1, RIG_STREAM_WRITE_EVENT_OVERRUN,
+                               4242, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    n = wb_data(buf, 7, 4242, 10, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == -1);
+    TEST_CHECK(sess.rx_expected_seq == 2);
+    n = wb_write_status(buf, 2, RIG_STREAM_WRITE_EVENT_UNDERRUN, 4242, &sess);
+    TEST_CHECK(rig_stream_net_process_packet(&sess, &s, buf, n) == 0);
+    TEST_CHECK(sess.rx_expected_seq == 3);
+    TEST_CHECK(s.link_loss == 0);
+    TEST_CHECK(stream_ringbuf_available(&s.ringbuf) == 0);
 
     /* Remote overrun surfaces through the remote_* stat and the event API. */
     TEST_CHECK_(s.remote_overruns == 1, "remote_overruns=%u", s.remote_overruns);
@@ -3799,8 +4061,11 @@ void test_rx_write_status_frame(void)
     TEST_CHECK(out.event == RIG_STREAM_WRITE_EVENT_OVERRUN);
     TEST_CHECK(out.sample_index == 4242);
     TEST_CHECK(out.flags & RIG_STREAM_WRITE_STATUS_REMOTE);
+    TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == RIG_OK);
+    TEST_CHECK(out.event == RIG_STREAM_WRITE_EVENT_UNDERRUN);
     TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == -RIG_ETIMEOUT);
 
+    detach_test_stream(rig, &s);
     stream_write_event_destroy(&s);
     stream_ringbuf_destroy(&s.ringbuf);
     rig_cleanup(rig);
@@ -3817,6 +4082,7 @@ struct sub_server
     int port;
     int drop_first;         /* answer nothing to the first SUBSCRIBE */
     int pong_before_ack;    /* emit a PONG ahead of the ACK */
+    int invalid_first_ack;
     HAMLIB_ATOMIC int subscribes_seen;   /* the server thread writes it */
     HAMLIB_ATOMIC int stop;
     pthread_t thread;
@@ -3877,6 +4143,12 @@ static void *sub_server_thread(void *arg)
         stream_control_header_init(&rhdr, hdr.type, hdr.stream_id,
                                    hdr.subscribe_token,
                                    RIG_STREAM_CTRL_SUBSCRIBE_ACK);
+
+        if (srv->invalid_first_ack && srv->subscribes_seen == 1)
+        {
+            rhdr.control |= 0x0100;
+        }
+
         stream_packet_header_pack(&rhdr, reply);
         sendto(srv->sock, reply, sizeof(reply), 0,
                (struct sockaddr *)&from, from_len);
@@ -4004,6 +4276,21 @@ void test_subscribe_retransmits_after_loss(void)
 }
 
 
+static void test_subscribe_ignores_invalid_ack(void)
+{
+    struct sub_server srv = { .invalid_first_ack = 1 };
+    struct rig_stream s;
+    struct rig_stream_net_session sess;
+    TEST_ASSERT(sub_server_start(&srv) == 0);
+    TEST_ASSERT(sub_session_init(&s, &sess, srv.port) == 0);
+
+    TEST_CHECK(rig_stream_net_subscribe(&sess, &s, 3000) == 0);
+    TEST_CHECK(srv.subscribes_seen >= 2);
+
+    sub_session_cleanup(&s, &sess);
+    sub_server_stop(&srv);
+}
+
 /* An unrelated control frame arriving before the ACK must be discarded, not
  * taken as a failed handshake. */
 void test_subscribe_ignores_non_ack_first(void)
@@ -4099,13 +4386,13 @@ static int query_source_id_once(int port)
 
 
 /* A daemon that has only just begun listening may leave the first connection
- * unanswered on a busy machine, so allow the query a few attempts before
+ * unanswered on a busy machine, so allow the query several seconds before
  * reporting the ID as unavailable. */
 static int query_source_id_raw(int port)
 {
     int attempt;
 
-    for (attempt = 0; attempt < 3; attempt++)
+    for (attempt = 0; attempt < 20; attempt++)
     {
         int source_id = query_source_id_once(port);
 
@@ -4114,7 +4401,7 @@ static int query_source_id_raw(int port)
             return source_id;
         }
 
-        usleep(100000);  /* 100ms */
+        usleep(250000);
     }
 
     return -1;
@@ -4359,14 +4646,14 @@ fail:
 
 static int raw_stream_open(int port, struct raw_stream_connection *conn)
 {
-    for (int attempt = 0; attempt < 3; attempt++)
+    for (int attempt = 0; attempt < 20; attempt++)
     {
         if (raw_stream_open_once(port, conn) == 0)
         {
             return 0;
         }
 
-        usleep(100000);
+        usleep(250000);
     }
 
     return -1;
@@ -4439,7 +4726,7 @@ void test_disconnect_stream_close_serialized(void)
     int parsed_commands;
     int n;
 
-    if (start_rigctld(&upstream) < 0)
+    if (start_ready_rigctld(&upstream) < 0)
     {
         TEST_CHECK_(0, "could not start upstream rigctld");
         return;
@@ -4621,9 +4908,636 @@ void test_stream_source_id_cli_and_derived(void)
 }
 
 
+/* --- A rigctld front that advertises its own tone lists ---
+ *
+ * Relays one client at a time to a rigctld, rewriting the ctcss_list and
+ * dcs_list lines of its dump_state reply, so that two handles can be opened
+ * against servers that advertise different tones.  Everything else passes
+ * through unchanged. */
+
+struct tone_front
+{
+    pthread_t thread;
+    int listen_sock;
+    int port;
+    int upstream_port;
+    const char *ctcss;      /* as dump_state prints them: "100.0 123.0" */
+    const char *dcs;        /* "23 25 26" */
+    int hide_get_freq;      /* report has_get_freq=0; atomic */
+    int vfo_ops_override;   /* positive: advertise mask, negative: omit; atomic */
+    const char *parm_gran_override; /* custom parm_gran= value when non-NULL */
+    int stop;
+};
+
+
+static int tone_front_stopped(struct tone_front *front)
+{
+    return __atomic_load_n(&front->stop, __ATOMIC_ACQUIRE);
+}
+
+
+static int tone_front_send_line(struct tone_front *front, int sock,
+                                const char *line, size_t len)
+{
+    char rewritten[3200];
+    int n = -1;
+
+    if (len > 11 && memcmp(line, "ctcss_list=", 11) == 0)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "ctcss_list=%s\n", front->ctcss);
+    }
+    else if (len > 9 && memcmp(line, "dcs_list=", 9) == 0)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "dcs_list=%s\n", front->dcs);
+    }
+    else if (len > 10 && memcmp(line, "parm_gran=", 10) == 0
+             && front->parm_gran_override != NULL)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "parm_gran=%s\n",
+                     front->parm_gran_override);
+    }
+    else if (len > 13 && memcmp(line, "has_get_freq=", 13) == 0
+             && __atomic_load_n(&front->hide_get_freq, __ATOMIC_ACQUIRE))
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "has_get_freq=0\n");
+    }
+    else if (len > 8 && memcmp(line, "vfo_ops=", 8) == 0)
+    {
+        int override = __atomic_load_n(&front->vfo_ops_override,
+                                       __ATOMIC_ACQUIRE);
+
+        if (override < 0)
+        {
+            return 0;
+        }
+
+        if (override > 0)
+        {
+            n = snprintf(rewritten, sizeof(rewritten), "vfo_ops=%d\n", override);
+        }
+    }
+
+    if (n < 0)
+    {
+        return proxy_send_all(sock, line, len);
+    }
+
+    return proxy_send_all(sock, rewritten, (size_t) n);
+}
+
+
+/* Sends the upstream bytes on to the client a line at a time; a partial
+ * line waits in *line until the rest arrives. */
+static int tone_front_relay_upstream(struct tone_front *front, int client_sock,
+                                     const char *chunk, size_t chunk_len,
+                                     char *line, size_t *line_len,
+                                     size_t line_cap)
+{
+    for (size_t i = 0; i < chunk_len; i++)
+    {
+        if (*line_len == line_cap)
+        {
+            return -1;
+        }
+
+        line[(*line_len)++] = chunk[i];
+
+        if (chunk[i] != '\n')
+        {
+            continue;
+        }
+
+        if (tone_front_send_line(front, client_sock, line, *line_len) < 0)
+        {
+            return -1;
+        }
+
+        *line_len = 0;
+    }
+
+    return 0;
+}
+
+
+static void tone_front_serve(struct tone_front *front, int client_sock)
+{
+    struct sockaddr_in upstream_addr;
+    char line[2048];
+    char chunk[4096];
+    size_t line_len = 0;
+    int upstream_sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (upstream_sock < 0)
+    {
+        return;
+    }
+
+    socket_disable_sigpipe(upstream_sock);
+    memset(&upstream_addr, 0, sizeof(upstream_addr));
+    upstream_addr.sin_family = AF_INET;
+    upstream_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    upstream_addr.sin_port = htons(front->upstream_port);
+
+    if (connect(upstream_sock, (struct sockaddr *)&upstream_addr,
+                sizeof(upstream_addr)) < 0)
+    {
+        close(upstream_sock);
+        return;
+    }
+
+    while (!tone_front_stopped(front))
+    {
+        fd_set readfds;
+        struct timeval tv = { 0, 50000 };
+        int maxfd = client_sock > upstream_sock ? client_sock : upstream_sock;
+        ssize_t n;
+
+        FD_ZERO(&readfds);
+        FD_SET(client_sock, &readfds);
+        FD_SET(upstream_sock, &readfds);
+
+        if (select(maxfd + 1, &readfds, NULL, NULL, &tv) <= 0)
+        {
+            continue;
+        }
+
+        if (FD_ISSET(client_sock, &readfds))
+        {
+            n = recv(client_sock, chunk, sizeof(chunk), 0);
+
+            if (n <= 0 || proxy_send_all(upstream_sock, chunk, (size_t) n) < 0)
+            {
+                break;
+            }
+        }
+
+        if (FD_ISSET(upstream_sock, &readfds))
+        {
+            n = recv(upstream_sock, chunk, sizeof(chunk), 0);
+
+            if (n <= 0 || tone_front_relay_upstream(front, client_sock, chunk,
+                    (size_t) n, line, &line_len,
+                    sizeof(line)) < 0)
+            {
+                break;
+            }
+        }
+    }
+
+    close(upstream_sock);
+}
+
+
+static void *tone_front_thread(void *arg)
+{
+    struct tone_front *front = arg;
+
+    while (!tone_front_stopped(front))
+    {
+        fd_set readfds;
+        struct timeval tv = { 0, 50000 };
+        int client_sock;
+
+        FD_ZERO(&readfds);
+        FD_SET(front->listen_sock, &readfds);
+
+        if (select(front->listen_sock + 1, &readfds, NULL, NULL, &tv) <= 0)
+        {
+            continue;
+        }
+
+        client_sock = accept(front->listen_sock, NULL, NULL);
+
+        if (client_sock < 0)
+        {
+            continue;
+        }
+
+        socket_disable_sigpipe(client_sock);
+        tone_front_serve(front, client_sock);
+        close(client_sock);
+    }
+
+    return NULL;
+}
+
+
+static int tone_front_start(struct tone_front *front, int upstream_port,
+                            const char *ctcss, const char *dcs)
+{
+    struct sockaddr_in addr;
+    socklen_t addrlen = sizeof(addr);
+
+    memset(front, 0, sizeof(*front));
+    front->upstream_port = upstream_port;
+    front->ctcss = ctcss;
+    front->dcs = dcs;
+    front->listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (front->listen_sock < 0)
+    {
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(front->listen_sock, (struct sockaddr *)&addr, sizeof(addr)) < 0
+            || getsockname(front->listen_sock, (struct sockaddr *)&addr,
+                           &addrlen) < 0
+            || listen(front->listen_sock, 4) < 0
+            || pthread_create(&front->thread, NULL, tone_front_thread, front) != 0)
+    {
+        close(front->listen_sock);
+        front->listen_sock = -1;
+        return -1;
+    }
+
+    front->port = ntohs(addr.sin_port);
+    return 0;
+}
+
+
+static void tone_front_stop(struct tone_front *front)
+{
+    if (front->listen_sock < 0)
+    {
+        return;
+    }
+
+    __atomic_store_n(&front->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(front->thread, NULL);
+    close(front->listen_sock);
+    front->listen_sock = -1;
+}
+
+
+static RIG *open_model(rig_model_t model, int port)
+{
+    char pathname[64];
+    RIG *rig = rig_init(model);
+
+    if (!rig)
+    {
+        return NULL;
+    }
+
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", port);
+    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), pathname);
+
+    if (rig_open(rig) != RIG_OK)
+    {
+        rig_cleanup(rig);
+        return NULL;
+    }
+
+    return rig;
+}
+
+
+/* dump_state carries the server rig's CTCSS and DCS lists.  A netrigctl or
+ * quisk handle advertises them through its own view of the caps, so
+ * rig->caps and rig_state agree, two handles can see different servers,
+ * and the model's caps, shared between handles, are left alone. */
+static int tone_list_matches(const tone_t *got, const tone_t *want,
+                             int max_len)
+{
+    int i;
+
+    if (got == NULL)
+    {
+        TEST_MSG("tone list is NULL");
+        return 0;
+    }
+
+    for (i = 0; i < max_len && want[i] != 0; i++)
+    {
+        if (got[i] != want[i])
+        {
+            TEST_MSG("tone %d: got %u, want %u", i, got[i], want[i]);
+            return 0;
+        }
+    }
+
+    return got[i] == 0;
+}
+
+static int handle_advertises(RIG *rig, const tone_t *ctcss, const tone_t *dcs)
+{
+    const struct rig_state *rs = STATE(rig);
+
+    return tone_list_matches(rig->caps->ctcss_list, ctcss, CTCSS_LIST_SIZE)
+           && tone_list_matches(rig->caps->dcs_list, dcs, DCS_LIST_SIZE)
+           && rs->ctcss_list == rig->caps->ctcss_list
+           && rs->dcs_list == rig->caps->dcs_list;
+}
+
+static int model_caps_untouched(rig_model_t model)
+{
+    const struct rig_caps *caps = rig_get_caps(model);
+
+    return caps != NULL && caps->ctcss_list == NULL && caps->dcs_list == NULL;
+}
+
+void test_each_handle_advertises_its_servers_tones(void)
+{
+    static const tone_t front_ctcss[] = { 1000, 1230, 0 };
+    static const tone_t front_dcs[] = { 23, 25, 26, 0 };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    const struct rig_caps *server_caps;
+    const struct rig_caps *first_caps;
+    RIG *first;
+    RIG *second;
+    RIG *quisk;
+    char pathname[64];
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    first = open_netrigctl(proc.port);
+    TEST_ASSERT(first != NULL);
+    /* netrigctl lives in the dummy backend, so it is loaded by now. */
+    server_caps = rig_get_caps(RIG_MODEL_DUMMY);
+    TEST_ASSERT(server_caps != NULL);
+    TEST_CHECK(handle_advertises(first, server_caps->ctcss_list,
+                                 server_caps->dcs_list));
+    TEST_CHECK_(first->caps != rig_get_caps(RIG_MODEL_NETRIGCTL),
+                "the handle advertises through the model's caps");
+    first_caps = first->caps;
+
+    second = open_netrigctl(front.port);
+    TEST_ASSERT(second != NULL);
+    TEST_CHECK(handle_advertises(second, front_ctcss, front_dcs));
+    TEST_CHECK_(second->caps != first->caps, "the handles share a caps view");
+    TEST_CHECK_(handle_advertises(first, server_caps->ctcss_list,
+                                  server_caps->dcs_list),
+                "the first handle's tones changed when the second opened");
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_NETRIGCTL));
+
+    TEST_CHECK(rig_close(second) == RIG_OK);
+    rig_cleanup(second);
+    TEST_CHECK_(first->caps == first_caps
+                && handle_advertises(first, server_caps->ctcss_list,
+                                     server_caps->dcs_list),
+                "the first handle's tones changed when the second was freed");
+
+    /* Reopened against the front, the handle's arrays get the shorter
+     * lists, which only end where they should if each is terminated. */
+    TEST_CHECK(rig_close(first) == RIG_OK);
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", front.port);
+    rig_set_conf(first, rig_token_lookup(first, "rig_pathname"), pathname);
+    TEST_ASSERT(rig_open(first) == RIG_OK);
+    TEST_CHECK_(first->caps == first_caps
+                && handle_advertises(first, front_ctcss, front_dcs),
+                "a reopen did not replace the tones");
+    rig_close(first);
+    rig_cleanup(first);
+
+    quisk = open_model(RIG_MODEL_QUISK, front.port);
+    TEST_ASSERT(quisk != NULL);
+    TEST_CHECK(handle_advertises(quisk, front_ctcss, front_dcs));
+    TEST_CHECK_(quisk->caps != rig_get_caps(RIG_MODEL_QUISK),
+                "the quisk handle advertises through the model's caps");
+    rig_close(quisk);
+    rig_cleanup(quisk);
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_QUISK));
+    TEST_CHECK(model_caps_untouched(RIG_MODEL_NETRIGCTL));
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
+/* dump_state takes out of a handle's caps what its server lacks.  A
+ * reopen against a server that has it must put it back. */
+void test_a_reopen_restores_what_an_earlier_server_lacked(void)
+{
+    static const rig_model_t models[] = { RIG_MODEL_NETRIGCTL, RIG_MODEL_QUISK };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    char pathname[64];
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    __atomic_store_n(&front.hide_get_freq, 1, __ATOMIC_RELEASE);
+    snprintf(pathname, sizeof(pathname), "127.0.0.1:%d", proc.port);
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++)
+    {
+        RIG *rig = open_model(models[i], front.port);
+
+        TEST_CASE_("model %u", (unsigned) models[i]);
+        TEST_ASSERT(rig != NULL);
+        TEST_CHECK_(rig->caps->get_freq == NULL,
+                    "the front's has_get_freq=0 was not applied");
+        TEST_CHECK(rig_close(rig) == RIG_OK);
+        rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), pathname);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        TEST_CHECK_(rig->caps->get_freq != NULL,
+                    "get_freq stayed out after a reopen against rigctld");
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
+void test_reopen_discards_omitted_vfo_operations(void)
+{
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    RIG *rig;
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    __atomic_store_n(&front.vfo_ops_override, RIG_OP_CPY, __ATOMIC_RELEASE);
+    rig = open_model(RIG_MODEL_NETRIGCTL, front.port);
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(rig_has_vfo_op(rig, RIG_OP_CPY) == RIG_OP_CPY);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+
+    __atomic_store_n(&front.vfo_ops_override, -1, __ATOMIC_RELEASE);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK_(rig->caps->vfo_ops == STATE(rig)->vfo_ops,
+                "reopen left state with operations the server did not advertise");
+    TEST_CHECK(rig_has_vfo_op(rig, RIG_OP_CPY) == 0);
+    rig_close(rig);
+    rig_cleanup(rig);
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
+/* A dump_state parm_gran line longer than 1024 bytes (such as the IC-7300's
+ * 1111-byte reply from rigctld 4.7.2) must not be truncated mid-entry into a
+ * protocol error on rig_open(). */
+void test_long_parm_gran_dump_state(void)
+{
+    static const rig_model_t models[] = { RIG_MODEL_NETRIGCTL, RIG_MODEL_QUISK };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    char long_gran[3072];
+    size_t pos = 0;
+    int last_int_idx = -1;
+
+    for (int idx = 0; idx < RIG_SETTING_MAX && pos + 48 < sizeof(long_gran); idx++)
+    {
+        setting_t s = rig_idx2setting(idx);
+
+        if (RIG_PARM_IS_STRING(s))
+        {
+            continue;
+        }
+
+        if (pos > 0)
+        {
+            long_gran[pos++] = ';';
+        }
+
+        if (RIG_PARM_IS_FLOAT(s))
+        {
+            pos += (size_t)snprintf(long_gran + pos, sizeof(long_gran) - pos,
+                                    "%d=0.000000,1.000000,0.010000", idx);
+        }
+        else
+        {
+            pos += (size_t)snprintf(long_gran + pos, sizeof(long_gran) - pos,
+                                    "%d=0000000000,0000000100,0000000001", idx);
+            last_int_idx = idx;
+        }
+    }
+
+    TEST_ASSERT(pos > 1100 && last_int_idx >= 0);
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    front.parm_gran_override = long_gran;
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++)
+    {
+        RIG *rig = open_model(models[i], front.port);
+        TEST_CHECK_(rig != NULL,
+                    "model %u failed to open with %zu-byte parm_gran line",
+                    (unsigned)models[i], pos);
+
+        if (rig)
+        {
+            /* Verify an entry past byte 1024 was parsed intact */
+            TEST_CHECK(STATE(rig)->parm_gran[last_int_idx].max.i == 100);
+            rig_close(rig);
+            rig_cleanup(rig);
+        }
+    }
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
+/* Closing an idle TX stream must wake rig_stream_net_rx_thread() promptly
+ * rather than waiting out the remaining ~850 ms of its 1-second select(). */
+void test_idle_tx_close_wakes_promptly(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_model(RIG_MODEL_NETRIGCTL, proc.port);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+
+    /* Let rx_thread settle inside its 1-second wait_readable() */
+    usleep(150000);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L
+                      + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    TEST_CHECK_(elapsed_ms < 400,
+                "idle TX stream close took %ld ms (expected prompt wakeup)",
+                elapsed_ms);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
+    {
+        "immediate_disconnect_preserves_daemon",
+        test_immediate_disconnect_preserves_daemon
+    },
+    { "long_parm_gran_dump_state", test_long_parm_gran_dump_state },
+    { "idle_tx_close_wakes_promptly", test_idle_tx_close_wakes_promptly },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
+    { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
+    { "reopen_discards_omitted_vfo_operations", test_reopen_discards_omitted_vfo_operations },
+    {
+        "a_reopen_restores_what_an_earlier_server_lacked",
+        test_a_reopen_restores_what_an_earlier_server_lacked
+    },
     { "rx_metadata_no_false_link_loss", test_rx_metadata_no_false_link_loss },
     { "source_ip_equal_decision",       test_source_ip_equal_decision },
     { "rx_wrong_token_rejected",        test_rx_wrong_token_rejected },
@@ -4632,6 +5546,7 @@ TEST_LIST =
     { "rx_error_frame_dropped",         test_rx_error_frame_dropped },
     { "rx_error_frame_fails_stream",    test_rx_error_frame_fails_stream },
     { "rx_data_after_error_frame_ignored", test_rx_data_after_error_frame_ignored },
+    { "rx_invalid_controls",            test_rx_invalid_controls },
     { "rx_write_status_frame",          test_rx_write_status_frame },
     { "password_startup_and_stream_caps", test_password_startup_and_stream_caps },
     { "connection_power_refresh", test_connection_power_refresh },
@@ -4641,9 +5556,11 @@ TEST_LIST =
     { "open_close_tx",             test_open_close_tx },
     { "open_close_rx",             test_open_close_rx },
     { "close_response_and_cleanup", test_close_response_and_cleanup },
+    { "stream_mtu", test_stream_mtu },
     { "write_tx_multi",            test_write_tx_multi },
     { "write_tx_larger_than_payload", test_write_tx_larger_than_payload },
     { "tx_timed_burst_split_keeps_target", test_tx_timed_burst_split_keeps_target },
+    { "tx_zero_length_eob_sends_marker",   test_tx_zero_length_eob_sends_marker },
     { "tx_write_status_e2e",       test_tx_write_status_e2e },
     { "tx_underrun_e2e",           test_tx_underrun_e2e },
     { "rx_data_received",          test_rx_data_received },
@@ -4664,6 +5581,7 @@ TEST_LIST =
     { "disconnect_stream_close_serialized", test_disconnect_stream_close_serialized },
     { "stream_source_id_cli_and_derived", test_stream_source_id_cli_and_derived },
     { "subscribe_retransmits_after_loss", test_subscribe_retransmits_after_loss },
+    { "subscribe_ignores_invalid_ack", test_subscribe_ignores_invalid_ack },
     { "subscribe_ignores_non_ack_first", test_subscribe_ignores_non_ack_first },
     { NULL, NULL }
 };

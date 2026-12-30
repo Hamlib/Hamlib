@@ -27,6 +27,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "misc.h"
 #include "serial.h"
 #include "register.h"
 #include "idx_builtin.h"
@@ -125,7 +126,7 @@ uniden_transaction(RIG *rig, const char *cmdstr, int cmd_len,
     size_t reply_len = BUFSZ;
 
     rs = STATE(rig);
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
 transaction_write:
 
@@ -265,7 +266,7 @@ transaction_write:
 
     retval = RIG_OK;
 transaction_quit:
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
     return retval;
 }
 

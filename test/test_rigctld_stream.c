@@ -28,6 +28,7 @@
 
 #include "acutest.h"
 #include "test_debug.h"
+#include <hamlib/port.h>
 /* Socket headers come from stream_proto.h (via rigctld_stream.h), which picks
  * the right set for the host; do not include them directly. */
 #include "../tests/rigctld_stream.h"
@@ -40,6 +41,10 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <time.h>
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 /* On Windows, Winsock initialization for the raw-socket tests below comes
  * from the constructor in rigctld_stream.c, which is linked into this
@@ -1158,6 +1163,25 @@ void test_registry_next_id(void)
 
 /* --- UDP socket creation tests --- */
 
+static void check_socket_nonblocking(int fd)
+{
+#ifdef _WIN32
+    DWORD timeout = 100;
+    TEST_ASSERT(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                           (const char *)&timeout, sizeof(timeout)) == 0);
+    char byte;
+    int n = recvfrom(fd, &byte, 1, 0, NULL, NULL);
+    int err = WSAGetLastError();
+    TEST_CHECK(n == SOCKET_ERROR);
+    TEST_CHECK(err == WSAEWOULDBLOCK);
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    TEST_CHECK(flags >= 0);
+    TEST_CHECK((flags & O_NONBLOCK) != 0);
+#endif
+}
+
+
 void test_udp_socket_create_happy_path(void)
 {
     int fd = -1;
@@ -1175,6 +1199,7 @@ void test_udp_socket_create_happy_path(void)
 
     if (fd >= 0)
     {
+        check_socket_nonblocking(fd);
         close(fd);
     }
 }
@@ -1212,6 +1237,124 @@ void test_udp_socket_create_null_port(void)
     int ret = rigctld_stream_udp_socket_create(&fd, NULL);
     TEST_CHECK(ret == -1);
     TEST_MSG("NULL port returned %d (expected -1)", ret);
+}
+
+
+static ssize_t recv_timeout(int fd, unsigned char *buf, size_t len, int ms);
+
+/* On macOS (XNU in6_pcbsetport()), binding a dual-stack AF_INET6 socket to
+ * port 0 checks only IPv6 PCBs when selecting an ephemeral port, so an
+ * existing AF_INET socket on that port receives IPv4 datagrams ahead of the
+ * dual-stack stream socket. Hold AF_INET ephemeral ports across loopback and
+ * wildcard binds and verify every stream socket receives IPv4 loopback
+ * datagrams. */
+void test_udp_socket_create_ipv4_delivery(void)
+{
+    enum { HELD_PER_KIND = 64, ROUNDS = 768 };
+    int held_loopback[HELD_PER_KIND];
+    int held_any[HELD_PER_KIND];
+    int sender = -1;
+    int i;
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        held_loopback[i] = -1;
+        held_any[i] = -1;
+    }
+
+    sender = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (sender < 0)
+    {
+        /* IPv4 unavailable on this host; nothing to collide with. */
+        return;
+    }
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        struct sockaddr_in a4;
+
+        held_loopback[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        held_any[i] = socket(AF_INET, SOCK_DGRAM, 0);
+
+        if (held_loopback[i] < 0 || held_any[i] < 0)
+        {
+            goto cleanup;
+        }
+
+        memset(&a4, 0, sizeof(a4));
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a4.sin_port = 0;
+
+        if (bind(held_loopback[i], (struct sockaddr *)&a4, sizeof(a4)) < 0)
+        {
+            goto cleanup;
+        }
+
+        memset(&a4, 0, sizeof(a4));
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(INADDR_ANY);
+        a4.sin_port = 0;
+
+        if (bind(held_any[i], (struct sockaddr *)&a4, sizeof(a4)) < 0)
+        {
+            goto cleanup;
+        }
+    }
+
+    for (i = 0; i < ROUNDS; i++)
+    {
+        static const unsigned char probe[4] = { 0x48, 0x4c, 0x55, 0x50 };
+        unsigned char got[8];
+        struct sockaddr_in dst;
+        int fd = -1;
+        int port = 0;
+        ssize_t n;
+
+        TEST_ASSERT(rigctld_stream_udp_socket_create(&fd, &port) == 0);
+
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons((uint16_t)port);
+
+        TEST_ASSERT(sendto(sender, (const char *)probe, sizeof(probe), 0,
+                           (struct sockaddr *)&dst, sizeof(dst))
+                    == (ssize_t)sizeof(probe));
+
+        memset(got, 0, sizeof(got));
+        n = recv_timeout(fd, got, sizeof(got), 100);
+        socket_close(fd);
+
+        if (!TEST_CHECK_(n == (ssize_t)sizeof(probe)
+                         && memcmp(got, probe, sizeof(probe)) == 0,
+                         "round %d port %d: IPv4 loopback datagram did not "
+                         "reach stream socket (n=%zd)", i, port, n))
+        {
+            break;
+        }
+    }
+
+cleanup:
+
+    for (i = 0; i < HELD_PER_KIND; i++)
+    {
+        if (held_loopback[i] >= 0)
+        {
+            socket_close(held_loopback[i]);
+        }
+
+        if (held_any[i] >= 0)
+        {
+            socket_close(held_any[i]);
+        }
+    }
+
+    if (sender >= 0)
+    {
+        socket_close(sender);
+    }
 }
 
 
@@ -1402,6 +1545,10 @@ void test_multicast_addr_parse_invalid(void)
 
     /* Port only */
     TEST_CHECK(rigctld_stream_multicast_addr_parse(":5000", &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("239.1.2.3:0",
+            &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("[ff02::1]:65536",
+            &addr, &addrlen) == -1);
 }
 
 
@@ -1455,6 +1602,7 @@ void test_multicast_socket_create_ipv4(void)
 
     if (fd >= 0)
     {
+        check_socket_nonblocking(fd);
         close(fd);
     }
 }
@@ -1489,6 +1637,7 @@ void test_multicast_socket_create_ipv6(void)
 
     if (fd >= 0)
     {
+        check_socket_nonblocking(fd);
         close(fd);
     }
 }
@@ -1663,7 +1812,7 @@ void test_kv_parse_multiple_pairs(void)
 void test_kv_parse_empty_line(void)
 {
     FILE *f = tmpfile();
-    fprintf(f, "\n");
+    fprintf(f, "\n \t\v\f\nnext=value\n");
     rewind(f);
 
     struct hamlib_kv_pair kv[4];
@@ -1671,6 +1820,9 @@ void test_kv_parse_empty_line(void)
 
     TEST_CHECK(n == 0);
     TEST_MSG("n=%d, expected 0", n);
+    TEST_CHECK(hamlib_parse_kv_args(f, kv, 4) == 0);
+    TEST_ASSERT(hamlib_parse_kv_args(f, kv, 4) == 1);
+    TEST_CHECK(strcmp(kv[0].key, "next") == 0);
 
     fclose(f);
 }
@@ -1685,8 +1837,8 @@ void test_kv_parse_no_equals(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1", n);
 
     fclose(f);
 }
@@ -1737,10 +1889,8 @@ void test_kv_parse_mixed_valid_invalid(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    /* Should parse "a=1" then stop at "notpair" (no '=') */
-    TEST_CHECK(n == 1);
-    TEST_MSG("n=%d, expected 1 (stops at non-kv token)", n);
-    TEST_CHECK(strcmp(kv[0].key, "a") == 0);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (non-kv token)", n);
 
     fclose(f);
 }
@@ -1760,8 +1910,8 @@ void test_kv_parse_overflow_rejected(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0 (oversized key rejected)", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (oversized key rejected)", n);
     fclose(f);
 
     /* Value longer than 512 chars */
@@ -1774,8 +1924,22 @@ void test_kv_parse_overflow_rejected(void)
 
     n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0 (oversized value rejected)", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (oversized value rejected)", n);
+    fclose(f);
+}
+
+
+static void test_kv_parse_embedded_nul(void)
+{
+    FILE *f = tmpfile();
+    TEST_ASSERT(f != NULL);
+    struct hamlib_kv_pair kv[2];
+    fputs("channels=2", f);
+    fputc('\0', f);
+    fputs("junk\n", f);
+    rewind(f);
+    TEST_CHECK(hamlib_parse_kv_args(f, kv, 2) == -1);
     fclose(f);
 }
 
@@ -1994,6 +2158,25 @@ void test_jumbo_datagram_received_intact(void)
     close(rx);
 }
 
+static ssize_t recv_udp_with_timeout(int sock, void *buf, size_t len,
+                                     int timeout_ms)
+{
+    fd_set fds;
+    struct timeval tv;
+
+    FD_ZERO(&fds);
+    FD_SET(sock, &fds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    if (select(sock + 1, &fds, NULL, NULL, &tv) <= 0)
+    {
+        return -1;
+    }
+
+    return recvfrom(sock, (char *)buf, len, 0, NULL, NULL);
+}
+
 void test_net_send_data_packet_format(void)
 {
     /* Create a UDP socket pair for testing */
@@ -2038,8 +2221,8 @@ void test_net_send_data_packet_format(void)
 
     /* Receive and verify */
     unsigned char buf[1500];
-    ssize_t n = recvfrom(recv_sock, (char *)buf, sizeof(buf), 0, NULL, NULL);
-    TEST_CHECK(n == RIG_STREAM_HEADER_SIZE + (ssize_t)sizeof(data));
+    ssize_t n = recv_udp_with_timeout(recv_sock, buf, sizeof(buf), 500);
+    TEST_ASSERT(n == RIG_STREAM_HEADER_SIZE + (ssize_t)sizeof(data));
 
     struct rig_stream_packet_header hdr;
     TEST_CHECK(stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0);
@@ -2056,6 +2239,28 @@ void test_net_send_data_packet_format(void)
 
     /* Verify seq incremented */
     TEST_CHECK(sess.tx_seq == 1);
+
+    /* Zero-length PCM marker write sends header + time block and advances seq
+     * without advancing tx_timestamp. */
+    struct rig_stream_write_info eob_info;
+    memset(&eob_info, 0, sizeof(eob_info));
+    eob_info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    uint64_t ts_before = sess.tx_timestamp;
+    ret = rig_stream_net_send_data(&sess, &stream, NULL, 0, &eob_info);
+    TEST_CHECK(ret == 0);
+    n = recv_udp_with_timeout(recv_sock, buf, sizeof(buf), 500);
+    TEST_ASSERT(n == RIG_STREAM_HEADER_SIZE + RIG_STREAM_TIME_BLOCK_SIZE);
+    TEST_CHECK(stream_packet_header_unpack(buf, (size_t)n, &hdr) == 0);
+    TEST_CHECK(hdr.seq == 1);
+    TEST_CHECK(hdr.control == RIG_STREAM_CTRL_TIME);
+    TEST_CHECK(hdr.payload_len == RIG_STREAM_TIME_BLOCK_SIZE);
+    struct rig_stream_time_anchor blk;
+    TEST_CHECK(stream_time_block_unpack(buf + RIG_STREAM_HEADER_SIZE,
+                                        (size_t)n - RIG_STREAM_HEADER_SIZE,
+                                        &blk) == 0);
+    TEST_CHECK(blk.flags == RIG_STREAM_TIME_FLAG_EOB);
+    TEST_CHECK(sess.tx_seq == 2);
+    TEST_CHECK(sess.tx_timestamp == ts_before);
 
     close(sess.udp_sock);
     close(recv_sock);
@@ -2535,26 +2740,60 @@ void test_write_status_wire_layout(void)
 }
 
 
-void test_ctrl_time_combination_rule(void)
+static void test_packet_controls(void)
 {
-    /* TIME alone or on a plain data packet is valid */
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME) == 1);
-    TEST_CHECK(stream_ctrl_time_valid(0) == 1);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_METADATA) == 1);
+    static const struct
+    {
+        uint16_t control;
+        uint16_t payload;
+        int rx_server, rx_client, tx_server, tx_client;
+    } cases[] =
+    {
+        { 0,                            4, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_TIME,        20, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_TIME,        19, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_METADATA,    24, 1, 0, 0, 1 },
+        { RIG_STREAM_CTRL_METADATA,    21, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_PING,         0, 0, 1, 0, 1 },
+        { RIG_STREAM_CTRL_PONG,         0, 1, 0, 1, 0 },
+        { RIG_STREAM_CTRL_SUBSCRIBE,    0, 0, 1, 0, 0 },
+        { RIG_STREAM_CTRL_SUBSCRIBE_ACK, 0, 1, 0, 0, 0 },
+        { RIG_STREAM_CTRL_ERROR,       12, 1, 0, 1, 0 },
+        { RIG_STREAM_CTRL_WRITE_STATUS, 36, 0, 0, 1, 0 },
+        { RIG_STREAM_CTRL_WRITE_STATUS, 35, 0, 0, 0, 0 },
+        { RIG_STREAM_CTRL_PING | RIG_STREAM_CTRL_SUBSCRIBE, 0, 0, 0, 0, 0 },
+        { 0x0100, 32, 0, 0, 0, 0 },
+        { 0x8000 | RIG_STREAM_CTRL_TIME, 32, 0, 0, 0, 0 }
+    };
 
-    /* TIME combined with any frame that defines its own payload is not */
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_METADATA) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_ERROR) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_SUBSCRIBE) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_SUBSCRIBE_ACK) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_PING) == 0);
-    TEST_CHECK(stream_ctrl_time_valid(RIG_STREAM_CTRL_TIME
-                                      | RIG_STREAM_CTRL_PONG) == 0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct rig_stream_packet_header h =
+        {
+            .control = cases[i].control, .payload_len = cases[i].payload
+        };
+        size_t n = RIG_STREAM_HEADER_SIZE + h.payload_len;
+        TEST_CASE_("control 0x%04x, payload %u", h.control, h.payload_len);
+        h.type = RIG_STREAM_TYPE_IQ_RX;
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER)
+                   == cases[i].rx_server);
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT)
+                   == cases[i].rx_client);
+        h.type = RIG_STREAM_TYPE_AUDIO_TX;
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER)
+                   == cases[i].tx_server);
+        TEST_CHECK(stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT)
+                   == cases[i].tx_client);
+
+        if (h.control && h.control != RIG_STREAM_CTRL_TIME)
+        {
+            h.control |= RIG_STREAM_CTRL_TIME;
+            h.payload_len = 36;
+            n = RIG_STREAM_HEADER_SIZE + h.payload_len;
+            TEST_CHECK(!stream_packet_valid(&h, n, h.type, STREAM_FROM_CLIENT));
+            TEST_CHECK(!stream_packet_valid(&h, n, h.type, STREAM_FROM_SERVER));
+        }
+    }
 }
 
 
@@ -2784,6 +3023,7 @@ void test_write_status_emit(void)
     struct rigctld_stream stream;
     memset(&stream, 0, sizeof(stream));
     stream.udp_sock = tx_fd;
+    stream.running = 1;
     stream.type = RIG_STREAM_TYPE_AUDIO_TX;
     stream.stream_id = 5;
     stream.subscribe_token = 0xDEADBEEF;
@@ -2829,6 +3069,576 @@ void test_write_status_emit(void)
     close(tx_fd);
 }
 
+
+struct send_backpressure_fixture
+{
+    struct rigctld_stream stream;
+    HAMLIB_ATOMIC int attempts;
+    HAMLIB_ATOMIC int waits;
+    HAMLIB_ATOMIC int allow_first;
+    HAMLIB_ATOMIC int accepted;
+    HAMLIB_ATOMIC int finished;
+    HAMLIB_ATOMIC int stop_finished;
+    int invalid_wait;
+    int error_case;
+    int error_accept_on_attempt;
+    int error_hard_failure;
+    int error_stop_on_wait;
+    unsigned char packet[RIG_STREAM_HEADER_SIZE
+                         + RIG_STREAM_WRITE_STATUS_WIRE_SIZE];
+    size_t packet_len;
+    uint32_t seq;
+    int changed;
+    int results[2];
+};
+
+static struct send_backpressure_fixture *send_backpressure;
+
+enum { SEND_TEST_WATCHDOG_MS = 5000 };
+
+
+/* Only the selected socket is intercepted; other suite cases use real I/O. */
+ssize_t rigctld_stream_test_sendto(int fd, const char *buf, size_t len,
+                                   int flags, const struct sockaddr *addr,
+                                   socklen_t addrlen)
+{
+    struct send_backpressure_fixture *f = send_backpressure;
+
+    if (!f || fd != f->stream.udp_sock)
+    {
+        return sendto(fd, buf, len, flags, addr, addrlen);
+    }
+
+    if (f->error_hard_failure || (f->error_case && f->attempts >= 2))
+    {
+        f->attempts++;
+#ifdef _WIN32
+        WSASetLastError(WSAENETDOWN);
+#else
+        errno = ENETDOWN;
+#endif
+        return -1;
+    }
+
+    struct rig_stream_packet_header hdr;
+
+    size_t expected_len = RIG_STREAM_HEADER_SIZE + (f->error_case
+        ? RIG_STREAM_ERROR_WIRE_SIZE
+        : RIG_STREAM_WRITE_STATUS_WIRE_SIZE);
+
+    if (len != expected_len
+            || stream_packet_header_unpack((const unsigned char *)buf,
+                                           len, &hdr) != 0)
+    {
+        f->changed = 1;
+    }
+    else
+    {
+        if (hdr.seq != (uint32_t)f->accepted
+                || hdr.control != (f->error_case ? RIG_STREAM_CTRL_ERROR
+                                   : RIG_STREAM_CTRL_WRITE_STATUS))
+        {
+            f->changed = 1;
+        }
+
+        if (f->packet_len == 0 || hdr.seq != f->seq)
+        {
+            memcpy(f->packet, buf, len);
+            f->packet_len = len;
+            f->seq = hdr.seq;
+        }
+        else if (memcmp(f->packet, buf, len) != 0)
+        {
+            f->changed = 1;
+        }
+
+    }
+
+    f->attempts++;
+
+    if (f->error_case ? f->attempts == f->error_accept_on_attempt
+            : f->allow_first && f->accepted == 0)
+    {
+        f->accepted++;
+        return (ssize_t)len;
+    }
+
+#ifdef _WIN32
+    WSASetLastError(WSAEWOULDBLOCK);
+#else
+    errno = EAGAIN;
+#endif
+    return -1;
+}
+
+
+static int wait_for_send_state(HAMLIB_ATOMIC int *state, int expected)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    do
+    {
+        if (*state == expected)
+        {
+            return 1;
+        }
+
+        usleep(1000);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    }
+    while ((now.tv_sec - start.tv_sec) * 1000
+            + (now.tv_nsec - start.tv_nsec) / 1000000 < SEND_TEST_WATCHDOG_MS);
+
+    return *state == expected;
+}
+
+
+static int scripted_write_wait(struct send_backpressure_fixture *f)
+{
+    int phase = ++f->waits;
+
+    if (f->error_case)
+    {
+        if (f->error_stop_on_wait)
+        {
+            f->stream.running = 0;
+        }
+
+        return 0;
+    }
+
+    if (phase == 1)
+    {
+        return 0;
+    }
+
+    if (phase == 2)
+    {
+        if (!wait_for_send_state(&f->allow_first, 1))
+        {
+            abort();
+        }
+
+        return 1;
+    }
+
+    if (!wait_for_send_state(&f->stream.running, 0))
+    {
+        abort();
+    }
+
+    return 0;
+}
+
+
+#ifdef _WIN32
+int rigctld_stream_test_select_write(int nfds, fd_set *fds,
+                                     struct timeval *timeout)
+{
+    struct send_backpressure_fixture *f = send_backpressure;
+
+    if (!f || !FD_ISSET(f->stream.udp_sock, fds))
+    {
+        return select(nfds, NULL, fds, NULL, timeout);
+    }
+
+    if (fds->fd_count != 1 || !timeout
+            || timeout->tv_sec != 0 || timeout->tv_usec != 100000)
+    {
+        f->invalid_wait = 1;
+    }
+
+    int ready = scripted_write_wait(f);
+
+    if (!ready)
+    {
+        FD_ZERO(fds);
+    }
+
+    return ready;
+}
+#else
+int rigctld_stream_test_poll_write(struct pollfd *fds, nfds_t count,
+                                   int timeout_ms)
+{
+    struct send_backpressure_fixture *f = send_backpressure;
+
+    if (!f || count == 0 || fds[0].fd != f->stream.udp_sock)
+    {
+        return poll(fds, count, timeout_ms);
+    }
+
+    if (count != 1 || fds[0].events != POLLOUT || timeout_ms != 100)
+    {
+        f->invalid_wait = 1;
+    }
+
+    int ready = scripted_write_wait(f);
+    fds[0].revents = ready ? POLLOUT : 0;
+    return ready;
+}
+#endif
+
+
+static void *backpressure_test_feeder(void *arg)
+{
+    struct send_backpressure_fixture *f = arg;
+    struct rig_stream_write_status ev = { 0 };
+    ev.event = RIG_STREAM_WRITE_EVENT_LATE;
+    ev.sample_index = 12345;
+
+    f->results[0] = rigctld_stream_emit_write_status(&f->stream, &ev);
+    f->results[1] = rigctld_stream_emit_write_status(&f->stream, &ev);
+    f->finished = 1;
+    return NULL;
+}
+
+
+static void *backpressure_stop_watchdog(void *arg)
+{
+    struct send_backpressure_fixture *f = arg;
+
+    if (!wait_for_send_state(&f->stop_finished, 1))
+    {
+        abort();
+    }
+
+    return NULL;
+}
+
+
+void test_udp_send_backpressure_shutdown(void)
+{
+    struct send_backpressure_fixture f = { 0 };
+    int port;
+    TEST_ASSERT(rigctld_stream_udp_socket_create(&f.stream.udp_sock, &port) == 0);
+    f.stream.running = 1;
+    f.stream.type = RIG_STREAM_TYPE_AUDIO_TX;
+    f.stream.config.sample_rate = 48000;
+    f.stream.config.channels = 1;
+    f.stream.config.format = RIG_STREAM_FORMAT_PCM_S16;
+    f.stream.format_id = RIG_STREAM_FMT_ID_PCM_S16;
+    send_backpressure = &f;
+
+    if (TEST_CHECK(pthread_create(&f.stream.feeder_thread, NULL,
+                                  backpressure_test_feeder, &f) == 0))
+    {
+        f.stream.feeder_started = 1;
+        TEST_CHECK(wait_for_send_state(&f.waits, 2));
+        TEST_CHECK(f.attempts == 2);
+        TEST_CHECK(f.finished == 0);
+        TEST_CHECK(f.stream.packet_count == 0);
+        TEST_CHECK(f.stream.send_drops == 0);
+
+        f.allow_first = 1;
+        TEST_CHECK(wait_for_send_state(&f.waits, 3));
+        TEST_CHECK(f.attempts == 4);
+        TEST_CHECK(f.finished == 0);
+
+        pthread_t watchdog;
+
+        if (pthread_create(&watchdog, NULL,
+                           backpressure_stop_watchdog, &f) != 0)
+        {
+            abort();
+        }
+
+        TEST_CHECK(rigctld_stream_feeder_stop(&f.stream) == 0);
+        f.stop_finished = 1;
+        pthread_join(watchdog, NULL);
+        TEST_CHECK(f.invalid_wait == 0);
+        TEST_CHECK(f.results[0] == 0);
+        TEST_CHECK(f.results[1] == -1);
+        TEST_CHECK(f.changed == 0);
+        TEST_CHECK(f.accepted == 1);
+        TEST_CHECK(f.stream.seq == 2);
+        TEST_CHECK(f.stream.packet_count == 1);
+        TEST_CHECK(f.stream.send_drops == 0);
+        TEST_CHECK(f.stream.feeder_started == 0);
+        TEST_CHECK(f.attempts == 4);
+    }
+
+    send_backpressure = NULL;
+    socket_close(f.stream.udp_sock);
+}
+
+
+#ifndef _WIN32
+void test_multicast_send_high_fd_retry(void)
+{
+    struct send_backpressure_fixture f = { 0 };
+    f.stream.udp_sock = FD_SETSIZE;
+    f.stream.running = 1;
+    f.stream.multicast = 1;
+    f.stream.type = RIG_STREAM_TYPE_AUDIO_RX;
+    f.error_case = 1;
+    f.error_accept_on_attempt = 2;
+
+    send_backpressure = &f;
+    int result = rigctld_stream_send_error(&f.stream);
+    send_backpressure = NULL;
+
+    TEST_CHECK(result == 0);
+    TEST_CHECK(f.waits == 1);
+    TEST_CHECK(f.attempts == 2);
+    TEST_CHECK(f.accepted == 1);
+    TEST_CHECK(f.invalid_wait == 0);
+    TEST_CHECK(f.changed == 0);
+}
+#endif
+
+
+static void check_error_reminder(const struct timespec *deadline,
+                                 const struct timespec *before,
+                                 const struct timespec *after, long delay_ms)
+{
+    int64_t due_ns = (int64_t)deadline->tv_sec * 1000000000 + deadline->tv_nsec;
+    int64_t before_ns = (int64_t)before->tv_sec * 1000000000 + before->tv_nsec;
+    int64_t after_ns = (int64_t)after->tv_sec * 1000000000 + after->tv_nsec;
+    int64_t delay_ns = (int64_t)delay_ms * 1000000;
+
+    TEST_CHECK(deadline->tv_nsec >= 0 && deadline->tv_nsec < 1000000000L);
+    TEST_CHECK(due_ns - before_ns >= delay_ns);
+    TEST_CHECK(due_ns - after_ns <= delay_ns);
+}
+
+
+void test_udp_error_send_backpressure(void)
+{
+    static const struct
+    {
+        int multicast;
+        int accept_on_attempt;
+        int hard_failure;
+        int stop_on_wait;
+        int attempts;
+        int waits;
+        long reminder_ms;
+    } cases[] =
+    {
+        { 0, 2, 0, 0, 2, 1, 250 },
+        { 1, 2, 0, 0, 2, 1, 1000 },
+        { 1, 0, 0, 0, 2, 1, 100 },
+        { 0, 0, 1, 0, 1, 0, 250 },
+        { 0, 0, 0, 1, 1, 1, 0 }
+    };
+    int fd, port;
+    TEST_ASSERT(rigctld_stream_udp_socket_create(&fd, &port) == 0);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct send_backpressure_fixture f = { 0 };
+        struct timespec before, after;
+        f.stream.udp_sock = fd;
+        f.stream.running = 1;
+        f.stream.type = cases[i].multicast ? RIG_STREAM_TYPE_AUDIO_RX
+                        : RIG_STREAM_TYPE_AUDIO_TX;
+        f.stream.multicast = cases[i].multicast;
+        f.stream.stream_id = 7;
+        f.stream.source_id = 3;
+        f.stream.subscribe_token = 0x12345678;
+        f.stream.fail_error = -RIG_EIO;
+        f.stream.fail_reason = RIG_COMM_REASON_LINK_TIMEOUT;
+        f.error_case = 1;
+        f.error_accept_on_attempt = cases[i].accept_on_attempt;
+        f.error_hard_failure = cases[i].hard_failure;
+        f.error_stop_on_wait = cases[i].stop_on_wait;
+
+        send_backpressure = &f;
+        clock_gettime(CLOCK_MONOTONIC, &before);
+        int result = rigctld_stream_send_error(&f.stream);
+        clock_gettime(CLOCK_MONOTONIC, &after);
+        send_backpressure = NULL;
+
+        TEST_CHECK(result == (cases[i].accept_on_attempt ? 0 : -1));
+        TEST_CHECK(f.attempts == cases[i].attempts);
+        TEST_CHECK(f.waits == cases[i].waits);
+        TEST_CHECK(f.invalid_wait == 0);
+        TEST_CHECK(f.changed == 0);
+        TEST_CHECK(f.stream.seq == 0);
+        TEST_CHECK(f.stream.packet_count == 0);
+        TEST_CHECK(f.stream.send_drops == 0);
+
+        if (!cases[i].hard_failure)
+        {
+            unsigned char expected[RIG_STREAM_HEADER_SIZE + RIG_STREAM_ERROR_WIRE_SIZE];
+            struct rig_stream_packet_header hdr;
+            stream_control_header_init(&hdr, (uint8_t)f.stream.type,
+                                       7, 0x12345678, RIG_STREAM_CTRL_ERROR);
+            hdr.source_id = 3;
+            hdr.payload_len = RIG_STREAM_ERROR_WIRE_SIZE;
+            stream_packet_header_pack(&hdr, expected);
+            stream_error_block_pack(-RIG_EIO, RIG_COMM_REASON_LINK_TIMEOUT,
+                                    expected + RIG_STREAM_HEADER_SIZE);
+            TEST_CHECK(f.packet_len == sizeof(expected));
+            TEST_CHECK(memcmp(f.packet, expected, sizeof(expected)) == 0);
+        }
+
+        if (cases[i].stop_on_wait)
+        {
+            TEST_CHECK(f.stream.next_error_reminder.tv_sec == 0);
+            TEST_CHECK(f.stream.next_error_reminder.tv_nsec == 0);
+        }
+        else
+        {
+            check_error_reminder(&f.stream.next_error_reminder, &before,
+                                 &after, cases[i].reminder_ms);
+        }
+    }
+
+    socket_close(fd);
+}
+
+
+struct drain_reply_fixture
+{
+    int peer;
+    int completed;
+    int failed;
+};
+
+static int receive_stream_command(int peer, char *command, size_t capacity)
+{
+    size_t used = 0;
+    memset(command, 0, capacity);
+
+    while (!strchr(command, '\n'))
+    {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(peer, &readable);
+        struct timeval timeout = { 4, 0 };
+
+        if (used == capacity - 1 ||
+            select(peer + 1, &readable, NULL, NULL, &timeout) != 1)
+        {
+            return -1;
+        }
+
+        int count = recv(peer, command + used, capacity - used - 1, 0);
+
+        if (count <= 0)
+        {
+            return -1;
+        }
+
+        used += count;
+    }
+
+    return 0;
+}
+
+static const char *drain_replies[] =
+{
+    "stream_drain: 6\nRPRT -5\n",
+    "stream_drain: 6\nRPRT 0\n",
+    "stream_drain: 6\nRPRT -6\n",
+    "stream_drain: 6\ninvalid status\n",
+    "RPRT 0\n",
+    "RPRT -5\n",
+    "stream_drain: 6\nRPRT \n",
+    "RPRT \t \r\n",
+    "RPRT 0 \t\r\n",
+    "stream_drain: 6\n"
+};
+
+static void *serve_drain_replies(void *arg)
+{
+    struct drain_reply_fixture *fixture = arg;
+
+    for (size_t i = 0; i < sizeof(drain_replies) / sizeof(drain_replies[0]); ++i)
+    {
+        char command[64];
+
+        if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n"))
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        size_t sent = 0;
+        size_t length = strlen(drain_replies[i]);
+
+        while (sent < length)
+        {
+            int count = send(fixture->peer, drain_replies[i] + sent,
+                             length - sent, 0);
+
+            if (count <= 0)
+            {
+                fixture->failed = 1;
+                return NULL;
+            }
+
+            sent += count;
+        }
+
+        ++fixture->completed;
+    }
+
+    return NULL;
+}
+
+static RIG *create_stream_command_rig(int *peer)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(listener >= 0);
+    struct sockaddr_in address = { 0 };
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_ASSERT(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+    TEST_ASSERT(listen(listener, 1) == 0);
+    socklen_t length = sizeof(address);
+    TEST_ASSERT(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(client >= 0);
+    TEST_ASSERT(connect(client, (struct sockaddr *)&address, length) == 0);
+    *peer = accept(listener, NULL, NULL);
+    TEST_ASSERT(*peer >= 0);
+    socket_close(listener);
+
+    RIG *rig = rig_init(RIG_MODEL_NETRIGCTL);
+    TEST_ASSERT(rig != NULL);
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->fd = client;
+    RIGPORT(rig)->timeout = 500;
+    return rig;
+}
+
+void test_net_stream_drain_status(void)
+{
+    struct drain_reply_fixture fixture = { 0 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    TEST_ASSERT(rig->caps->stream_drain != NULL);
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_drain_replies, &fixture) == 0);
+    const int expected[] =
+    {
+        -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO,
+        RIG_OK, -RIG_ETIMEOUT, -RIG_EPROTO, -RIG_EPROTO,
+        RIG_OK, -RIG_ETIMEOUT
+    };
+
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
+    {
+        int result = rig->caps->stream_drain(rig, &stream, 20);
+        TEST_CHECK(result == expected[i]);
+        TEST_MSG("drain response %zu returned %d, expected %d",
+                 i, result, expected[i]);
+    }
+
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(fixture.completed == sizeof(drain_replies) / sizeof(drain_replies[0]));
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+}
 
 /* --- require_native stage list on the wire --- */
 
@@ -2960,7 +3770,12 @@ TEST_LIST =
     { "write_status_short_buffer", test_write_status_short_buffer },
     { "write_status_wire_layout", test_write_status_wire_layout },
     { "write_status_emit", test_write_status_emit },
-    { "ctrl_time_combination_rule", test_ctrl_time_combination_rule },
+    { "udp_send_backpressure_shutdown", test_udp_send_backpressure_shutdown },
+#ifndef _WIN32
+    { "multicast_send_high_fd_retry", test_multicast_send_high_fd_retry },
+#endif
+    { "udp_error_send_backpressure", test_udp_error_send_backpressure },
+    { "packet_controls", test_packet_controls },
     { "header_big_endian_byte_order", test_header_big_endian_byte_order },
     { "source_id_derive",             test_source_id_derive },
     { "header_unpack_too_short",      test_header_unpack_too_short },
@@ -3022,6 +3837,7 @@ TEST_LIST =
     { "udp_socket_create_unique_ports", test_udp_socket_create_unique_ports },
     { "udp_socket_create_null_fd",  test_udp_socket_create_null_fd },
     { "udp_socket_create_null_port", test_udp_socket_create_null_port },
+    { "udp_socket_create_ipv4_delivery", test_udp_socket_create_ipv4_delivery },
 
     /* Edge cases */
     { "format_bitmask_str_exact_fit", test_format_bitmask_str_exact_fit },
@@ -3062,6 +3878,7 @@ TEST_LIST =
     { "kv_parse_leading_whitespace", test_kv_parse_leading_whitespace },
     { "kv_parse_mixed_valid_invalid", test_kv_parse_mixed_valid_invalid },
     { "kv_parse_overflow_rejected",  test_kv_parse_overflow_rejected },
+    { "kv_parse_embedded_nul",       test_kv_parse_embedded_nul },
     { "kv_parse_empty_value",        test_kv_parse_empty_value },
 
     /* Network stream helpers */
@@ -3076,6 +3893,7 @@ TEST_LIST =
     { "jumbo_datagram_received_intact", test_jumbo_datagram_received_intact },
     { "net_send_data_packet_format",   test_net_send_data_packet_format },
     { "net_session_cleanup",           test_net_session_cleanup },
+    { "net_stream_drain_status",       test_net_stream_drain_status },
 
     /* stream_caps line parser */
     { "net_parse_caps_line_audio_rx",  test_net_parse_caps_line_audio_rx },

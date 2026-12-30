@@ -233,8 +233,8 @@ instant): see §4 for the API semantics and §6.2.1 for the wire contract.
 
 ### 3.3 Capabilities (`struct rig_stream_caps`)
 
-A backend declares a 0-terminated `stream_caps[HAMLIB_MAX_STREAM_CAPS]`
-array in its `rig_caps`. One entry per stream type it supports:
+A backend declares one `stream_caps` entry per supported type in `rig_caps`.
+The array ends at `formats == 0` or `HAMLIB_MAX_STREAM_CAPS` entries.
 
 ```c
 struct rig_stream_caps {
@@ -305,10 +305,10 @@ Limits: `HAMLIB_MAX_STREAM_RATES = 32`,
   48000, 96000, 192000}, plus every exact integer division (factors
   2…10) of each native rate. Candidates outside libsamplerate's
   single-stage 1/256…256 conversion-ratio range are omitted. The result
-  is deduplicated, ascending, and bounded by the largest native rate:
-  audio up to and including it, I/Q strictly below it (an I/Q stream's
-  sample rate is its represented bandwidth, so upsampling past the
-  hardware cannot create information).
+  is deduplicated and ascending. Curated RX candidates are bounded by the
+  largest native rate, strictly below it for I/Q, because upsampling cannot
+  increase the captured bandwidth. TX may accept a higher application rate
+  and downsample to the native rate.
 - **Channels:** the declared list is exact — the effective list equals
   the native list, and unlisted counts are never invented (a device may
   genuinely support only very specific counts, which is exactly what the
@@ -349,18 +349,15 @@ identically. For a remote rig (netrigctl, §6.1) it is the **server's**
 build that matters — conversion runs there, and the effective rate list
 the server advertises already reflects whether its resampler is present.
 
-**Acceptance at `rig_stream_open()` is by rule, not by list membership** —
-the advertised effective list is for discoverability. Any rate at or
-below the largest native rate is accepted when the resampler is built and
-the selected native/requested pair is within libsamplerate's single-stage
-1/256…256 ratio range, listed or not (e.g. an arbitrary 22 222 Hz). The
-frontend resolves the request to a native source: format prefers the float
-format (lossless staging), then S16, then the lowest declared bit; the rate
-source is the smallest native rate ≥ the request; and a conversion pipeline
-is installed between that source and the stream. Requests beyond the rules
-(an unsupported conversion ratio, a rate above the largest native rate, an
-I/Q format on an audio stream, or more channels than the mapping allows)
-fail with `-RIG_EINVAL`.
+**Acceptance at `rig_stream_open()` follows conversion rules.** The advertised
+list helps applications discover rates. With a resampler, an unlisted rate
+such as 22 222 Hz is valid if the selected rate pair is within the
+single-stage ratio range of 1/256…256 and the direction permits it.
+Hamlib selects the smallest native rate at or above the request. Above
+the highest native rate, TX downsamples to that highest rate and RX
+rejects the request. Format conversion prefers float, then S16, then
+the lowest declared format bit. Unsupported ratios, incompatible
+formats and unsupported channel mappings return `-RIG_EINVAL`.
 
 `rig_stream_get_conversions()` reports the installed stages
 (`RIG_STREAM_CONV_FORMAT/RATE/CHANNELS`, 0 = native stream). The same
@@ -399,6 +396,9 @@ struct rig_stream_config {
                                              * 0 = convert as needed,
                                              * RIG_STREAM_CONV_ALL = fully
                                              * native (see 3.3) */
+#if SIZE_MAX > UINT32_MAX
+    uint32_t            _reserved;          /* former padding, always ignored */
+#endif
 };
 ```
 
@@ -536,11 +536,34 @@ counts and capture time.
 
 Semantics:
 
+- Use each handle with the rig that opened it. Sample and metadata reads
+  require RX, and writes require TX. A mismatched rig or direction returns
+  `-RIG_EINVAL` before any data is transferred or metadata is applied.
 - **read/write** block up to `timeout_ms`, returning the number of bytes
   transferred via the out-parameter. A read timeout returns 0 bytes and
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **PCM TX writes** require a whole-frame byte count, preserve unread samples,
+  and can accept a whole-frame prefix. A misaligned request returns
+  `-RIG_EINVAL` without changing the burst. Even on error, advance by
+  `bytes_written` in the input format. Retry only the remaining bytes
+  when the status permits. Local writes can return `RIG_OK` with a short
+  count, or `-RIG_ETIMEOUT` with zero progress. Over netrigctl, the count
+  measures submission to the local UDP socket.
+- **Burst retries** carry the scheduled time and SOB until the first frame
+  is accepted. Include EOB on each attempt that offers the last frame.
+  For example, if a write of frames 0–63 accepts 0–31, retry 32–63 with
+  EOB alone. If you split that retry into 32–47 and 48–63, only 48–63
+  carries EOB. To discard the rest of an open burst, send a zero-length
+  EOB with a valid buffer pointer and `codec_frame_samples == 0`.
+- **Converted TX** can retain one bounded slice of produced output while
+  the native ring is full. The consumer refills that ring as space becomes
+  available. Rate-filter priming may take more input before producing
+  anything, and EOB or a finishing local drain releases the filter tail.
+- **Muted TX writes** acknowledge input for pacing and discard the samples.
+  A muted PCM write carrying EOB still ends a previously started burst at
+  its last audible frame. A wholly muted burst never keys PTT.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -560,16 +583,34 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
-- **pause/resume** stop and restart backend device I/O. **mute/unmute**
-  act at the ring-buffer level (RX writes discarded, TX reads return
-  zeros). They are independent: a stream can be muted but not paused, and
-  vice versa.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  A finishing local PCM drain waits for an active write within the caller's
+  timeout. If that wait expires, it leaves the burst intact. Once admitted,
+  it ends a short final write at the accepted boundary.
+  If Hamlib resamples TX locally, `RIG_STREAM_TIME_FLAG_EOB` on the final
+  write (or a zero-length PCM write) finishes the conversion segment in sample
+  order and binds `EOB` after the filter tail, refilling the ring as the
+  consumer makes room. For non-`EOB` callers, the first local drain call
+  ends the current segment, even with a zero timeout. Hamlib places the
+  resampler tail into the ring in order as space becomes available.
+  Unmuted writes return `-RIG_EINVAL` while that drain is unfinished, even
+  if the drain timed out before taking ownership of the converter. On
+  `-RIG_ETIMEOUT`, retry drain with the same handle or close it to discard
+  pending data. Once drain succeeds, the next write starts a fresh
+  resampler segment. Dummy waits for scheduled PCM and burst targets,
+  including PTT release on EOB. The daemon's netrigctl drain is passive
+  because UDP samples can arrive after the TCP drain command; complete a
+  remote burst with EOB on the data path. Backend completion need not
+  include radio playout.
+- **pause/resume** stop and restart backend device I/O independently of
+  **mute/unmute**. Muted raw RX reads consume data and return silence
+  (0x80 for unsigned 8-bit samples, zero for signed and floating-point
+  samples). Muted codec RX frames are discarded.
 - **open** validates the config against the effective-set acceptance rules
   (§3.3), resolves the native source the backend will run at, and installs
   any conversion pipeline. It additionally rejects a non-positive
-  `sample_rate` or `channels`, an unknown stream type, a `struct_size` of 0,
+  `sample_rate` or `channels`, an unknown stream type, a config prefix that
+  omits `channels` or ends inside a known field,
   a rate conversion outside libsamplerate's supported ratio, unrepresentable
   frame or buffer geometry (including power-of-two ring capacity), and
   exhaustion of either the caps `max_streams` limit or the
@@ -597,18 +638,18 @@ allocates the storage?*
 - **Library-allocated, durable** — `rig_stream_config`. Applications MUST get
   one from `rig_stream_config_alloc()` (zeroed; `0` == default everywhere) and
   release it with `rig_stream_config_free()` rather than declaring one on the
-  stack. Because the library allocates it, the buffer is always sized to the
-  library's own view of the struct, so appended fields (e.g. `mtu`) stay
-  ABI-safe. `rig_stream_config_alloc()` stamps `struct_size`, and
-  `rig_stream_open()` **rejects a config with `struct_size == 0`** — so a
-  stack-declared config fails fast instead of corrupting memory. The config may
-  be freed as soon as `rig_stream_open()` returns — the stream keeps its own copy.
+  stack. The allocator stamps `struct_size` with the library's size.
+  `rig_stream_open()` requires the prefix through `channels`, rejects a
+  partial field, defaults omitted fields to zero and ignores unknown
+  trailing fields. On 64-bit platforms the four bytes after
+  `require_native` are permanently reserved. The stream keeps its own
+  copy, so the config may be freed as soon as the call returns.
 - **Library-owned, immutable (borrow)** — `rig_stream_caps`, reached through
   `rig_stream_caps_count()` / `rig_stream_caps_at()`. The returned pointer is
   owned by the library and valid **for the life of the rig**; its contents are
   immutable. The caller MUST NOT free it and copies fields out to retain them.
-  No caps array is allocated by the application, so the descriptor may grow
-  freely.
+  The public array in `rig_caps` fixes the descriptor stride at 448 bytes
+  for this ABI major. New fields must fit in the reserved space.
 - **Caller-allocated (out-param + reserved tail)** — `rig_stream_stats`,
   `rig_stream_metadata`, `rig_stream_time_anchor`, `rig_stream_read_info`,
   `rig_stream_write_info`. These are filled on the caller's stack, which gives
@@ -629,8 +670,8 @@ with a tail-only reserve (`uint32_t _reserved32[1]` +
 `rig_caps.stream_caps` is a publicly indexable array and its element
 `sizeof` is therefore frozen for the ABI major — future scalars carve
 reserve slots instead (32-bit from `_reserved32`, 64-bit from
-`_reserved`). `rig_stream_config` needs no reserved tail at all — the
-allocator plus `struct_size` make plain appending safe. Flag headroom
+`_reserved`). New `rig_stream_config` fields must start beyond the previous
+struct size so older prefixes omit them. Flag headroom
 lives inside the fields themselves (`caps_flags` is a 64-bit namespace
 with 60 free bits, metadata `field_mask` bits ≥ `1<<4`, time-flag bits
 5–7) and the wire protocol's extension seams are listed in §6.2.1.
@@ -643,9 +684,8 @@ lost-sample totals, so loss *ratios* by cause are directly computable:
 ```c
 struct rig_stream_stats {
     /* event counts (local) */
-    uint32_t overruns;      /* local overrun: ring full on write (oldest
-                               overwritten), or a backend receive queue that
-                               overflowed before the ring */
+    uint32_t overruns;      /* RX ring loss or backend drops, including
+                               TX packets the daemon could not admit */
     uint32_t underruns;     /* local blocking read timed out empty —
                                counted only once the producer has ever
                                delivered (startup silence is not an
@@ -693,13 +733,14 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
-wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
-streams instead **drop the newest** incoming frame on the RX producer edge
-(overwriting would destroy frame alignment; see §4), and the blocking
-`rig_stream_write()` never drops at all.
+wins), which is the right trade-off for real-time audio/I/Q. Raw TX streams
+instead preserve unread samples and apply backpressure (`-RIG_ETIMEOUT` or a
+partial prefix write) when full. Codec-frame streams instead **drop the newest**
+incoming frame on the RX producer edge (overwriting would destroy frame
+alignment; see §4), and the blocking `rig_stream_write()` never drops at all.
 
 ---
 
@@ -849,7 +890,7 @@ exceed the signed-char range used by the short-form parser:
 | `\stream_status`       | 0xb3 | Per-stream counters (packets, per-cause losses, overruns, underruns, tx_late, latest time anchor) |
 | `\stream_pause`        | 0xb4 | Pause backend I/O |
 | `\stream_resume`       | 0xb5 | Resume backend I/O |
-| `\stream_mute`         | 0xb6 | Mute (discard RX / zero TX) |
+| `\stream_mute`         | 0xb6 | Mute (silence raw RX / discard TX) |
 | `\stream_unmute`       | 0xb7 | Unmute |
 | `\stream_metadata_read` | 0xb8 | Read latest metadata |
 | `\stream_drain`        | 0xb9 | Drain TX buffer |
@@ -865,14 +906,16 @@ exceed the signed-char range used by the short-form parser:
    RATE   = sample rate in Hz (0 < rate <= 20000000)
 
    key=value options:
-     metadata_interval=<ms>   change-poll interval, clamped 25..1000 (0 = default 100)
-     metadata_refresh=<ms>    unconditional refresh in ms of stream data
+     metadata_interval=<0..60000>  change-poll interval in ms, clamped
+                              25..1000 (0 = default 100)
+     metadata_refresh=<0..60000>   unconditional refresh in ms of stream data
                               (default 100; 0 = every data packet)
-     transport_buffer_ms=<ms>          socket buffer as ms of stream data (default 250)
-     transport_buffer_bytes=<n>        socket buffer size override (0 = derive from rate)
-     mtu=<bytes>              sender path MTU for datagram sizing (0 = default
-                              1500; clamped to [576, 9216], see 6.8)
-     multicast=<ADDR:PORT>    RX only, multicast group (see 6.4)
+     transport_buffer_ms=<0..60000>    socket buffer as ms of stream data (default 250)
+     transport_buffer_bytes=<0..8388608>  socket buffer size override (0 = derive from rate)
+     mtu=<0..65535>           sender path MTU in bytes for datagram sizing
+                              (0 = default 1500; clamped to [576, 9216],
+                              see 6.8)
+     multicast=<ADDR:PORT>    RX only, multicast group, port 1..65535 (see 6.4)
      ttl=<1..255>             multicast TTL/hops
 
      channels=<1..255>        stream channel count (default 1; validated
@@ -886,14 +929,21 @@ exceed the signed-char range used by the short-form parser:
                               with RPRT -RIG_ENAVAIL; stages left out still
                               convert, so require_native=RATE demands the
                               native sample rate but accepts a format
-                              conversion. An unknown stage name fails the
-                              open with RPRT -RIG_EINVAL rather than being
-                              ignored
-     time_stale_coarse=<ms>   staleness → COARSE threshold (see details below)
-     time_stale_invalidate=<ms> staleness → time-invalid threshold (see details below)
-     keepalive_timeout=<s>    silence before the client is dropped, clamped
-                              5..3600 (0 = default 30; see 6.3)
+                              conversion
+     time_stale_coarse=<0..3600000>  staleness → COARSE threshold in ms (see details below)
+     time_stale_invalidate=<0..3600000> staleness → time-invalid threshold in ms (see details below)
+     keepalive_timeout=<s>    silence before the client is dropped,
+                              0 or 5..3600 (0 = default 30; see 6.3)
 ```
+
+`\stream_open` accepts up to 16 key=value pairs, counting repeated keys.
+If `multicast` is repeated, only the last address is checked and used.
+Extra options, unknown keys, malformed options and invalid values cause
+`-RIG_EINVAL` before the daemon opens a stream.
+
+Options added in later releases are advertised in `\stream_caps`. A client
+sends such an option only when the server advertises it, and the server does
+not enable one the client did not request.
 
 Without the `channels=` key the command opens with channels = 1, so a
 stereo-only backend needs `channels=2` for a correctly-labeled stream.
@@ -996,9 +1046,17 @@ error). Commands with no output fields answer with the echo line and
   suspend and restart backend I/O without releasing anything; a paused
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
-  the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — block until the TX ring has been
-  played out, bounded at 1 second.
+  the stream flowing while silencing raw RX reads and discarding TX input.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives. To finish a server-side resampled
+  segment in sample order, tag the final UDP audio packet (or a
+  zero-length PCM packet) with `RIG_STREAM_TIME_FLAG_EOB`. Without EOB,
+  a successful TCP drain can leave a filter tail that is discarded on
+  close or carried into later audio. After a dropped burst start, the
+  feeder suppresses continuations until EOB or a new SOB or timed start.
+  If EOB is lost, plain packets remain indistinguishable from continuations.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):
@@ -1220,11 +1278,13 @@ receiver **MUST** treat a reserved or unadvertised format ID as an error.
 | 0x0040 | METADATA       | either | payload is a metadata frame, not samples |
 | 0x0080 | WRITE_STATUS   | server → client | payload is a 36-byte write-status block |
 
-Bits are grouped by role: keepalive pair, handshake pair, then the
-payload-affecting bits, with each request/reply pair on adjacent bits. Bits
-**`0x0100`–`0x8000` are reserved** and MUST be sent as zero; a receiver **MUST**
-drop a control frame carrying bits it does not recognize rather than ingest it
-as data. `ERROR` tells the client that the server's backend source for the
+In v1, `control` is zero for plain data or exactly one of the values above.
+Receivers **MUST** drop packets with reserved bits (`0x0100`–`0x8000`),
+combined controls or a control in the wrong direction before processing the
+packet or updating stream state. Data, TIME and METADATA travel from the
+server on RX streams and from the client on TX streams.
+
+`ERROR` tells the client that the server's backend source for the
 stream died (see "Source failure", §4). Its payload is a **12-byte error
 block**, big-endian: `version` (u16, currently 1), reserved (u16, 0),
 `rig_error` (i32, the Hamlib code the server's read or write returned, e.g.
@@ -1362,12 +1422,8 @@ or a reserved `rig_stream_time_anchor` byte; until then all absolute time is UTC
 
 **Reserved namespaces & extension seams.** Additions use these seams so v1
 receivers keep working:
-- **Control bits `0x0100`–`0x8000`** (8 free) — new frame types / per-data-packet
-  flags. Current receivers **ignore** unknown control bits, so these are usable
-  on data frames. Earmarked (reserved, not yet defined): a front-end
-  **over-range/clip** flag, a **fragment-continues** flag (reassembly via `seq`),
-  an RTCP-style **receiver-report** frame, and a **security key-agreement** frame.
-  (`0x0080` WRITE_STATUS is now assigned; see §8.9.)
+- **Control bits `0x0100`–`0x8000`** are reserved. Senders MUST set them
+  to zero. V1 receivers drop any datagram carrying one of these bits.
 - ~~Header bytes 30–31~~ — the former reserved tail is consumed by the
   `source_id` field (offsets 26–31 shifted); no reserved header bytes remain.
   New per-packet needs use a control bit or an appended payload block.
@@ -1895,7 +1951,10 @@ declared via `caps_flags`:
   backend simulates it.
 
 PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT at the
-target and EOB unkeys ; otherwise the app drives PTT itself.
+target and EOB releases the burst claim. Otherwise the app drives PTT.
+On rate-converted streams a start marker alone does not flush earlier
+audio. End the previous segment with EOB or a successful local drain
+before starting a distinct burst.
 Targets beyond `tx_schedule_horizon_ms` are
 rejected at write time with `-RIG_EINVAL`; past targets transmit
 immediately and increment the `tx_late` counter. Apps schedule in
@@ -2255,7 +2314,7 @@ sudo ./tests/rigstreamtest-hw-loss.sh -m 3095 -r IP_ADDRESS \
 ### 12.2 Icom network models
 
 The Icom LAN backend exposes one model per radio. All of them offer
-`AUDIO_RX`, `AUDIO_TX` and `IQ_RX`:
+`AUDIO_RX` and `AUDIO_TX`, and all but the IC-7760 also `IQ_RX`:
 
 | Model | Radio |
 |---|---|
@@ -2352,12 +2411,97 @@ Two model-specific notes, both learned the hard way:
 
 ---
 
+### 12.4 Elecraft K4 network
+
+For CAT and audio over Ethernet, select **K4 network (experimental)**
+(`RIG_MODEL_K4NET`, 2990). The same radio can use the existing **K4**
+driver (`RIG_MODEL_K4`, 2047) for CAT alone.
+
+The network driver connects to the radio's numeric IPv4 address on
+port 9204 by default. Set either `k4_password_file` or the write-only
+`net_password` before opening the rig.
+
+Set `k4_transport` to `tcp` (default) or `udp` for CAT.
+`k4_audio_transport=same` (default) uses that connection for audio.
+Select `tcp` or `udp` explicitly to choose the audio transport independently.
+
+| CAT transport | Audio transport | Connections | Verified frequency and split changes | CAT PTT on | Audio TX |
+|---|---|---:|---|---|---|
+| TCP | TCP | 1 | Yes | Yes | Yes |
+| TCP | UDP | 2 | Yes | Yes | No |
+| UDP | TCP | 2 | No | No | No |
+| UDP | UDP | 1 | No | No | No |
+
+All four configurations support CAT reads, PTT off and 12 kHz receive
+audio. On a shared TCP connection, applications can open an audio TX
+stream by default. The backend accepts TX samples after an explicit
+CAT PTT request is confirmed. Keying, audio delivery and unkeying use
+the same ordered connection. EM0 and EM1 provide raw audio. EM2 and EM3
+require libopus.
+
+Network audio TX is experimental. On a K4D running firmware R37 in
+TX TEST, a tone sent over Ethernet produced the same peak ALC reading
+at moderate drive in EM0 through EM3, including mono and stereo Opus.
+The tone was audible on the radio's TX monitor. These checks did not
+measure RF waveform fidelity or the timing of the final samples at unkey.
+
+The `k4_tx_backlog_ms` budget applies to bytes still waiting for TCP to
+send. Bytes already sent do not consume that budget while waiting for
+acknowledgment. Opus counts pending packets by their audio duration.
+Audio TX requires kernel support for measuring this queue.
+
+TX drain waits for all earlier samples to leave the host pipeline. An
+overrun retires the affected samples and reports their index and count
+through write status and stream statistics. A lost connection or revoked
+PTT fails the stream. Check write status when every sample must be sent.
+
+A local drain or an EOB write ends a burst. EM2 and EM3 pad the final
+partial 20 ms Opus packet with silence. A zero-timeout drain starts that
+work and can be polled until completion. Through rigctld, put EOB on
+the final UDP write so a separate TCP drain cannot split an Opus packet.
+
+This receives audio over DTLS while keeping CAT on TCP with TLS-PSK.
+
+```sh
+rigstreamtest -m 2990 -r 192.0.2.4 -t audio_rx -s 12000 -c 1 -d 3 \
+    -C k4_password_file=/path/to/password,k4_transport=tcp,k4_audio_transport=udp
+```
+
+With different transports, Hamlib opens and authenticates both connections
+during `rig_open` and verifies that both report the same radio serial
+number. In the K4 server settings, **Max Clients** must leave two slots
+available. If either connection fails to open, Hamlib closes the pair and
+returns the error. The radio can send audio on both connections. Hamlib
+delivers only the stream from the selected audio connection. It verifies
+receiver routing over TCP in both mixed configurations. A conflicting
+routing report from either connection invalidates the receive stream.
+
+TCP CAT queries that need a radio reply are fenced with PING and PONG
+to distinguish the query from older reports. A missing PONG can end
+the session even while audio is arriving. On UDP, format negotiation
+retries during startup. If an ordinary CAT query times out after
+transmission, reopen the rig to establish a new session. Delayed replies
+carry no identifier that ties them to a query. UDP receive streams can
+discard delayed audio from before format negotiation until the negotiated
+format arrives.
+
+K4NET exposes normalized RF power on the radio's nominal 10 W or 110 W
+scale. The absolute forward-power meter reports watts. You can read and
+set the noise blanker independently for Main and Sub. Attenuation and
+normalized ALC are unavailable. Mute changes require ordered CAT and
+a receiver with independently readable AF gain.
+
+---
+
 ## 13. Building and tests
 
-libsamplerate is the subsystem's only optional dependency, used by
+libsamplerate is the core subsystem's only optional dependency, used by
 `rig_stream_resample()`. `configure` reports it as `With libsamplerate support`;
 building `--without-samplerate` omits it, after which resampling returns -1.
-Everything else in the subsystem is built unconditionally.
+Everything else in the core subsystem is built unconditionally. Individual
+network backends may have their own optional dependencies (for example,
+`RIG_MODEL_K4NET` uses OpenSSL for TLS-PSK/DTLS and optional `libopus` for
+wire EM2/EM3 Opus decoding/encoding).
 
 The unit and integration tests live in `test/` and use
 [acutest](https://github.com/mity/acutest), a single-header framework vendored
@@ -2387,9 +2531,11 @@ so the wire protocol is still subject to change.
 - I/Q gap zero-fill is deliberately avoided (mis-sized fills corrupt FFT
   phase) — I/Q gaps surface through `dropped_samples`, leaving
   the fill policy to the app.
-- Opus is defined as a stream format but has no codec implementation. The
-  device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are implemented in
-  both directions, but no backend selects one yet.
+- `RIG_STREAM_FORMAT_OPUS` is defined as an app-facing stream format but has
+  no generic codec-layer implementation yet (backends such as `RIG_MODEL_K4NET`
+  may still use `libopus` internally for radio-link Opus while presenting PCM
+  upward). The device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are
+  implemented in both directions, but no backend selects one yet.
 - Local rigctl (non-daemon) returns `-RIG_ENAVAIL` for stream commands.
 - Tier-1 timed TX is ~ms accurate (host/transport-bound) — right for
   FT8/WSPR-class alignment, not precise pulse timing. Sample-accurate

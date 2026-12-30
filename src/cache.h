@@ -24,6 +24,7 @@
 #ifndef _CACHE_H
 #define _CACHE_H
 
+#include <stdbool.h>
 #include "hamlib/rig.h"
 
 __BEGIN_DECLS
@@ -83,6 +84,9 @@ struct rig_cache_snapshot
     split_t split;
     vfo_t split_vfo;
     int satmode;
+    freq_t freqMain, freqSub;
+    rmode_t modeMain, modeSub;
+    pbwidth_t widthMain, widthSub;
 };
 
 /*
@@ -99,6 +103,7 @@ struct rig_cache_routing_snapshot
     vfo_t split_vfo;
     int satmode;
     ptt_t ptt;
+    bool ptt_pending;
 };
 
 /* Function templates

@@ -40,6 +40,7 @@
 
 #include <hamlib/rig.h>
 #include "hamlib/riglist.h"
+#include "rig_internal.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
 #include "icom.h"
@@ -111,7 +112,7 @@ static int wait_for_loss(RIG *rig, int timeout_ms)
 
     while (waited < timeout_ms)
     {
-        if (STATE(rig)->comm_status == RIG_COMM_STATUS_DISCONNECTED)
+        if (rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_DISCONNECTED)
         {
             return (int)STATE(rig)->comm_reason;
         }
@@ -135,7 +136,7 @@ void test_silence_is_reported_as_link_timeout(void)
     mock_start(&mock);
     rig = open_against_mock(&mock, "net_liveness_timeout=1000");
     TEST_ASSERT(rig != NULL);
-    TEST_CHECK(STATE(rig)->comm_status == RIG_COMM_STATUS_OK);
+    TEST_CHECK(rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_OK);
 
     mock.go_silent = 1;
     reason = wait_for_loss(rig, TEST_LOSS_WAIT_MS);
@@ -195,7 +196,7 @@ void test_no_reconnect_unless_asked(void)
     mock.go_silent = 0;
     sleep_ms(2000);
 
-    TEST_CHECK(STATE(rig)->comm_status == RIG_COMM_STATUS_DISCONNECTED);
+    TEST_CHECK(rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_DISCONNECTED);
     TEST_MSG("auto-reconnect is opt-in and was not requested");
 
     rig_close(rig);
@@ -224,13 +225,13 @@ void test_auto_reconnect_recovers_the_session(void)
 
     /* The reconnect thread backs off between attempts, so allow several. */
     while (waited < 20000
-            && STATE(rig)->comm_status != RIG_COMM_STATUS_OK)
+            && rig_comm_status_load(STATE(rig)) != RIG_COMM_STATUS_OK)
     {
         sleep_ms(200);
         waited += 200;
     }
 
-    TEST_CHECK(STATE(rig)->comm_status == RIG_COMM_STATUS_OK);
+    TEST_CHECK(rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_OK);
     TEST_MSG("the session did not come back after %d ms", waited);
 
     rig_close(rig);
@@ -300,13 +301,13 @@ void test_streams_end_across_reconnect(void)
     TEST_ASSERT(wait_for_loss(rig, TEST_LOSS_WAIT_MS) >= 0);
     mock.go_silent = 0;
 
-    while (waited < 20000 && STATE(rig)->comm_status != RIG_COMM_STATUS_OK)
+    while (waited < 20000 && rig_comm_status_load(STATE(rig)) != RIG_COMM_STATUS_OK)
     {
         sleep_ms(200);
         waited += 200;
     }
 
-    TEST_ASSERT(STATE(rig)->comm_status == RIG_COMM_STATUS_OK);
+    TEST_ASSERT(rig_comm_status_load(STATE(rig)) == RIG_COMM_STATUS_OK);
 
     ret = read_until_error(rig, stream);
     TEST_CHECK_(ret == -RIG_EIO, "old stream read %d, expected -RIG_EIO", ret);

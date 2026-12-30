@@ -1,5 +1,5 @@
 /*
- *  Hamlib backend - SmartSDR TCP on port 4952
+ *  Hamlib backend - SmartSDR TCP on port 4992
  *  See https://github.com/flexradio/smartsdr-api-docs/wiki/SmartSDR-TCPIP-API
  *  Copyright (c) 2024 by Michael Black W9MDB
  *
@@ -20,8 +20,20 @@
  *
  */
 
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
@@ -31,7 +43,8 @@
 #include "bandplan.h"
 #include "cache.h"
 #include "flexradio.h"
-#include "network.h"
+#include "iofunc.h"
+#include "rigctl_protocol.h"
 
 static int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int smartsdr_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
@@ -50,17 +63,25 @@ static int smartsdr_send_morse(RIG *rig, vfo_t vfo, const char *msg);
 static int smartsdr_stop_morse(RIG *rig, vfo_t vfo);
 //static int smartsdr_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
 
+struct smartsdr_edge
+{
+    int hz;
+    bool known;
+};
+
 struct smartsdr_priv_data
 {
     int slicenum; // slice 0-7 maps to A-H
     int seqnum;
+    char line[8192];
+    size_t used;
+    unsigned int freq_updates;
     int ptt;
     int tx; // when 1 this slice has PTT control
     double freqA;
-    double freqB;
     rmode_t modeA;
     rmode_t modeB;
-    int widthA;
+    struct smartsdr_edge filter_lo, filter_hi;
     int widthB;
 };
 
@@ -77,7 +98,7 @@ struct smartsdr_priv_data
 
 #define SMARTSDR_ANTS 3
 
-static int smartsdr_parse_S(RIG *rig, char *s);
+static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune);
 
 int smartsdr_parse_status_value(const char *token, const char *prefix,
                                 char *value, size_t value_size)
@@ -211,71 +232,179 @@ int smartsdr_init(RIG *rig)
     RETURNFUNC(RIG_OK);
 }
 
-// flush any messages in the queue and process them too
-// return 0 if OK, otherwise SMARTSDR error code
-static int smartsdr_flush(RIG *rig)
+static int smartsdr_reply(const char *status)
 {
-    char buf[8192];
-    int buf_len = 8192;
-    char stopset[1] = { 0x0a };
-    int len = 0;
-    int retval = RIG_OK;
-    ENTERFUNC;
-#if 0
-    // for this flush routine we expect at least one message for sure -- might be more
-    len = read_string(RIGPORT(rig), (unsigned char *)buf, buf_len, stopset, 1, 0,
-                      1);
+    size_t digits = strspn(status, "0123456789abcdefABCDEF");
 
-    if (buf[0] == 'S') { smartsdr_parse_S(rig, buf); }
-
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: read %d bytes\n", __func__, len);
-#endif
-
-    do
+    if (digits == 0 || digits > 8 || (status[digits] && status[digits] != '|'))
     {
-        buf[0] = 0;
-        len = network_flush2(RIGPORT(rig), (unsigned char *)stopset, buf, buf_len);
-
-        if (buf[0] == 'S') { smartsdr_parse_S(rig, buf); }
-
-        else if (buf[0] == 'R') { sscanf(buf, "R%d", &retval); }
-
-        else if (strlen(buf) > 0) { rig_debug(RIG_DEBUG_WARN, "%s: Unknown packet type=%s\n", __func__, buf); }
+        return -RIG_EPROTO;
     }
-    while (len > 0);
 
-    RETURNFUNC(retval);
+    if (strtoul(status, NULL, 16) != 0)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: command rejected: %s\n", __func__, status);
+        return -RIG_ERJCTED;
+    }
+
+    return RIG_OK;
 }
 
-static int smartsdr_transaction(RIG *rig, char *buf)
+static int smartsdr_recv(int fd, char *buf, int size, int timeout)
 {
-    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+#ifdef _WIN32
+    fd_set fds;
+    struct timeval tv = { timeout / 1000, (timeout % 1000) * 1000 };
+    FD_ZERO(&fds);
+    FD_SET((SOCKET)fd, &fds);
+    int ready = select(0, &fds, NULL, NULL, &tv);
+#else
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    int ready = poll(&pfd, 1, timeout);
+#endif
+
+    if (ready == 0) { return 0; }
+
+    int n = ready < 0 ? -1 : (int)recv(fd, buf, size, 0);
+
+    if (n < 0)
+    {
+#ifdef _WIN32
+        int error = WSAGetLastError();
+
+        if (error == WSAEINTR || error == WSAEWOULDBLOCK) { return 0; }
+
+#else
+
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+        {
+            return 0;
+        }
+
+#endif
+    }
+
+    return n > 0 ? n : -RIG_EIO;
+}
+
+/* A passive drain must leave a partial line for the next read. Only a
+ * complete reply to the outstanding command can end a synchronous wait. */
+static int smartsdr_receive(RIG *rig, int seq, int wait)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    hamlib_port_t *port = RIGPORT(rig);
+    int64_t deadline = rig_monotonic_ms() + port->timeout;
+    char prefix[24];
+    size_t len = snprintf(prefix, sizeof(prefix), "R%d|", seq);
+    int result = -RIG_ETIMEOUT;
+    int partial = priv->used != 0;
+
+    if (port->fd < 0) { return -RIG_EIO; }
+
+    for (;;)
+    {
+        char buf[4096];
+        int64_t left = deadline - rig_monotonic_ms();
+        int count = smartsdr_recv(port->fd, buf, sizeof(buf),
+                                  wait && left > 0 ? (int)left : 0);
+
+        if (count == 0 && !wait) { return RIG_OK; }
+
+        if (count < 0) { return count; }
+
+        for (int i = 0; i < count; ++i)
+        {
+            char c = buf[i];
+
+            if (c != '\n' && c != '\r')
+            {
+                if (priv->used == 0 && c == '\0') { continue; }
+
+                if (priv->used < sizeof(priv->line))
+                {
+                    priv->line[priv->used++] = c;
+                }
+
+                continue;
+            }
+
+            /* A buffered status still describes the slice on rejection,
+             * but it started too early to correct the pending tune. */
+            int count_for_tune = wait && !partial;
+            partial = 0;
+            size_t used = priv->used;
+            priv->used = 0;
+
+            if (used == 0) { continue; }
+
+            if (used == sizeof(priv->line) || memchr(priv->line, '\0', used))
+            {
+                if (result == -RIG_ETIMEOUT && used >= len
+                        && !memcmp(priv->line, prefix, len))
+                {
+                    result = -RIG_EPROTO;
+                }
+
+                continue;
+            }
+
+            priv->line[used] = '\0';
+            rig_debug(RIG_DEBUG_TRACE, "%s: %s\n", __func__, priv->line);
+
+            if (priv->line[0] == 'S')
+            {
+                smartsdr_parse_S(rig, priv->line, count_for_tune);
+            }
+            else if (result == -RIG_ETIMEOUT && !strncmp(priv->line, prefix, len))
+            {
+                result = smartsdr_reply(priv->line + len);
+            }
+        }
+
+        if (result != -RIG_ETIMEOUT) { return result; }
+
+        if (rig_monotonic_ms() >= deadline)
+        {
+            return wait ? -RIG_ETIMEOUT : RIG_OK;
+        }
+    }
+}
+
+static int smartsdr_send(RIG *rig, const char *command, int *seq)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
     char cmd[4096];
-    int retval;
 
     if (priv->seqnum > 999999) { priv->seqnum = 0; }
 
-    if (buf)
-    {
-        sprintf(cmd, "C%d|%s%c", priv->seqnum++, buf, 0x0a);
-        retval = write_block(RIGPORT(rig), (unsigned char *) cmd, strlen(cmd));
+    *seq = priv->seqnum++;
+    int len = snprintf(cmd, sizeof(cmd), "C%d|%s\n", *seq, command);
 
-        if (retval != RIG_OK)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR write_block err=0x%x\n", __func__,
-                      retval);
-        }
+    if (len < 0 || (size_t)len >= sizeof(cmd)) { return -RIG_ETRUNC; }
+
+    return write_block(RIGPORT(rig), (unsigned char *)cmd, len);
+}
+
+static int smartsdr_transaction(RIG *rig, const char *command)
+{
+    int seq = -1;
+
+    if (command)
+    {
+        int ret = smartsdr_send(rig, command, &seq);
+
+        if (ret != RIG_OK) { return ret; }
     }
 
-    retval = smartsdr_flush(rig);
+    return smartsdr_receive(rig, seq, 0);
+}
 
-    if (retval != 0)
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR flush err=0x%x\n", __func__, retval);
-        retval = -RIG_EPROTO;
-    }
-
-    return retval;
+static void smartsdr_reset_mode(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    priv->modeA = RIG_MODE_NONE;
+    priv->filter_lo.known = priv->filter_hi.known = false;
+    rig_invalidate_cache_mode(rig, RIG_VFO_A);
 }
 
 int smartsdr_open(RIG *rig)
@@ -284,6 +413,9 @@ int smartsdr_open(RIG *rig)
     char cmd[64];
     int loops = 20;
     ENTERFUNC;
+    priv->used = 0;
+    priv->freqA = 0;
+    smartsdr_reset_mode(rig);
     // Once we've connected and hit here we should have two messages queued from the initial connect
 
     sprintf(cmd, "sub slice %d", priv->slicenum);
@@ -406,55 +538,144 @@ R0|0|
 
 int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
-    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    char buf[4096];
-    char cmd[64];
-    ENTERFUNC;
-    sprintf(cmd, "slice tune %d %.6f autopan=1", priv->slicenum, freq / 1e6);
-    smartsdr_transaction(rig, cmd);
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: set_freq answer: %s", __func__, buf);
-    rig_set_cache_freq(rig, vfo, freq);
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    char mhz[32];
+    char cmd[80];
+    int seq;
+    int ret;
 
-    if (vfo == RIG_VFO_A)
+    /* A zero tune can move the slice even when the radio rejects it. */
+    freq = round(freq);
+
+    if (!isfinite(freq) || freq <= 0) { return -RIG_EINVAL; }
+
+    ret = rigctl_format_decimal(mhz, sizeof(mhz), "%.6f", freq / 1e6);
+
+    if (ret != RIG_OK) { return ret; }
+
+    snprintf(cmd, sizeof(cmd), "slice tune %d %s autopan=1", priv->slicenum, mhz);
+
+    /* Drain old status before tracking updates for this tune. */
+    ret = smartsdr_receive(rig, -1, 0);
+
+    if (ret != RIG_OK) { return ret; }
+
+    unsigned int updates = priv->freq_updates;
+    ret = smartsdr_send(rig, cmd, &seq);
+
+    if (ret != RIG_OK) { return ret; }
+
+    ret = smartsdr_receive(rig, seq, 1);
+
+    if (ret == RIG_OK && updates == priv->freq_updates)
     {
         priv->freqA = freq;
     }
-    else
-    {
-        priv->freqB = freq;
-    }
 
-    RETURNFUNC(RIG_OK);
+    return ret;
 }
 
-static int smartsdr_parse_S(RIG *rig, char *s)
+static struct smartsdr_edge smartsdr_parse_edge(const char *value)
+{
+    char *end;
+    errno = 0;
+    long hz = strtol(value, &end, 10);
+
+    if (end == value || *end || errno == ERANGE || hz < INT_MIN || hz > INT_MAX)
+    {
+        return (struct smartsdr_edge){0};
+    }
+
+    return (struct smartsdr_edge){(int)hz, true};
+}
+
+static pbwidth_t smartsdr_width(const struct smartsdr_priv_data *priv)
+{
+    if (!priv->filter_lo.known || !priv->filter_hi.known)
+    {
+        return RIG_PASSBAND_NORMAL;
+    }
+
+    int64_t width = (int64_t)priv->filter_hi.hz - priv->filter_lo.hz;
+    return width > 0 && width <= LONG_MAX ? (pbwidth_t)width : RIG_PASSBAND_NORMAL;
+}
+
+static int smartsdr_parse_S(RIG *rig, char *s, int count_for_tune)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_edge lo = {0}, hi = {0};
+    bool released = false;
+    rmode_t previous_mode = priv->modeA;
     freq_t freq;
     char mode[16];
     char state[16];
-    char *s2 = strdup(s);
-    char *sep = "| \n";
-    char *p = strtok(s2, sep);
+    char *body = strchr(s, '|');
+    char *saveptr;
+    char *p;
     int gotFreq = 0, gotMode = 0;
     int parsed;
     int retval = RIG_OK;
 
-    do
+    if (!body) { return -RIG_EPROTO; }
+
+    ++body;
+    int slice = strncmp(body, "slice ", 6) == 0;
+
+    if (slice)
+    {
+        if (body[6] != '0' + priv->slicenum || body[7] != ' ') { return RIG_OK; }
+
+        body += 8;
+    }
+    else if (strncmp(body, "interlock ", 10) != 0)
+    {
+        return RIG_OK;
+    }
+
+    for (p = strtok_r(body, " ", &saveptr); p; p = strtok_r(NULL, " ", &saveptr))
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: parsing '%s'\n", __func__, p);
 
-        if (sscanf(p, "RF_frequency=%lf", &freq) == 1)
+        if (!slice)
         {
+            parsed = smartsdr_parse_status_value(p, "state=", state, sizeof(state));
+
+            if (parsed < 0) { return parsed; }
+
+            if (parsed) { priv->ptt = strcmp(state, "TRANSMITTING") == 0; }
+
+            continue;
+        }
+
+        if (strncmp(p, "RF_frequency=", 13) == 0)
+        {
+            if (rigctl_parse_double(p + 13, RIGCTL_DECIMAL_DOT_ONLY, &freq) != RIG_OK
+                    || freq <= 0 || !isfinite(freq * 1e6))
+            {
+                retval = -RIG_EPROTO;
+                break;
+            }
+
             priv->freqA = freq * 1e6;
+
+            if (count_for_tune) { ++priv->freq_updates; }
+
             rig_debug(RIG_DEBUG_VERBOSE, "%s: got freq=%.0f\n", __func__, priv->freqA);
             gotFreq = 1;
-            rig_set_cache_freq(rig, RIG_VFO_A, priv->freqA);
+            /* The core applies LO and calibration offsets on readback. */
+            rig_set_cache_freq(rig, RIG_VFO_A, 0);
         }
-        else if (sscanf(p, "filter_hi=%d\n", &priv->widthA) == 1)
+        else if (strncmp(p, "filter_lo=", 10) == 0)
         {
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: got width=%d\n", __func__, priv->widthA);
-            rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, priv->widthA);
+            lo = smartsdr_parse_edge(p + 10);
+        }
+        else if (strncmp(p, "filter_hi=", 10) == 0)
+        {
+            hi = smartsdr_parse_edge(p + 10);
+        }
+        else if (strcmp(p, "in_use=0") == 0)
+        {
+            released = true;
         }
         else if ((parsed = smartsdr_parse_status_value(p, "mode=", mode,
             sizeof(mode))) != 0)
@@ -483,34 +704,31 @@ static int smartsdr_parse_S(RIG *rig, char *s)
                 break;
             }
 
-            rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, priv->widthA);
             gotMode = 1;
             rig_debug(RIG_DEBUG_VERBOSE, "%s: got mode=%s\n", __func__,
                       rig_strrmode(priv->modeA));
-        }
-        else if ((parsed = smartsdr_parse_status_value(p, "state=", state,
-            sizeof(state))) != 0)
-        {
-            if (parsed < 0)
-            {
-                retval = parsed;
-                break;
-            }
-
-            if (strcmp(state, "TRANSMITTING") == 0) { priv->ptt = 1; }
-            else { priv->ptt = 0; }
-
-            rig_debug(RIG_DEBUG_VERBOSE, "%s: PTT state=%s, ptt=%d\n", __func__, state,
-                      priv->ptt);
         }
         else if (sscanf(p, "tx=%d\n", &priv->tx) == 1)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s: tx=%d\n", __func__, priv->tx);
         }
     }
-    while ((p = strtok(NULL, sep)));
 
-    free(s2);
+    bool changed = previous_mode != RIG_MODE_NONE && previous_mode != priv->modeA;
+
+    if (released || (changed && priv->modeA == RIG_MODE_NONE))
+    {
+        smartsdr_reset_mode(rig);
+    }
+    else if (lo.known || hi.known || gotMode)
+    {
+        /* Mode can follow the edges on the same line. A new mode recalls
+         * its own filter, so never borrow an edge from the previous one. */
+        if (lo.known || changed) { priv->filter_lo = lo; }
+        if (hi.known || changed) { priv->filter_hi = hi; }
+
+        rig_set_cache_mode(rig, RIG_VFO_A, priv->modeA, smartsdr_width(priv));
+    }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s gotFreq=%d, gotMode=%d\n", __func__, gotFreq,
               gotMode);
@@ -520,22 +738,10 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 int smartsdr_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    //char cmd[64];
     ENTERFUNC;
-    //int retval = -RIG_EINTERNAL;
-    // doing the sub slice causes audio problems
-    //sprintf(cmd, "sub slice %d", priv->slicenum);
-    //sprintf(cmd, "info");
+    /* Repeated slice subscriptions can interrupt audio. */
     smartsdr_transaction(rig, NULL);
-
-    if (vfo == RIG_VFO_A || vfo == RIG_VFO_CURR)
-    {
-        *freq = priv->freqA;
-    }
-    else
-    {
-        *freq = priv->freqB;
-    }
+    *freq = priv->freqA;
 
     RETURNFUNC(RIG_OK);
 }
@@ -638,8 +844,9 @@ int smartsdr_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     ENTERFUNC;
+    smartsdr_transaction(rig, NULL);
     *mode = priv->modeA;
-    *width = priv->widthA;
+    *width = smartsdr_width(priv);
     RETURNFUNC(RIG_OK);
 }
 

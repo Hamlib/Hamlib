@@ -45,9 +45,15 @@ struct rig_stream_ringbuf
     pthread_mutex_t lock;
     pthread_cond_t data_available;  /* Signal when data written */
     int closing;                    /* 1 = shutting down; wakes blocked reader */
+    int paused;                     /* 1 = producer stopped on purpose; an
+                                       empty buffer is not a fault */
     int failed;                     /* 1 = source died; read reports -RIG_EIO
                                        rather than the -RIG_ENAVAIL of a
                                        deliberate close */
+    /* A sealed TX converter replenishes the ring as the consumer makes room.
+     * Reset discards its remaining output. Both operations hold lock. */
+    void (*refill)(void *ctx, int discard);
+    void *refill_ctx;
     int use_monotonic;              /* 1 if condvar uses CLOCK_MONOTONIC */
     HAMLIB_ATOMIC int overrun_count;
     HAMLIB_ATOMIC int underrun_count;
@@ -69,6 +75,18 @@ void stream_ringbuf_destroy(struct rig_stream_ringbuf *rb);
  * so the consumer detects the dropped remainder. */
 size_t stream_ringbuf_write(struct rig_stream_ringbuf *rb,
                             const void *data, size_t len);
+
+/* Write a whole-frame prefix without overwriting unread data.
+ * Returns bytes stored (0 when full, closing, or failed); never bumps
+ * overrun_count. */
+size_t stream_ringbuf_write_bounded(struct rig_stream_ringbuf *rb,
+                                    const void *data, size_t len,
+                                    size_t frame_bytes);
+
+/* Same as stream_ringbuf_write_bounded(), caller already holds rb->lock. */
+size_t stream_ringbuf_write_bounded_locked(struct rig_stream_ringbuf *rb,
+                                           const void *data, size_t len,
+                                           size_t frame_bytes);
 
 /* Read data from ring buffer.
  * Blocks up to timeout_ms waiting for data_available.
@@ -107,9 +125,10 @@ void stream_ringbuf_reset(struct rig_stream_ringbuf *rb);
  * both calls. */
 
 /* Wait for readable data.  Returns 0 when data is available, -1 on timeout
- * (bumps underrun_count), on close, or on a failed ring with nothing left to
- * read (neither bumps underrun_count).  A failed ring still returns 0 while
- * it holds data. */
+ * (bumps underrun_count), on close, on pause while empty, or on a failed
+ * ring with nothing left to read (none of the last three bump
+ * underrun_count).  A paused or failed ring still returns 0 while it holds
+ * data. */
 int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
                                     int timeout_ms);
 

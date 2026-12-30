@@ -44,6 +44,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "rig_internal.h"
 #include "cal.h"
 #include "misc.h"
 
@@ -54,6 +55,12 @@
 
 #endif /* !DOC_HIDDEN */
 
+static int k4_net_addressed_level(const struct rig_caps *caps, setting_t level)
+{
+    return caps->rig_model == RIG_MODEL_K4NET
+           && (level == RIG_LEVEL_AF || level == RIG_LEVEL_RF || level == RIG_LEVEL_SQL
+               || level == RIG_LEVEL_MICGAIN || level == RIG_LEVEL_COMP);
+}
 
 /**
  * \brief set a radio level setting
@@ -76,7 +83,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -94,6 +101,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 
     rig_lock(rig, 1);
     if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
+            || k4_net_addressed_level(caps, level)
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -115,14 +123,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         return retcode;
     }
 
-    if (!caps->set_vfo)
-    {
-        rig_lock(rig, 0);
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -131,7 +132,7 @@ int HAMLIB_API rig_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     }
 
     retcode = caps->set_level(rig, vfo, level, val);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
     rig_lock(rig, 0);
     return retcode;
 }
@@ -166,7 +167,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     const struct rig_caps *caps;
     struct rig_state *rs = STATE(rig);
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     // too verbose
     //rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -210,6 +211,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_LEVEL)
+            || k4_net_addressed_level(caps, level)
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -218,14 +220,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         return retcode;
     }
 
-    if (!caps->set_vfo)
-    {
-        rig_lock(rig, 0);
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -234,7 +229,7 @@ int HAMLIB_API rig_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     }
 
     retcode = caps->get_level(rig, vfo, level, val);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
     rig_lock(rig, 0);
     return retcode;
 }
@@ -508,7 +503,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     const struct rig_caps *caps;
     struct rig_state *rs = STATE(rig);
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -553,6 +548,8 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
+            || ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
+                && (func == RIG_FUNC_MUTE || func == RIG_FUNC_NB))
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -566,13 +563,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
                   targetable, rig_strvfo(vfo), rig_strvfo(rig_get_current_vfo_state(rig)));
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -580,7 +571,7 @@ int HAMLIB_API rig_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
     }
 
     retcode = caps->set_func(rig, vfo, func, status);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }
@@ -609,7 +600,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     // too verbose
     //rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
@@ -627,6 +618,8 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_FUNC)
+            || ((caps->rig_model == RIG_MODEL_K4 || caps->rig_model == RIG_MODEL_K4NET)
+                && (func == RIG_FUNC_NB || func == RIG_FUNC_VOX))
             || vfo == RIG_VFO_CURR
             || vfo == rig_get_current_vfo_state(rig))
     {
@@ -634,13 +627,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         return caps->get_func(rig, vfo, func, status);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -648,7 +635,7 @@ int HAMLIB_API rig_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     }
 
     retcode = caps->get_func(rig, vfo, func, status);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }
@@ -676,7 +663,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -700,13 +687,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
         return caps->set_ext_level(rig, vfo, token, val);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -714,7 +695,7 @@ int HAMLIB_API rig_set_ext_level(RIG *rig,
     }
 
     retcode = caps->set_ext_level(rig, vfo, token, val);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }
@@ -742,7 +723,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -766,13 +747,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
         return caps->get_ext_level(rig, vfo, token, val);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -780,7 +755,7 @@ int HAMLIB_API rig_get_ext_level(RIG *rig,
     }
 
     retcode = caps->get_ext_level(rig, vfo, token, val);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }
@@ -807,7 +782,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -831,13 +806,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
         return caps->set_ext_func(rig, vfo, token, status);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -845,7 +814,7 @@ int HAMLIB_API rig_set_ext_func(RIG *rig,
     }
 
     retcode = caps->set_ext_func(rig, vfo, token, status);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }
@@ -873,7 +842,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -897,13 +866,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
         return caps->get_ext_func(rig, vfo, token, status);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -911,7 +874,7 @@ int HAMLIB_API rig_get_ext_func(RIG *rig,
     }
 
     retcode = caps->get_ext_func(rig, vfo, token, status);
-    caps->set_vfo(rig, curr_vfo);
+    rig_restore_vfo(rig, &scope);
 
     return retcode;
 }

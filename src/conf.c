@@ -670,6 +670,14 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;//value format error
         }
 
+        /* CM108 GPIO bits 0-7; the value is used as a shift count. */
+        if (val_i < 0 || val_i > 7)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: ptt_bitnum %ld is outside 0..7\n", __func__,
+                      val_i);
+            return -RIG_EINVAL;
+        }
+
         pttp->parm.cm108.ptt_bitnum = val_i;
         rp->parm.cm108.ptt_bitnum = val_i;
         break;
@@ -833,15 +841,15 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 
         /* Stored as RIG_RESAMPLE_* + 1 so a zeroed state means "unset"
          * (built-in medium). Applied to pipelines created afterwards. */
-        if (strcmp(val, "best") == 0)
+        if (strcasecmp(val, "best") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_BEST + 1;
         }
-        else if (strcmp(val, "medium") == 0)
+        else if (strcasecmp(val, "medium") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_MEDIUM + 1;
         }
-        else if (strcmp(val, "fast") == 0)
+        else if (strcasecmp(val, "fast") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_FAST + 1;
         }
@@ -1709,7 +1717,10 @@ int HAMLIB_API rig_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s='%s'\n", __func__, cfp->name, val);
+        const char *logged = strcmp(cfp->name, "net_username") == 0
+                             || strcmp(cfp->name, "net_password") == 0
+                             ? "<redacted>" : val;
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: %s='%s'\n", __func__, cfp->name, logged);
     }
 
     if (IS_TOKEN_FRONTEND(token))

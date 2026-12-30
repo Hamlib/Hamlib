@@ -642,7 +642,6 @@ int icom_network_packet_parse_login_response(
     response->token_request  = icom_network_get_be16(buf + ICOM_NETWORK_LOGIN_RESP_OFF_TOKEN_REQUEST);
     response->token       = icom_network_get_be32(buf + ICOM_NETWORK_LOGIN_RESP_OFF_TOKEN);
     response->auth_start_id = icom_network_get_be16(buf + ICOM_NETWORK_LOGIN_RESP_OFF_AUTH_START_ID);
-    /* error is success (0) / non-zero failure; compare against 0 only. */
     response->error       = icom_network_get_le32(buf + ICOM_NETWORK_LOGIN_RESP_OFF_ERROR);
 
     memcpy(response->connection, buf + ICOM_NETWORK_LOGIN_RESP_OFF_CONNECTION, 16);

@@ -279,6 +279,62 @@ int stream_packet_header_unpack(const unsigned char *buf, size_t len,
 }
 
 
+int stream_packet_valid(const struct rig_stream_packet_header *hdr, size_t len,
+                        rig_stream_type_t type,
+                        enum stream_packet_sender sender)
+{
+    if (hdr->type != type || len < RIG_STREAM_HEADER_SIZE
+            || hdr->payload_len > len - RIG_STREAM_HEADER_SIZE)
+    {
+        return 0;
+    }
+
+    int server = sender == STREAM_FROM_SERVER;
+    int sample_direction = server ? stream_type_is_rx(type)
+                           : stream_type_is_tx(type);
+
+    switch (hdr->control)
+    {
+    case 0:
+        return sample_direction && hdr->payload_len > 0;
+
+    case RIG_STREAM_CTRL_TIME:
+        return sample_direction
+               && hdr->payload_len >= RIG_STREAM_TIME_BLOCK_SIZE;
+
+    case RIG_STREAM_CTRL_METADATA:
+        return sample_direction
+               && hdr->payload_len >= RIG_STREAM_METADATA_WIRE_SIZE;
+
+    case RIG_STREAM_CTRL_WRITE_STATUS:
+        return server && stream_type_is_tx(type)
+               && hdr->payload_len >= RIG_STREAM_WRITE_STATUS_WIRE_SIZE;
+
+    case RIG_STREAM_CTRL_ERROR:
+        /* Older servers send a header-only ERROR, ignored by the client. */
+        return server && (!hdr->payload_len
+                          || hdr->payload_len >= RIG_STREAM_ERROR_WIRE_SIZE);
+
+    case RIG_STREAM_CTRL_PING:
+        return !server && !hdr->payload_len;
+
+    case RIG_STREAM_CTRL_PONG:
+        return server && !hdr->payload_len;
+
+    case RIG_STREAM_CTRL_SUBSCRIBE:
+        return !server && stream_type_is_rx(type) && !hdr->payload_len;
+
+    case RIG_STREAM_CTRL_SUBSCRIBE_ACK:
+        return server && stream_type_is_rx(type) && !hdr->payload_len;
+
+    default:
+        rig_debug(RIG_DEBUG_TRACE, "%s: dropping invalid control 0x%04x\n",
+                  __func__, hdr->control);
+        return 0;
+    }
+}
+
+
 /* --- Metadata wire format serialization --- */
 
 /* Emit an IEEE-754 double as 8 big-endian bytes. Reinterpret the double's
@@ -1102,6 +1158,13 @@ int stream_native_req_parse(const char *text, uint32_t *mask)
     const char *tok = text;
 
     if (!text || !mask)
+    {
+        return -1;
+    }
+
+    /* Legacy peers may send an empty value for NONE. A nonempty list
+     * must contain at least one stage name. */
+    if (*text && text[strspn(text, " ,")] == '\0')
     {
         return -1;
     }

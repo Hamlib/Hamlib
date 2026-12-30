@@ -199,6 +199,17 @@ static void test_diff_ms(void)
     TEST_CHECK(stream_time_diff_ms(0, 200000000000ULL,
                                    1, 500000000000ULL) == -1300);
 
+    TEST_CHECK(stream_time_diff_ms(INT64_MAX, 0, INT64_MIN, 0) == INT64_MAX);
+    TEST_CHECK(stream_time_diff_ms(INT64_MIN, 0, INT64_MAX, 0) == INT64_MIN);
+    TEST_CHECK(stream_time_diff_ms(INT64_MAX / 1000, 807000000000ULL,
+                                   0, 0) == INT64_MAX);
+    TEST_CHECK(stream_time_diff_ms(INT64_MAX / 1000 + 1, 0,
+                                   0, 193000000000ULL) == INT64_MAX);
+    TEST_CHECK(stream_time_diff_ms(0, 192000000000ULL,
+                                   INT64_MAX / 1000 + 1, 0) == INT64_MIN);
+    TEST_CHECK(stream_time_diff_ms(0, 193000000000ULL,
+                                   INT64_MAX / 1000 + 1, 0) == -INT64_MAX);
+
     /* sub-millisecond differences truncate toward zero */
     TEST_CHECK(stream_time_diff_ms(10, 999000000ULL,
                                    10, 0) == 0);

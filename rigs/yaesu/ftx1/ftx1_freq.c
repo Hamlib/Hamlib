@@ -373,10 +373,19 @@ int ftx1_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs)
     freq_t freq;
     hamlib_token_t token;
     int multiplier;
+    long step;
     value_t val;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s offs=%ld\n",
               __func__, rig_strvfo(vfo), offs);
+
+    /* after an exchange that stopped early, before the frequency is read */
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
 
     /* Get current frequency to determine band */
     ret = ftx1_get_freq(rig, vfo, &freq);
@@ -405,11 +414,13 @@ int ftx1_set_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t offs)
         return -RIG_EINVAL;
     }
 
-    /* Convert Hz offset to menu value, rounding to the nearest representable
-     * step (use val.f for RIG_CONF_NUMERIC). The menu granularity is coarse --
-     * tens of kHz on the VHF/UHF bands -- so truncating here silently programs
-     * a different offset than the caller asked for. */
-    val.f = (float)((offs + multiplier / 2) / multiplier);
+    /* Convert Hz offset to menu value, rounding to the nearest step the menu
+     * takes (use val.f for RIG_CONF_NUMERIC): 10 kHz on 28 and 50 MHz, 50 kHz
+     * on 144 and 430 MHz. The radio itself would round an offset between
+     * steps down, and the menu refuses one. */
+    step = (long) multiplier * ftx1_menu_step(token);
+    val.f = (float)((offs / step + (offs % step >= (step + 1) / 2))
+                    * (step / multiplier));
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: freq=%.0f token=0x%lx val=%.0f (offs=%ld, mult=%d)\n",
               __func__, freq, (unsigned long)token, val.f, offs, multiplier);
@@ -433,6 +444,14 @@ int ftx1_get_rptr_offs(RIG *rig, vfo_t vfo, shortfreq_t *offs)
     value_t val;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: vfo=%s\n", __func__, rig_strvfo(vfo));
+
+    /* after an exchange that stopped early, before the frequency is read */
+    ret = ftx1_ex_settle(rig);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
 
     /* Get current frequency to determine band */
     ret = ftx1_get_freq(rig, vfo, &freq);

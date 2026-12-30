@@ -238,83 +238,73 @@ int async_pipe_wait_for_data(hamlib_async_pipe_t *pipe, int timeout)
     return result;
 }
 
+ssize_t async_pipe_write_quiet(hamlib_async_pipe_t *pipe,
+                               const unsigned char *buf, size_t count,
+                               int timeout, int *error)
+{
+    OVERLAPPED *overlapped = &pipe->write_overlapped;
+    DWORD written;
+    DWORD wait = WAIT_OBJECT_0;
+
+    if (!WriteFile(pipe->write, buf, count, NULL, overlapped))
+    {
+        DWORD status = GetLastError();
+
+        if (status != ERROR_IO_PENDING)
+        {
+            *error = status;
+            return -RIG_EIO;
+        }
+
+        wait = WaitForSingleObject(overlapped->hEvent, timeout);
+
+        if (wait != WAIT_OBJECT_0)
+        {
+            if (wait == WAIT_FAILED)
+            {
+                *error = GetLastError();
+            }
+
+            CancelIo(pipe->write);
+        }
+    }
+
+    /* CancelIo only requests cancellation. Keep the buffer and OVERLAPPED
+     * alive until completion, including a write that beat cancellation. */
+    if (GetOverlappedResult(pipe->write, overlapped, &written, TRUE))
+    {
+        *error = 0;
+        return written;
+    }
+
+    if (wait == WAIT_FAILED)
+    {
+        return -RIG_EINTERNAL;
+    }
+
+    *error = GetLastError();
+
+    if (wait == WAIT_TIMEOUT && *error == ERROR_OPERATION_ABORTED)
+    {
+        return -RIG_ETIMEOUT;
+    }
+
+    return -RIG_EIO;
+}
+
 ssize_t async_pipe_write(hamlib_async_pipe_t *pipe, const unsigned char *buf,
                          size_t count, int timeout)
 {
-    HANDLE event_handles[1] =
+    int error;
+    ssize_t result = async_pipe_write_quiet(pipe, buf, count, timeout, &error);
+
+    if (result < 0 && result != -RIG_ETIMEOUT)
     {
-        pipe->write_overlapped.hEvent,
-    };
-    HANDLE write_handle = pipe->write;
-    LPOVERLAPPED overlapped = &pipe->write_overlapped;
-    DWORD wait_result;
-    int result;
-    ssize_t bytes_written = 0;
-
-    result = WriteFile(write_handle, buf, count, NULL, overlapped);
-
-    if (!result)
-    {
-        result = GetLastError();
-
-        switch (result)
-        {
-        case ERROR_SUCCESS:
-            // No error?
-            break;
-
-        case ERROR_IO_PENDING:
-            wait_result = WaitForMultipleObjects(1, event_handles, FALSE, timeout);
-
-            switch (wait_result)
-            {
-            case WAIT_OBJECT_0 + 0:
-                break;
-
-            case WAIT_TIMEOUT:
-                CancelIo(write_handle);
-                return -RIG_ETIMEOUT;
-
-            default:
-                result = GetLastError();
-                rig_debug(RIG_DEBUG_ERR, "%s: WaitForMultipleObjects() error: %d\n", __func__,
-                          result);
-                return -RIG_EINTERNAL;
-            }
-
-            break;
-
-        default:
-            rig_debug(RIG_DEBUG_ERR, "%s: WriteFile() error: %d\n", __func__, result);
-            return -RIG_EIO;
-        }
+        rig_debug(RIG_DEBUG_ERR, "%s: pipe write failed, Windows error %d\n",
+                  __func__, error);
     }
 
-    result = GetOverlappedResult(write_handle, overlapped, (LPDWORD) &bytes_written,
-                                 FALSE);
-
-    if (!result)
-    {
-        result = GetLastError();
-
-        switch (result)
-        {
-        case ERROR_SUCCESS:
-            // No error?
-            break;
-
-        case ERROR_IO_PENDING:
-            // Shouldn't happen?
-            return -RIG_ETIMEOUT;
-
-        default:
-            rig_debug(RIG_DEBUG_ERR, "%s: GetOverlappedResult() error: %d\n", __func__,
-                      result);
-            return -RIG_EIO;
-        }
-    }
-
-    return bytes_written;
+    return result;
 }
 
 #endif

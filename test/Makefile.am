@@ -37,10 +37,35 @@ test_asyncio_SOURCES = test_asyncio.c
 test_asyncio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_asyncio_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
+# Its own copy of network.c, with system calls replaced by the test's hooks
+check_PROGRAMS += test_multicast_publisher
+test_multicast_publisher_SOURCES = test_multicast_publisher.c multicast_test_hooks.h $(top_srcdir)/src/network.c
+test_multicast_publisher_CPPFLAGS = $(AM_CPPFLAGS) -DHAMLIB_TEST_MULTICAST
+test_multicast_publisher_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_multicast_publisher_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
 check_PROGRAMS += test_morse
 test_morse_SOURCES = test_morse.c
 test_morse_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_morse_LDADD = $(LDADD) $(PTHREAD_LIBS)
+
+check_PROGRAMS += test_bandselect
+test_bandselect_SOURCES = test_bandselect.c
+
+check_PROGRAMS += test_network_flush
+test_network_flush_SOURCES = test_network_flush.c
+test_network_flush_LDADD = $(LDADD) $(NET_LIBS)
+
+check_PROGRAMS += test_pstrotator
+test_pstrotator_SOURCES = test_pstrotator.c
+test_pstrotator_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/dummy
+test_pstrotator_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_pstrotator_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
+check_PROGRAMS += test_morse_cat
+test_morse_cat_SOURCES = test_morse_cat.c
+test_morse_cat_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_morse_cat_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
 test_stream_codec_SOURCES = test_stream_codec.c
 test_stream_codec_LDADD = $(LDADD)
@@ -71,7 +96,7 @@ test_dummy_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_dummy_stream_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
 test_rigctld_stream_SOURCES = test_rigctld_stream.c $(top_srcdir)/tests/rigctld_stream.c
-test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
+test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -DRIGCTLD_STREAM_TEST_SENDTO
 test_rigctld_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_rigctld_stream_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
@@ -97,13 +122,19 @@ test_rigctld_commands_SOURCES = test_rigctld_commands.c \
     $(top_srcdir)/tests/dumpcaps.c \
     $(top_srcdir)/tests/dumpstate.c \
     $(top_srcdir)/tests/rig_tests.c
-test_rigctld_commands_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -I$(top_builddir)/src -I$(top_builddir)/security
+test_rigctld_commands_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -I$(top_builddir)/src -I$(top_builddir)/security -DRIGCTLD_COMMANDS_TEST_SENDTO
 test_rigctld_commands_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_rigctld_commands_LDADD = $(LDADD) $(PTHREAD_LIBS) $(READLINE_LIBS) $(NET_LIBS)
 
 test_icom_frame_SOURCES = test_icom_frame.c
 test_icom_frame_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 test_icom_frame_LDADD = $(LDADD)
+
+check_PROGRAMS += test_icom_level_codes
+test_icom_level_codes_SOURCES = test_icom_level_codes.c $(top_srcdir)/tests/testicomsock.c
+test_icom_level_codes_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom -I$(top_srcdir)/tests
+test_icom_level_codes_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_icom_level_codes_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(top_builddir)/rigs/icom/libhamlib-icom.la $(LDADD)
 
 test_icom_network_proto_SOURCES = test_icom_network_proto.c
 test_icom_network_proto_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
@@ -135,20 +166,27 @@ test_icom_network_reconnect_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/icom
 test_icom_network_reconnect_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_icom_network_reconnect_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
+check_PROGRAMS += test_k4_network
+test_k4_network_SOURCES = test_k4_network.c
+test_k4_network_CPPFLAGS = $(AM_CPPFLAGS) $(K4_OPENSSL_CFLAGS) $(K4_OPUS_CFLAGS) -I$(top_srcdir)/rigs/kenwood
+test_k4_network_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_k4_network_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS) $(K4_OPENSSL_LIBS) $(K4_OPUS_LIBS)
+
 TESTS = $(check_PROGRAMS)
 
-EXTRA_DIST = acutest.h test_debug.h
+EXTRA_DIST = acutest.h test_debug.h stream_fixture.h rigctld_loopback.h
 
 # Convenience target for CI cross builds: compile every suite without
 # running it (the .exe files are executed under Wine in a separate step).
 checkprogs: $(check_PROGRAMS)
 .PHONY: checkprogs
 
-$(top_builddir)/src/libhamlib.la:
-	$(MAKE) -C $(top_builddir)/src/ libhamlib.la
+BACKEND_ARCHIVES = $(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS)
 
-$(top_builddir)/lib/libmisc.la:
-	$(MAKE) -C $(top_builddir)/lib/ libmisc.la
+include $(top_srcdir)/src/hamlib-library.am
 
-$(top_builddir)/simulators/simflex$(EXEEXT):
+$(BACKEND_ARCHIVES): update-hamlib-library
+	@test -f "$@"
+
+$(top_builddir)/simulators/simflex$(EXEEXT): update-hamlib-library
 	$(MAKE) -C $(top_builddir)/simulators simflex$(EXEEXT)

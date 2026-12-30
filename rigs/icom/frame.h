@@ -35,7 +35,8 @@
 int make_cmd_frame(unsigned char frame[], unsigned char re_id, unsigned char ctrl_id,
                    unsigned char cmd, int subcmd,
                    const unsigned char *data, int data_len);
-int icom_frame_fix_preamble(int frame_len, unsigned char *frame);
+int icom_frame_fix_preamble(int frame_len, unsigned char *frame,
+                            size_t frame_size);
 int icom_frame_matches_cmd(unsigned char cmd, int subcmd,
                            const unsigned char *frame, int frame_len);
 

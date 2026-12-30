@@ -35,7 +35,12 @@
 // Our shared secret password 
 #define HAMLIB_SECRET_LENGTH 32
 
-#define HAMLIB_TRACE rig_debug(RIG_DEBUG_TRACE,"%s%s(%d) trace\n",hl_stars(STATE(rig)->depth), __FILE__, __LINE__)
+#if defined(__GNUC__) || defined(__clang__)
+#define HAMLIB_DEPTH_LOAD(r) __atomic_load_n(&STATE(r)->depth, __ATOMIC_RELAXED)
+#else
+#define HAMLIB_DEPTH_LOAD(r) (STATE(r)->depth)
+#endif
+#define HAMLIB_TRACE rig_debug(RIG_DEBUG_TRACE, "%s%s(%d) trace\n", hl_stars(HAMLIB_DEPTH_LOAD(rig)), __FILE__, __LINE__)
 #define __FILENAME__ (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
 
 #include <stdio.h>
@@ -874,13 +879,20 @@ typedef enum { // numbers here reflect generic values -- need to map to rig valu
 } hamlib_bandselect_t;
 
 
-#define RIG_BANDSELECT_ALL
 #define RIG_BANDSELECT_LF (RIG_BANDSELECT_2200M | RIG_BANDSELECT_600M)
 #define RIG_BANDSELECT_HF (RIG_BANDSELECT_160M | RIG_BANDSELECT_80M | RIG_BANDSELECT_60M | RIG_BANDSELECT_40M\
 | RIG_BANDSELECT_30M | RIG_BANDSELECT_20M | RIG_BANDSELECT_17M | RIG_BANDSELECT_15M | RIG_BANDSELECT_12M\
 | RIG_BANDSELECT_10M | RIG_BANDSELECT_6M)
-#define RIG_BANDSELECT_VHF (RIG_BANDSELECT_AIR | RIG_BANDSELECT_2M| RIG_BANDSELECT_1_25M(
+#define RIG_BANDSELECT_VHF (RIG_BANDSELECT_AIR | RIG_BANDSELECT_2M \
+                            | RIG_BANDSELECT_1_25M)
 #define RIG_BANDSELECT_UHF (RIG_BANDSELECT_70CM)
+#define RIG_BANDSELECT_ALL (RIG_BANDSELECT_LF | RIG_BANDSELECT_HF \
+                            | RIG_BANDSELECT_VHF | RIG_BANDSELECT_UHF \
+                            | RIG_BANDSELECT_WFM | RIG_BANDSELECT_GEN \
+                            | RIG_BANDSELECT_MW | RIG_BANDSELECT_4M \
+                            | RIG_BANDSELECT_33CM | RIG_BANDSELECT_23CM \
+                            | RIG_BANDSELECT_13CM | RIG_BANDSELECT_9CM \
+                            | RIG_BANDSELECT_5CM | RIG_BANDSELECT_3CM)
 
 
 /**
@@ -1176,8 +1188,10 @@ typedef uint64_t rig_level_e;
 #define RIG_LEVEL_USB_AF               CONSTANT_64BIT_FLAG(50)      /*!< \c ACC/USB AF output level */
 #define RIG_LEVEL_USB_AF_INPUT         CONSTANT_64BIT_FLAG(51)      /*!< \c ACC/USB AF input level */
 #define RIG_LEVEL_AGC_TIME             CONSTANT_64BIT_FLAG(52)      /*!< \c AGC_TIME -- in seconds, rig dependent */
-#define RIG_LEVEL_53           CONSTANT_64BIT_FLAG(53)      /*!< \c Future use */
-#define RIG_LEVEL_54           CONSTANT_64BIT_FLAG(54)      /*!< \c Future use */
+#define RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ  CONSTANT_64BIT_FLAG(53)  /*!< \c SPECTRUM_EDGE_LOW_KHZ -- Fixed scope low edge, arg int (kHz) */
+#define RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ CONSTANT_64BIT_FLAG(54)  /*!< \c SPECTRUM_EDGE_HIGH_KHZ -- Fixed scope high edge, arg int (kHz) */
+#define RIG_LEVEL_53           RIG_LEVEL_SPECTRUM_EDGE_LOW_KHZ
+#define RIG_LEVEL_54           RIG_LEVEL_SPECTRUM_EDGE_HIGH_KHZ
 #define RIG_LEVEL_55           CONSTANT_64BIT_FLAG(55)      /*!< \c Future use */
 #define RIG_LEVEL_56           CONSTANT_64BIT_FLAG(56)      /*!< \c Future use */
 #define RIG_LEVEL_57           CONSTANT_64BIT_FLAG(57)      /*!< \c Future use */
@@ -2070,11 +2084,9 @@ struct rig_stream_caps {
 };
 
 struct rig_stream_config {
-    size_t struct_size;                     /* Set by rig_stream_config_alloc()
-                                             * to sizeof(struct rig_stream_config).
-                                             * rig_stream_open() rejects 0, so a
-                                             * config MUST come from the allocator;
-                                             * this makes appended fields ABI-safe. */
+    size_t struct_size;                     /* Allocator stamps sizeof. A shorter
+                                             * prefix must include channels and
+                                             * end between fields. */
     rig_stream_type_t type;
     rig_stream_format_t format;             /* Single RIG_STREAM_FORMAT_* value */
     int32_t sample_rate;
@@ -2111,6 +2123,9 @@ struct rig_stream_config {
                                              * alone demands a native sample rate
                                              * while allowing format and channel
                                              * conversion. */
+#if SIZE_MAX > UINT32_MAX
+    uint32_t _reserved;                     /* Former tail padding. Never reuse. */
+#endif
 };
 
 typedef struct rig_stream rig_stream_t;     /* Opaque — defined in src/stream.h */
@@ -2237,7 +2252,7 @@ struct rig_stream_write_info {
     int32_t  time_valid;        /* 0 = send immediately (no scheduling) */
     int64_t  seconds;           /* UTC target */
     uint64_t picoseconds;       /* 0..999,999,999,999 */
-    uint8_t  flags;             /* SOB/EOB */
+    uint8_t  flags;             /* SOB/EOB only. Set time_valid to schedule. */
     uint32_t codec_frame_samples; /* Codec streams: decoded duration of the
                                    * written codec frame in samples, declared
                                    * by the application (0 allowed = unknown;
@@ -2253,9 +2268,8 @@ struct rig_stream_write_info {
 /* Stream health snapshot returned by rig_stream_get_stats() */
 struct rig_stream_stats {
     /* event counts (local) */
-    uint32_t overruns;          /* local overrun: ring full on write (oldest
-                                   overwritten), or a backend receive queue
-                                   that overflowed before the ring */
+    uint32_t overruns;          /* RX ring loss or backend drops, including
+                                   TX packets the daemon could not admit */
     uint32_t underruns;         /* local blocking read timed out empty */
     uint32_t gaps;              /* radio/network-side gaps marked by backend */
     uint32_t gaps_unknown;      /* subset of gaps with unknown size */
@@ -2294,7 +2308,7 @@ enum rig_stream_write_event {
     RIG_STREAM_WRITE_EVENT_NONE     = 0,
     RIG_STREAM_WRITE_EVENT_LATE     = 1,  /* timed-TX burst missed its slot */
     RIG_STREAM_WRITE_EVENT_UNDERRUN = 2,  /* TX ring emptied (writer too slow) */
-    RIG_STREAM_WRITE_EVENT_OVERRUN  = 3   /* TX ring full (writer too fast) */
+    RIG_STREAM_WRITE_EVENT_OVERRUN  = 3   /* TX data dropped downstream */
 };
 
 /* rig_stream_write_status.flags bits */
@@ -2671,12 +2685,10 @@ struct rig_caps {
     short timeout_retry;    /*!< number of retries to make in case of read timeout errors, some serial interfaces may require this, 0 to use default value, -1 to disable */
     short morse_qsize;  /*!< max length of morse message rig can accept in one command */
 
-    /* Data streaming caps: a 0-terminated array (terminator has formats==0),
-     * or NULL. A pointer, not an embedded array, so the descriptor
-     * (struct rig_stream_caps) can gain fields without changing sizeof(rig_caps).
-     * Backends with static caps point at a `static const` array; backends that
-     * build caps at runtime (netrigctl, icom_network) fill a mutable buffer they
-     * own and assign it here.
+    /* Data streaming caps: up to HAMLIB_MAX_STREAM_CAPS entries.
+     * The array is publicly indexable, so its element size is fixed
+     * for this ABI major. Backends can publish session-specific caps
+     * during open.
      *
      * Backends declare the HARDWARE-NATIVE formats, rates and channel counts
      * in the classic fields and nothing else; the frontend derives the wider
@@ -2689,7 +2701,8 @@ struct rig_caps {
      * serves them verbatim. netrigctl uses this to relay the remote
      * server's authoritative effective/native split, since conversion for
      * such streams happens server-side. */
-    const struct rig_stream_caps *stream_caps; /*!< Streaming capabilities, 0-terminated by type, or NULL */
+    /*! NULL or an array ending at formats == 0 or HAMLIB_MAX_STREAM_CAPS. */
+    const struct rig_stream_caps *stream_caps;
 
     /* Data streaming API backend hooks. Only stream_open and stream_close are
      * required; the frontend drives the data path through stream->ringbuf.
@@ -3699,11 +3712,12 @@ rig_stream_config_free(struct rig_stream_config *config);
 /*!
  * \brief Open a data stream on \a rig from an allocated configuration.
  *
- * \a config must come from rig_stream_config_alloc() (its \c struct_size gates
- * ABI compatibility; a zero \c struct_size is rejected). \a config->format must
- * be a single supported RIG_STREAM_FORMAT_* bit. On success \a *stream receives
- * the opaque handle; free it with rig_stream_close(). \a config may be freed
- * immediately after this call returns.
+ * \a config must come from rig_stream_config_alloc(). Its \c struct_size
+ * must cover \c channels and cannot split a known field.
+ * Missing fields default to zero and unknown trailing fields are ignored.
+ * \a config->format must be a single supported RIG_STREAM_FORMAT_* bit.
+ * On success \a *stream receives the opaque handle. Release it with
+ * rig_stream_close(). You may free \a config as soon as this call returns.
  *
  * A request that the backend cannot serve natively but the frontend can
  * convert to is opened through conversion (see RIG_STREAM_CONV_* and
@@ -3745,7 +3759,8 @@ rig_stream_close(RIG *rig,
  * without blocking; > 0 bounds the wait. \a *bytes_read is set to the byte
  * count (0 on timeout). \a info, when non-NULL, is filled with per-read
  * position/drop/time details. A paused stream returns -RIG_ETIMEOUT with
- * \a *bytes_read == 0; a muted stream returns silence (zeros).
+ * \a *bytes_read == 0. Muted raw streams return silence (0x80 for
+ * unsigned 8-bit samples, zero for signed and floating-point samples).
  *
  * \return RIG_OK on data, -RIG_ETIMEOUT if none arrived in time,
  *         -RIG_ENAVAIL if the stream is closing, -RIG_EINVAL on bad args.
@@ -3763,13 +3778,42 @@ rig_stream_read(RIG *rig,
  * \brief Write \a buffer_size bytes of TX stream data.
  *
  * \a timeout_ms follows the same < 0 / 0 / > 0 convention as
- * rig_stream_read(). \a *bytes_written is set to the accepted byte count. \a
- * info, when non-NULL, carries a timed-burst target (seconds/picoseconds) and
- * SOB/EOB flags. A muted stream accepts the write for pacing but discards the
- * samples (nothing is transmitted).
+ * rig_stream_read(). For PCM, supply whole frames in the application
+ * format. A misaligned request returns -RIG_EINVAL with zero progress
+ * and leaves the burst unchanged. Local writes preserve unread audio.
+ * \a *bytes_written counts the accepted prefix in input bytes, even on
+ * error. Retry only the remaining input when the status permits. Over
+ * netrigctl, acceptance means submission to the local UDP socket. It does
+ * not guarantee delivery to the radio.
  *
- * \return RIG_OK, or a negative error (-RIG_EINVAL on bad args, -RIG_ENAVAIL
- *         if timed TX is requested but unsupported).
+ * A non-NULL \a info can carry a scheduled time and burst flags. Supply
+ * the time and SOB until the first frame is accepted. Include EOB on each
+ * attempt that offers the final frame. A short write does not commit EOB.
+ * To discard the rest of an open burst, send a zero-length EOB with a
+ * valid buffer pointer and codec_frame_samples set to zero.
+ *
+ * Conversion may retain one bounded slice of accepted output while the TX
+ * ring is full. The consumer refills the ring from that slice as space
+ * becomes available. A rate converter can also need more input before it
+ * produces output. EOB seals the conversion segment and binds after its
+ * filter tail. For a distinct rate-converted burst, first end any previous
+ * segment with EOB or a successful local drain. A start marker alone
+ * does not flush the previous filter tail.
+ *
+ * A muted write acknowledges and discards input for pacing. It cannot
+ * start a burst. A muted PCM write carrying EOB can still end a burst
+ * that started before mute.
+ *
+ * A local resampler drain fences unmuted writes from the time drain is
+ * requested, even if it times out waiting for converter access. Retry
+ * drain to completion before writing again, or close the stream.
+ *
+ * \return RIG_OK on partial or full progress, -RIG_EINVAL on bad arguments,
+ *         flags other than SOB/EOB, a target beyond tx_schedule_horizon_ms,
+ *         or a write during an unfinished local resampler drain,
+ *         -RIG_ETIMEOUT when PCM admission or ring space times out
+ *         (zero bytes accepted), -RIG_ENAVAIL for unsupported timed TX or a
+ *         closing stream, -RIG_EIO for stream failure, or a backend error.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_write(RIG *rig,
@@ -3781,12 +3825,26 @@ rig_stream_write(RIG *rig,
                  const struct rig_stream_write_info *info);
 
 /*!
- * \brief Block until the TX ring drains or \a timeout_ms elapses.
+ * \brief Wait for buffered TX data and any backend-owned frame to drain.
  *
- * \a timeout_ms > 0 bounds the wait; 0 returns immediately. Default
- * implementation polls the ring; a backend may flush a hardware FIFO instead.
+ * A finishing local PCM drain waits for an active write within the same
+ * timeout budget. It then settles any short final write at the accepted
+ * boundary. A local resampler drain fences new unmuted writes even when
+ * \a timeout_ms is zero. Hamlib submits the filter tail to the native TX
+ * ring before waiting for the ring or backend to drain.
+ * After a timeout, retry drain or close the stream. A write after a
+ * successful drain starts a fresh segment. For burst callers, setting
+ * RIG_STREAM_TIME_FLAG_EOB on the final write (or a zero-length PCM write)
+ * also finishes the segment in sample order, including over netrigctl UDP.
  *
- * \return RIG_OK when drained, -RIG_ETIMEOUT otherwise, -RIG_EINVAL on bad args.
+ * For local resampler and default ring drains, a positive timeout bounds
+ * the wait in milliseconds, zero polls, and a negative value waits
+ * indefinitely. With netrigctl, the daemon applies its own timeout and
+ * drains the backend while keeping the segment open for incoming UDP audio.
+ * Completion need not include radio playout.
+ *
+ * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
+ *         when closing, -RIG_EIO on a failed stream, or -RIG_EINVAL on bad args.
  */
 extern HAMLIB_EXPORT(int)
 rig_stream_drain(RIG *rig,
@@ -3916,8 +3974,8 @@ rig_stream_mute(RIG *rig, rig_stream_t *stream);
 extern HAMLIB_EXPORT(int)
 rig_stream_unmute(RIG *rig, rig_stream_t *stream);
 
-/*! \brief Copy the most recent metadata (frequency/PTT/center) for the stream
- *  into \a meta. \return RIG_OK or a negative error. */
+/*! \brief Copy the most recent RX metadata (frequency/PTT/center) into
+ *  \a meta. \return RIG_OK or a negative error. */
 extern HAMLIB_EXPORT(int)
 rig_stream_read_metadata(RIG *rig, rig_stream_t *stream,
                                struct rig_stream_metadata *meta);
@@ -4017,7 +4075,7 @@ extern HAMLIB_EXPORT_VAR(char) debugmsgsave3[DEBUGMSGSAVE_SIZE];  // last-2 debu
 
 // Measuring elapsed time -- local variable inside function when macro is used
 #define ELAPSED1 struct timespec __begin; elapsed_ms(&__begin, HAMLIB_ELAPSED_SET);
-#define ELAPSED2 rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s: elapsed=%.0lfms\n", hl_stars(STATE(rig)->depth), STATE(rig)->depth, __func__, elapsed_ms(&__begin, HAMLIB_ELAPSED_GET));
+#define ELAPSED2 { int __hl_depth = HAMLIB_DEPTH_LOAD(rig); rig_debug(RIG_DEBUG_VERBOSE, "%s%d:%s: elapsed=%.0lfms\n", hl_stars(__hl_depth), __hl_depth, __func__, elapsed_ms(&__begin, HAMLIB_ELAPSED_GET)); }
 
 // use this instead of snprintf for automatic detection of buffer limit
 #define SNPRINTF(s,n,...) { if (snprintf(s,n,##__VA_ARGS__) >= (n)) fprintf(stderr,"***** %s(%d): message truncated *****\n", __func__, __LINE__); }
@@ -4029,16 +4087,41 @@ rig_set_debug_callback(vprintf_cb_t cb,
 extern HAMLIB_EXPORT(FILE *)
 rig_set_debug_file(FILE *stream);
 
+/**
+ * \brief Register caller-owned capabilities under a unique model ID.
+ * \param caps Capabilities whose object and referenced storage must remain valid
+ * while registered and until all RIG handles using them have been cleaned up;
+ * keep the model ID unchanged while registered.
+ * \return RIG_OK on success, -RIG_EINVAL for NULL or an already registered model
+ * ID (including the same capabilities pointer), or -RIG_ENOMEM on allocation
+ * failure. A failed registration leaves existing registrations unchanged.
+ */
 extern HAMLIB_EXPORT(int)
 rig_register(struct rig_caps *caps);
 
+/**
+ * \brief Remove a model registration without freeing its capabilities.
+ * \param rig_model Model ID to unregister.
+ * \return RIG_OK on success, or -RIG_EINVAL if the model is not registered.
+ * \note Existing RIG handles retain their capabilities pointers.
+ */
 extern HAMLIB_EXPORT(int)
 rig_unregister(rig_model_t rig_model);
 
+/**
+ * \brief Enumerate registered capabilities until the callback returns zero.
+ * \note A callback may unregister a model. Models removed before their turn
+ * are skipped while absent.
+ * \return RIG_OK, -RIG_EINVAL for a NULL callback, or -RIG_ENOMEM if a
+ * collision bucket could not be copied for enumeration.
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach(int (*cfunc)(const struct rig_caps *, rig_ptr_t),
                  rig_ptr_t data);
 
+/**
+ * \brief Enumerate registered model IDs with the rules of rig_list_foreach().
+ */
 extern HAMLIB_EXPORT(int)
 rig_list_foreach_model(int (*cfunc)(const rig_model_t rig_model, rig_ptr_t),
                        rig_ptr_t data);

@@ -318,7 +318,8 @@ struct icom_priv_data
     char net_username[24];   /*!< Network protocol login (network models only) */
     char net_password[24];   /*!< Network protocol password (network models only) */
     int  net_control_port;   /*!< Network protocol control port (0 = default) */
-    int  net_iq_mode;        /*!< Present stereo RX audio as an I/Q stream */
+    int  net_iq_mode;        /*!< Default the RX codec to stereo 16-bit LPCM, the I/Q
+                                  pair on a model with IQ_RX */
     int  net_rx_codec;       /*!< RX audio codec wire byte (0 = model default) */
     int  net_tx_codec;       /*!< TX audio codec wire byte (0 = model default) */
     int  net_sample_rate;    /*!< Network audio sample rate in Hz (0 = default) */
@@ -441,6 +442,7 @@ int icom_get_raw_buf(RIG *rig, int cmd, int subcmd, int subcmdbuflen,
                      unsigned char *subcmdbuf, int *reslen, unsigned char *res);
 int icom_get_raw(RIG *rig, int cmd, int subcmd, int subcmdbuflen,
                  unsigned char *subcmdbuf, int *val);
+int icom_level_code(float value, int scale);
 int icom_set_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,
                        int subcmdbuflen, unsigned char *subcmdbuf, int val_bytes, value_t val);
 int icom_get_level_raw(RIG *rig, setting_t level, int cmd, int subcmd,
@@ -467,6 +469,7 @@ extern const struct confparams icom_ext_levels[];
 extern const struct confparams icom_ext_funcs[];
 extern const struct confparams icom_ext_parms[];
 extern const struct cmdparams icom_ext_cmds[];
+extern const cal_table_float_t icom_default_swr_cal;
 
 extern struct rig_caps ic703_caps;
 extern struct rig_caps ic705_caps;

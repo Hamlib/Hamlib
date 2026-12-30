@@ -167,6 +167,69 @@ size_t stream_ringbuf_write(struct rig_stream_ringbuf *rb,
 }
 
 
+size_t stream_ringbuf_write_bounded_locked(struct rig_stream_ringbuf *rb,
+                                           const void *data, size_t len,
+                                           size_t frame_bytes)
+{
+    if (!rb || !data || len == 0 || frame_bytes == 0)
+    {
+        return 0;
+    }
+
+    size_t room = rb->capacity - rb->count;
+
+    if (len > room)
+    {
+        len = room;
+    }
+
+    len -= len % frame_bytes;
+
+    if (rb->closing || rb->failed || len == 0)
+    {
+        return 0;
+    }
+
+    const unsigned char *src = (const unsigned char *)data;
+    size_t first = rb->capacity - rb->write_pos;
+
+    if (first >= len)
+    {
+        memcpy(rb->buffer + rb->write_pos, src, len);
+    }
+    else
+    {
+        memcpy(rb->buffer + rb->write_pos, src, first);
+        memcpy(rb->buffer, src + first, len - first);
+    }
+
+    rb->write_pos = (rb->write_pos + len) & (rb->capacity - 1);
+    rb->count += len;
+    rb->write_total += len;
+
+    pthread_cond_signal(&rb->data_available);
+
+    return len;
+}
+
+
+size_t stream_ringbuf_write_bounded(struct rig_stream_ringbuf *rb,
+                                    const void *data, size_t len,
+                                    size_t frame_bytes)
+{
+    if (!rb || !data || len == 0 || frame_bytes == 0)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&rb->lock);
+    len = stream_ringbuf_write_bounded_locked(rb, data, len, frame_bytes);
+    pthread_mutex_unlock(&rb->lock);
+
+    return len;
+}
+
+
 size_t stream_ringbuf_write_record(struct rig_stream_ringbuf *rb,
                                    const void *hdr, size_t hdr_len,
                                    const void *payload, size_t len)
@@ -250,11 +313,11 @@ size_t stream_ringbuf_peek_locked(struct rig_stream_ringbuf *rb,
 
 
 /* Wait for readable data. Caller holds rb->lock.
- * timeout_ms < 0 blocks until data or shutdown; 0 polls; > 0 bounds the wait.
- * Returns 0 when data is available, -1 on timeout (bumps underrun_count),
- * when the ring is closing, or when it has failed and holds nothing more.
- * A failed ring still hands out what it already holds: that data was produced
- * before the source died and is as valid as any other. */
+ * timeout_ms < 0 blocks until data or shutdown/pause; 0 polls; > 0 bounds
+ * the wait. Returns 0 when data is available, -1 on timeout (bumps
+ * underrun_count), when the ring is closing, or when it is paused or failed
+ * and holds nothing more. A paused or failed ring still hands out what it
+ * already holds. */
 int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
                                     int timeout_ms)
 {
@@ -268,15 +331,15 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
         return 0;
     }
 
-    if (rb->failed)
+    if (rb->failed || rb->paused)
     {
         return -1;
     }
 
-    /* Block indefinitely: wait until data arrives or the ring is closed. */
+    /* Block indefinitely: wait until data arrives or the ring stops/pauses. */
     if (timeout_ms < 0)
     {
-        while (rb->count == 0 && !rb->closing && !rb->failed)
+        while (rb->count == 0 && !rb->closing && !rb->failed && !rb->paused)
         {
             pthread_cond_wait(&rb->data_available, &rb->lock);
         }
@@ -299,10 +362,10 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
 
     while (rb->count == 0)
     {
-        /* A closing or failed ring is not a starved one: return at once, and
-         * do not book an underrun against a stream that is shutting down or
-         * whose source is gone. */
-        if (rb->closing || rb->failed)
+        /* A closing, failed, or paused ring is not a starved one: return at
+         * once, and do not book an underrun against a stream that is shutting
+         * down, whose source is gone, or whose producer was paused. */
+        if (rb->closing || rb->failed || rb->paused)
         {
             return -1;
         }
@@ -317,7 +380,7 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
                 return 0;
             }
 
-            if (rb->closing || rb->failed)
+            if (rb->closing || rb->failed || rb->paused)
             {
                 return -1;
             }
@@ -366,6 +429,11 @@ size_t stream_ringbuf_consume_locked(struct rig_stream_ringbuf *rb,
     rb->read_pos = (rb->read_pos + len) & (rb->capacity - 1);
     rb->count -= len;
 
+    if (len && rb->refill)
+    {
+        rb->refill(rb->refill_ctx, 0);
+    }
+
     return len;
 }
 
@@ -404,5 +472,11 @@ void stream_ringbuf_reset(struct rig_stream_ringbuf *rb)
     rb->read_pos = 0;
     rb->write_pos = 0;
     rb->count = 0;
+
+    if (rb->refill)
+    {
+        rb->refill(rb->refill_ctx, 1);
+    }
+
     pthread_mutex_unlock(&rb->lock);
 }

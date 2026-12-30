@@ -717,7 +717,7 @@ int HAMLIB_API amp_set_conf(AMP *amp, hamlib_token_t token, const char *val)
  *
  * \retval RIG_OK Querying the parameter was successful.
  * \retval -RIG_EINVAL \a amp is NULL or inconsistent.
- * \retval -RIG_ENAVAIL amp_caps#get_conf() capability is not available.
+ * \retval -RIG_ENAVAIL Neither backend configuration getter is available.
  *
  * \sa amp_set_conf()
  */
@@ -734,6 +734,11 @@ int HAMLIB_API amp_get_conf2(AMP *amp, hamlib_token_t token, char *val,
     if (IS_TOKEN_FRONTEND(token))
     {
         return frontamp_get_conf2(amp, token, val, val_len);
+    }
+
+    if (amp->caps->get_conf2)
+    {
+        return amp->caps->get_conf2(amp, token, val, val_len);
     }
 
     if (amp->caps->get_conf == NULL)

@@ -173,10 +173,6 @@ To remove Hamlib from your system:
 
         sudo make uninstall
 
-Note that due to a limitation in a Perl support script that if the Perl
-binding is built and installed that not all of the files under
-/usr/local/lib/perl/PERL_VERSION will be removed.
-
 
 Git checkout:
 =============

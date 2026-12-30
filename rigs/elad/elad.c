@@ -190,7 +190,7 @@ int elad_transaction(RIG *rig, const char *cmdstr, char *data, size_t datasize)
 
     rs = STATE(rig);
 
-    rs->transaction_active = 1;
+    rig_set_transaction_flag(rs, 1);
 
     /* Emulators don't need any post_write_delay */
     if (priv->is_emulation) { rp->post_write_delay = 0; }
@@ -238,7 +238,7 @@ transaction_write:
 
     if (!datasize)
     {
-        rs->transaction_active = 0;
+        rig_set_transaction_flag(rs, 0);
 
         /* no reply expected so we need to write a command that always
            gives a reply so we can read any error replies from the actual
@@ -416,7 +416,7 @@ transaction_read:
 
 transaction_quit:
 
-    rs->transaction_active = 0;
+    rig_set_transaction_flag(rs, 0);
     return retval;
 }
 

@@ -115,7 +115,7 @@ unsigned icom_network_session_loss_reason(const struct icom_network_session *s);
 
 /* Whether the session is still usable. False once the radio has disconnected us
  * or gone silent past the liveness timeout. */
-int icom_network_session_is_valid(const struct icom_network_session *s);
+int icom_network_session_is_valid(struct icom_network_session *s);
 
 /* The current connection's number. Every successful connect, including one by
  * the background reconnect, starts a new one. */
@@ -126,7 +126,7 @@ unsigned icom_network_session_generation(const struct icom_network_session *s);
  * as open streams are not carried over to a new connection. When false and
  * reason is not NULL, *reason is why that connection ended
  * (RIG_COMM_REASON_*). */
-int icom_network_session_is_current(const struct icom_network_session *s,
+int icom_network_session_is_current(struct icom_network_session *s,
                                     unsigned generation, unsigned *reason);
 
 /* Number of receive-sequence resyncs on each data socket since connect. A
@@ -142,11 +142,11 @@ void icom_network_session_audio_stats(const struct icom_network_session *s,
 
 /* Test seam: report err (an errno, or a WSA error on Windows) against one of
  * the session's sockets, exactly as a failing send or receive would, filter
- * included. A momentary error changes nothing; a hard one makes sends on that
- * socket fail at once, and silence after it is reported as SOCKET_ERROR rather
- * than LINK_TIMEOUT. Needed because not every system produces a real one --
- * Windows does not report a refused local port -- so this is the only way to
- * exercise those paths everywhere. Nothing in the library calls it. */
+ * included. A momentary error changes nothing; a hard one makes CI-V sends on
+ * that socket fail at once, and silence after it is reported as SOCKET_ERROR
+ * rather than LINK_TIMEOUT. Needed because not every system produces a real
+ * one -- Windows does not report a refused local port -- so this is the only
+ * way to exercise those paths everywhere. Nothing in the library calls it. */
 /* How long the audio receive loop may block given the state of its reorder
  * window: the earlier of the next release deadline and the next retransmit
  * request, capped at the idle poll interval. Exposed for the tests, which
@@ -157,11 +157,43 @@ int icom_network_session_audio_wait_ms(const struct stream_reorder *r,
 void icom_network_session_test_fail_socket(struct icom_network_session *s,
         enum icom_network_socket_role role, int err);
 
+/* Fail one TX audio submission independently of receive-side liveness. */
+void icom_network_session_test_fail_next_audio_send(
+    struct icom_network_session *s);
+
+/* Script original TX attempts. The clock and error hooks run under the audio
+ * lock. The wait checkpoint runs unlocked. Keep ctx alive through completion. */
+struct icom_network_tx_test_io
+{
+    void *ctx;
+    int64_t (*now)(void *ctx);
+    int (*error)(void *ctx, const uint8_t *packet, size_t length);
+    void (*wait)(void *ctx);
+};
+void icom_network_session_test_tx_io(struct icom_network_session *s,
+                                     const struct icom_network_tx_test_io *io);
+
 /* Move a socket's last-heard time into the past, so a test can say exactly
  * how close each socket is to its liveness timeout instead of waiting for
  * traffic to settle. */
 void icom_network_session_test_age_socket(struct icom_network_session *s,
         enum icom_network_socket_role role, int age_ms);
+
+/* Fail the control or CI-V worker start on the next connect, so a test can
+ * exercise partial-startup teardown and closing-packet replay. */
+void icom_network_session_test_fail_thread_start(
+    struct icom_network_session *s,
+    enum icom_network_socket_role role);
+
+/* Run on the reconnect thread after re-establishing a session and before
+ * delivering the recovery callback, so a test can inject a fresh disconnect
+ * in that window. */
+typedef void (*icom_network_before_recovery_cb)(
+    struct icom_network_session *s, void *ctx);
+
+void icom_network_session_test_set_before_recovery_cb(
+    struct icom_network_session *s,
+    icom_network_before_recovery_cb cb, void *ctx);
 
 /* Whether the selected radio advertises TX audio at the negotiated rate.
  * Valid only after a successful connect; a TX stream must not be opened when
@@ -229,6 +261,14 @@ enum icom_network_audio_user
 int icom_network_audio_start(struct icom_network_session *s,
                              enum icom_network_audio_user user,
                              unsigned *generation);
+/* Start a TX audio lifetime, clearing any previous TX replay history and
+ * returning a fresh per-lifetime epoch in *tx_epoch (when not NULL). */
+int icom_network_audio_tx_start(struct icom_network_session *s,
+                                unsigned *generation, uint64_t *tx_epoch);
+/* Clear TX replay history and invalidate tx_epoch if it is still current.
+ * Does not disturb a replacement TX stream that already claimed a newer epoch. */
+void icom_network_audio_tx_fence(struct icom_network_session *s,
+                                 unsigned generation, uint64_t tx_epoch);
 /* Leave the flow; the last user stops it. A user of an earlier connection has
  * nothing to leave, as that connection's flow is already gone. */
 void icom_network_audio_stop(struct icom_network_session *s,
@@ -244,5 +284,12 @@ int icom_network_audio_recv(struct icom_network_session *s,
 int icom_network_audio_send(struct icom_network_session *s,
                             unsigned generation, const unsigned char *buf,
                             size_t length);
+/* Submit one fragment, checking tx_epoch and allow_send under the audio lock
+ * on every attempt. Returns payload bytes, -RIG_ENAVAIL when fenced, or
+ * -RIG_ETIMEOUT when transient errors exhaust the local retry budget. */
+int icom_network_audio_tx_send(struct icom_network_session *s,
+                               unsigned generation, uint64_t tx_epoch,
+                               const unsigned char *buf, size_t length,
+                               int (*allow_send)(void *ctx), void *ctx);
 
 #endif /* _ICOM_NETWORK_SESSION_H */

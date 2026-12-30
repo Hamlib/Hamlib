@@ -93,6 +93,8 @@ extern struct confparams kenwood_cfg_params[];
 #define RIG_IS_KX2       (rig->caps->rig_model == RIG_MODEL_KX2)
 #define RIG_IS_KX3       (rig->caps->rig_model == RIG_MODEL_KX3)
 #define RIG_IS_K4        (rig->caps->rig_model == RIG_MODEL_K4)
+#define RIG_IS_K4NET     (rig->caps->rig_model == RIG_MODEL_K4NET)
+#define RIG_IS_K4_FAMILY (RIG_IS_K4 || RIG_IS_K4NET)
 #define RIG_IS_THD7A     (rig->caps->rig_model == RIG_MODEL_THD7A)
 #define RIG_IS_THD74     (rig->caps->rig_model == RIG_MODEL_THD74)
 #define RIG_IS_THD75     (rig->caps->rig_model == RIG_MODEL_THD75)
@@ -173,11 +175,21 @@ struct kenwood_priv_data
     bool is_k2;
     bool is_k3;
     bool is_k3s;
+    bool has_k3s_ra01;
     bool is_kx3;
     bool is_kx2;
     bool is_k4;
     bool is_k4d;
     bool is_k4hd;
+    bool has_k3_squelch_status;
+    bool k4_stream_unusable;
+    bool k4_marker_pending;
+    const char *k4_raw_fence;
+    unsigned k4_raw_ids_needed;
+    bool k4_raw_fence_sent;
+    bool k4_raw_frame_aligned;
+    size_t k4_frame_length;
+    char k4_frame[KENWOOD_MAX_BUF_LEN];
     int no_id;  // if true will not send ID; with every set command
     //int opened; // true once rig_open is called to avoid setting VFOA every open call
     rmode_t modeA;
@@ -185,6 +197,7 @@ struct kenwood_priv_data
     int datamodeA; // datamode status from get_mode or set_mode
     int datamodeB; // datamode status from get_mode or set_mode
     int question_mark_response_means_rejected; /* the question mark response has multiple meanings */
+    char elecraft_ai_mode;
     int save_k2_ext_lvl; // so we can restore to original
     int save_k3_ext_lvl; // so we can restore to original -- for future use if needed
     int voice_bank; /* last voice bank send for use by stop_voice_mem */
@@ -204,6 +217,13 @@ extern tone_t kenwood38_ctcss_list[];
 extern tone_t kenwood42_ctcss_list[];
 extern tone_t kenwood51_ctcss_list[];
 
+int kenwood_transaction_k4_set_once(RIG *rig, const char *cmdstr);
+void kenwood_k4_reset(RIG *rig);
+int kenwood_transaction_k4_read(RIG *rig, const char *cmdstr, char *data,
+                                size_t datasize);
+/* A zero deadline gives stream recovery and the read their own port timeouts. */
+int kenwood_transaction_k4_read_until(RIG *rig, const char *cmdstr, char *data,
+                                      size_t datasize, int64_t deadline);
 int kenwood_transaction(RIG *rig, const char *cmdstr, char *data, size_t datasize);
 int kenwood_safe_transaction(RIG *rig, const char *cmd, char *buf,
                              size_t buf_size, size_t expected);
@@ -304,6 +324,7 @@ extern struct rig_caps k3s_caps;
 extern struct rig_caps kx2_caps;
 extern struct rig_caps kx3_caps;
 extern struct rig_caps k4_caps;
+vfo_t k4_receiver_vfo(RIG *rig, vfo_t vfo);
 extern struct rig_caps xg3_caps;
 extern struct rig_caps trc80_caps;
 extern struct rig_caps sdrconsole_caps;
@@ -341,6 +362,13 @@ extern struct rig_caps pt8000a_caps;
 extern struct rig_caps malachite_caps;
 extern struct rig_caps tx500_caps;
 extern struct rig_caps sdruno_caps;
+/* Shared QRP Labs helpers implemented in qmx.c. */
+int qrplabs_open(RIG *rig);
+int qrplabs_get_clock(RIG *rig, int *year, int *month, int *day, int *hour,
+                      int *min, int *sec, double *msec, int *utc_offset);
+int qrplabs_set_clock(RIG *rig, int year, int month, int day, int hour, int min,
+                      int sec, double msec, int utc_offset);
+
 extern struct rig_caps qrplabs_caps;
 extern struct rig_caps qrplabs_qmx_caps;
 extern struct rig_caps fx4_caps;

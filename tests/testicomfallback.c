@@ -401,7 +401,7 @@ static RIG *prepare_rig(rig_model_t model, int fd)
     RIGPORT(rig)->fd = fd;
     RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
     RIGPORT(rig)->retry = 0;
-    RIGPORT(rig)->timeout = 100;
+    RIGPORT(rig)->timeout = 1000;
     priv = STATE(rig)->priv;
     priv->serial_USB_echo_off = 1;
     return rig;

@@ -53,7 +53,32 @@ struct netrigctl_priv_data
     vfo_t rx_vfo;
     vfo_t tx_vfo;
     char parm_value[BUF_MAX];
+    /* This handle's view of the caps: the model's caps with the tone lists
+     * the server advertised.  rig->caps points here while the handle lives;
+     * the model's caps are shared between handles and never written. */
+    struct rig_caps caps;
+    struct rig_caps *model_caps;
+    /* The server rig's tones, with room for the 0 terminator. */
+    tone_t ctcss_list[CTCSS_LIST_SIZE + 1];
+    tone_t dcs_list[DCS_LIST_SIZE + 1];
+    /* The string parm granularities the server advertised (BANDSELECT,
+     * KEYERTYPE), which this handle's caps and state point at. */
+    char *parm_strings[RIG_SETTING_MAX];
 };
+
+/* Frees the advertised string for parm idx and the pointers to it. */
+static void netrigctl_forget_parm_string(RIG *rig, int idx)
+{
+    struct netrigctl_priv_data *priv = STATE(rig)->priv;
+
+    if (priv->parm_strings[idx] != NULL)
+    {
+        free(priv->parm_strings[idx]);
+        priv->parm_strings[idx] = NULL;
+        rig->caps->parm_gran[idx].step.s = NULL;
+        STATE(rig)->parm_gran[idx].step.s = NULL;
+    }
+}
 
 static int parse_rprt_status(const char *response)
 {
@@ -64,13 +89,17 @@ static int parse_rprt_status(const char *response)
     errno = 0;
     status = strtol(token, &end, 10);
 
+    if (errno == ERANGE || end == token || status > 0 || status < INT_MIN)
+    {
+        return -RIG_EPROTO;
+    }
+
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
     {
         ++end;
     }
 
-    if (errno == ERANGE || end == token || *end != '\0'
-            || status > 0 || status < INT_MIN || status > INT_MAX)
+    if (*end != '\0')
     {
         return -RIG_EPROTO;
     }
@@ -251,12 +280,27 @@ static int netrigctl_init(RIG *rig)
     priv->vfo_curr = RIG_VFO_A;
     priv->rigctld_vfo_mode = 0;
 
+    priv->model_caps = rig->caps;
+    priv->caps = *rig->caps;
+    rig->caps = &priv->caps;
+
     return RIG_OK;
 }
 
 static int netrigctl_cleanup(RIG *rig)
 {
-    if (STATE(rig)->priv) { free(STATE(rig)->priv); }
+    struct netrigctl_priv_data *priv = STATE(rig)->priv;
+
+    if (priv)
+    {
+        for (int idx = 0; idx < RIG_SETTING_MAX; idx++)
+        {
+            netrigctl_forget_parm_string(rig, idx);
+        }
+
+        rig->caps = priv->model_caps;
+        free(priv);
+    }
 
     STATE(rig)->priv = NULL;
     return RIG_OK;
@@ -269,15 +313,14 @@ int parse_array_int(const char *s, const char *delim, int *array, int array_len)
     char *rest = dup;
     int n = 0;
 
-    while ((p = strtok_r(rest, delim, &rest)))
+    if (dup == NULL)
     {
-        if (n == array_len)   // too many items
-        {
-            return n;
-        }
+        return -1;
+    }
 
+    while (n < array_len && (p = strtok_r(rest, delim, &rest)))
+    {
         array[n] = atoi(p);
-        //printf("%d\n", array[n]);
         ++n;
     }
 
@@ -292,6 +335,69 @@ int parse_array_double(const char *s, const char *delim, double *array,
 }
 
 
+
+static void sync_setting_masks(RIG *rig)
+{
+    struct rig_state *rs = STATE(rig);
+
+    rs->has_get_func = rig->caps->has_get_func;
+    rs->has_set_func = rig->caps->has_set_func;
+    rs->has_get_level = rig->caps->has_get_level;
+    rs->has_set_level = rig->caps->has_set_level;
+    rs->has_get_parm = rig->caps->has_get_parm;
+    rs->has_set_parm = rig->caps->has_set_parm;
+}
+
+static int read_setting_masks(RIG *rig)
+{
+    setting_t masks[6];
+
+    for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i)
+    {
+        char line[BUF_MAX];
+        int len = read_string(RIGPORT(rig), (unsigned char *)line,
+                              sizeof(line), "\n", 1, 0, 1);
+
+        if (len < 0)
+        {
+            return len;
+        }
+
+        const char *start = line + strspn(line, " \t");
+
+        if (*start < '0' || *start > '9')
+        {
+            return -RIG_EPROTO;
+        }
+
+        char *end;
+        errno = 0;
+        unsigned long long mask = strtoull(start, &end, 0);
+
+        if (errno == ERANGE || mask > UINT64_MAX || end == start)
+        {
+            return -RIG_EPROTO;
+        }
+
+        end += strspn(end, " \t\r");
+
+        if (*end != '\n' || end + 1 != line + len)
+        {
+            return -RIG_EPROTO;
+        }
+
+        masks[i] = mask;
+    }
+
+    rig->caps->has_get_func = masks[0];
+    rig->caps->has_set_func = masks[1];
+    rig->caps->has_get_level = masks[2];
+    rig->caps->has_set_level = masks[3];
+    rig->caps->has_get_parm = masks[4];
+    rig->caps->has_set_parm = masks[5];
+    sync_setting_masks(rig);
+    return RIG_OK;
+}
 
 static int netrigctl_open(RIG *rig)
 {
@@ -309,6 +415,19 @@ static int netrigctl_open(RIG *rig)
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
+    /* Start from the model's caps: dump_state below takes out what the
+     * server lacks, and a reopen must not keep what an earlier server
+     * took out. */
+    for (i = 0; i < RIG_SETTING_MAX; i++)
+    {
+        netrigctl_forget_parm_string(rig, i);
+    }
+
+    priv->caps = *priv->model_caps;
+    sync_setting_masks(rig);
+    rs->vfo_ops = priv->caps.vfo_ops;
+    rs->ctcss_list = priv->caps.ctcss_list;
+    rs->dcs_list = priv->caps.dcs_list;
 
     SNPRINTF(cmd, sizeof(cmd), "\\chk_vfo\n");
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
@@ -569,72 +688,12 @@ static int netrigctl_open(RIG *rig)
 
     rig->caps->attenuator[ret] = rs->attenuator[ret] = RIG_DBLST_END;
 
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+    ret = read_setting_masks(rig);
 
-    if (ret <= 0)
+    if (ret != RIG_OK)
     {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
+        RETURNFUNC(ret);
     }
-
-    rig->caps->has_get_func = rs->has_get_func = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_func = rs->has_set_func = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_get_level = rs->has_get_level = strtoll(buf, NULL, 0);
-
-#if 0 // don't think we need this anymore
-
-    if (rs->has_get_level & RIG_LEVEL_RAWSTR)
-    {
-        /* include STRENGTH because the remote rig may be able to
-           provide a front end emulation, if it can't then an
-           -RIG_EINVAL will be returned */
-        rs->has_get_level |= RIG_LEVEL_STRENGTH;
-        rig->caps->has_get_level |= RIG_LEVEL_STRENGTH;
-    }
-
-#endif
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_level = rs->has_set_level = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rs->has_get_parm = strtoll(buf, NULL, 0);
-
-    ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-    if (ret <= 0)
-    {
-        RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
-    }
-
-    rig->caps->has_set_parm = rs->has_set_parm = strtoll(buf, NULL, 0);
 
     for (i = 0; i < HAMLIB_FRQRANGESIZ
             && !RIG_IS_FRNG_END(rs->rx_range_list[i]); i++)
@@ -668,21 +727,23 @@ static int netrigctl_open(RIG *rig)
 
     do
     {
-        char setting[32], value[1024];
+        char line_buf[4096];
+        char setting[32], value[4096];
         hamlib_port_t *pttp = PTTPORT(rig);
-        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-        strtok(buf, "\r\n"); // chop the EOL
+        ret = read_string(rp, (unsigned char *) line_buf, sizeof(line_buf), "\n", 1, 0,
+                          1);
+        strtok(line_buf, "\r\n"); // chop the EOL
 
-        rig_debug(RIG_DEBUG_VERBOSE, "## %s\n", buf);
+        rig_debug(RIG_DEBUG_VERBOSE, "## %s\n", line_buf);
 
         if (ret <= 0)
         {
             RETURNFUNC((ret < 0) ? ret : -RIG_EPROTO);
         }
 
-        if (strncmp(buf, "done", 4) == 0) { break; }
+        if (strncmp(line_buf, "done", 4) == 0) { break; }
 
-        if (sscanf(buf, "%31[^=]=%1023[^\t\n]", setting, value) == 2)
+        if (sscanf(line_buf, "%31[^=]=%4095[^\t\n]", setting, value) == 2)
         {
             if (strcmp(setting, "vfo_ops") == 0)
             {
@@ -818,33 +879,37 @@ static int netrigctl_open(RIG *rig)
             {
                 int n;
                 double ctcss[CTCSS_LIST_SIZE];
-                rig->caps->ctcss_list = calloc(CTCSS_LIST_SIZE, sizeof(tone_t));
-                n = parse_array_double(value, " \n\r", ctcss, CTCSS_LIST_SIZE);
 
-                if (rig->caps->ctcss_list == NULL)
-                {
-                    RETURNFUNC(-RIG_ENOMEM);
-                }
+                n = parse_array_double(value, " \n\r", ctcss, CTCSS_LIST_SIZE);
 
                 if (n < 0)
                 {
                     RETURNFUNC(-RIG_EPROTO);
                 }
 
-                for (i = 0; i < n && ctcss[i] != 0; ++i) { rig->caps->ctcss_list[i] = ctcss[i] * 10; }
+                for (i = 0; i < n && ctcss[i] != 0; ++i) { priv->ctcss_list[i] = ctcss[i] * 10; }
 
-                if (n < CTCSS_LIST_SIZE) { rig->caps->ctcss_list[n] = 0; }
+                priv->ctcss_list[i] = 0;
+                priv->caps.ctcss_list = priv->ctcss_list;
+                rs->ctcss_list = priv->ctcss_list;
             }
             else if (strcmp(setting, "dcs_list") == 0)
             {
                 int n;
-                int dcs[DCS_LIST_SIZE + 1];
-                rig->caps->dcs_list = calloc(DCS_LIST_SIZE, sizeof(tone_t));
+                int dcs[DCS_LIST_SIZE];
+
                 n = parse_array_int(value, " \n\r", dcs, DCS_LIST_SIZE);
 
-                for (i = 0; i < DCS_LIST_SIZE && dcs[i] != 0; i++) { rig->caps->dcs_list[i] = dcs[i]; }
+                if (n < 0)
+                {
+                    RETURNFUNC(-RIG_EPROTO);
+                }
 
-                if (n < DCS_LIST_SIZE) { rig->caps->dcs_list[n] = 0; }
+                for (i = 0; i < n && dcs[i] != 0; i++) { priv->dcs_list[i] = dcs[i]; }
+
+                priv->dcs_list[i] = 0;
+                priv->caps.dcs_list = priv->dcs_list;
+                rs->dcs_list = priv->dcs_list;
             }
             else if (strcmp(setting, "agc_levels") == 0)
             {
@@ -857,7 +922,7 @@ static int netrigctl_open(RIG *rig)
                 {
                     rig_debug(RIG_DEBUG_ERR,
                               "%s: ignoring invalid agc_levels field '%s'\n",
-                              __func__, buf);
+                              __func__, line_buf);
                     dummy_reset_agc_levels(rig->caps->agc_levels,
                                            &rig->caps->agc_level_count);
                     dummy_reset_agc_levels(rs->agc_levels,
@@ -934,6 +999,7 @@ static int netrigctl_open(RIG *rig)
                     idx = (int)parsed_index;
                     level = rig_idx2setting(idx);
 
+                    netrigctl_forget_parm_string(rig, idx);
                     rig->caps->parm_gran[idx].step.s = 0;
 
                     if (RIG_PARM_IS_FLOAT(level))
@@ -954,6 +1020,7 @@ static int netrigctl_open(RIG *rig)
                             RETURNFUNC(-RIG_ENOMEM);
                         }
 
+                        priv->parm_strings[idx] = string_value;
                         rig->caps->parm_gran[idx].step.s = string_value;
                         rs->parm_gran[idx].step.s = string_value;
                     }
@@ -979,14 +1046,14 @@ static int netrigctl_open(RIG *rig)
             else
             {
                 // not an error -- just a warning for backward compatibility
-                rig_debug(RIG_DEBUG_ERR, "%s: unknown setting='%s'\n", __func__, buf);
+                rig_debug(RIG_DEBUG_ERR, "%s: unknown setting='%s'\n", __func__, line_buf);
             }
         }
         else
         {
             rig_debug(RIG_DEBUG_ERR,
                       "%s: invalid dumpcaps line, expected 'setting=value', got '%s'\n", __func__,
-                      buf);
+                      line_buf);
         }
 
 
@@ -1000,9 +1067,10 @@ static int netrigctl_open(RIG *rig)
         char cmd[CMD_MAX];
         int caps_count = 0;
         /* This connection's advertisement, published as SESSION caps: the
-         * caps depend on the server this rig is connected to, and rig_caps
-         * is shared by every netrigctl rig in the process — never written
-         * (backend guide, "Capabilities that depend on the connection").
+         * caps depend on the server this rig is connected to, and the
+         * model's rig_caps is shared by every netrigctl rig in the process
+         * — never written (backend guide, "Capabilities that depend on the
+         * connection").
          * Entries are copied by stream_set_session_caps, so the parse
          * buffer lives on the stack. */
         struct rig_stream_caps netrigctl_stream_caps[HAMLIB_MAX_STREAM_CAPS];
@@ -1026,7 +1094,7 @@ static int netrigctl_open(RIG *rig)
                     break;
                 }
 
-                if (caps_count < HAMLIB_MAX_STREAM_CAPS)
+                if (caps_count < HAMLIB_MAX_STREAM_CAPS && strncmp(buf, "stream_caps:", 12) != 0)
                 {
                     struct rig_stream_caps sc;
 
@@ -3174,6 +3242,7 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
     /* Larger than CMD_MAX: type + format + rate + key=value options. */
     char cmd[160];
     char native_req[64] = "";
+    char mtu_req[16] = "";
     char buf[BUF_MAX];
     hamlib_port_t *rp = RIGPORT(rig);
     struct rig_stream_net_session *sess;
@@ -3210,14 +3279,31 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
         SNPRINTF(native_req, sizeof(native_req), " require_native=%s", stages);
     }
 
-    SNPRINTF(cmd, sizeof(cmd), "+\\stream_open %s %s %d channels=%d%s\n",
-             stream_type_name(stream->type),
-             stream_format_name(stream->config.format),
-             stream->config.sample_rate,
-             stream->config.channels,
-             native_req);
+    if (stream->config.mtu)
+    {
+        unsigned int mtu = stream->config.mtu;
 
-    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
+        if (mtu > RIG_STREAM_MAX_DATAGRAM)
+        {
+            mtu = RIG_STREAM_MAX_DATAGRAM;
+        }
+
+        SNPRINTF(mtu_req, sizeof(mtu_req), " mtu=%u", mtu);
+    }
+
+    int len = snprintf(cmd, sizeof(cmd),
+                       "+\\stream_open %s %s %d channels=%d%s%s\n",
+                       stream_type_name(stream->type),
+                       stream_format_name(stream->config.format),
+                       stream->config.sample_rate, stream->config.channels,
+                       native_req, mtu_req);
+
+    if (len < 0 || (size_t)len >= sizeof(cmd))
+    {
+        return -RIG_EINVAL;
+    }
+
+    ret = netrigctl_transaction(rig, cmd, len, buf);
 
     if (ret < 0)
     {
@@ -3426,10 +3512,10 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
         return -RIG_EINVAL;
     }
 
-    /* Stop RX thread if running */
+    /* Stop RX thread if running, waking it immediately out of select() */
     if (sess->rx_running)
     {
-        sess->rx_running = 0;
+        rig_stream_net_wake_rx(sess);
         pthread_join(sess->rx_thread, NULL);
     }
 
@@ -3524,6 +3610,26 @@ static int netrigctl_stream_write(RIG *rig, struct rig_stream *stream,
         return -RIG_EINVAL;
     }
 
+    /* A zero-length PCM write carrying burst flags or a timed target still
+     * emits one header+time-block datagram so EOB/SOB reaches the server. */
+    if (left == 0)
+    {
+        if (timed)
+        {
+            if (rig_stream_net_send_data(sess, stream, p, 0, info) < 0)
+            {
+                return -RIG_EIO;
+            }
+        }
+
+        if (bytes_written)
+        {
+            *bytes_written = 0;
+        }
+
+        return RIG_OK;
+    }
+
     while (left > 0)
     {
         size_t n = left < budget ? left : budget;
@@ -3589,7 +3695,25 @@ static int netrigctl_stream_simple_cmd(RIG *rig, struct rig_stream *stream,
 
     SNPRINTF(cmd, sizeof(cmd), "+\\%s %d\n", cmd_name, sess->remote_stream_id);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
-    return (ret < 0) ? ret : RIG_OK;
+
+    if (ret >= 0)
+    {
+        size_t name_len = strlen(cmd_name);
+
+        if (strncmp(buf, cmd_name, name_len) == 0 && buf[name_len] == ':')
+        {
+            ret = read_string(RIGPORT(rig), (unsigned char *)buf, BUF_MAX,
+                              "\n", 1, 0, 1);
+        }
+
+        if (ret >= 0)
+        {
+            ret = strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0
+                  ? parse_rprt_status(buf) : -RIG_EPROTO;
+        }
+    }
+
+    return ret;
 }
 
 
@@ -3619,14 +3743,8 @@ static int netrigctl_stream_drain(RIG *rig, struct rig_stream *stream,
 /*
  * Netrigctl rig capabilities.
  *
- * netrigctl discovers the remote rig's capabilities at open and records many
- * of them (max_rit/xit, has_*_func/level, vfo_ops, ptt_type, timeout,
- * ctcss/dcs lists, several method pointers, and stream_caps) directly into this
- * shared per-model struct. Those fields are therefore process-global, not
- * per-connection: opening two netrigctl rigs against servers with different
- * capabilities in one process makes the last open win for every instance. Run
- * a single netrigctl instance per process, or resolve the discovered values
- * from per-instance state instead of this struct.
+ * Each handle copies these defaults before applying the capabilities
+ * advertised by its server.
  */
 
 struct rig_caps netrigctl_caps =

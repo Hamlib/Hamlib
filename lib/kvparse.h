@@ -14,8 +14,9 @@ struct hamlib_kv_pair
 
 /* Parse key=value arguments from remaining input on the current line.
  * Reads whitespace-separated key=value tokens from fin until newline/EOF.
- * Stops at the first token that doesn't contain '='.
- * Returns number of pairs parsed (0 if none). */
+ * Returns the pair count or -1 for a missing '=', embedded NUL or oversized
+ * field. At capacity or on malformed input the rest of the line is unread.
+ * Check ferror(fin) before using the result. */
 int hamlib_parse_kv_args(FILE *fin, struct hamlib_kv_pair *pairs,
                          int max_pairs);
 

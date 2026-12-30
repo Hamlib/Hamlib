@@ -638,11 +638,11 @@ int dumpcaps(RIG *rig, FILE *fout)
 
     fprintf(fout, "CTCSS:");
 
-    for (i = 0; caps->ctcss_list && i < 60 && caps->ctcss_list[i] != 0; i++)
+    for (i = 0; rs->ctcss_list && i < 60 && rs->ctcss_list[i] != 0; i++)
     {
         fprintf(fout,
                 " %u.%1u",
-                caps->ctcss_list[i] / 10, caps->ctcss_list[i] % 10);
+                rs->ctcss_list[i] / 10, rs->ctcss_list[i] % 10);
     }
 
     if (i == 0)
@@ -658,9 +658,9 @@ int dumpcaps(RIG *rig, FILE *fout)
 
     fprintf(fout, "DCS:");
 
-    for (i = 0; caps->dcs_list && i < 128 && caps->dcs_list[i] != 0; i++)
+    for (i = 0; rs->dcs_list && i < 128 && rs->dcs_list[i] != 0; i++)
     {
-        fprintf(fout, " %u", caps->dcs_list[i]);
+        fprintf(fout, " %u", rs->dcs_list[i]);
     }
 
     if (i == 0)

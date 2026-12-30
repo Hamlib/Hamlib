@@ -73,7 +73,6 @@
 #define TOKEN_ADAT_PRODUCT_NAME    TOKEN_BACKEND(1)
 
 #define ADAT_SLEEP_MICROSECONDS_BETWEEN_CMDS (11*1000) // = 11 ms
-#define ADAT_SLEEP_AFTER_RIG_CLOSE  2 // unit: seconds
 #define ADAT_SLEEP_AFTER_RIG_OPEN   2 // unit: seconds
 
 // ADAT VFO SET/GET DEFINITIONS
@@ -542,8 +541,6 @@ int adat_priv_set_result(RIG *, char *);
 int adat_priv_clear_result(RIG *);
 
 int adat_get_single_cmd_result(RIG *);
-
-int adat_cmd_recover_from_error(RIG *, int);
 
 int adat_transaction(RIG *, adat_cmd_list_ptr);
 

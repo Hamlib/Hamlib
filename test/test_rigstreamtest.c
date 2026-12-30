@@ -20,7 +20,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 /* Unit tests for the rigstreamtest tool's hardware-independent helpers. */
-/* Covers the issue-tally/exit-code contract, tone synthesis, and WAV output. */
+/* Covers PCM submission, issue tallies, tone synthesis, and WAV output. */
 
 #include "acutest.h"
 #include "test_debug.h"
@@ -29,8 +29,140 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <hamlib/riglist.h>
 
 #include "rigstreamtest_util.h"
+
+
+struct pcm_write_attempt
+{
+    size_t frames;
+    int result;
+    uint8_t flags;
+    int time_valid;
+};
+
+static struct
+{
+    const float *samples;
+    size_t sample_count;
+    size_t accepted;
+    const struct pcm_write_attempt *attempts;
+    size_t attempt_count;
+    size_t next_attempt;
+} pcm_writer;
+
+static int accept_pcm_prefix(RIG *rig, rig_stream_t *stream,
+                             const void *buf, size_t size, size_t *written,
+                             int timeout_ms,
+                             const struct rig_stream_write_info *info)
+{
+    (void)rig;
+    (void)stream;
+    TEST_ASSERT(pcm_writer.next_attempt < pcm_writer.attempt_count);
+    const struct pcm_write_attempt *attempt =
+            &pcm_writer.attempts[pcm_writer.next_attempt++];
+
+    TEST_CHECK(size == (pcm_writer.sample_count - pcm_writer.accepted)
+               * sizeof(float));
+    TEST_CHECK(memcmp(buf, pcm_writer.samples + pcm_writer.accepted,
+                      attempt->frames * sizeof(float)) == 0);
+    TEST_CHECK(timeout_ms > 0 && timeout_ms <= 20);
+
+    if (attempt->flags || attempt->time_valid)
+    {
+        TEST_ASSERT(info != NULL);
+        TEST_CHECK(info->flags == attempt->flags);
+        TEST_CHECK(info->time_valid == attempt->time_valid);
+        TEST_CHECK(info->seconds == (attempt->time_valid ? 12345 : 0));
+        TEST_CHECK(info->picoseconds == (attempt->time_valid ? 60000 : 0));
+    }
+    else
+    {
+        TEST_CHECK(info == NULL);
+    }
+
+    pcm_writer.accepted += attempt->frames;
+    *written = attempt->frames * sizeof(float);
+    return attempt->result;
+}
+
+static void check_pcm_retries(const float *samples, size_t sample_count,
+                              const struct pcm_write_attempt *attempts,
+                              size_t attempt_count,
+                              const struct rig_stream_write_info *info,
+                              int expected_result, size_t expected_accepted)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_TX;
+    config->format = RIG_STREAM_FORMAT_PCM_F32;
+    config->sample_rate = 48000;
+    config->channels = 1;
+
+    struct rig_caps *saved_caps = rig->caps;
+    struct rig_caps caps = *saved_caps;
+    caps.stream_write = accept_pcm_prefix;
+    rig->caps = &caps;
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    rig_stream_config_free(config);
+
+    pcm_writer.samples = samples;
+    pcm_writer.sample_count = sample_count;
+    pcm_writer.accepted = 0;
+    pcm_writer.attempts = attempts;
+    pcm_writer.attempt_count = attempt_count;
+    pcm_writer.next_attempt = 0;
+
+    size_t written = 0;
+    int ret = write_pcm_buffer(rig, stream, samples,
+                               sample_count * sizeof(float), &written,
+                               500, info);
+    TEST_CHECK(ret == expected_result);
+    TEST_CHECK(written == expected_accepted * sizeof(float));
+    TEST_CHECK(pcm_writer.next_attempt == attempt_count);
+
+    rig_stream_close(rig, stream);
+    rig->caps = saved_caps;
+    rig_close(rig);
+    rig_cleanup(rig);
+}
+
+static void test_generated_pcm_retries(void)
+{
+    float tone[4];
+    uint64_t phase = 0;
+    generate_tone(tone, 4, 48000, 1, &phase);
+    const struct pcm_write_attempt attempts[] =
+    {
+        { 1, RIG_OK, 0, 0 },
+        { 2, -RIG_EIO, 0, 0 }
+    };
+    check_pcm_retries(tone, 4, attempts, 2, NULL, -RIG_EIO, 3);
+}
+
+static void test_forwarded_pcm_retries(void)
+{
+    const float pcm[] = { 0.25f, -0.5f, 0.75f, -1.0f };
+    const struct rig_stream_write_info info =
+    {
+        .time_valid = 1, .seconds = 12345, .picoseconds = 60000,
+        .flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB
+    };
+    const struct pcm_write_attempt attempts[] =
+    {
+        { 0, -RIG_ETIMEOUT, info.flags, 1 },
+        { 1, RIG_OK, info.flags, 1 },
+        { 0, -RIG_ETIMEOUT, RIG_STREAM_TIME_FLAG_EOB, 0 },
+        { 1, RIG_OK, RIG_STREAM_TIME_FLAG_EOB, 0 },
+        { 2, RIG_OK, RIG_STREAM_TIME_FLAG_EOB, 0 }
+    };
+    check_pcm_retries(pcm, 4, attempts, 5, &info, RIG_OK, 4);
+}
 
 
 /* --- Issue tally / exit-code contract --- */
@@ -274,6 +406,8 @@ static void test_wav_finalize_patches_sizes(void)
 
 TEST_LIST =
 {
+    { "generated_pcm_retries",       test_generated_pcm_retries },
+    { "forwarded_pcm_retries",       test_forwarded_pcm_retries },
     { "issues_all_zero",              test_issues_all_zero },
     { "dir_issues_counted_fields",    test_dir_issues_counted_fields },
     { "dir_issues_uncounted_fields",  test_dir_issues_uncounted_fields },

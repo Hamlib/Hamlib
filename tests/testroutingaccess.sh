@@ -33,7 +33,7 @@ failure=0
 while IFS= read -r file
 do
     case $file in
-    "$source_root/src/cache.c"|"$source_root/src/multicast.c")
+    "$source_root/src/cache.c")
         continue
         ;;
     esac

@@ -28,7 +28,7 @@
 #include <string.h>
 
 #include <hamlib/rig.h>
-#include "stream.h"
+#include "stream_fixture.h"
 
 
 /* Fabricate a minimal stream for primitive-level tests: S16LE mono
@@ -389,6 +389,7 @@ static void test_fill_gap_local_overrun(void)
     TEST_ASSERT(rig != NULL);
     stream_setup_native(&s, 1024, RIG_STREAM_FORMAT_PCM_S16, 2, 48000);
 
+    attach_test_stream(rig, &s);
     TEST_CHECK(stream_fill_gap(&s, 16, RIG_STREAM_DROP_OVERRUN) == RIG_OK);
     stream_ringbuf_read(&s.ringbuf, out, 32, 10);
     stream_consume_account(&s, 0, 16, &info);
@@ -422,6 +423,7 @@ static void test_fill_gap_local_overrun(void)
     TEST_CHECK(rig_stream_get_stats(rig, &s, &st) == RIG_OK);
     TEST_CHECK(st.overruns == 2);
 
+    detach_test_stream(rig, &s);
     stream_teardown(&s);
     rig_cleanup(rig);
 }
@@ -489,6 +491,7 @@ static void test_get_stats_snapshot(void)
 
     TEST_ASSERT(rig != NULL);
     stream_setup(&s, 256);   /* 128 frames */
+    attach_test_stream(rig, &s);
 
     write_frames(&s, 128);
     write_frames(&s, 16);                 /* 1 overrun event */
@@ -517,6 +520,7 @@ static void test_get_stats_snapshot(void)
     TEST_CHECK(rig_stream_get_stats(rig, NULL, &st) == -RIG_EINVAL);
     TEST_CHECK(rig_stream_get_stats(rig, &s, NULL) == -RIG_EINVAL);
 
+    detach_test_stream(rig, &s);
     stream_teardown(&s);
     rig_cleanup(rig);
 }
@@ -531,6 +535,7 @@ static void test_write_status_fifo(void)
     TEST_ASSERT(rig != NULL);
     stream_setup(&s, 256);
     s.type = RIG_STREAM_TYPE_AUDIO_TX;   /* the event channel is TX-only */
+    attach_test_stream(rig, &s);
 
     /* Nothing recorded yet -> non-blocking poll times out. */
     memset(&out, 0xFF, sizeof(out));
@@ -590,18 +595,16 @@ static void test_write_status_fifo(void)
     TEST_CHECK_(out.sample_index == 2, "sample_index=%llu",
                 (unsigned long long)out.sample_index);
 
-    /* Argument validation + RX rejection. */
+    /* Argument validation. */
     TEST_CHECK(rig_stream_wait_write_status(NULL, &s, &out, 0) == -RIG_EINVAL);
     TEST_CHECK(rig_stream_wait_write_status(rig, NULL, &out, 0) == -RIG_EINVAL);
     TEST_CHECK(rig_stream_wait_write_status(rig, &s, NULL, 0) == -RIG_EINVAL);
-    s.type = RIG_STREAM_TYPE_AUDIO_RX;
-    TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 0) == -RIG_ENAVAIL);
 
     /* Closing wakes/refuses a waiter even with a blocking timeout. */
-    s.type = RIG_STREAM_TYPE_AUDIO_TX;
     s.write_event_closing = 1;
     TEST_CHECK(rig_stream_wait_write_status(rig, &s, &out, 1000) == -RIG_ENAVAIL);
 
+    detach_test_stream(rig, &s);
     stream_teardown(&s);
     rig_cleanup(rig);
 }
@@ -838,6 +841,48 @@ static void test_samples_written(void)
 }
 
 
+static void test_tx_wait_bound_targets(void)
+{
+    struct rig_stream s;
+    struct rig_stream_tx_target end = { 0 };
+    end.flags = RIG_STREAM_TIME_FLAG_EOB;
+    stream_setup(&s, 1024);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+
+    write_frames(&s, 1);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 4, 1, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.count == 2);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+
+    stream_push_tx_target_locked(&s, &end);
+    /* The converter has not yet assigned the final sample index. */
+    s.unbound_tx_targets = 1;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_DATA);
+    unsigned char frame[2];
+    stream_ringbuf_consume_locked(&s.ringbuf, frame, sizeof(frame));
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 0);
+    s.unbound_tx_targets = 0;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 0, 1) == STREAM_TX_TIMEOUT);
+    TEST_CHECK(s.ringbuf.underrun_count == 1);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+    write_frames(&s, 1);
+    pthread_mutex_lock(&s.ringbuf.lock);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_TARGET);
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 0, 0) == STREAM_TX_DATA);
+    TEST_CHECK(s.ringbuf.count == 2);
+    s.ringbuf.closing = 1;
+    TEST_CHECK(stream_tx_wait_locked(&s, 2, 1, 0) == STREAM_TX_STOPPED);
+    pthread_mutex_unlock(&s.ringbuf.lock);
+    stream_teardown(&s);
+}
+
 static void test_tx_target_push_pop(void)
 {
     struct rig_stream s;
@@ -943,6 +988,7 @@ TEST_LIST =
 {
     { "write_total_counts_all_bytes",   test_write_total_counts_all_bytes },
     { "samples_written",                test_samples_written },
+    { "tx_wait_bound_targets",          test_tx_wait_bound_targets },
     { "tx_target_push_pop",             test_tx_target_push_pop },
     { "tx_target_drop_oldest",          test_tx_target_drop_oldest },
     { "first_readable_index_basic",     test_first_readable_index_basic },
