@@ -269,6 +269,13 @@ struct icom_priv_caps
     const struct icom_clock_cmds *clock_cmds; /*!< Pointer to clock ops commands */
 };
 
+/* Both the restore hint and the split guard travel with the band. */
+struct ic9700_selection
+{
+    vfo_t letter;
+    bool rx_uncertain;
+};
+
 struct icom_priv_data
 {
     unsigned char re_civ_addr;  /*!< The remote equipment's CI-V address */
@@ -298,6 +305,10 @@ struct icom_priv_data
     freq_t vfoa_freq_deprecated; /*!< @deprecated Use rig_cache.freqMainA - Track last setting of vfoa -- used to return last freq when ptt is asserted */
     freq_t vfob_freq_deprecated; /*!< @deprecated Use rig_cache.freqMainB - Track last setting of vfob -- used to return last freq when ptt is asserted */
     int x25cmdfails; /*!< This will get set if the 0x25 command fails so we try just once */
+    vfo_t memory_receiver;
+    struct ic9700_selection selection[2]; /* Main, Sub */
+    int selecting_vfo; /* Also observed by the LAN receive thread */
+    int selection_lost; /* Cleared by the next foreground transaction */
     int x26cmdfails; /*!< This will get set if the 0x26 command fails so we try just once */
     int x1cx03cmdfails; /*!< This will get set if the 0x1c 0x03 command fails so we try just once */
     int poweron; /*!< To prevent powering on more than once */
@@ -356,6 +367,20 @@ extern const pbwidth_t
 rtty_fil[];  /* rtty filter passband width; available on 746pro and 756pro rigs */
 
 pbwidth_t icom_get_dsp_flt(RIG *rig, rmode_t mode);
+pbwidth_t icom_quantize_dsp_width(rmode_t mode, pbwidth_t width);
+int icom_read_split(RIG *rig, split_t *split, int reject_duplex);
+int ic9700_read_split(RIG *rig, vfo_t *active, split_t *split, vfo_t *tx,
+                      freq_t *write_target);
+void ic9700_init_vfos(RIG *rig);
+void ic9700_forget_selection(RIG *rig);
+void ic9700_invalidate_routing(RIG *rig);
+int ic9700_exchange(RIG *rig);
+int ic9700_check_memory_receiver(RIG *rig, vfo_t *active);
+int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
+int ic9700_get_freq(RIG *rig, vfo_t vfo, freq_t *freq);
+int ic9700_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
+int ic9700_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width);
+int ic9700_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width);
 
 int icom_init(RIG *rig);
 int icom_rig_open(RIG *rig);

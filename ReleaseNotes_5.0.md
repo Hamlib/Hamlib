@@ -20,6 +20,24 @@ changes to the Application Binary Interface(ABI).
 - C compiler needs at least c11 capability.
 
 ## Application changes
+
+### IC-9700 and IC-9700NET
+
+- Direct connections keep Main and Sub A/B registers separate. Ordinary
+  split writes follow the unselected Main register. Establish Main split
+  before switching to Sub. Explicit memory writes are refused
+  when Hamlib cannot verify the destination.
+- Ordinary `rig_set_split_mode()`, `rig_set_split_freq_mode()` and
+  `otherVFO` mode writes reject programmable DSP widths with
+  `-RIG_ENAVAIL` before writing. Use a filter preset (1–3), the default
+  or no change. FM and PKTFM also accept 15000, 10000 and 7000 Hz.
+- Parsers of `get_rig_info` must accept `currVFO` and `otherVFO` in place of
+  `VFOA` and `VFOB`. The two rows and CRC are unchanged in structure.
+  Unavailable fields can be zero or `None`. In satellite mode the current
+  row carries TX when Sub is active. See [IC-9700 targeting](rigs/icom/ICOM.md#ic-9700-main-and-sub).
+
+### Structure renovation
+
 The renovation of HAMLIB working storage was done with three goals:
 
 - Eliminate problems due to having structures within structures, which caused alignment
@@ -27,7 +45,6 @@ The renovation of HAMLIB working storage was done with three goals:
 - Separate API definitions from HAMLIB internal data.
 - Plan for the future.
 
-### Structure renovation
 Many of the internal HAMLIB data structures have been moved out of the rig_struct
 area into their own heap buffers, and are addressed by pointers. Any application that
 wishes to access these structure will have to add a new `#include` statement and

@@ -63,6 +63,179 @@ rigstreamtest -m 3095 -r 192.168.1.50 \
 `tests/rigstreamtest-hw.sh` drives every advertised stream mode in one go and
 records each one; see `HAMLIB_STREAMING.md` §12 for worked examples.
 
+### IC-9700 Main and Sub
+
+On a direct serial or network connection, `Main` and `Sub` refer to the
+selected VFO on each receiver. In ordinary VFO mode, `VFOA` and `VFOB` refer
+to A and B on the active receiver. Use `MainA`, `MainB`, `SubA` or `SubB` to
+specify both. The radio can reject a Sub selection with Dualwatch off.
+
+Each live poll resolves a bare letter against the receiver observed on
+that attempt. In satellite mode A and B instead mean Main and Sub.
+Explicit frequency and mode reads of bare letters check the radio even
+with a warm cache. If Morse activity prevents that check, they return
+`-RIG_ENAVAIL`. Ordinary reads of `currVFO`, `Main` and `Sub` can still
+return cached values after a panel change until the cache expires.
+
+For a passive display, poll `currVFO` or use `get_rig_info`. Opening the
+radio and polling status leave the selections alone. Status uses two rows
+named `currVFO` and `otherVFO`. On Main in ordinary mode the second row
+can show the unselected Main register. On Sub its alternate is unavailable
+and neither row identifies the Main split pair. A zero RX or TX flag on
+both rows means the role could not be assigned. A frequency or width of
+zero and a mode of `None` indicate unavailable values.
+
+CI-V can identify the active receiver but cannot report its A/B letter.
+In satellite mode `rig_get_vfo_info` can read the active receiver by name
+without switching. Both `rig_get_vfo_info` and `rig_get_rig_info` check
+receiver and satellite mode around live reads. A live current poll also
+checks mode and width on both sides of the frequency read. A two-row
+summary rechecks the alternate register when available. If these change, Hamlib
+discards the sample and retries the entire poll once. A second detected
+change returns `-RIG_EPROTO`. If the receiver cannot be identified,
+`rig_get_rig_info` can still report the display values without caching
+them. A cached status reply requires no radio I/O.
+
+For targets that require selection, a passive poll returns the last cached
+values, if still available, even after the cache timeout. A satellite mode
+change discards values from the previous mode. A fresh `currVFO` read can
+also invalidate cached Main and Sub values that may overlap it.
+
+An explicit frequency or mode read of a specific letter can stop a scan.
+Hamlib switches back to the original receiver and restores the last letter
+it selected there if known. A front-panel change can make that letter stale.
+With no selection history, the requested letter stays selected. Hamlib
+checks for a readable alternate Main VFO before accessing a Main letter.
+Sub has no equivalent check, so a letter request there can also leave
+memory mode.
+
+For a live frequency or mode read of a specific letter, Hamlib selects
+that letter again and compares two observations before caching the result.
+On Main, a distinct, unchanged alternate frequency lets Hamlib follow
+the moving dial. Sub has no alternate readback. Tuning Sub or starting
+with equal Main frequencies can therefore cause a named read to return
+`-RIG_EPROTO`. The extra commands can add latency on a network
+connection. Passive display polls never perform this check.
+
+Ordinary Main frequency and mode writes use the selected Main register
+even if the panel switches to Sub. Hamlib checks the receiver before
+accepting a targeted transfer or restoring a letter. A detected switch
+can return an error after a write took effect. Check the radio before
+retrying. Sub, satellite and programmable filter writes require the
+active receiver and cannot be made atomic with panel changes.
+
+For a named letter, Hamlib skips redundant frequency and mode writes,
+checks the selected frequency before each change and verifies the result
+after selecting the letter again. On Main it also checks the corresponding
+setting on the alternate register. A conflicting observation invalidates
+the affected cache entries. After a conflicting read or write, Hamlib
+still attempts to restore the letter when both observations are on the
+same band. It does not attempt to undo the write.
+
+Temporary receiver and letter selections require a live receive indication.
+Starting a scan or selecting a memory channel on a named letter can
+leave the receiver in memory mode. Restoring the previous letter would
+exit memory mode. After leaving memory, select the intended RX letter
+before writing the split frequency or mode.
+
+Morse text requires a live CW or CWR mode check, including when
+queued text reaches the radio.
+If transmission starts or PTT cannot be verified during cleanup, Hamlib
+leaves the selection alone. A fully acknowledged voice or direct Morse
+message still succeeds if restoration fails. An acknowledgement confirms
+acceptance only. A lost send reply can mean the message was accepted.
+Hamlib does not replay an uncertain submission. Check before resending.
+Stopping Morse operates the single keyer without selecting a receiver.
+
+The radio offers no atomic named-letter transfer. Changing A/B or
+exchanging bands between a selection and a command can redirect even
+a successful read or write. Equal register values can conceal a switch.
+Avoid simultaneous panel or second-client changes during targeted
+operations.
+
+On a band exchange (`G Sub XCHG` or `G currVFO XCHG`), each band's A/B
+selection moves with it. Hamlib moves its remembered selections only after
+an acknowledgement. A refusal leaves them in place. If the reply is lost
+or malformed, Hamlib cannot tell whether the bands moved and discards both
+selections. A targeted exchange restores the original receiver without
+selecting a letter on the incoming band.
+
+Select memory mode with `V MEM` before a memory operation such as
+`G MEM TO_VFO`. If the active receiver changes, select memory mode again
+on the intended receiver before retrying.
+
+#### Split and mode changes
+
+Ordinary split transmits on Main's unselected register. A split frequency
+or mode write on Main can enable split directly, even just after open.
+`otherVFO` on Main accesses the same register without enabling split.
+Changing A/B on the panel changes the target of the next relative command.
+An intervening named read can restore the last letter selected by
+Hamlib, even if the operator has since selected a different one.
+Use `S MainA 1 MainB` to deliberately select Main A for receive.
+If an interrupted temporary selection leaves the Main letter uncertain,
+ordinary split writes return `-RIG_ENAVAIL`. This also applies after a
+temporary Main letter selection without prior letter history. A fresh
+session can use relative split commands directly until such a selection
+occurs. Select the intended RX letter with `V MainA` or `V MainB`,
+or set the split pair explicitly. Selecting
+`Main` alone cannot establish the letter. The restriction moves with the
+band on an acknowledged exchange. If the exchange result is unknown,
+either receiver could hold the affected band. When Main's alternate
+frequency is readable, Hamlib also checks the Main band before and
+after temporary letter selections, including settings and restoration.
+A band change during a temporary selection requires explicit RX
+selection before another ordinary split write, even if the bands are
+exchanged back.
+
+With Sub active, the radio reports Sub's own split flag. Passive status
+can only report the last known Main split state. Before using a remembered
+split for a frequency or mode write, Hamlib temporarily selects Main to
+verify it. Without a confirmed Main split the write returns `-RIG_ENAVAIL`.
+Select Main to refresh split after a panel change. A TX frequency query
+uses the radio's live TX readback even during receive.
+Disabling split temporarily selects Main and
+returns to Sub without selecting a letter. Bare A/B split selection on
+Sub and implicit split activation over a repeater shift are also refused.
+
+For relative mode writes, use width 1, 2 or 3 for FIL1, FIL2 or FIL3.
+FM and PKTFM also accept 15000, 10000 and 7000 Hz respectively.
+`RIG_PASSBAND_NOCHANGE` keeps the preset number. The default uses the
+configured `filter_usb`, `filter_usbd` or `filter_cw` preference where
+applicable, FIL1 for FM and PKTFM, and otherwise the current preset.
+A programmable preset can have a different bandwidth for each mode.
+CI-V cannot report or program its DSP width through a relative command.
+Hamlib rejects such a width before starting a combined split write.
+
+Frequency and mode travel in separate commands. A combined Main write
+skips unchanged fields and verifies the pair, including DATA and the
+filter preset. When RX already has the requested frequency, Hamlib can
+set mode first so the old TX frequency still distinguishes the registers.
+Avoid panel changes during the call. A change can take effect even when
+the call fails. Hamlib only tries to undo its own split activation when
+it can still confirm the Main band and receive state. Read back both
+values and split before retrying.
+
+Satellite mode uses Main for receive and Sub for transmit. `SATMODE` acts
+on the whole radio regardless of the supplied VFO. The current status
+row carries TX when Sub is active. The alternate row can identify a role
+even when reading its values would require a receiver switch.
+Satellite split writes check both satellite mode and Sub focus before
+each change. A combined write also verifies the resulting frequency,
+mode, DATA setting and requested filter on Sub.
+
+#### Memory access
+
+`V MEM` puts the active receiver in memory mode and can undo a panel
+change back to VFO mode. Use `currVFO` to observe the active channel.
+Hamlib cannot reconstruct an unobserved memory channel. A live `MEM`
+read requires the receiver selected at `V MEM` to remain active. On Main,
+Hamlib also checks that the radio rejects a read of the alternate VFO.
+That rules out ordinary VFO operation, but Call and DR modes can give
+the same rejection as memory. Sub has no equivalent check. Live Sub
+`MEM` reads and explicit `MEM` frequency and mode writes on either
+receiver return `RIG_ENAVAIL` because the destination cannot be verified.
+
 ## 3. Configuration
 
 All tokens are set with `-C name=value`. `rigctl -m MODEL -L` lists them with
@@ -119,8 +292,8 @@ rigctl -m 3096 -r ADDR -C ... --vfo
 
 Two model notes learned the hard way:
 
-- On an IC-9700, `MainA` and `SubA` address the two receivers independently;
-  plain `Main`/`Sub` and `VFOA`/`VFOB` both land on the primary receiver.
+- On an IC-9700, `Main` and `Sub` address the two receivers independently.
+  Use `MainA` and `SubA` to explicitly select A in ordinary mode.
 - A closed squelch makes a receiver send **exact digital silence**, which in a
   recording is indistinguishable from a channel that has stopped working.
 

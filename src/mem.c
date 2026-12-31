@@ -41,6 +41,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "cache.h"
+#include "rig_internal.h"
 
 #ifndef DOC_HIDDEN
 
@@ -69,7 +70,7 @@ int HAMLIB_API rig_set_mem(RIG *rig, vfo_t vfo, int ch)
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -86,19 +87,12 @@ int HAMLIB_API rig_set_mem(RIG *rig, vfo_t vfo, int ch)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_MEM)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
         return caps->set_mem(rig, vfo, ch);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -106,9 +100,15 @@ int HAMLIB_API rig_set_mem(RIG *rig, vfo_t vfo, int ch)
     }
 
     retcode = caps->set_mem(rig, vfo, ch);
-    caps->set_vfo(rig, curr_vfo);
 
-    return retcode;
+    /* Selecting a letter would leave memory mode. The alternate VFO
+     * used to verify a temporary selection can also be unavailable. */
+    if (retcode == RIG_OK && rig_has_independent_main_sub_vfos(rig))
+    {
+        rig_restore_receiver_only(&scope);
+    }
+
+    return rig_finish_setting(rig, &scope, retcode);
 }
 
 
@@ -132,7 +132,7 @@ int HAMLIB_API rig_get_mem(RIG *rig, vfo_t vfo, int *ch)
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -149,19 +149,12 @@ int HAMLIB_API rig_get_mem(RIG *rig, vfo_t vfo, int *ch)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_MEM)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
         return caps->get_mem(rig, vfo, ch);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -169,9 +162,7 @@ int HAMLIB_API rig_get_mem(RIG *rig, vfo_t vfo, int *ch)
     }
 
     retcode = caps->get_mem(rig, vfo, ch);
-    caps->set_vfo(rig, curr_vfo);
-
-    return retcode;
+    return rig_finish_setting(rig, &scope, retcode);
 }
 
 
@@ -195,7 +186,7 @@ int HAMLIB_API rig_set_bank(RIG *rig, vfo_t vfo, int bank)
 {
     const struct rig_caps *caps;
     int retcode;
-    vfo_t curr_vfo;
+    struct rig_vfo_scope scope;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
@@ -212,19 +203,12 @@ int HAMLIB_API rig_set_bank(RIG *rig, vfo_t vfo, int bank)
     }
 
     if ((caps->targetable_vfo & RIG_TARGETABLE_BANK)
-            || vfo == RIG_VFO_CURR
-            || vfo == rig_get_current_vfo_state(rig))
+            || rig_vfo_is_current(rig, vfo))
     {
         return caps->set_bank(rig, vfo, bank);
     }
 
-    if (!caps->set_vfo)
-    {
-        return -RIG_ENTARGET;
-    }
-
-    curr_vfo = rig_get_current_vfo_state(rig);
-    retcode = caps->set_vfo(rig, vfo);
+    retcode = rig_prepare_setting(rig, vfo, &scope);
 
     if (retcode != RIG_OK)
     {
@@ -232,9 +216,7 @@ int HAMLIB_API rig_set_bank(RIG *rig, vfo_t vfo, int bank)
     }
 
     retcode = caps->set_bank(rig, vfo, bank);
-    caps->set_vfo(rig, curr_vfo);
-
-    return retcode;
+    return rig_finish_setting(rig, &scope, retcode);
 }
 
 #ifndef DOC_HIDDEN

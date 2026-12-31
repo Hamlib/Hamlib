@@ -83,6 +83,7 @@ static int stub_closed;
 static vfo_t stub_ptt_seen_vfo;
 static vfo_t stub_ptt_arg_vfo;
 static vfo_t stub_mode_seen_vfo;
+static rmode_t stub_mode = RIG_MODE_CW;
 
 static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 {
@@ -104,7 +105,7 @@ static int stub_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     __atomic_store_n(&stub_mode_seen_vfo,
                      __atomic_load_n(&stub_active_vfo, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
-    *mode = RIG_MODE_CW;
+    *mode = stub_mode;
     *width = 500;
     return RIG_OK;
 }
@@ -385,6 +386,7 @@ static void forget_sent(void)
 static void reset_test_state(void)
 {
     forget_sent();
+    stub_mode = RIG_MODE_CW;
     __atomic_store_n(&close_saw_send_leave, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_holds, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&stub_release, 0, __ATOMIC_RELEASE);
@@ -510,6 +512,36 @@ static void test_text_queued_before_the_thread_runs_is_sent(void)
     TEST_CHECK(sent_equals("E"));
     TEST_MSG("sent: \"%s\"", sent);
     TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_cleanup(rig);
+}
+
+static void test_uncertain_morse_delivery(void)
+{
+    RIG *rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    rig_set_independent_main_sub_vfos(rig);
+    __atomic_store_n(&stub_next_send_rc, -RIG_ETIMEOUT, __ATOMIC_RELEASE);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "CQ") == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(__atomic_load_n(&stub_entered, __ATOMIC_ACQUIRE) == 1);
+    rig_cleanup(rig);
+}
+
+static void test_receiver_mode_is_checked_at_dispatch(void)
+{
+    RIG *rig = open_test_rig();
+    TEST_ASSERT(rig != NULL);
+    rig_set_independent_main_sub_vfos(rig);
+
+    /* Hold the dispatch lock until the panel has left CW. */
+    rig_lock(rig, 1);
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "E") == RIG_OK);
+    stub_mode = RIG_MODE_USB;
+    TEST_CHECK(rig_send_morse(rig, RIG_VFO_CURR, "T") == -RIG_EINVAL);
+    rig_lock(rig, 0);
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(sent_equals(""));
     rig_cleanup(rig);
 }
 
@@ -2358,6 +2390,9 @@ TEST_LIST =
     { "text_longer_than_the_queue_is_refused",
       test_text_longer_than_the_queue_is_refused },
     { "queue_works_after_a_refused_text", test_queue_works_after_a_refused_text },
+    { "receiver_mode_is_checked_at_dispatch",
+      test_receiver_mode_is_checked_at_dispatch },
+    { "uncertain_morse_delivery", test_uncertain_morse_delivery },
     { "text_emptied_before_it_is_taken_is_not_sent",
       test_text_emptied_before_it_is_taken_is_not_sent },
     { "stop_waits_until_the_queue_is_free",

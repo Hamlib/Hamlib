@@ -235,6 +235,31 @@ static int icom_recv_frame(RIG *rig, unsigned char *buf, size_t buflen)
     return icom_normalize_incoming(rig, buf, buflen, length);
 }
 
+/* A lost reply may hide a completed operation. The panel can change
+ * which register a relative command addresses before a retry. */
+static int ic9700_no_replay(RIG *rig, int cmd, int subcmd,
+                            const unsigned char *payload, int payload_len)
+{
+    if (!RIG_IS_IC9700) { return 0; }
+
+    if (cmd == C_SET_VFO) { return subcmd == S_XCHNG; }
+
+    if (cmd == C_CTL_SPLT) { return subcmd >= 0; }
+
+    if (!payload_len) { return 0; }
+
+    /* Stopping the keyer is idempotent. Starting it is not. */
+    if (cmd == C_SND_CW) { return payload_len != 1 || payload[0] != 0xff; }
+
+    if (cmd == C_SND_VOICE) { return payload[0] != 0; }
+
+    return cmd == C_SEND_SEL_FREQ || cmd == C_SEND_SEL_MODE
+           || cmd == C_SET_FREQ || cmd == C_SET_MODE
+           || (cmd == C_CTL_FUNC && subcmd == S_FUNC_SATM)
+           || (cmd == C_CTL_MEM && (subcmd == S_MEM_DATA_MODE
+                                    || subcmd == S_MEM_FILT_WDTH));
+}
+
 /*
  * icom_one_transaction
  *
@@ -263,6 +288,7 @@ static int icom_one_transaction(RIG *rig, unsigned char cmd, int subcmd,
     int frm_len, frm_data_len, retval;
     unsigned char ctrl_id;
     int collision_retry = 0;
+    int no_replay = ic9700_no_replay(rig, cmd, subcmd, payload, payload_len);
 
     ENTERFUNC;
     memset(buf, 0, 200);
@@ -380,7 +406,7 @@ again1:
 
             /* Collision */
             // IC746 for example responds 0xfc when tuning is active so we will retry
-            if (collision_retry++ < 20)
+            if (collision_retry++ < 20 && !no_replay)
             {
                 rig_debug(RIG_DEBUG_VERBOSE, "%s: collision retry#%d\n", __func__,
                           collision_retry);
@@ -492,6 +518,12 @@ again2:
 
     if (sendbuf[3] != buf[2])
     {
+        if (no_replay)
+        {
+            set_transaction_inactive(rig);
+            RETURNFUNC(-RIG_EPROTO);
+        }
+
         rig_debug(RIG_DEBUG_VERBOSE, "%s: unknown async?  read again\n", __func__);
         hl_usleep(100);
         rig_flush(rp);
@@ -568,6 +600,13 @@ again2:
 
     case NAK:
         set_transaction_inactive(rig);
+
+        /* An incomplete reply cannot prove a state change was refused. */
+        if (no_replay)
+        {
+            RETURNFUNC(-RIG_EPROTO);
+        }
+
         RETURNFUNC(-RIG_ERJCTED);
 
     default:
@@ -578,6 +617,12 @@ again2:
     }
 
     if (frm_len < ACKFRMLEN)
+    {
+        set_transaction_inactive(rig);
+        RETURNFUNC(-RIG_EPROTO);
+    }
+
+    if (no_replay && buf[3] != sendbuf[2])
     {
         set_transaction_inactive(rig);
         RETURNFUNC(-RIG_EPROTO);
@@ -631,6 +676,13 @@ again2:
 
     set_transaction_inactive(rig);
 
+    /* Only a complete NAK above permits a keyer retry. */
+    if (no_replay && (cmd == C_SND_CW || cmd == C_SND_VOICE)
+            && (frm_data_len != 1 || buf[4] != ACK))
+    {
+        RETURNFUNC(-RIG_EPROTO);
+    }
+
     *data_len = frm_data_len;
 
     if (data != NULL) { memcpy(data, buf + 4, *data_len); }
@@ -667,6 +719,8 @@ int icom_transaction(RIG *rig, int cmd, int subcmd,
               cmd, subcmd, payload_len);
 
     retry = RIGPORT(rig)->retry;
+
+    if (ic9700_no_replay(rig, cmd, subcmd, payload, payload_len)) { retry = 0; }
 
     do
     {
@@ -1061,6 +1115,8 @@ void icom2rig_mode(RIG *rig, unsigned char md, int pd, rmode_t *mode,
         break;
 
     case S_DSTAR:   *mode = RIG_MODE_DSTAR; break;
+
+    case S_DD:      *mode = RIG_MODE_DD; break;
 
     case S_P25:     *mode = RIG_MODE_P25; break;
 
