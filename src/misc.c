@@ -2475,6 +2475,11 @@ int HAMLIB_API rig_flush_force(hamlib_port_t *port, int flush_async_data)
     if (port->type.rig == RIG_PORT_NETWORK
             || port->type.rig == RIG_PORT_UDP_NETWORK)
     {
+        if (port->rig && rig_flush_network_port(port->rig, port))
+        {
+            return RIG_OK;
+        }
+
         network_flush(port);
         return RIG_OK;
     }

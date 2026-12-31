@@ -218,6 +218,7 @@ struct rig_private
     int independent_main_sub_vfos;
     rig_raw_prepare_t raw_prepare;
     rig_raw_complete_t raw_complete;
+    rig_network_flush_prepare_t network_flush_prepare;
     /* Morse cancellation.  Every stop counts up morse_stop_seq.  A send
      * takes the count when it is issued, before it waits for the rig lock
      * (the Morse thread: together with the text it takes from the queue),
@@ -243,6 +244,9 @@ struct rig_private
      * Lock order: api_mutex (rig_lock) -> morse_fifo_mutex -> fifo->mutex. */
     pthread_mutex_t morse_fifo_mutex;
     int morse_fifo_accepting;
+    /* Also exposed via rig_is_closing() throughout rig_close() teardown
+     * (including rig_stream_state_cleanup() and caps->rig_close()) until
+     * the next rig_open(). */
     int morse_closing;
     morse_checkpoint_fn morse_checkpoint;
     void *morse_checkpoint_arg;
@@ -495,6 +499,118 @@ void rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
 {
     rig->private_addr->raw_prepare = prepare;
     rig->private_addr->raw_complete = complete;
+}
+
+int rig_raw_io_begin(RIG *rig, const unsigned char *send, int send_len,
+                     int *locked_out)
+{
+    int retval = RIG_OK;
+
+    if (locked_out)
+    {
+        *locked_out = 0;
+    }
+
+    if (!rig || !rig->private_addr)
+    {
+        return RIG_OK;
+    }
+
+    rig_raw_prepare_t prepare = rig->private_addr->raw_prepare;
+    rig_raw_complete_t complete = rig->private_addr->raw_complete;
+
+    if (prepare || complete)
+    {
+        rig_lock(rig, 1);
+
+        if (locked_out)
+        {
+            *locked_out = 1;
+        }
+    }
+
+    if (prepare)
+    {
+        retval = prepare(rig, send, send_len);
+
+        if (retval != RIG_OK && (prepare || complete))
+        {
+            rig_lock(rig, 0);
+
+            if (locked_out)
+            {
+                *locked_out = 0;
+            }
+        }
+    }
+
+    return retval;
+}
+
+void rig_raw_io_end(RIG *rig, int write_result, int locked)
+{
+    if (!rig || !rig->private_addr)
+    {
+        return;
+    }
+
+    rig_raw_complete_t complete = rig->private_addr->raw_complete;
+
+    if (complete)
+    {
+        complete(rig, write_result);
+    }
+
+    if (locked)
+    {
+        rig_lock(rig, 0);
+    }
+}
+
+void rig_set_network_flush_hook(RIG *rig, rig_network_flush_prepare_t prepare)
+{
+    if (!rig || !rig->private_addr)
+    {
+        return;
+    }
+
+    rig->private_addr->network_flush_prepare = prepare;
+}
+
+int rig_flush_network_port(RIG *rig, hamlib_port_t *port)
+{
+    if (!rig || !rig->private_addr || !port)
+    {
+        return 0;
+    }
+
+    rig_network_flush_prepare_t prepare =
+        rig->private_addr->network_flush_prepare;
+
+    if (!prepare)
+    {
+        return 0;
+    }
+
+    rig_lock(rig, 1);
+
+    if (prepare(rig, port))
+    {
+        network_flush(port);
+    }
+
+    rig_lock(rig, 0);
+    return 1;
+}
+
+int rig_is_closing(const RIG *rig)
+{
+    if (!rig || !rig->private_addr)
+    {
+        return 0;
+    }
+
+    return __atomic_load_n(&rig->private_addr->morse_closing, __ATOMIC_ACQUIRE);
 }
 
 int rig_prepare_setting(RIG *rig, vfo_t vfo, struct rig_vfo_scope *scope)
@@ -9564,6 +9680,48 @@ HAMLIB_EXPORT(void) sync_callback(int lock)
 }
 #endif
 
+static void rig_lock_acquired(RIG *rig)
+{
+    rig->private_addr->api_lock_depth++;
+    rig_debug(RIG_DEBUG_VERBOSE, "rig_lock: client lock engaged\n");
+}
+
+int rig_lock_until(RIG *rig, int64_t deadline_ms)
+{
+    struct rig_state *rs = STATE(rig);
+
+    do
+    {
+        if (rig_is_closing(rig))
+        {
+            return -RIG_ENAVAIL;
+        }
+
+        int ret = pthread_mutex_trylock(&rs->api_mutex);
+
+        if (ret == 0)
+        {
+            rig_lock_acquired(rig);
+            return RIG_OK;
+        }
+
+        if (ret != EBUSY)
+        {
+            return -RIG_EINTERNAL;
+        }
+
+        if (rig_monotonic_ms() >= deadline_ms)
+        {
+            break;
+        }
+
+        usleep(1000);
+    }
+    while (rig_monotonic_ms() < deadline_ms);
+
+    return -RIG_ETIMEOUT;
+}
+
 void rig_lock(RIG *rig, int lock)
 {
 
@@ -9574,8 +9732,7 @@ void rig_lock(RIG *rig, int lock)
     if (lock)
     {
         pthread_mutex_lock(&rs->api_mutex);
-        priv->api_lock_depth++;
-        rig_debug(RIG_DEBUG_VERBOSE, "%s: client lock engaged\n", __func__);
+        rig_lock_acquired(rig);
     }
     else
     {
@@ -10335,27 +10492,18 @@ HAMLIB_EXPORT(int) rig_send_raw(RIG *rig, const unsigned char *send,
 {
     int retval = RIG_OK;
     int write_result = RIG_OK;
-    rig_raw_complete_t complete = rig->private_addr->raw_complete;
-    rig_raw_prepare_t prepare = rig->private_addr->raw_prepare;
+    int locked = 0;
 
     if (reply != NULL && reply_len < 1) { return -RIG_EINVAL; }
 
-    if (prepare || complete) { rig_lock(rig, 1); }
-
-    if (prepare) { retval = prepare(rig, send, send_len); }
+    retval = rig_raw_io_begin(rig, send, send_len, &locked);
 
     if (retval == RIG_OK)
     {
         retval = rig_send_raw_unlocked(rig, send, send_len, reply, reply_len,
                                        term, &write_result);
-
-        if (complete)
-        {
-            complete(rig, write_result);
-        }
+        rig_raw_io_end(rig, write_result, locked);
     }
-
-    if (prepare || complete) { rig_lock(rig, 0); }
 
     return retval;
 }

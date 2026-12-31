@@ -93,6 +93,10 @@ struct rig_stream_net_session
 
     /* Back-pointer for rx_thread access */
     struct rig_stream *stream;
+
+    /* Monotonic TX write generation (atomically incremented on UDP TX send) so
+     * stream_drain cannot reuse an earlier in-flight drain after new writes. */
+    uint32_t tx_write_gen;
 };
 
 
