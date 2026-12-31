@@ -150,12 +150,14 @@ static int netrigctl_transaction_internal(RIG *rig, char *cmd, int len,
     int ret;
     hamlib_port_t *rp = RIGPORT(rig);
 
-    rig_debug(RIG_DEBUG_VERBOSE, "%s: called len=%d\n", __func__, len);
-
     if (buf)
     {
         buf[0] = '\0';
     }
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: called len=%d\n", __func__, len);
+
+    rig_lock(rig, 1);
 
     /* flush anything in the read buffer before command is sent */
     rig_flush(rp);
@@ -165,10 +167,12 @@ static int netrigctl_transaction_internal(RIG *rig, char *cmd, int len,
 
     if (ret != RIG_OK)
     {
+        rig_lock(rig, 0);
         return ret;
     }
 
     ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+    rig_lock(rig, 0);
 
     if (ret < 0)
     {
@@ -1313,10 +1317,12 @@ static int netrigctl_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
 
     SNPRINTF(cmd, sizeof(cmd), "m%s\n", vfostr);
 
+    rig_lock(rig, 1);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
     if (ret <= 0)
     {
+        rig_lock(rig, 0);
         return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
@@ -1326,6 +1332,7 @@ static int netrigctl_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
 
     ret = read_string(RIGPORT(rig), (unsigned char *) buf, BUF_MAX, "\n", 1,
                       0, 1);
+    rig_lock(rig, 0);
 
     if (ret <= 0)
     {
@@ -1939,10 +1946,12 @@ static int netrigctl_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
 
     SNPRINTF(cmd, sizeof(cmd), "x%s\n", vfostr);
 
+    rig_lock(rig, 1);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
     if (ret <= 0)
     {
+        rig_lock(rig, 0);
         return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
@@ -1952,6 +1961,7 @@ static int netrigctl_get_split_mode(RIG *rig, vfo_t vfo, rmode_t *tx_mode,
 
     ret = read_string(RIGPORT(rig), (unsigned char *) buf, BUF_MAX, "\n", 1,
                       0, 1);
+    rig_lock(rig, 0);
 
     if (ret <= 0)
     {
@@ -2009,10 +2019,12 @@ static int netrigctl_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 
     SNPRINTF(cmd, sizeof(cmd), "s%s\n", vfostr);
 
+    rig_lock(rig, 1);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
     if (ret <= 0)
     {
+        rig_lock(rig, 0);
         return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
@@ -2020,6 +2032,7 @@ static int netrigctl_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,
 
     ret = read_string(RIGPORT(rig), (unsigned char *) buf, BUF_MAX, "\n", 1,
                       0, 1);
+    rig_lock(rig, 0);
 
     if (ret <= 0)
     {
@@ -2687,10 +2700,12 @@ static int netrigctl_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
         SNPRINTF(cmd, sizeof(cmd), "y%s %u\n", vfostr, ant);
     }
 
+    rig_lock(rig, 1);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
     if (ret <= 0)
     {
+        rig_lock(rig, 0);
         return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
@@ -2718,6 +2733,7 @@ static int netrigctl_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
 
     ret = read_string(RIGPORT(rig), (unsigned char *) buf, BUF_MAX, "\n", 1,
                       0, 1);
+    rig_lock(rig, 0);
 
     if (ret <= 0)
     {
@@ -3219,16 +3235,19 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     int ret;
     hamlib_port_t *rp = RIGPORT(rig);
 
+    rig_lock(rig, 1);
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "\\get_lock_mode\n");
     ret = netrigctl_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
 
     if (ret <= 0)
     {
+        rig_lock(rig, 0);
         return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
     sscanf(buf, "%d", lock);
     ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+    rig_lock(rig, 0);
     return (RIG_OK);
 }
 
