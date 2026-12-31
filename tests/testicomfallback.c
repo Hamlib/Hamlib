@@ -151,6 +151,18 @@ static const unsigned char request_data_mode[] =
 {
     0xfe, 0xfe, 0x88, 0xe0, 0x1a, 0x06, 0xfd
 };
+static const unsigned char request_set_lsb[] =
+{
+    0xfe, 0xfe, 0x88, 0xe0, 0x06, 0x00, 0xfd
+};
+static const unsigned char request_data_off[] =
+{
+    0xfe, 0xfe, 0x88, 0xe0, 0x1a, 0x06, 0x00, 0x00, 0xfd
+};
+static const unsigned char response_ack_ic7100[] =
+{
+    0xfe, 0xfe, 0xe0, 0x88, 0xfb, 0xfd
+};
 static const unsigned char request_x25[] =
 {
     0xfe, 0xfe, 0x88, 0xe0, 0x25, 0x00, 0xfd
@@ -477,6 +489,74 @@ static int run_mode_case(const char *name, rig_model_t model,
     return 0;
 }
 
+static int run_set_mode_case(const char *name, int expected_retval)
+{
+    struct exchange exchanges[ARRAY_SIZE(old_mode_exchanges) + 2];
+    const struct exchange set_lsb =
+    {
+        request_set_lsb, sizeof(request_set_lsb),
+        expected_retval == RIG_OK ? response_ack_ic7100 : response_nak_ic7100,
+        sizeof(response_ack_ic7100)
+    };
+    const struct exchange data_off =
+    {
+        request_data_off, sizeof(request_data_off),
+        response_ack_ic7100, sizeof(response_ack_ic7100)
+    };
+    struct peer_case test =
+    {
+        .name = name,
+        .exchanges = exchanges,
+        .exchange_count = ARRAY_SIZE(old_mode_exchanges),
+        .status = -1
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig;
+    int retval;
+
+    memcpy(exchanges, old_mode_exchanges, sizeof(old_mode_exchanges));
+    exchanges[test.exchange_count++] = set_lsb;
+
+    if (expected_retval == RIG_OK)
+    {
+        exchanges[test.exchange_count++] = data_off;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        fprintf(stderr, "%s: test socket setup failed\n", name);
+        return 1;
+    }
+
+    test.fd = sockets[1];
+    rig = prepare_rig(RIG_MODEL_IC7100, sockets[0]);
+
+    if (rig == NULL || pthread_create(&thread, NULL, run_peer, &test) != 0)
+    {
+        if (rig != NULL) { release_rig(rig, sockets[0]); }
+        else { close_test_socket(sockets[0]); }
+
+        close_test_socket(sockets[1]);
+        return 1;
+    }
+
+    retval = rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_LSB, RIG_PASSBAND_NORMAL);
+    release_rig(rig, sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+
+    if (test.status != 0) { return 1; }
+
+    if (retval != expected_retval)
+    {
+        fprintf(stderr, "%s: expected %d, got %d\n", name, expected_retval, retval);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int run_frequency_case(const char *name,
                               const struct exchange *exchanges,
                               size_t exchange_count, int expected_retval)
@@ -642,6 +722,11 @@ int main(void)
                                    malformed_frequency_exchanges,
                                    ARRAY_SIZE(malformed_frequency_exchanges),
                                    -RIG_EPROTO) != 0)
+    {
+        status = 1;
+    }
+    else if (run_set_mode_case("set LSB after 0x26 NAK", RIG_OK) != 0
+             || run_set_mode_case("rejected 0x06", -RIG_ERJCTED) != 0)
     {
         status = 1;
     }

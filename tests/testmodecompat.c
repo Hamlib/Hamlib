@@ -32,6 +32,13 @@ static int fixture_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode,
 {
     if (query_error) { return query_error; }
 
+    if (restore_error && !selected_only)
+    {
+        /* The backend selected the target but could not switch back. */
+        int retval = dummy_caps->set_vfo(rig, vfo);
+        return retval == RIG_OK ? restore_error : retval;
+    }
+
     if (selected_only)
     {
         /* A non-targetable radio observes its selected VFO, not the argument. */
@@ -300,6 +307,29 @@ static int test_errors(RIG *rig, struct rig_caps *caps)
                      RIG_MODE_USBD2, 2400)) { return 1; }
 
     REQUIRE_OK(rig_set_mode(rig, RIG_VFO_B, RIG_MODE_LSBD2, 2400));
+    restore_error = -RIG_ENTARGET;
+
+    if (expect_error("failed restore during mode query",
+                     rig_set_mode(rig, RIG_VFO_B, RIG_MODE_USB,
+                                  RIG_PASSBAND_NOCHANGE), -RIG_ENTARGET))
+    {
+        return 1;
+    }
+
+    REQUIRE_OK(dummy_caps->set_vfo(rig, RIG_VFO_A));
+    REQUIRE_OK(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0));
+
+    if (expect_error("failed restore during width-only request",
+                     rig_set_mode(rig, RIG_VFO_B, RIG_MODE_NONE, 1800),
+                     -RIG_ENTARGET)) { return 1; }
+
+    REQUIRE_OK(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 60000));
+    restore_error = 0;
+
+    if (expect_state(rig, "failed restore prevents write", RIG_VFO_B,
+                     RIG_MODE_LSBD2, 2400)) { return 1; }
+
+    REQUIRE_OK(dummy_caps->set_vfo(rig, RIG_VFO_A));
     selected_only = 1;
     caps->targetable_vfo &= ~RIG_TARGETABLE_MODE;
     query_error = -RIG_EIO;
