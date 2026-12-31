@@ -643,6 +643,49 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
+dnl Check for ALSA, used for the sound card stream source. It is looked for
+dnl by default on Linux only: in a cross build pkg-config may answer for the
+dnl build machine, and no other system was tried. Elsewhere --with-alsa asks
+dnl for it. A build for macOS never uses it.
+AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
+AC_ARG_WITH([alsa],
+    [AS_HELP_STRING([--with-alsa],
+        [use ALSA for the sound card stream source @<:@default=yes on Linux, no elsewhere@:>@])],
+        [AS_IF([test x"$with_alsa" = "xno"], [cf_with_alsa=no], [cf_with_alsa=yes])],
+        [AS_CASE(["$host_os"],
+            [linux-android*], [cf_with_alsa=no],
+            [linux*], [cf_with_alsa=yes],
+            [cf_with_alsa=no])]
+    )
+
+AS_CASE(["$host_os"], [darwin*], [cf_with_alsa=no])
+
+AC_MSG_RESULT([$cf_with_alsa])
+
+HAMLIB_PC_ALSA=""
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    PKG_CHECK_MODULES([ALSA],
+                      [alsa],
+                      [AC_DEFINE([HAVE_ALSA],
+                          [1],
+                          [Define if ALSA (alsa-lib) is available])
+                      HAMLIB_PC_ALSA="alsa"],
+                      [AC_MSG_WARN([ALSA not found, the sound card stream source will be disabled])
+                      cf_with_alsa=no
+                      ])
+    ])
+
+AC_SUBST([HAMLIB_PC_ALSA])
+
+cf_sndcard_backend=no
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [cf_sndcard_backend=ALSA])
+AS_IF([test x"${cf_sndcard_backend}" != "xno"], [
+    AC_DEFINE([HAVE_STREAM_SNDCARD],
+        [1],
+        [Define if a sound card stream source is built])
+    ])
+
 
 dnl libxml2 required for rigmem XML support; make it build time optional.
 AC_MSG_CHECKING([whether to build rigmem XML support])
@@ -1084,6 +1127,7 @@ echo \
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
     With libsamplerate support      ${cf_with_samplerate}
+    With sound card streams         ${cf_sndcard_backend}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}

@@ -75,6 +75,7 @@
 #include "hamlibdatetime.h"
 #include "cache.h"
 #include "stream.h"
+#include "stream_sndcard.h"
 #include "rig_internal.h"
 #include "iofunc.h"
 
@@ -2366,6 +2367,13 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
     {
         rig_debug(RIG_DEBUG_WARN, "%s: stream state init failed\n", __func__);
         /* Non-fatal — streaming just won't be available */
+    }
+
+    /* A rig whose driver has no streams can take them from a sound card. */
+    if (stream_sndcard_install(rig) != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: no sound card streams\n", __func__);
+        /* Non-fatal, as above */
     }
 
     add_opened_rig(rig);

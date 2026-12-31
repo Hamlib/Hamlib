@@ -164,6 +164,7 @@ EXTRA_DIST = \
 	rig_split_lst.awk \
 	rigmatrix_head.html \
 	rigstreamtest-dummy.sh \
+	rigstreamtest-sndcard.sh \
 	rigstreamtest-hw.sh \
 	rigstreamtest-hw-loss.sh \
 	testcaps.sh \
@@ -179,6 +180,7 @@ EXTRA_DIST = \
 check_SCRIPTS = \
 	amptest.sh \
 	rigstreamtest-dummy.sh \
+	rigstreamtest-sndcard.sh \
 	testcaps.sh \
 	testctlbounds.sh \
 	testctlptt.sh \

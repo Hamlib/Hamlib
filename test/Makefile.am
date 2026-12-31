@@ -95,6 +95,12 @@ test_dummy_stream_SOURCES = test_dummy_stream.c
 test_dummy_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_dummy_stream_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
+# Links alsa-lib itself: it stands in for one of its functions
+check_PROGRAMS += test_stream_sndcard
+test_stream_sndcard_SOURCES = test_stream_sndcard.c
+test_stream_sndcard_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(ALSA_CFLAGS)
+test_stream_sndcard_LDADD = $(LDADD) $(PTHREAD_LIBS) $(ALSA_LIBS)
+
 test_rigctld_stream_SOURCES = test_rigctld_stream.c $(top_srcdir)/tests/rigctld_stream.c
 test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -DRIGCTLD_STREAM_TEST_SENDTO
 test_rigctld_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)

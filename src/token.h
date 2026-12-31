@@ -165,6 +165,10 @@
 #define TOK_STREAM_KEEPALIVE_INTERVAL  TOKEN_FRONTEND(146)
 /** \brief rig: Stream resampler quality: best, medium (default) or fast */
 #define TOK_STREAM_RESAMPLE_QUALITY  TOKEN_FRONTEND(147)
+/** \brief rig: Sound device that gives receive audio to a rig without streams (builds with a sound card backend) */
+#define TOK_STREAM_SNDCARD_CAPTURE  TOKEN_FRONTEND(148)
+/** \brief rig: Sound device that takes transmit audio for a rig without streams (builds with a sound card backend) */
+#define TOK_STREAM_SNDCARD_PLAYBACK  TOKEN_FRONTEND(149)
 
 /*
  * rotator specific tokens

@@ -1,4 +1,4 @@
-AM_CFLAGS += $(LIBUSB_CFLAGS) $(SAMPLERATE_CFLAGS)
+AM_CFLAGS += $(LIBUSB_CFLAGS) $(SAMPLERATE_CFLAGS) $(ALSA_CFLAGS)
 
 BUILT_SOURCES = hamlibdatetime.h
 
@@ -25,6 +25,8 @@ RIGSRC = hamlibdatetime.h rig.c serial.c serial.h misc.c misc.h register.c regis
 	stream_proto.c stream_proto.h stream_time.c stream_time.h \
 	stream_net.c stream_net.h \
 	stream_reorder.c stream_reorder.h stream_tx_lead.h \
+	stream_sndcard.c stream_sndcard_alsa.c \
+	stream_sndcard.h \
 	rigctl_protocol.c rigctl_protocol.h
 
 if VERSIONDLL
@@ -37,7 +39,7 @@ libhamlib_la_SOURCES = $(RIGSRC) $(VERSIONDLL)
 libhamlib_la_LDFLAGS = $(WINLDFLAGS) $(OSXLDFLAGS) -no-undefined -version-info $(ABI_VERSION):$(ABI_REVISION):$(ABI_AGE)
 
 libhamlib_la_LIBADD = $(top_builddir)/lib/libmisc.la $(top_builddir)/security/libsecurity.la \
-	$(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS) $(NET_LIBS) $(MATH_LIBS) $(LIBUSB_LIBS) $(INDI_LIBS) $(SAMPLERATE_LIBS)
+	$(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS) $(NET_LIBS) $(MATH_LIBS) $(LIBUSB_LIBS) $(INDI_LIBS) $(SAMPLERATE_LIBS) $(ALSA_LIBS)
 
 libhamlib_la_DEPENDENCIES = $(top_builddir)/lib/libmisc.la $(top_builddir)/security/libsecurity.la $(BACKENDEPS) $(RIG_BACKENDEPS) $(ROT_BACKENDEPS) $(AMP_BACKENDEPS) 
 
