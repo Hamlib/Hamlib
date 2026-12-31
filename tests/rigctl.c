@@ -235,7 +235,7 @@ int main(int argc, char *argv[])
     char send_cmd_term = '\r';  /* send_cmd termination char */
     int ext_resp = 0;
     char rigstartup[1024];
-    char vbuf[1024];
+    static char vbuf[1024];  /* stderr uses it until the program ends */
     rig_powerstat = RIG_POWER_ON; // defaults to power on
     struct timespec powerstat_check_time;
 #if HAVE_SIGACTION

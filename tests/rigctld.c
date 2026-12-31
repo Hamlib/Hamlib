@@ -295,7 +295,7 @@ int main(int argc, char *argv[])
     char host[NI_MAXHOST];
     char serv[NI_MAXSERV];
     char rigstartup[1024];
-    char vbuf[1024];
+    static char vbuf[1024];  /* stderr uses it until the program ends */
 #if HAVE_SIGACTION
     struct sigaction act;
 #endif
