@@ -66,6 +66,7 @@ jobs:
         sudo apt install python3-dev python3-pytest
         sudo apt install lua5.4 liblua5.4-dev libperl-dev tcl-dev
         sudo apt install libsamplerate0-dev
+        sudo apt install libasound2-dev
     - name: Install dependencies on macOS
       if: runner.os == 'macOS'
       run: |

@@ -24,6 +24,7 @@ jobs:
             --enable-static=yes
             --enable-usrp=no
             --enable-winradio=no
+            --with-coreaudio=no
             --with-cxx-binding=no
             --with-indi=no
             --with-libusb=no

@@ -50,6 +50,7 @@ jobs:
         sudo apt -y install python3-dev python3-pytest
         sudo apt -y install lua5.4 liblua5.4-dev libperl-dev tcl-dev
         sudo apt -y install libsamplerate0-dev
+        sudo apt -y install libasound2-dev
         sudo apt -y install swig
     - name: bootstrap
       run: |
