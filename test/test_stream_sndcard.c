@@ -31,6 +31,7 @@
 #ifdef HAVE_ALSA
 #  include <dlfcn.h>            /* RTLD_NEXT: config.h defines _GNU_SOURCE */
 #  include <alsa/asoundlib.h>
+#  include <unistd.h>
 #endif
 
 #include "acutest.h"
@@ -328,7 +329,8 @@ static _Atomic int fault_capture;       /* Error to return, once */
 static _Atomic int fault_playback;
 static _Atomic int fault_stays;         /* ... or from then on */
 /* The next write of audio, once: 1 to hold it, for at most 2 s, until this is
- * the error it returns. It is 2 while the write is held. */
+ * what it returns, an error or the frames taken. It is 2 while the write is
+ * held. */
 static _Atomic int hold_write;
 
 /* A system suspend of the playback device, with its buffer full. As with a
@@ -472,6 +474,24 @@ int snd_pcm_prepare(snd_pcm_t *pcm)
     }
 
     return real(pcm);
+}
+
+
+/* A drain sleeps between its looks at the stream. The first sleep on its
+ * thread tells that it is known to the backend and has to wait. */
+static _Thread_local int in_drain;
+static _Atomic int drain_waits;
+
+int usleep(useconds_t usec)
+{
+    struct timespec ts = { usec / 1000000, (long)(usec % 1000000) * 1000 };
+
+    if (in_drain)
+    {
+        drain_waits = 1;
+    }
+
+    return nanosleep(&ts, NULL);
 }
 
 
@@ -730,6 +750,7 @@ static void test_capture_overrun_is_accounted(void)
     struct rig_stream_read_info info;
     int16_t audio[480];
     size_t n;
+    uint64_t lost_index = 0;
     int lost_seen = 0, next_seen = 0;
 
     for (int i = 0; i < 100 && !next_seen; i++)
@@ -741,14 +762,17 @@ static void test_capture_overrun_is_accounted(void)
         if (!lost_seen && (info.drop_flags & RIG_STREAM_DROP_OVERRUN))
         {
             lost_seen = 1;
+            lost_index = info.sample_index;
             TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISCONTINUITY);
             TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISC_OVERRUN);
         }
 
         /* The source's own mark: the newest anchor stands where the audio
-         * goes on, and the read that begins there or behind it has its flag. */
+         * goes on, and the read that begins there or behind it has its flag.
+         * Until that anchor is there, the newest one is before the loss. */
         if (lost_seen
                 && rig_stream_get_time_anchor(stream, &anchor) == RIG_OK
+                && anchor.sample_index > lost_index
                 && info.sample_index >= anchor.sample_index)
         {
             next_seen = 1;
@@ -896,12 +920,13 @@ static void *drain_thread(void *arg)
 {
     rig_stream_t *tx = arg;
 
+    in_drain = 1;
     return (void *)(intptr_t)rig_stream_drain(tx->rig, tx, LONG_MS);
 }
 
 
 /* The device runs dry before audio that is still due is in it: an underrun
- * also while a drain waits. Without such audio it is the end. */
+ * also while a drain waits. */
 static void test_playback_underrun_in_a_drain(void)
 {
     rig_stream_t *tx;
@@ -930,6 +955,55 @@ static void test_playback_underrun_in_a_drain(void)
     TEST_CHECK((intptr_t)ret == RIG_OK);
     TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
     TEST_CHECK_(stats.underruns == 1, "underruns %u", stats.underruns);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    close_rig(rig);
+}
+
+
+static int wait_for(_Atomic int *value, int wanted)
+{
+    int64_t end = now_ms() + LONG_MS;
+
+    while (*value != wanted && now_ms() < end)
+    {
+        hl_usleep(1000);
+    }
+
+    return *value == wanted;
+}
+
+
+/* The device runs dry while a drain waits and no audio is left: that is the
+ * end of what was to be played, not an underrun. */
+static void test_playback_dry_at_the_end_of_a_drain(void)
+{
+    rig_stream_t *tx;
+    struct rig_stream_stats stats;
+    pthread_t thread;
+    void *ret;
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &tx) == RIG_OK);
+
+    /* All the audio there is, held on its way to the device */
+    hold_write = 1;
+    write_audio(rig, tx, 1);
+    TEST_CHECK(wait_for(&hold_write, 2));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+
+    drain_waits = 0;
+    TEST_ASSERT(pthread_create(&thread, NULL, drain_thread, tx) == 0);
+    TEST_CHECK(wait_for(&drain_waits, 1));
+
+    /* The device takes it all, and is dry when it is next asked. */
+    prepares = 0;
+    fault_playback = -EPIPE;
+    hold_write = 480;
+    pthread_join(thread, &ret);
+    TEST_CHECK((intptr_t)ret == RIG_OK);
+    TEST_CHECK_(prepares == 1, "%d prepares", (int)prepares);
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK_(stats.underruns == 0, "underruns %u", stats.underruns);
     TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     close_rig(rig);
@@ -1081,6 +1155,7 @@ TEST_LIST =
     { "sndcard_playback_drain", test_playback_drain },
     { "sndcard_playback_underrun_once", test_playback_underrun_once },
     { "sndcard_playback_underrun_in_a_drain", test_playback_underrun_in_a_drain },
+    { "sndcard_playback_dry_at_the_end_of_a_drain", test_playback_dry_at_the_end_of_a_drain },
     { "sndcard_playback_runs_dry_silently", test_playback_runs_dry_silently },
     { "sndcard_playback_suspended", test_playback_suspended },
     { "sndcard_close_is_prompt", test_close_is_prompt },

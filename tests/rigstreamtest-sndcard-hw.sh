@@ -118,8 +118,8 @@ QUIET_SKIP=24000
 # Its rms level after them is at most this part of full scale. A tone has to be
 # above ten times the quiet level (the floor below). The tone is sent at 0.5,
 # and a loopback device with a level of its own returned it at 0.0406, which is
-# 21.8 dB down: with 0.002 the floor is at most half of that. Silence recorded
-# from the two loopback devices tried was 0.
+# 21.8 dB down: with 0.002 the floor is about half of that, 0.0205. Silence
+# recorded from the two loopback devices tried was 0.
 QUIET_MAX=0.002
 
 # quiet_level <wav>: the rms level of the quiet recording after its first half

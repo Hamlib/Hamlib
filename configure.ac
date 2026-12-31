@@ -644,9 +644,10 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
 dnl Check for ALSA, used for the sound card stream source. It is looked for
-dnl by default on Linux only: in a cross build pkg-config may answer for the
-dnl build machine, and no other system was tried. Elsewhere --with-alsa asks
-dnl for it. macOS has CoreAudio instead, below: a build has one backend.
+dnl by default on Linux only: no other system was tried. Elsewhere --with-alsa
+dnl asks for it. In a cross build pkg-config may answer for the build machine,
+dnl so what it names is linked once before it is used. macOS has CoreAudio
+dnl instead, below: a build has one backend.
 AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
 AC_ARG_WITH([alsa],
     [AS_HELP_STRING([--with-alsa],
@@ -667,13 +668,37 @@ HAMLIB_PC_ALSA=""
 AS_IF([test x"${cf_with_alsa}" = "xyes"], [
     PKG_CHECK_MODULES([ALSA],
                       [alsa],
-                      [AC_DEFINE([HAVE_ALSA],
-                          [1],
-                          [Define if ALSA (alsa-lib) is available])
-                      HAMLIB_PC_ALSA="alsa"],
+                      [],
                       [AC_MSG_WARN([ALSA not found, the sound card stream source will be disabled])
                       cf_with_alsa=no
                       ])
+    ])
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    cf_save_CFLAGS="$CFLAGS"
+    cf_save_LIBS="$LIBS"
+    CFLAGS="$CFLAGS $ALSA_CFLAGS"
+    LIBS="$ALSA_LIBS $LIBS"
+    AC_MSG_CHECKING([whether a program links with ALSA])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <alsa/asoundlib.h>]],
+                                    [[snd_pcm_t *pcm = NULL;
+                                      return snd_pcm_close(pcm);]])],
+                   [AC_MSG_RESULT([yes])],
+                   [AC_MSG_RESULT([no])
+                   AC_MSG_WARN([ALSA was found but does not link for this host, the sound card stream source will be disabled])
+                   cf_with_alsa=no
+                   ALSA_CFLAGS=""
+                   ALSA_LIBS=""
+                   ])
+    CFLAGS="$cf_save_CFLAGS"
+    LIBS="$cf_save_LIBS"
+    ])
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    AC_DEFINE([HAVE_ALSA],
+        [1],
+        [Define if ALSA (alsa-lib) is available])
+    HAMLIB_PC_ALSA="alsa"
     ])
 
 AC_SUBST([HAMLIB_PC_ALSA])

@@ -125,14 +125,9 @@ static int stream_teardown(struct rig_stream_state *ss,
 
     int ret = RIG_OK;
 
-    /* The state is asked, not the rig: it may be detached from it by now. */
-    if (ss->fallback_ops && ss->fallback_ops->stream_close)
+    if (stream->rig && STREAM_OP(stream->rig, stream_close))
     {
-        ret = ss->fallback_ops->stream_close(stream->rig, stream);
-    }
-    else if (stream->rig && stream->rig->caps->stream_close)
-    {
-        ret = stream->rig->caps->stream_close(stream->rig, stream);
+        ret = STREAM_OP(stream->rig, stream_close)(stream->rig, stream);
     }
 
     stream_ringbuf_destroy(&stream->ringbuf);
