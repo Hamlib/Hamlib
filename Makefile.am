@@ -17,6 +17,7 @@ EXTRA_DIST = \
 	README.multicast \
 	HAMLIB_STREAMING.md \
 	HAMLIB_STREAMING_BACKEND_GUIDE.md \
+	HAMLIB_STREAMING_SNDCARD.md \
 	ReleaseNotes_4.7.md \
 	ReleaseNotes_5.0.md \
 	hamlib.m4 \
