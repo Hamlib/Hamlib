@@ -37,7 +37,7 @@
 #define MOCK_UID_SIZE       256
 #define MOCK_FIRST_ID       100     /* AudioObjectID of the first device */
 #define MOCK_PREFIX         "coreaudio_test_"
-#define MOCK_CALLS          14      /* In coreaudio_test_hooks.h */
+#define MOCK_CALLS          16      /* In coreaudio_test_hooks.h */
 
 #define MOCK_RATE           48000
 #define MOCK_START_US       10000   /* How long AudioQueueStart takes */
@@ -54,6 +54,7 @@
 #define MOCK_PERIOD_NS      10000000LL
 #define MOCK_MAX_PLAYED     (10 * MOCK_RATE)
 #define MOCK_MAX_CHUNKS     8192
+#define MOCK_MAX_LISTENERS  128
 
 struct mock_device
 {
@@ -61,6 +62,26 @@ struct mock_device
     const char *uid;
     int in_channels;
     int out_channels;
+    AudioObjectID id;               /* Never given to another device */
+};
+
+/* A listener of a device or of the list of devices. It stays here when it has
+ * been removed, for coreaudio_mock_late_notices(). */
+struct mock_listener
+{
+    AudioObjectID object;
+    AudioObjectPropertyAddress address;
+    AudioObjectPropertyListenerProc proc;
+    void *user;
+    const char *uid;                /* The device's; NULL for the list */
+    int removed;
+};
+
+/* Listeners to call, in order */
+struct mock_notices
+{
+    int count;
+    struct mock_listener listeners[MOCK_MAX_LISTENERS];
 };
 
 /* The caller sees the AudioQueueBuffer, which comes first. */
@@ -102,6 +123,7 @@ struct OpaqueAudioQueue
     int gone;                       /* Its device was unplugged */
     int64_t notify_ns;              /* The listener is called then; 0 for not */
     int frozen;                     /* The thread does nothing more */
+    int empty;                      /* Input: the buffers have no audio */
     int in_callback;
     int quit;
     int64_t due_ns;                 /* Input: the next buffer is full then */
@@ -141,6 +163,9 @@ struct mock_call
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mock_device devices[MOCK_MAX_DEVICES];
 static int device_count;
+static AudioObjectID next_id = MOCK_FIRST_ID;
+static struct mock_listener listeners[MOCK_MAX_LISTENERS];
+static int listener_count;
 static struct OpaqueAudioQueue *queues;     /* Created and not disposed */
 static char last_uid[2][MOCK_UID_SIZE];     /* Indexed by is_input */
 static struct mock_call calls[MOCK_CALLS];
@@ -150,6 +175,9 @@ static int fault_skip;
 static unsigned lose_input;
 static double step_input_time;
 static int hold_input_ms;
+static int input_stopped;
+static int slow_alive_ms;
+static int alive_reads;
 static int16_t played[MOCK_MAX_PLAYED];
 static struct mock_chunk chunks[MOCK_MAX_CHUNKS];
 static int chunk_count;
@@ -185,12 +213,27 @@ void coreaudio_mock_reset(void)
 {
     pthread_mutex_lock(&lock);
     device_count = 0;
+
+    /* Those that are registered stay. */
+    int kept = 0;
+
+    for (int i = 0; i < listener_count; i++)
+    {
+        if (!listeners[i].removed)
+        {
+            listeners[kept++] = listeners[i];
+        }
+    }
+
+    listener_count = kept;
     memset(last_uid, 0, sizeof(last_uid));
     memset(calls, 0, sizeof(calls));
     fault_call = NULL;
     lose_input = 0;
     step_input_time = 0;
     hold_input_ms = 0;
+    input_stopped = 0;
+    slow_alive_ms = 0;
     chunk_count = 0;
     dropped_frames = 0;
     returned_frames = 0;
@@ -216,14 +259,14 @@ void coreaudio_mock_add_device(const char *name, const char *uid,
     device->uid = uid;
     device->in_channels = in_channels;
     device->out_channels = out_channels;
+    device->id = next_id++;
     pthread_mutex_unlock(&lock);
 }
 
 
-void coreaudio_mock_remove_device(const char *uid)
+/* Take the device out of the list. Caller holds the lock. */
+static void forget_device(const char *uid)
 {
-    pthread_mutex_lock(&lock);
-
     for (int i = 0; i < device_count; i++)
     {
         if (strcmp(devices[i].uid, uid) == 0)
@@ -234,12 +277,20 @@ void coreaudio_mock_remove_device(const char *uid)
             break;
         }
     }
+}
+
+
+void coreaudio_mock_remove_device(const char *uid)
+{
+    pthread_mutex_lock(&lock);
+    forget_device(uid);
 
     for (struct OpaqueAudioQueue *q = queues; q; q = q->next)
     {
         if (strcmp(q->uid, uid) == 0)
         {
             q->gone = 1;
+            q->frozen = 0;
             q->notify_ns = q->running ? up_ns() : 0;
             q->running = 0;
             q->finishing = 0;
@@ -275,6 +326,151 @@ void coreaudio_mock_no_stop_notice(const char *uid)
     }
 
     pthread_mutex_unlock(&lock);
+}
+
+
+void coreaudio_mock_stop_input(int stopped)
+{
+    pthread_mutex_lock(&lock);
+    input_stopped = stopped;
+
+    for (struct OpaqueAudioQueue *q = queues; q; q = q->next)
+    {
+        if (q->is_input && !stopped)
+        {
+            q->due_ns = up_ns() + MOCK_PERIOD_NS;
+        }
+
+        pthread_cond_broadcast(&q->changed);
+    }
+
+    pthread_mutex_unlock(&lock);
+}
+
+
+void coreaudio_mock_lose_device(const char *uid, int empty_input)
+{
+    pthread_mutex_lock(&lock);
+    forget_device(uid);
+
+    for (struct OpaqueAudioQueue *q = queues; q; q = q->next)
+    {
+        if (strcmp(q->uid, uid) == 0)
+        {
+            q->empty = q->is_input && empty_input;
+            q->frozen = !q->empty;
+        }
+    }
+
+    pthread_mutex_unlock(&lock);
+}
+
+
+static void *notice_thread(void *arg)
+{
+    const struct mock_notices *notices = arg;
+
+    for (int i = 0; i < notices->count; i++)
+    {
+        const struct mock_listener *l = &notices->listeners[i];
+
+        l->proc(l->object, 1, &l->address, l->user);
+    }
+
+    return NULL;
+}
+
+
+/* Without the lock: a listener may be removed, and what it was given freed,
+ * before it is called. */
+static void call_listeners(struct mock_notices *notices)
+{
+    pthread_t thread;
+
+    if (pthread_create(&thread, NULL, notice_thread, notices) != 0)
+    {
+        abort();
+    }
+
+    pthread_join(thread, NULL);
+}
+
+
+void coreaudio_mock_device_notices(const char *uid)
+{
+    struct mock_notices notices = { 0 };
+
+    pthread_mutex_lock(&lock);
+
+    for (int list = uid ? 0 : 1; list < 2; list++)
+    {
+        for (int i = 0; i < listener_count; i++)
+        {
+            const struct mock_listener *l = &listeners[i];
+
+            if (!l->removed
+                    && (list ? !l->uid : l->uid && strcmp(l->uid, uid) == 0))
+            {
+                notices.listeners[notices.count++] = *l;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&lock);
+    call_listeners(&notices);
+}
+
+
+int coreaudio_mock_late_notices(void)
+{
+    struct mock_notices notices = { 0 };
+
+    pthread_mutex_lock(&lock);
+
+    for (int i = 0; i < listener_count; i++)
+    {
+        if (listeners[i].removed)
+        {
+            notices.listeners[notices.count++] = listeners[i];
+        }
+    }
+
+    pthread_mutex_unlock(&lock);
+    call_listeners(&notices);
+    return notices.count;
+}
+
+
+void coreaudio_mock_slow_alive(int ms)
+{
+    pthread_mutex_lock(&lock);
+    slow_alive_ms = ms;
+    pthread_mutex_unlock(&lock);
+}
+
+
+int coreaudio_mock_alive_reads(void)
+{
+    pthread_mutex_lock(&lock);
+    int count = alive_reads;
+    pthread_mutex_unlock(&lock);
+    return count;
+}
+
+
+int coreaudio_mock_device_listeners(void)
+{
+    int count = 0;
+
+    pthread_mutex_lock(&lock);
+
+    for (int i = 0; i < listener_count; i++)
+    {
+        count += !listeners[i].removed;
+    }
+
+    pthread_mutex_unlock(&lock);
+    return count;
 }
 
 
@@ -480,7 +676,7 @@ static struct mock_call *find_call(const char *name)
         }
     }
 
-    abort();    /* A name that is none of the fourteen */
+    abort();    /* A name that is none of them */
 }
 
 
@@ -532,6 +728,21 @@ static OSStatus enter_call(const char *function)
 /* Devices                                                             */
 /* ------------------------------------------------------------------ */
 
+/* NULL for a device that is not there. Caller holds the lock. */
+static const struct mock_device *device_with_id(AudioObjectID id)
+{
+    for (int i = 0; i < device_count; i++)
+    {
+        if (devices[i].id == id)
+        {
+            return &devices[i];
+        }
+    }
+
+    return NULL;
+}
+
+
 /* The one read of a property: its size, and its data when data is not NULL */
 static OSStatus get_property(AudioObjectID object,
                              const AudioObjectPropertyAddress *address,
@@ -556,19 +767,18 @@ static OSStatus get_property(AudioObjectID object,
                 break;
             }
 
-            ((AudioObjectID *)data)[i] = MOCK_FIRST_ID + i;
+            ((AudioObjectID *)data)[i] = devices[i].id;
         }
 
         return noErr;
     }
 
-    if (object < MOCK_FIRST_ID
-            || object >= MOCK_FIRST_ID + (AudioObjectID)device_count)
+    const struct mock_device *device = device_with_id(object);
+
+    if (!device)
     {
         return kAudioHardwareBadObjectError;
     }
-
-    const struct mock_device *device = &devices[object - MOCK_FIRST_ID];
 
     switch (address->mSelector)
     {
@@ -588,6 +798,21 @@ static OSStatus get_property(AudioObjectID object,
                                    address->mSelector == kAudioObjectPropertyName
                                    ? device->name : device->uid,
                                    kCFStringEncodingUTF8);
+        }
+
+        return noErr;
+
+    case kAudioDevicePropertyDeviceIsAlive:
+        *size = sizeof(UInt32);
+
+        if (data)
+        {
+            if (room < *size)
+            {
+                return kAudioHardwareBadPropertySizeError;
+            }
+
+            *(UInt32 *)data = 1;
         }
 
         return noErr;
@@ -660,11 +885,119 @@ OSStatus coreaudio_test_AudioObjectGetPropertyData(
 
     if (err == noErr)
     {
+        int is_alive = address->mSelector == kAudioDevicePropertyDeviceIsAlive;
+
         pthread_mutex_lock(&lock);
+
+        if (is_alive && slow_alive_ms)
+        {
+            useconds_t us = (useconds_t)slow_alive_ms * 1000;
+
+            alive_reads++;
+            pthread_mutex_unlock(&lock);
+            usleep(us);
+            pthread_mutex_lock(&lock);
+            alive_reads--;
+        }
+
         err = get_property(object, address, size, data);
         pthread_mutex_unlock(&lock);
     }
 
+    return err;
+}
+
+
+/* Takes the two listeners the source has: for a device's being alive, and for
+ * the list of devices. */
+OSStatus coreaudio_test_AudioObjectAddPropertyListener(
+    AudioObjectID object, const AudioObjectPropertyAddress *address,
+    AudioObjectPropertyListenerProc proc, void *user)
+{
+    OSStatus err = enter_call(__func__);
+    int is_list = object == kAudioObjectSystemObject;
+
+    if (err != noErr)
+    {
+        return err;
+    }
+
+    if (address->mSelector != (is_list ? kAudioHardwarePropertyDevices
+                               : kAudioDevicePropertyDeviceIsAlive)
+            || address->mScope != kAudioObjectPropertyScopeGlobal
+            || address->mElement != 0)
+    {
+        return kAudioHardwareUnknownPropertyError;
+    }
+
+    pthread_mutex_lock(&lock);
+    const struct mock_device *device = device_with_id(object);
+
+    if (!is_list && !device)
+    {
+        err = kAudioHardwareBadObjectError;
+    }
+    else if (listener_count == MOCK_MAX_LISTENERS)
+    {
+        abort();
+    }
+    else
+    {
+        struct mock_listener *l = &listeners[listener_count++];
+        l->object = object;
+        l->address = *address;
+        l->proc = proc;
+        l->user = user;
+        l->uid = is_list ? NULL : device->uid;
+        l->removed = 0;
+    }
+
+    pthread_mutex_unlock(&lock);
+    return err;
+}
+
+
+/* Does not wait for a listener that is running. For a device that is no longer
+ * there the listener is removed too, but this returns an error. */
+OSStatus coreaudio_test_AudioObjectRemovePropertyListener(
+    AudioObjectID object, const AudioObjectPropertyAddress *address,
+    AudioObjectPropertyListenerProc proc, void *user)
+{
+    OSStatus err = enter_call(__func__);
+
+    if (err != noErr)
+    {
+        return err;
+    }
+
+    pthread_mutex_lock(&lock);
+    struct mock_listener *found = NULL;
+
+    for (int i = 0; i < listener_count; i++)
+    {
+        struct mock_listener *l = &listeners[i];
+
+        if (!l->removed && l->object == object && l->proc == proc
+                && l->user == user
+                && memcmp(&l->address, address, sizeof(*address)) == 0)
+        {
+            found = l;
+        }
+    }
+
+    if (!found)
+    {
+        abort();
+    }
+
+    found->removed = 1;
+
+    if (object != kAudioObjectSystemObject && !device_with_id(object))
+    {
+        err = kAudioHardwareBadObjectError;
+    }
+
+    pthread_mutex_unlock(&lock);
     return err;
 }
 
@@ -728,16 +1061,18 @@ static void deliver_input(struct OpaqueAudioQueue *q)
         samples[i] = (int16_t)((q->position + i) & 0x7fff);
     }
 
-    b->buffer.mAudioDataByteSize = MOCK_PERIOD_FRAMES * sizeof(*samples);
+    UInt32 frames = q->empty ? 0 : MOCK_PERIOD_FRAMES;
+
+    b->buffer.mAudioDataByteSize = frames * (UInt32)sizeof(*samples);
     start.mSampleTime = (Float64)q->position + q->time_step;
     start.mHostTime = ns_to_host_time(q->due_ns - MOCK_PERIOD_NS);
     start.mFlags = kAudioTimeStampSampleHostTimeValid;
-    q->position += MOCK_PERIOD_FRAMES;
+    q->position += frames;
     q->due_ns += MOCK_PERIOD_NS;
 
     q->in_callback = 1;
     pthread_mutex_unlock(&lock);
-    q->input_proc(q->user, q, &b->buffer, &start, MOCK_PERIOD_FRAMES, NULL);
+    q->input_proc(q->user, q, &b->buffer, &start, frames, NULL);
     pthread_mutex_lock(&lock);
     q->in_callback = 0;
     pthread_cond_broadcast(&q->changed);
@@ -872,7 +1207,8 @@ static void *queue_thread(void *arg)
             pthread_cond_broadcast(&q->changed);
             continue;
         }
-        else if (q->is_input && q->running && !q->paused && q->waiting)
+        else if (q->is_input && q->running && !q->paused
+                 && !input_stopped && q->waiting)
         {
             step = deliver_input;
             at = q->due_ns > q->held_ns ? q->due_ns : q->held_ns;

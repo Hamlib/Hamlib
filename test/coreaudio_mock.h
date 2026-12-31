@@ -65,8 +65,38 @@ void coreaudio_mock_step_input_time(double frames);
  * has by then comes at once, each buffer with the time it was taken at. */
 void coreaudio_mock_hold_input(int ms);
 
-/* Unplugged: its queues stop by themselves, IsRunning 0. */
+/* Unplugged: its queues stop by themselves, IsRunning 0, also those of a
+ * device that was lost before. The device listeners are not called;
+ * coreaudio_mock_device_notices() does that. */
 void coreaudio_mock_remove_device(const char *uid);
+
+/* While stopped, input queues give no buffers, though the device is there and
+ * they run. After that the audio goes on where it was, with no burst. */
+void coreaudio_mock_stop_input(int stopped);
+
+/* Unplugged, and its queues do not notice: IsRunning stays 1, but they give no
+ * more audio. With empty_input an input queue goes on giving buffers, with
+ * nothing in them. What an output queue is given it takes without an error, and
+ * neither plays it nor gives it back. As for the listeners, see above. */
+void coreaudio_mock_lose_device(const char *uid, int empty_input);
+
+/* Call the listeners for the device's being alive, present or not, and then
+ * those for the list of devices; with NULL only the latter. They are called on
+ * a thread of the stand-in's own and have returned when this returns. */
+void coreaudio_mock_device_notices(const char *uid);
+
+/* Call each device listener that was removed since the reset, with the client
+ * data it had, on a thread as above. Returns how many there were. */
+int coreaudio_mock_late_notices(void);
+
+/* From now on reading whether a device is alive takes this long. */
+void coreaudio_mock_slow_alive(int ms);
+
+/* Such reads that have begun and not ended */
+int coreaudio_mock_alive_reads(void);
+
+/* Device listeners that were added and not removed */
+int coreaudio_mock_device_listeners(void);
 
 /* Calls so far, by name, e.g. "AudioQueuePause" */
 int coreaudio_mock_count(const char *call);
@@ -108,7 +138,8 @@ int coreaudio_mock_running(const char *uid, int is_input);
 /* The device's open queues return no more buffers and tell nobody. */
 void coreaudio_mock_freeze(const char *uid);
 
-/* The device's open queues stop without calling the listener. */
+/* The device's open queues stop without calling the listener. This is about
+ * the stops that were asked for; a lost device's queues do not stop. */
 void coreaudio_mock_no_stop_notice(const char *uid);
 
 /* The most that a queue's thread, or the sleep in AudioQueueStart, woke up

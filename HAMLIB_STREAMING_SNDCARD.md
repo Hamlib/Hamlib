@@ -234,9 +234,21 @@ no hole, and the drain returned after the audio had ended.
 
 ### A device that goes away
 
-A stream fails when its queue stops by itself or refuses a buffer, and a
-transmit stream also when the queue returns no buffer for one second. A receive
-device that stops delivering audio without any of these signs is not detected.
+A stream fails when its queue stops by itself or refuses a buffer, and when the
+system says that its device is gone: the source listens for the system's notice
+that the device is no longer alive and for a change of the list of devices. The
+queue's own notice is not enough. With that alone, one of two receive streams
+whose USB device was unplugged stayed silent without an error.
+
+No notice is relied on alone. A transmit stream also fails when the queue
+returns no buffer for one second. A receive stream that has had no audio for
+one second asks whether its device is still there, and fails if it is not. A
+receive device that is still there but delivers no audio is not failed: the
+source logs one warning and the stream goes on.
+
+A stream that has failed stays failed. A device that is plugged in again is a
+new device to the system, so the stream is closed and a new one is opened. At
+the verbose debug level each of these signs leaves a line.
 
 ### Microphone permission
 
@@ -292,11 +304,21 @@ With the source itself, through a virtual loopback device:
   92 ms. Each hole counted as an underrun, and no audio was lost.
 - Closing both streams and the rig took 81 to 165 ms in eight runs.
 
+With the source itself, receiving from a USB sound card interface through
+rigctld, the plug was pulled five times:
+
+- Each time the stream failed at the system's notice that the device was no
+  longer alive, and the client was told. The notice of the changed list of
+  devices followed within 0.1 ms.
+- Each recording holds audio up to its last sample.
+- Each time a new stream opened once the plug was back.
+
 Not measured:
 
 - recording without the microphone permission;
-- a device that is unplugged during a stream. The code fails the stream; this
-  was tried only with a stand-in for the audio queue;
+- a transmit stream whose device is unplugged, and the receive check that
+  needs no notice, on a real device: at every unplug the system's notice came
+  first. Both were tried only with a stand-in for the audio queue;
 - the system going to sleep. This document makes no claim about it;
 - a real sound card at another rate than 48000 Hz, and a device whose rate is
   changed while a stream runs;
@@ -309,7 +331,8 @@ Not measured:
 
 `make check` in the last column means that automated tests cover it. The rows
 with real devices were run by hand on one Mac (macOS 27.3) with
-`tests/rigstreamtest-sndcard-hw.sh`.
+`tests/rigstreamtest-sndcard-hw.sh`, the unplug row with `rigctld` and
+`rigstreamtest`.
 
 | System | Sound device | Radio | What was run | Result |
 |---|---|---|---|---|
@@ -321,7 +344,8 @@ with real devices were run by hand on one Mac (macOS 27.3) with
 | macOS | USB sound card interface (a Digirig) | an HF transceiver with an audio connector; receive audio only, no CAT port | `record`, 10 s | 481790 frames, no gap, no overrun, peak 0.43 of full scale |
 | macOS | the radio's own USB sound card | QRP Labs QMX, CAT through the same rigctld (model 2057, RTS and DTR off) | `record`, 10 s, and a frequency read | The frequency was read. 520670 frames, no gap, no overrun. The audio was almost silence, see below. |
 | macOS, Linux | any | any | transmit audio into a radio | not tested |
-| macOS | any | any | a device unplugged during a stream | not tested |
+| macOS | USB sound card interface (a Digirig) | an HF transceiver with an audio connector; receive audio only, no CAT port | receive through rigctld (dummy rig), the USB plug pulled during the stream, five times | The stream failed each time and the client was told. Audio up to the last sample of each recording. A new stream opened after the plug was back. |
+| macOS | any | any | a device unplugged during a transmit stream | not tested |
 | Linux | a real sound card | any | any | not tested |
 | Windows | no backend | none | nothing | not tested |
 

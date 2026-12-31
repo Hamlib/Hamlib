@@ -34,6 +34,12 @@ OSStatus coreaudio_test_AudioObjectGetPropertyDataSize(
 OSStatus coreaudio_test_AudioObjectGetPropertyData(
     AudioObjectID object, const AudioObjectPropertyAddress *address,
     UInt32 qualifier_size, const void *qualifier, UInt32 *size, void *data);
+OSStatus coreaudio_test_AudioObjectAddPropertyListener(
+    AudioObjectID object, const AudioObjectPropertyAddress *address,
+    AudioObjectPropertyListenerProc proc, void *user);
+OSStatus coreaudio_test_AudioObjectRemovePropertyListener(
+    AudioObjectID object, const AudioObjectPropertyAddress *address,
+    AudioObjectPropertyListenerProc proc, void *user);
 
 OSStatus coreaudio_test_AudioQueueNewInput(
     const AudioStreamBasicDescription *format, AudioQueueInputCallback proc,

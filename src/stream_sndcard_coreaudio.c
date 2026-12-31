@@ -56,6 +56,10 @@
 #define AudioObjectGetPropertyDataSize \
     coreaudio_test_AudioObjectGetPropertyDataSize
 #define AudioObjectGetPropertyData coreaudio_test_AudioObjectGetPropertyData
+#define AudioObjectAddPropertyListener \
+    coreaudio_test_AudioObjectAddPropertyListener
+#define AudioObjectRemovePropertyListener \
+    coreaudio_test_AudioObjectRemovePropertyListener
 #define AudioQueueNewInput coreaudio_test_AudioQueueNewInput
 #define AudioQueueNewOutput coreaudio_test_AudioQueueNewOutput
 #define AudioQueueSetProperty coreaudio_test_AudioQueueSetProperty
@@ -87,10 +91,15 @@
 #define COREAUDIO_START_FRAMES  (COREAUDIO_BUFFERS / 2 * SNDCARD_PERIOD_FRAMES)
 /* With less than this in flight the queue may be dry before more is in it */
 #define COREAUDIO_LOW_FRAMES    (2 * SNDCARD_PERIOD_FRAMES)
-/* A device that returns no buffer for this long is gone */
+/* A device that returns no output buffer for this long is gone. One that gives
+ * no audio for this long may be. */
 #define COREAUDIO_STALL_MS      1000
+/* A receive stream looks this often whether audio comes */
+#define COREAUDIO_WATCH_MS      250
 /* Longest wait for the notice of an asynchronous stop */
 #define COREAUDIO_STOP_MS       500
+/* Listeners that a stream has with the system, see device_notice() */
+#define COREAUDIO_NOTICES       2
 
 
 /* The output queue as its callbacks and the transmit thread leave it */
@@ -117,6 +126,10 @@ struct coreaudio_stream
     AudioQueueRef queue;
     AudioQueueBufferRef buffers[COREAUDIO_BUFFERS];     /* The queue's own */
 
+    AudioObjectID device;           /* Set before the stream is watched */
+    int listening[COREAUDIO_NOTICES];   /* For open and close only */
+    struct coreaudio_stream *next_watched;  /* Protected by watched_lock */
+
     pthread_mutex_t pause_lock;     /* One pause or resume at a time; no
                                      * callback takes it */
 
@@ -124,8 +137,11 @@ struct coreaudio_stream
     HAMLIB_ATOMIC int running;
     struct sndcard_tx tx;           /* Protected by stream->ringbuf.lock */
 
-    /* Protects everything below. Never held across an AudioQueue call or a
-     * stream_ call, and never together with ringbuf.lock. */
+    pthread_t watch;                /* Receive */
+    int watch_started;              /* For open and close only */
+
+    /* Protects everything below. Never held across an AudioQueue, AudioObject
+     * or stream_ call, and never together with ringbuf.lock. */
     pthread_mutex_t lock;
     pthread_cond_t idle;            /* callbacks reached 0 */
     int callbacks;                  /* Running now, past coreaudio_enter() */
@@ -141,6 +157,12 @@ struct coreaudio_stream
                                      * when not known */
     uint64_t native_pos;            /* Index of the next sample to deliver */
     uint64_t anchor_at;             /* Next anchor at this index */
+    int64_t audio_ns;               /* When the last buffer with audio came, or
+                                     * the queue was started or resumed */
+    int silent;                     /* That no audio comes was said, and none
+                                     * has come since */
+    int watch_end;                  /* The watch thread has to end */
+    pthread_cond_t watch_wake;      /* watch_end was set */
 
     /* Transmit */
     struct coreaudio_play play;
@@ -153,6 +175,7 @@ struct coreaudio_device
 {
     char *name;             /* Both UTF-8, never NULL */
     char *uid;              /* CoreAudio's lasting identifier */
+    AudioObjectID id;       /* Until it is unplugged */
 };
 
 
@@ -295,6 +318,7 @@ static OSStatus list_devices(int is_rx, struct coreaudio_device **devices,
 
         list[n].name = device_string(ids[i], kAudioObjectPropertyName);
         list[n].uid = device_string(ids[i], kAudioDevicePropertyDeviceUID);
+        list[n].id = ids[i];
 
         if (list[n].name && list[n].uid)
         {
@@ -377,8 +401,9 @@ static char *device_list_text(const struct coreaudio_device *devices,
 /* The queue                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Every callback runs between these two, on a thread of the queue. Returns 0
- * when the stream is closing: then the callback must touch nothing more. */
+/* Every callback runs between these two, on a thread of the queue or of the
+ * system. Returns 0 when the stream is closing: then the callback must touch
+ * nothing more. */
 static int coreaudio_enter(struct coreaudio_stream *cs)
 {
     pthread_mutex_lock(&cs->lock);
@@ -416,6 +441,315 @@ static void coreaudio_wait_callbacks(struct coreaudio_stream *cs)
 }
 
 
+/* 1 for the first failure of a stream that is not closing: the one to
+ * report */
+static int coreaudio_first_failure(struct coreaudio_stream *cs)
+{
+    pthread_mutex_lock(&cs->lock);
+    int first = !cs->closing && !cs->failed;
+    cs->failed |= first;
+    pthread_mutex_unlock(&cs->lock);
+    return first;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Watching the device                                                 */
+/* ------------------------------------------------------------------ */
+
+/* The notice that the queue has stopped is not enough: with a USB device that
+ * was unplugged, a stream was seen to go silent without it. So the system's
+ * own notices are heard too: that the device died, and that the list of
+ * devices changed. And because a notice may not come at all, a receive stream
+ * that gets no audio asks for itself. A transmit stream has its own check for
+ * that, in its thread. */
+
+/* The streams whose device is watched. Apple does not document that
+ * AudioObjectRemovePropertyListener() waits for a listener that is running,
+ * nor that no listener is called after it has returned. So a listener does
+ * not trust the stream it is given until it has found it here.
+ *
+ * watched_lock is taken before a stream's lock, never after it, and is not
+ * held across an AudioObject, AudioQueue or stream_ call. */
+static pthread_mutex_t watched_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct coreaudio_stream *watched;
+
+
+/* coreaudio_enter() for a stream that may have been freed. Under the lock, so
+ * that it is not freed before it is entered. If a new stream has the address
+ * of the one that is meant, that one is entered: it only has its own device
+ * looked at. */
+static int device_notice_enter(struct coreaudio_stream *cs)
+{
+    int entered = 0;
+
+    pthread_mutex_lock(&watched_lock);
+
+    for (struct coreaudio_stream *w = watched; w; w = w->next_watched)
+    {
+        if (w == cs)
+        {
+            entered = coreaudio_enter(cs);
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&watched_lock);
+    return entered;
+}
+
+
+/* The identifier of a device that was unplugged is no longer valid: reading
+ * from it is an error. */
+static int device_is_gone(AudioObjectID id)
+{
+    AudioObjectPropertyAddress address =
+    {
+        kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 alive = 0;
+    UInt32 size = sizeof(alive);
+
+    return AudioObjectGetPropertyData(id, &address, 0, NULL, &size, &alive)
+           != noErr || !alive;
+}
+
+
+/* A span of mach_absolute_time(), which does not count a sleep of the
+ * system, in nanoseconds */
+static int64_t mach_ns(int64_t ticks)
+{
+    mach_timebase_info_data_t base;
+
+    mach_timebase_info(&base);
+    return ticks * base.numer / base.denom;
+}
+
+
+static int64_t up_ns(void)
+{
+    return mach_ns((int64_t)mach_absolute_time());
+}
+
+
+/* The device died, or some device came or went. */
+static OSStatus device_notice(AudioObjectID object, UInt32 count,
+                              const AudioObjectPropertyAddress *addresses,
+                              void *user)
+{
+    struct coreaudio_stream *cs = user;
+    int of_device = 0;
+
+    (void)object;
+
+    if (!device_notice_enter(cs))
+    {
+        return noErr;
+    }
+
+    for (UInt32 i = 0; i < count; i++)
+    {
+        of_device |= addresses[i].mSelector
+                     == kAudioDevicePropertyDeviceIsAlive;
+    }
+
+    int gone = device_is_gone(cs->device);
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: stream %d: %s notice, device %s\n",
+              __func__, cs->stream->id, of_device ? "IsAlive" : "device list",
+              gone ? "gone" : "alive");
+
+    if (gone && coreaudio_first_failure(cs))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: stream %d: the sound device is gone\n",
+                  __func__, cs->stream->id);
+        stream_mark_failed(cs->stream, RIG_COMM_REASON_SOCKET_ERROR);
+
+        /* The transmit thread may be waiting for a buffer. */
+        pthread_mutex_lock(&cs->lock);
+        cs->play.events++;
+        pthread_cond_signal(&cs->returned);
+        pthread_mutex_unlock(&cs->lock);
+    }
+
+    coreaudio_leave(cs);
+    return noErr;
+}
+
+
+/* What the listener with this number listens to */
+static AudioObjectID notice_source(const struct coreaudio_stream *cs,
+                                   int number,
+                                   AudioObjectPropertyAddress *address)
+{
+    address->mSelector = number == 0 ? kAudioDevicePropertyDeviceIsAlive
+                         : kAudioHardwarePropertyDevices;
+    address->mScope = kAudioObjectPropertyScopeGlobal;
+    address->mElement = kAudioObjectPropertyElementMain;
+    return number == 0 ? cs->device : kAudioObjectSystemObject;
+}
+
+
+/* Before the queue is started: a device that goes away before this makes the
+ * start fail. A listener that cannot be added is done without. */
+static void watch_device(struct coreaudio_stream *cs, AudioObjectID device)
+{
+    cs->device = device;
+
+    pthread_mutex_lock(&watched_lock);
+    cs->next_watched = watched;
+    watched = cs;
+    pthread_mutex_unlock(&watched_lock);
+
+    for (int i = 0; i < COREAUDIO_NOTICES; i++)
+    {
+        AudioObjectPropertyAddress address;
+        AudioObjectID source = notice_source(cs, i, &address);
+        OSStatus err = AudioObjectAddPropertyListener(source, &address,
+                       device_notice, cs);
+
+        cs->listening[i] = err == noErr;
+
+        if (err != noErr)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: stream %d: device listener %d: "
+                      "error %d\n", __func__, cs->stream->id, i, (int)err);
+        }
+    }
+}
+
+
+/* After this no notice enters the stream; one that has entered may still be
+ * running. */
+static void unwatch_device(struct coreaudio_stream *cs)
+{
+    pthread_mutex_lock(&watched_lock);
+    struct coreaudio_stream **link = &watched;
+
+    while (*link && *link != cs)
+    {
+        link = &(*link)->next_watched;
+    }
+
+    if (*link)
+    {
+        *link = cs->next_watched;
+    }
+
+    pthread_mutex_unlock(&watched_lock);
+
+    for (int i = 0; i < COREAUDIO_NOTICES; i++)
+    {
+        AudioObjectPropertyAddress address;
+        AudioObjectID source = notice_source(cs, i, &address);
+
+        if (cs->listening[i])
+        {
+            /* An error is no surprise if the device is gone, and harmless: a
+             * listener that stays does not find the stream. */
+            OSStatus err = AudioObjectRemovePropertyListener(source, &address,
+                           device_notice, cs);
+
+            if (err != noErr)
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: stream %d: device listener "
+                          "%d: error %d\n", __func__, cs->stream->id, i,
+                          (int)err);
+            }
+        }
+    }
+}
+
+
+/* The thread of a receive stream that needs no notice. No audio alone is no
+ * failure: it asks whether the device is gone. */
+static void *coreaudio_watch(void *arg)
+{
+    struct coreaudio_stream *cs = arg;
+    const struct timespec period = { 0, COREAUDIO_WATCH_MS * NS_PER_MS };
+
+    pthread_mutex_lock(&cs->lock);
+
+    while (!cs->watch_end && !cs->failed)
+    {
+        pthread_cond_timedwait_relative_np(&cs->watch_wake, &cs->lock,
+                                           &period);
+
+        int64_t since = cs->audio_ns;
+        int64_t silent_ns = up_ns() - since;
+        int silent_ms = (int)(silent_ns / NS_PER_MS);
+        int said = cs->silent;
+
+        if (cs->watch_end || cs->failed || !cs->started || cs->paused
+                || silent_ns < COREAUDIO_STALL_MS * NS_PER_MS)
+        {
+            continue;
+        }
+
+        pthread_mutex_unlock(&cs->lock);
+        int gone = device_is_gone(cs->device);
+
+        if (gone || !said)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "%s: stream %d: no audio for %d ms, "
+                      "device %s\n", __func__, cs->stream->id, silent_ms,
+                      gone ? "gone" : "alive");
+        }
+
+        if (gone && coreaudio_first_failure(cs))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: stream %d: the sound device is "
+                      "gone\n", __func__, cs->stream->id);
+            stream_mark_failed(cs->stream, RIG_COMM_REASON_SOCKET_ERROR);
+        }
+
+        /* Audio or a pause may have come meanwhile. */
+        pthread_mutex_lock(&cs->lock);
+
+        if (!gone && !said && cs->audio_ns == since && !cs->paused)
+        {
+            cs->silent = 1;
+            pthread_mutex_unlock(&cs->lock);
+            rig_debug(RIG_DEBUG_WARN, "%s: stream %d: no audio from the sound "
+                      "device for %d ms\n", __func__, cs->stream->id,
+                      silent_ms);
+            pthread_mutex_lock(&cs->lock);
+        }
+    }
+
+    pthread_mutex_unlock(&cs->lock);
+    return NULL;
+}
+
+
+static int start_watch(struct coreaudio_stream *cs)
+{
+    int err = pthread_create(&cs->watch, NULL, coreaudio_watch, cs);
+
+    cs->watch_started = err == 0;
+    return err;
+}
+
+
+static void end_watch(struct coreaudio_stream *cs)
+{
+    if (cs->watch_started)
+    {
+        pthread_mutex_lock(&cs->lock);
+        cs->watch_end = 1;
+        pthread_cond_signal(&cs->watch_wake);
+        pthread_mutex_unlock(&cs->lock);
+        pthread_join(cs->watch, NULL);
+        cs->watch_started = 0;
+    }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* The queue's callbacks                                               */
+/* ------------------------------------------------------------------ */
+
 /* Stop and dispose of the queue and free cs. The transmit thread has ended.
  * After this no callback touches the stream, even if the queue could not be
  * disposed of: cs then stays in memory, marked as closing, for the callbacks
@@ -423,6 +757,9 @@ static void coreaudio_wait_callbacks(struct coreaudio_stream *cs)
 static void coreaudio_free(struct coreaudio_stream *cs)
 {
     OSStatus err = noErr;
+
+    end_watch(cs);
+    unwatch_device(cs);
 
     pthread_mutex_lock(&cs->lock);
     cs->closing = 1;
@@ -449,24 +786,13 @@ static void coreaudio_free(struct coreaudio_stream *cs)
 
     if (err == noErr)
     {
+        pthread_cond_destroy(&cs->watch_wake);
         pthread_cond_destroy(&cs->returned);
         pthread_cond_destroy(&cs->idle);
         pthread_mutex_destroy(&cs->pause_lock);
         pthread_mutex_destroy(&cs->lock);
         free(cs);
     }
-}
-
-
-/* 1 for the first failure of a stream that is not closing: the one to
- * report */
-static int coreaudio_first_failure(struct coreaudio_stream *cs)
-{
-    pthread_mutex_lock(&cs->lock);
-    int first = !cs->closing && !cs->failed;
-    cs->failed |= first;
-    pthread_mutex_unlock(&cs->lock);
-    return first;
 }
 
 
@@ -487,10 +813,9 @@ static void coreaudio_fail(struct coreaudio_stream *cs, const char *what,
  *
  * Two stops of a device are taken for ours and are not reported here. One is
  * a stop whose notice comes before `started` is set, between the return of
- * AudioQueueStart() and the caller's next lines: a receive stream then stays
- * silent without an error, and a transmit stream fails when no buffer comes
- * back. The other is a stop while a receive stream is paused: it shows only
- * if the AudioQueueStart() of the resume fails.
+ * AudioQueueStart() and the caller's next lines. The other is a stop while a
+ * receive stream is paused. device_notice() reports both if the device is
+ * gone, and coreaudio_watch() reports the first one of a receive stream.
  *
  * The other way round, the notice of an earlier stop that came after a later
  * start would be taken for the device going away. None came in twenty
@@ -504,16 +829,20 @@ static void coreaudio_running(void *user, AudioQueueRef queue,
     struct coreaudio_stream *cs = user;
     UInt32 running = 1;
     UInt32 size = sizeof(running);
+    int ours = 0;
 
     if (!coreaudio_enter(cs))
     {
         return;
     }
 
-    if (AudioQueueGetProperty(queue, id, &running, &size) == noErr && !running)
+    OSStatus err = AudioQueueGetProperty(queue, id, &running, &size);
+    int stopped = err == noErr && !running;
+
+    if (stopped)
     {
         pthread_mutex_lock(&cs->lock);
-        int ours = !cs->started || cs->paused || cs->play.stopping;
+        ours = !cs->started || cs->paused || cs->play.stopping;
 
         if (cs->play.stopping)
         {
@@ -525,33 +854,20 @@ static void coreaudio_running(void *user, AudioQueueRef queue,
         }
 
         pthread_mutex_unlock(&cs->lock);
+    }
 
-        if (!ours && coreaudio_first_failure(cs))
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: stream %d: the sound device "
-                      "stopped\n", __func__, cs->stream->id);
-            stream_mark_failed(cs->stream, RIG_COMM_REASON_SOCKET_ERROR);
-        }
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: stream %d: IsRunning %u, error %d%s\n",
+              __func__, cs->stream->id, (unsigned)running, (int)err,
+              !stopped ? "" : ours ? ", our own stop" : ", not our own stop");
+
+    if (stopped && !ours && coreaudio_first_failure(cs))
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: stream %d: the sound device stopped\n",
+                  __func__, cs->stream->id);
+        stream_mark_failed(cs->stream, RIG_COMM_REASON_SOCKET_ERROR);
     }
 
     coreaudio_leave(cs);
-}
-
-
-/* A span of mach_absolute_time(), which does not count a sleep of the
- * system, in nanoseconds */
-static int64_t mach_ns(int64_t ticks)
-{
-    mach_timebase_info_data_t base;
-
-    mach_timebase_info(&base);
-    return ticks * base.numer / base.denom;
-}
-
-
-static int64_t up_ns(void)
-{
-    return mach_ns((int64_t)mach_absolute_time());
 }
 
 
@@ -654,6 +970,16 @@ static void coreaudio_input(void *user, AudioQueueRef queue,
     if (!coreaudio_enter(cs))
     {
         return;
+    }
+
+    /* An empty buffer is no sign of a device: the queue of one that was
+     * unplugged gives some. */
+    if (buffer->mAudioDataByteSize > 0)
+    {
+        pthread_mutex_lock(&cs->lock);
+        cs->audio_ns = up_ns();
+        cs->silent = 0;
+        pthread_mutex_unlock(&cs->lock);
     }
 
     coreaudio_deliver(cs, buffer, start);
@@ -762,8 +1088,8 @@ static OSStatus coreaudio_new_queue(struct coreaudio_stream *cs,
 }
 
 
-/* Give the queue its buffers and start it. As coreaudio_new_queue() on an
- * error. */
+/* Give the queue its buffers and start it, and then the watch thread. As
+ * coreaudio_new_queue() on an error. */
 static OSStatus coreaudio_start_input(struct coreaudio_stream *cs,
                                       const char **what)
 {
@@ -786,7 +1112,11 @@ static OSStatus coreaudio_start_input(struct coreaudio_stream *cs,
     {
         pthread_mutex_lock(&cs->lock);
         cs->started = 1;
+        cs->audio_ns = up_ns();
         pthread_mutex_unlock(&cs->lock);
+
+        *what = "watch thread";
+        err = start_watch(cs);
     }
 
     return err;
@@ -1176,7 +1506,8 @@ static int playback_open(struct coreaudio_stream *cs)
 
 /* Every refusal is -RIG_ENAVAIL, a soft error: a sound device that is missing
  * says nothing about the radio, which rigctld would otherwise close and
- * reopen. Each writes one error line. */
+ * reopen. Each writes one error line, after that of device_notice() if the
+ * device went away meanwhile. */
 static int coreaudio_open(RIG *rig, struct rig_stream *stream)
 {
     const struct rig_stream_state *state = STATE(rig)->stream_state;
@@ -1243,6 +1574,8 @@ static int coreaudio_open(RIG *rig, struct rig_stream *stream)
         pthread_mutex_init(&cs->pause_lock, NULL);
         pthread_cond_init(&cs->idle, NULL);
         pthread_cond_init(&cs->returned, NULL);
+        pthread_cond_init(&cs->watch_wake, NULL);
+        watch_device(cs, device->id);
         err = coreaudio_new_queue(cs, device->uid, is_rx, &what);
 
         if (err == noErr && is_rx)
@@ -1384,6 +1717,7 @@ static int coreaudio_resume(RIG *rig, struct rig_stream *stream)
         pthread_mutex_lock(&cs->lock);
         cs->rebase = 1;
         cs->paused = 0;
+        cs->audio_ns = up_ns();
         pthread_mutex_unlock(&cs->lock);
     }
 
