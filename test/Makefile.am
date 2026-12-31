@@ -101,6 +101,17 @@ test_stream_sndcard_SOURCES = test_stream_sndcard.c
 test_stream_sndcard_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(ALSA_CFLAGS)
 test_stream_sndcard_LDADD = $(LDADD) $(PTHREAD_LIBS) $(ALSA_LIBS)
 
+# Its own copy of the CoreAudio backend, on a stand-in for the audio queue
+if HAVE_COREAUDIO
+check_PROGRAMS += test_stream_sndcard_coreaudio
+test_stream_sndcard_coreaudio_SOURCES = test_stream_sndcard_coreaudio.c \
+	coreaudio_mock.c coreaudio_mock.h coreaudio_test_hooks.h \
+	$(top_srcdir)/src/stream_sndcard_coreaudio.c
+test_stream_sndcard_coreaudio_CPPFLAGS = $(AM_CPPFLAGS) -DHAMLIB_TEST_COREAUDIO
+test_stream_sndcard_coreaudio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_stream_sndcard_coreaudio_LDADD = $(LDADD) $(PTHREAD_LIBS) $(COREAUDIO_LIBS)
+endif
+
 test_rigctld_stream_SOURCES = test_rigctld_stream.c $(top_srcdir)/tests/rigctld_stream.c
 test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -DRIGCTLD_STREAM_TEST_SENDTO
 test_rigctld_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)

@@ -646,7 +646,7 @@ AC_SUBST([HAMLIB_PC_SAMPLERATE])
 dnl Check for ALSA, used for the sound card stream source. It is looked for
 dnl by default on Linux only: in a cross build pkg-config may answer for the
 dnl build machine, and no other system was tried. Elsewhere --with-alsa asks
-dnl for it. A build for macOS never uses it.
+dnl for it. macOS has CoreAudio instead, below: a build has one backend.
 AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
 AC_ARG_WITH([alsa],
     [AS_HELP_STRING([--with-alsa],
@@ -678,8 +678,38 @@ AS_IF([test x"${cf_with_alsa}" = "xyes"], [
 
 AC_SUBST([HAMLIB_PC_ALSA])
 
+dnl Check for CoreAudio's audio queues, used for the same on macOS.
+AC_MSG_CHECKING([whether to use CoreAudio for the sound card stream source])
+AC_ARG_WITH([coreaudio],
+    [AS_HELP_STRING([--without-coreaudio],
+        [disable the CoreAudio sound card stream source @<:@default=yes@:>@])],
+        [cf_with_coreaudio=$with_coreaudio],
+        [cf_with_coreaudio=yes]
+    )
+
+AS_CASE(["$host_os"], [darwin*], [], [cf_with_coreaudio=no])
+
+AC_MSG_RESULT([$cf_with_coreaudio])
+
+COREAUDIO_LIBS=""
+
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [
+    AC_CHECK_HEADER([AudioToolbox/AudioQueue.h],
+                    [AC_DEFINE([HAVE_COREAUDIO],
+                        [1],
+                        [Define if CoreAudio (AudioToolbox) is available])
+                    COREAUDIO_LIBS="-framework AudioToolbox -framework CoreAudio -framework CoreFoundation"],
+                    [AC_MSG_WARN([AudioToolbox not found, the sound card stream source will be disabled])
+                    cf_with_coreaudio=no
+                    ])
+    ])
+
+AC_SUBST([COREAUDIO_LIBS])
+
 cf_sndcard_backend=no
 AS_IF([test x"${cf_with_alsa}" = "xyes"], [cf_sndcard_backend=ALSA])
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [cf_sndcard_backend=CoreAudio])
+AM_CONDITIONAL([HAVE_COREAUDIO], [test x"${cf_sndcard_backend}" = "xCoreAudio"])
 AS_IF([test x"${cf_sndcard_backend}" != "xno"], [
     AC_DEFINE([HAVE_STREAM_SNDCARD],
         [1],
