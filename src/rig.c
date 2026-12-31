@@ -3622,7 +3622,7 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     const struct rig_caps *caps;
     struct rig_cache_routing_snapshot routing;
     int retcode;
-    int locked_mode;
+    int locked_mode = 0;
 
     if (CHECK_RIG_ARG(rig))
     {
@@ -3651,9 +3651,7 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
               rig_strvfo(vfo), rig_strrmode(mode), (int)width,
               rig_strvfo(routing.current_vfo));
 
-    rig_get_lock_mode(rig, &locked_mode);
-
-    if (locked_mode)
+    if (rig_get_lock_mode(rig, &locked_mode) == RIG_OK && locked_mode)
     {
         ELAPSED2;
         LOCK(0);
@@ -7755,6 +7753,7 @@ int HAMLIB_API rig_set_powerstat(RIG *rig, powerstat_t status)
     }
 
     HAMLIB_TRACE;
+    LOCK(1);
     retcode = rig->caps->set_powerstat(rig, status);
 
     if (retcode == RIG_OK)
@@ -7764,6 +7763,7 @@ int HAMLIB_API rig_set_powerstat(RIG *rig, powerstat_t status)
 
     // if anything is queued up flush it
     rig_flush_force(RIGPORT(rig), 1);
+    LOCK(0);
     ELAPSED2;
     RETURNFUNC(retcode);
 }
