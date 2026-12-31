@@ -74,6 +74,7 @@
 #include "network.h"
 
 #include "rigctl_parse.h"
+#include "stream_proto.h"
 #include "rigctld_stream.h"
 #include "rigctld_client.h"
 #include "daemon_client.h"
@@ -262,6 +263,34 @@ static void handle_error(enum rig_debug_level_e lvl, const char *msg)
     rig_debug(lvl, "%s: Network error %d: %s\n", msg, e, strerror(e));
 #endif
 }
+
+/* The "streams" value of the announcement: each type the rig serves. */
+static int announce_streams(RIG *rig, char *value, size_t size)
+{
+    const char *names[RIG_STREAM_TYPE_COUNT];
+    int caps_count = rig_stream_caps_count(rig);
+    int count = 0;
+    int type;
+
+    for (type = 0; type < RIG_STREAM_TYPE_COUNT; type++)
+    {
+        int i;
+
+        for (i = 0; i < caps_count; i++)
+        {
+            const struct rig_stream_caps *caps = rig_stream_caps_at(rig, i);
+
+            if (caps && caps->type == (rig_stream_type_t) type)
+            {
+                names[count++] = stream_type_name(caps->type);
+                break;
+            }
+        }
+    }
+
+    return dnssd_announce_streams(value, size, names, count);
+}
+
 
 int main(int argc, char *argv[])
 {
@@ -1119,6 +1148,7 @@ int main(int argc, char *argv[])
 
     if (announce_requested)
     {
+        char streams[64];
         struct dnssd_announce_request request =
         {
             .type = DNSSD_ANNOUNCE_TYPE_RIGCTLD,
@@ -1128,9 +1158,17 @@ int main(int argc, char *argv[])
             .model_name = my_rig->caps->model_name,
             .model = my_rig->caps->rig_model,
             .host = NULL,
-            .sock_listen = sock_listen
+            .sock_listen = sock_listen,
+            .password = rigctld_password_is_enabled()
         };
         char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+        /* a radio that is not open yet has not said what it serves */
+        if (STATE(my_rig)->comm_state != 0
+                && announce_streams(my_rig, streams, sizeof(streams)) == 0)
+        {
+            request.streams = streams;
+        }
 
         if (dnssd_announce_start(&request, &announce, message,
                                  sizeof(message)) == DNSSD_ANNOUNCE_STARTED)

@@ -14,7 +14,8 @@ Version 5.x -- future
           on Linux; on Windows a build with Apple's Bonjour SDK) as
           _rigctld._tcp, _rotctld._tcp or _ampctld._tcp with the TXT keys
           txtvers, protocol, model and rig/rot/amp.  Off by default; needs a
-          DNS-SD library at build time.
+          DNS-SD library at build time.  rigctld also names its stream types
+          in the TXT key streams and, when a password is set, auth=password.
           GitHub issue #2474.
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
           and the Field head now uses 10 W on battery as well (it was 6 W

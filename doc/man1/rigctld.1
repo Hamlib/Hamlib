@@ -611,7 +611,7 @@ with Bonjour or
 .RI \(lq "Name #2" \(rq
 with Avahi.
 .IP
-The TXT record has four keys:
+The TXT record has these keys:
 .B txtvers=1
 (the version of the record);
 .B protocol=
@@ -621,6 +621,21 @@ The TXT record has four keys:
 (the model number); and
 .B rig=
 (maker and model).
+.IP
+Two more keys follow where they apply.
+.B streams=
+names the stream types the daemon serves, comma separated, with the names
+.B \estream_caps
+uses, for example
+.BR streams=AUDIO_RX,AUDIO_TX ;
+it is
+.B NONE
+when the daemon serves none, and is left out when the radio is not open at
+start.
+.B auth=password
+is present only when a password is set
+.RB ( \-A ).
+Both are hints: the connection is what counts.
 .IP
 Nothing is announced when the daemon listens on a loopback address only.
 .IP

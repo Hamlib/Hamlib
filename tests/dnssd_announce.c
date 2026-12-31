@@ -246,6 +246,56 @@ int dnssd_announce_protocol(char *value, size_t size, const char *version)
     return written > 0 && (size_t) written < size ? 0 : -1;
 }
 
+int dnssd_announce_streams(char *value, size_t size, const char *const *names,
+                           int count)
+{
+    size_t len = 0;
+    int i;
+
+    if (!value || count < 0 || (count > 0 && !names))
+    {
+        return -1;
+    }
+
+    if (count == 0)
+    {
+        return snprintf(value, size, "NONE") < (int) size ? 0 : -1;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        int written;
+        int j = 0;
+
+        if (!names[i])
+        {
+            return -1;
+        }
+
+        while (j < i && strcmp(names[j], names[i]) != 0)
+        {
+            ++j;
+        }
+
+        if (j < i)
+        {
+            continue;       /* written already */
+        }
+
+        written = snprintf(value + len, size - len, "%s%s",
+                           len ? "," : "", names[i]);
+
+        if (written < 0 || (size_t) written >= size - len)
+        {
+            return -1;
+        }
+
+        len += written;
+    }
+
+    return 0;
+}
+
 int dnssd_announce_txt_add(unsigned char *txt, size_t size, size_t *len,
                            const char *key, const char *value)
 {
@@ -429,7 +479,8 @@ static int service_name(const struct dnssd_announce_request *request,
                                        request->model_name, host);
 }
 
-/* The TXT record: txtvers, protocol, model, then rig, rot or amp. */
+/* The TXT record: txtvers, protocol, model, rig, rot or amp, then streams and
+ * auth where they apply. */
 static int service_txt(const struct dnssd_announce_request *request,
                        struct dnssd_announce_service *service)
 {
@@ -454,6 +505,22 @@ static int service_txt(const struct dnssd_announce_request *request,
             || dnssd_announce_txt_add(txt, size, len, "model", model) != 0
             || dnssd_announce_txt_add(txt, size, len, request->device_key,
                                       radio) != 0)
+    {
+        return -1;
+    }
+
+    /* a cut list would name types wrongly: it has to fit whole */
+    if (request->streams
+            && (strlen("streams=") + strlen(request->streams) > TXT_ENTRY_MAX
+                || !utf8_is_valid(request->streams)
+                || dnssd_announce_txt_add(txt, size, len, "streams",
+                                          request->streams) != 0))
+    {
+        return -1;
+    }
+
+    if (request->password
+            && dnssd_announce_txt_add(txt, size, len, "auth", "password") != 0)
     {
         return -1;
     }

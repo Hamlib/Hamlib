@@ -62,6 +62,8 @@ struct dnssd_announce_request
     unsigned int model;      /* model number */
     const char *host;        /* NULL: use gethostname() */
     int sock_listen;         /* the bound, listening TCP socket */
+    const char *streams;     /* stream types or "NONE"; NULL: not known */
+    int password;            /* non-zero: the daemon asks for a password */
 };
 
 /* What is handed to a responder API. */
@@ -110,6 +112,8 @@ void dnssd_announce_stop(struct dnssd_announce *announce);
 int dnssd_announce_default_name(char *name, size_t size, const char *mfg_name,
                                 const char *model_name, const char *host);
 int dnssd_announce_protocol(char *value, size_t size, const char *version);
+int dnssd_announce_streams(char *value, size_t size, const char *const *names,
+                           int count);
 int dnssd_announce_txt_add(unsigned char *txt, size_t size, size_t *len,
                            const char *key, const char *value);
 int dnssd_announce_addr_is_loopback(const struct sockaddr *addr);

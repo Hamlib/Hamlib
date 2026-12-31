@@ -586,6 +586,127 @@ static void test_system_host(const struct dnssd_announce_request *request)
     dnssd_announce_stop(announce);
 }
 
+static void check_streams(const char *const *names, int count,
+                          const char *expected)
+{
+    char value[64] = "";
+
+    check(dnssd_announce_streams(value, sizeof(value), names, count) == 0
+          && strcmp(value, expected) == 0, expected);
+}
+
+static void test_streams(void)
+{
+    static const char *const three[] = { "AUDIO_RX", "AUDIO_TX", "IQ_RX" };
+    static const char *const twice[] = { "AUDIO_RX", "AUDIO_RX", "IQ_RX" };
+    char value[64];
+    char small[5];
+
+    check_streams(three, 3, "AUDIO_RX,AUDIO_TX,IQ_RX");
+    check_streams(twice, 3, "AUDIO_RX,IQ_RX");
+    check_streams(three, 0, "NONE");
+    check_streams(NULL, 0, "NONE");
+    check(dnssd_announce_streams(small, sizeof(small), three, 1) == -1,
+          "small streams buffer");
+    check(dnssd_announce_streams(small, 4, NULL, 0) == -1,
+          "streams buffer too small for NONE");
+    check(dnssd_announce_streams(NULL, sizeof(value), three, 1) == -1,
+          "NULL streams buffer");
+    check(dnssd_announce_streams(value, sizeof(value), NULL, 1) == -1,
+          "NULL stream names");
+}
+
+/* The TXT record is the four fixed entries followed by these, in order. */
+static void check_txt_tail(const struct dnssd_announce_request *request,
+                           const char *first, const char *second,
+                           const char *what)
+{
+    const char *tail[2];
+    unsigned char txt[DNSSD_ANNOUNCE_TXT_MAX];
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+    size_t len;
+    int i;
+
+    tail[0] = first;
+    tail[1] = second;
+    expected_txt(txt, &len);
+
+    for (i = 0; i < 2 && tail[i]; i++)
+    {
+        size_t n = strlen(tail[i]);
+
+        txt[len++] = (unsigned char) n;
+        memcpy(txt + len, tail[i], n);
+        len += n;
+    }
+
+    dnssd_announce_stop(start(request, DNSSD_ANNOUNCE_STARTED, message,
+                              what));
+    check(fake_service.txt_len == len
+          && memcmp(fake_service.txt, txt, len) == 0, what);
+}
+
+static void check_refused_streams(const struct dnssd_announce_request *request,
+                                  const char *streams, const char *what)
+{
+    struct dnssd_announce_request changed = *request;
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+    int starts = fake_starts;
+
+    changed.streams = streams;
+    dnssd_announce_stop(start(&changed, DNSSD_ANNOUNCE_FAILED, message, what));
+    check(strcmp(message, "not announced, the TXT record cannot be built")
+          == 0, what);
+    check(fake_starts == starts, what);
+}
+
+static void test_optional_txt(const struct dnssd_announce_request *request)
+{
+    struct dnssd_announce_request changed = *request;
+    char value[249];
+    char entry[256];
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+    check_txt_tail(&changed, NULL, NULL, "TXT without the optional keys");
+
+    changed.streams = "AUDIO_RX,AUDIO_TX";
+    changed.password = 1;
+    check_txt_tail(&changed, "streams=AUDIO_RX,AUDIO_TX", "auth=password",
+                   "TXT with streams and auth");
+
+    changed.streams = "NONE";
+    changed.password = 0;
+    check_txt_tail(&changed, "streams=NONE", NULL, "TXT with streams=NONE");
+
+    changed.streams = NULL;
+    changed.password = 1;
+    check_txt_tail(&changed, "auth=password", NULL, "TXT with auth alone");
+
+    /* "streams=" leaves 247 bytes of a TXT entry for the value */
+    memset(value, 's', sizeof(value));
+    value[247] = '\0';
+    snprintf(entry, sizeof(entry), "streams=%s", value);
+    changed.streams = value;
+    changed.password = 0;
+    check_txt_tail(&changed, entry, NULL, "streams that fill a TXT entry");
+
+    value[247] = 's';
+    value[248] = '\0';
+    check_refused_streams(request, value, "streams too long for a TXT entry");
+    check_refused_streams(request, "AUDIO_RX\xfc", "streams not UTF-8");
+
+    /* the entries before them leave no room in the record */
+    changed = *request;
+    changed.model_name = value;
+    value[240] = '\0';
+    changed.streams = value;
+    changed.name = "Shack";
+    dnssd_announce_stop(start(&changed, DNSSD_ANNOUNCE_FAILED, message,
+                              "full TXT record"));
+    check(strcmp(message, "not announced, the TXT record cannot be built")
+          == 0, "full TXT record message");
+}
+
 static void test_start(void)
 {
     const struct dnssd_announce_backend *previous;
@@ -681,6 +802,8 @@ static void test_start(void)
 
     test_system_host(&request);
 
+    test_optional_txt(&request);
+
     changed = request;
     changed.type = DNSSD_ANNOUNCE_TYPE_ROTCTLD;
     changed.device_key = "rot";
@@ -749,6 +872,7 @@ int main(void)
     test_default_name();
     test_protocol();
     test_txt();
+    test_streams();
     test_addresses();
     test_start();
 

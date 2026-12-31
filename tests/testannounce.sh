@@ -166,6 +166,8 @@ check_daemon()
 check_daemon rigctld rigctl f --announce
 check_daemon rigctld rigctl f --announce=Shack
 check_daemon rigctld rigctl f "--announce Shack"
+# with a password, which the TXT record names; no browser here to read it
+check_daemon rigctld rigctl f "--announce -A throwaway"
 check_daemon rotctld rotctl p --announce
 
 # "ampctl -m 2" cannot open against ampctld: it waits for more \dump_state lines
