@@ -165,6 +165,7 @@ EXTRA_DIST = \
 	rigmatrix_head.html \
 	rigstreamtest-dummy.sh \
 	rigstreamtest-sndcard.sh \
+	rigstreamtest-sndcard-hw.sh \
 	rigstreamtest-hw.sh \
 	rigstreamtest-hw-loss.sh \
 	testcaps.sh \
