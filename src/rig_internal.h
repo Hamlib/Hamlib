@@ -109,11 +109,39 @@ rig_set_morse_checkpoint(RIG *rig, morse_checkpoint_fn callback, void *arg);
 
 typedef int (*rig_raw_prepare_t)(RIG *rig, const unsigned char *send, int send_len);
 typedef void (*rig_raw_complete_t)(RIG *rig, int write_result);
+typedef int (*rig_network_flush_prepare_t)(RIG *rig, hamlib_port_t *port);
 
 /* Backend accounting around public raw I/O, under the API lock. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 rig_set_raw_hooks(RIG *rig, rig_raw_prepare_t prepare,
                   rig_raw_complete_t complete);
+
+/* Coordinate raw I/O outside rig_send_raw() (e.g., rigctl send_cmd w/W) with
+ * any registered backend raw hooks under rig_lock(). */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_raw_io_begin(RIG *rig, const unsigned char *send, int send_len,
+                 int *locked_out);
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_raw_io_end(RIG *rig, int write_result, int locked);
+
+/* Optional hook invoked by rig_flush_force() on network ports under
+ * rig_lock(rig, 1). Return non-zero to allow network_flush(port), or 0 to
+ * suppress it while a tracked pending reply is still in flight. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_network_flush_hook(RIG *rig, rig_network_flush_prepare_t prepare);
+
+/* Run network_flush(port) coordinated with any registered flush hook under
+ * rig_lock(). Returns non-zero if handled by a hook, 0 if caller should flush. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_flush_network_port(RIG *rig, hamlib_port_t *port);
+
+/* Non-zero while rig_close() is tearing down the rig (including stream cleanup). */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_is_closing(const RIG *rig);
+
+/* Acquire the recursive API lock within a monotonic millisecond deadline. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+rig_lock_until(RIG *rig, int64_t deadline_ms);
 
 /* Declare at rig_init that each receiver has its own A and B. The backend
  * must handle Main, Sub, current and receiver-relative A/B directly. */

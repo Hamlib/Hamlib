@@ -72,6 +72,7 @@ extern int read_history();
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "rig_internal.h"
 #include "misc.h"
 #include "iofunc.h"
 #include "riglist.h"
@@ -6155,6 +6156,8 @@ declare_proto_rig(send_cmd)
     int simulate = rig->caps->rig_model == RIG_MODEL_DUMMY ||
                    rig->caps->rig_model == RIG_MODEL_NONE ||
                    rp->rig == RIG_PORT_NONE;
+    int raw_locked = 0;
+    int write_result = RIG_OK;
 
     ENTERFUNC2;
 
@@ -6292,6 +6295,17 @@ declare_proto_rig(send_cmd)
     rig_debug(RIG_DEBUG_TRACE, "%s: rigport=%d, bufcmd=%s, cmd_len=%d\n", __func__,
               rp->fd, hasbinary(bufcmd, cmd_len) ? "BINARY" : bufcmd, cmd_len);
 
+    if (!simulate && rig->caps->rig_model == RIG_MODEL_NETRIGCTL)
+    {
+        retval = rig_raw_io_begin(rig, (const unsigned char *)bufcmd, cmd_len,
+                                  &raw_locked);
+
+        if (retval != RIG_OK)
+        {
+            RETURNFUNC2(retval);
+        }
+    }
+
     set_transaction_active(rig);
 
     if (simulate)
@@ -6307,13 +6321,14 @@ declare_proto_rig(send_cmd)
         int save_retry = rp->retry;
         rp->retry = 0;
         retval = write_block(rp, (unsigned char *) bufcmd, cmd_len);
+        write_result = retval;
         rp->retry = save_retry;
 
         if (retval != RIG_OK)
         {
             rig_flush_force(rp, 1);
             set_transaction_inactive(rig);
-            RETURNFUNC2(retval);
+            goto out;
         }
     }
 
@@ -6506,7 +6521,8 @@ declare_proto_rig(send_cmd)
             set_transaction_inactive(rig);
             fprintf(fout, "%s %d\n", hexbuf, retval);
             free(hexbuf);
-            RETURNFUNC2(RIG_OK);
+            retval = RIG_OK;
+            goto out;
         }
         else
         {
@@ -6531,6 +6547,13 @@ declare_proto_rig(send_cmd)
     if (retval > 0 || retval == -RIG_ETIMEOUT)
     {
         retval = RIG_OK;
+    }
+
+out:
+
+    if (raw_locked)
+    {
+        rig_raw_io_end(rig, write_result, raw_locked);
     }
 
     RETURNFUNC2(retval);

@@ -26,10 +26,14 @@
 #include <stdlib.h>
 #include <string.h>  /* String function definitions */
 #include <unistd.h>  /* UNIX standard function definitions */
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 #include "hamlib/rig.h"
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
+#include "rig_internal.h"
 #include "iofunc.h"
 #include "misc.h"
 #include "rigctl_protocol.h"
@@ -43,8 +47,19 @@
 
 #define CMD_MAX 64
 #define BUF_MAX 1024
+#define NETRIGCTL_DRAIN_RECLAIM_MAX_MS 1500
+#define NETRIGCTL_DRAIN_RECLAIM_LATE_MS 250
+#define NETRIGCTL_DRAIN_RESYNC_MAX_LINES 64
+#define NETRIGCTL_DRAIN_CLOSE_POLL_MS 10
 
 #define CHKSCN1ARG(a) if ((a) != 1) return -RIG_EPROTO; else do {} while(0)
+
+enum netrigctl_drain_phase
+{
+    NETRIGCTL_DRAIN_IDLE = 0,
+    NETRIGCTL_DRAIN_WAIT_FIRST,
+    NETRIGCTL_DRAIN_WAIT_RPRT,
+};
 
 struct netrigctl_priv_data
 {
@@ -64,7 +79,113 @@ struct netrigctl_priv_data
     /* The string parm granularities the server advertised (BANDSELECT,
      * KEYERTYPE), which this handle's caps and state point at. */
     char *parm_strings[RIG_SETTING_MAX];
+    /* Unfinished stream_drain reply state on the shared TCP control socket. */
+    enum netrigctl_drain_phase pending_drain_phase;
+    int pending_drain_stream_id;
+    uint32_t pending_drain_gen;
+    int64_t pending_drain_sent_ms;
+    int pending_drain_skipped;
+    char pending_drain_buf[BUF_MAX];
+    size_t pending_drain_len;
+    /* Completed drain status reclaimed while serving another command, cached
+     * so the next stream_drain() for the same stream/generation sees it
+     * instead of sending a duplicate \stream_drain. */
+    int reclaimed_drain_valid;
+    int reclaimed_drain_stream_id;
+    uint32_t reclaimed_drain_gen;
+    int reclaimed_drain_status;
+    /* Non-zero (negative Hamlib error) if control-socket framing is out of
+     * sync until the next netrigctl_open(). */
+    int control_desync_err;
 };
+
+static void netrigctl_reset_pending_drain(struct netrigctl_priv_data *priv)
+{
+    if (!priv)
+    {
+        return;
+    }
+
+    priv->pending_drain_phase = NETRIGCTL_DRAIN_IDLE;
+    priv->pending_drain_stream_id = -1;
+    priv->pending_drain_gen = 0;
+    priv->pending_drain_sent_ms = 0;
+    priv->pending_drain_skipped = 0;
+    priv->pending_drain_len = 0;
+}
+
+static void netrigctl_clear_reclaimed_drain(struct netrigctl_priv_data *priv)
+{
+    if (!priv)
+    {
+        return;
+    }
+
+    priv->reclaimed_drain_valid = 0;
+    priv->reclaimed_drain_stream_id = -1;
+    priv->reclaimed_drain_gen = 0;
+    priv->reclaimed_drain_status = RIG_OK;
+}
+
+static void netrigctl_cache_reclaimed_drain(struct netrigctl_priv_data *priv,
+        int stream_id, uint32_t gen,
+        int status)
+{
+    /* -RIG_ETIMEOUT is a point-in-time "still draining" status from rigctld's
+     * internal drain cap, never a persistent result for this write generation. */
+    if (!priv || status == -RIG_ETIMEOUT)
+    {
+        return;
+    }
+
+    priv->reclaimed_drain_valid = 1;
+    priv->reclaimed_drain_stream_id = stream_id;
+    priv->reclaimed_drain_gen = gen;
+    priv->reclaimed_drain_status = status;
+}
+
+static void netrigctl_reset_drain_state(struct netrigctl_priv_data *priv)
+{
+    if (!priv)
+    {
+        return;
+    }
+
+    netrigctl_reset_pending_drain(priv);
+    netrigctl_clear_reclaimed_drain(priv);
+    priv->control_desync_err = RIG_OK;
+}
+
+static int netrigctl_reclaim_late_wait_ms(const hamlib_port_t *rp)
+{
+    if (!rp || rp->timeout < 0
+            || rp->timeout > NETRIGCTL_DRAIN_RECLAIM_LATE_MS)
+    {
+        return NETRIGCTL_DRAIN_RECLAIM_LATE_MS;
+    }
+
+    return rp->timeout;
+}
+
+static int64_t netrigctl_reclaim_deadline_locked(
+    const RIG *rig, const struct netrigctl_priv_data *priv, int closing)
+{
+    const struct rig_state *rs = STATE(rig);
+    const hamlib_port_t *rp = RIGPORT(rig);
+    int64_t now_ms = rig_monotonic_ms();
+    int64_t base_deadline = priv->pending_drain_sent_ms
+                            + NETRIGCTL_DRAIN_RECLAIM_MAX_MS;
+
+    if (closing)
+    {
+        int want_power_off = rs->auto_power_off && rs->comm_state;
+        return (want_power_off && base_deadline > now_ms)
+               ? base_deadline : now_ms;
+    }
+
+    int64_t deadline_ms = now_ms + netrigctl_reclaim_late_wait_ms(rp);
+    return base_deadline > deadline_ms ? base_deadline : deadline_ms;
+}
 
 /* Frees the advertised string for parm idx and the pointers to it. */
 static void netrigctl_forget_parm_string(RIG *rig, int idx)
@@ -80,7 +201,7 @@ static void netrigctl_forget_parm_string(RIG *rig, int idx)
     }
 }
 
-static int parse_rprt_status(const char *response)
+static int parse_rprt_status_checked(const char *response, int *status_out)
 {
     const char *token = response + strlen(NETRIGCTL_RET);
     char *end;
@@ -104,7 +225,24 @@ static int parse_rprt_status(const char *response)
         return -RIG_EPROTO;
     }
 
-    return (int)status;
+    if (status_out)
+    {
+        *status_out = (int)status;
+    }
+
+    return RIG_OK;
+}
+
+static int parse_rprt_status(const char *response)
+{
+    int status = -RIG_EPROTO;
+
+    if (parse_rprt_status_checked(response, &status) != RIG_OK)
+    {
+        return -RIG_EPROTO;
+    }
+
+    return status;
 }
 
 static int parse_protocol_uint(const char *token, unsigned int *value)
@@ -141,6 +279,432 @@ int netrigctl_get_vfo_mode(RIG *rig)
     return priv->rigctld_vfo_mode;
 }
 
+static int netrigctl_wait_control(int fd, int writing, int64_t deadline_ms,
+                                  const RIG *cancel_rig)
+{
+    for (;;)
+    {
+        if (cancel_rig && rig_is_closing(cancel_rig))
+        {
+            return -RIG_ENAVAIL;
+        }
+
+        int64_t remaining_ms = deadline_ms - rig_monotonic_ms();
+        int wait_ms = remaining_ms < 0 ? 0 :
+                      remaining_ms > INT_MAX ? INT_MAX : (int)remaining_ms;
+        /* Rig teardown waits for active stream calls before closing the port. */
+        int check_close = cancel_rig && wait_ms > NETRIGCTL_DRAIN_CLOSE_POLL_MS;
+
+        if (check_close)
+        {
+            wait_ms = NETRIGCTL_DRAIN_CLOSE_POLL_MS;
+        }
+
+#ifdef _WIN32
+        fd_set ready_fds;
+        fd_set error_fds;
+        struct timeval timeout = { wait_ms / 1000, (wait_ms % 1000) * 1000 };
+        SOCKET socket_fd = (SOCKET)fd;
+        FD_ZERO(&ready_fds);
+        FD_ZERO(&error_fds);
+        FD_SET(socket_fd, &ready_fds);
+        FD_SET(socket_fd, &error_fds);
+
+        int ready = select(0, writing ? NULL : &ready_fds,
+                           writing ? &ready_fds : NULL, &error_fds, &timeout);
+
+        if (ready > 0)
+        {
+            return FD_ISSET(socket_fd, &ready_fds) ? RIG_OK : -RIG_EIO;
+        }
+
+        int interrupted = ready < 0 && WSAGetLastError() == WSAEINTR;
+#else
+        struct pollfd pfd = { .fd = fd, .events = writing ? POLLOUT : POLLIN };
+        int ready = poll(&pfd, 1, wait_ms);
+
+        if (ready > 0)
+        {
+            if (pfd.revents & POLLNVAL)
+            {
+                return -RIG_EIO;
+            }
+
+            return (pfd.revents & POLLERR) && !(pfd.revents & pfd.events)
+                   ? -RIG_EIO : RIG_OK;
+        }
+
+        int interrupted = ready < 0 && errno == EINTR;
+#endif
+
+        if (ready == 0 && check_close)
+        {
+            continue;
+        }
+
+        if (!interrupted)
+        {
+            return ready == 0 ? -RIG_ETIMEOUT : -RIG_EIO;
+        }
+
+        if (rig_monotonic_ms() >= deadline_ms)
+        {
+            return -RIG_ETIMEOUT;
+        }
+    }
+}
+
+/* A partial command cannot be left for a later CAT write to complete. */
+static int netrigctl_send_drain_locked(const RIG *rig, int fd,
+                                      const char *command, int length,
+                                      int64_t deadline_ms)
+{
+    int sent = 0;
+    int ret = RIG_OK;
+
+#ifdef _WIN32
+    SOCKET socket_fd = (SOCKET)fd;
+    unsigned long nonblocking = 1;
+
+    if (ioctlsocket(socket_fd, FIONBIO, &nonblocking) == SOCKET_ERROR)
+    {
+        return -RIG_EIO;
+    }
+#endif
+
+    do
+    {
+#ifdef _WIN32
+        int n = send(socket_fd, command + sent, length - sent, 0);
+        int error = n < 0 ? WSAGetLastError() : 0;
+        int retry = error == WSAEWOULDBLOCK || error == WSAEINTR;
+#else
+        ssize_t n = send(fd, command + sent, (size_t)(length - sent), MSG_DONTWAIT);
+        int retry = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+#endif
+
+        if (n > 0)
+        {
+            sent += (int)n;
+        }
+        else if (retry)
+        {
+            ret = netrigctl_wait_control(fd, 1, deadline_ms, rig);
+        }
+        else
+        {
+            ret = -RIG_EIO;
+        }
+    }
+    while (ret == RIG_OK && sent < length && rig_monotonic_ms() < deadline_ms);
+
+#ifdef _WIN32
+    /* Ordinary CAT still uses the blocking socket. */
+    nonblocking = 0;
+
+    if (ioctlsocket(socket_fd, FIONBIO, &nonblocking) == SOCKET_ERROR)
+    {
+        return -RIG_EIO;
+    }
+#endif
+
+    if (sent == length || ret == -RIG_EIO)
+    {
+        return ret;
+    }
+
+    if (sent != 0)
+    {
+        return -RIG_EIO;
+    }
+
+    return ret == RIG_OK ? -RIG_ETIMEOUT : ret;
+}
+
+/*
+ * Read one '\n'-terminated line from the TCP control socket up to deadline_ms,
+ * preserving partial bytes in buf[0..*len-1] on timeout or cancellation.
+ */
+static int netrigctl_read_line_until(hamlib_port_t *rp, char *buf, size_t cap,
+                                     size_t *len, int64_t deadline_ms,
+                                     const RIG *cancel_rig)
+{
+    if (!rp || rp->fd < 0 || !buf || cap < 2 || !len)
+    {
+        return -RIG_EIO;
+    }
+
+    while (*len < cap - 1)
+    {
+        int ready = netrigctl_wait_control(rp->fd, 0, deadline_ms, cancel_rig);
+
+        if (ready != RIG_OK)
+        {
+            return ready;
+        }
+
+        char ch;
+#ifdef _WIN32
+        int n = recv((SOCKET)rp->fd, &ch, 1, 0);
+
+        if (n < 0)
+        {
+            int werr = WSAGetLastError();
+
+            if (werr == WSAEINTR || werr == WSAEWOULDBLOCK)
+            {
+                continue;
+            }
+
+            return -RIG_EIO;
+        }
+#else
+        ssize_t n = recv(rp->fd, &ch, 1, 0);
+
+        if (n < 0)
+        {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                continue;
+            }
+
+            return -RIG_EIO;
+        }
+#endif
+
+        if (n == 0)
+        {
+            return -RIG_EIO;
+        }
+
+        buf[(*len)++] = ch;
+
+        if (ch == '\n')
+        {
+            buf[*len] = '\0';
+            return (int)(*len);
+        }
+    }
+
+    buf[cap - 1] = '\0';
+    return -RIG_EPROTO;
+}
+
+/*
+ * Advance an in-flight stream_drain reply up to deadline_ms.
+ * Caller holds rig_lock(rig, 1).
+ * Returns RIG_OK when the full reply was consumed and sets *rprt_status to the
+ * parsed RPRT code. Timeout and cancellation leave pending state intact.
+ */
+static int netrigctl_step_pending_drain_locked(RIG *rig, int64_t deadline_ms,
+                                               int interrupt_on_close,
+                                               int *rprt_status)
+{
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+    hamlib_port_t *rp = RIGPORT(rig);
+
+    if (rprt_status)
+    {
+        *rprt_status = RIG_OK;
+    }
+
+    if (!priv)
+    {
+        return RIG_OK;
+    }
+
+    if (priv->control_desync_err != RIG_OK)
+    {
+        return priv->control_desync_err;
+    }
+
+    while (priv->pending_drain_phase != NETRIGCTL_DRAIN_IDLE)
+    {
+        int ret = netrigctl_read_line_until(rp, priv->pending_drain_buf,
+                                            sizeof(priv->pending_drain_buf),
+                                            &priv->pending_drain_len,
+                                            deadline_ms,
+                                            interrupt_on_close ? rig : NULL);
+
+        if (ret == -RIG_ETIMEOUT || ret == -RIG_ENAVAIL)
+        {
+            return ret;
+        }
+
+        if (ret < 0)
+        {
+            netrigctl_reset_pending_drain(priv);
+            priv->control_desync_err = ret;
+            return ret;
+        }
+
+        if (priv->pending_drain_phase == NETRIGCTL_DRAIN_WAIT_FIRST)
+        {
+            if (strncmp(priv->pending_drain_buf, "stream_drain:", 13) == 0)
+            {
+                priv->pending_drain_phase = NETRIGCTL_DRAIN_WAIT_RPRT;
+                priv->pending_drain_len = 0;
+                priv->pending_drain_skipped = 0;
+                continue;
+            }
+
+            priv->pending_drain_len = 0;
+            priv->pending_drain_skipped++;
+            rig_debug(RIG_DEBUG_WARN,
+                      "%s: skipping unexpected line before stream_drain echo (%d/%d)\n",
+                      __func__, priv->pending_drain_skipped,
+                      NETRIGCTL_DRAIN_RESYNC_MAX_LINES);
+
+            if (priv->pending_drain_skipped > NETRIGCTL_DRAIN_RESYNC_MAX_LINES)
+            {
+                netrigctl_reset_pending_drain(priv);
+                priv->control_desync_err = -RIG_EPROTO;
+                return -RIG_EPROTO;
+            }
+
+            continue;
+        }
+
+        if (strncmp(priv->pending_drain_buf, NETRIGCTL_RET,
+                    strlen(NETRIGCTL_RET)) != 0)
+        {
+            priv->pending_drain_len = 0;
+            priv->pending_drain_skipped++;
+            rig_debug(RIG_DEBUG_WARN,
+                      "%s: skipping non-RPRT line after stream_drain echo (%d/%d)\n",
+                      __func__, priv->pending_drain_skipped,
+                      NETRIGCTL_DRAIN_RESYNC_MAX_LINES);
+
+            if (priv->pending_drain_skipped > NETRIGCTL_DRAIN_RESYNC_MAX_LINES)
+            {
+                netrigctl_reset_pending_drain(priv);
+                priv->control_desync_err = -RIG_EPROTO;
+                return -RIG_EPROTO;
+            }
+
+            continue;
+        }
+
+        int parsed = RIG_OK;
+        int parse_ret = parse_rprt_status_checked(priv->pending_drain_buf,
+                                                  &parsed);
+        netrigctl_reset_pending_drain(priv);
+
+        /* The RPRT terminator line has been consumed so the control socket is
+         * back in step; report a malformed status payload through rprt_status
+         * rather than failing an unrelated reclaiming command. */
+        if (rprt_status)
+        {
+            *rprt_status = (parse_ret == RIG_OK) ? parsed : -RIG_EPROTO;
+        }
+
+        return RIG_OK;
+    }
+
+    return RIG_OK;
+}
+
+/*
+ * Ensure any unfinished stream_drain reply is fully consumed before another
+ * CAT command writes to the shared TCP control connection.
+ * Caller holds rig_lock(rig, 1).
+ */
+static int netrigctl_reclaim_pending_drain_locked(RIG *rig, int cache_status)
+{
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+
+    if (!priv)
+    {
+        return RIG_OK;
+    }
+
+    if (priv->control_desync_err != RIG_OK)
+    {
+        return priv->control_desync_err;
+    }
+
+    if (priv->pending_drain_phase == NETRIGCTL_DRAIN_IDLE)
+    {
+        return RIG_OK;
+    }
+
+    int pending_stream_id = priv->pending_drain_stream_id;
+    uint32_t pending_gen = priv->pending_drain_gen;
+    int closing = rig_is_closing(rig);
+    int64_t deadline_ms = netrigctl_reclaim_deadline_locked(rig, priv, closing);
+    int rprt_status = RIG_OK;
+    int ret = netrigctl_step_pending_drain_locked(rig, deadline_ms, 0,
+        &rprt_status);
+
+    if (ret == RIG_OK)
+    {
+        if (cache_status)
+        {
+            netrigctl_cache_reclaimed_drain(priv, pending_stream_id,
+                                            pending_gen, rprt_status);
+        }
+
+        return RIG_OK;
+    }
+
+    if (closing)
+    {
+        netrigctl_reset_pending_drain(priv);
+        priv->control_desync_err = ret;
+    }
+
+    rig_debug(RIG_DEBUG_WARN,
+              "%s: pending stream_drain reply not completed (%s)\n",
+              __func__, rigerror2(ret));
+    return ret;
+}
+
+static int netrigctl_raw_prepare(RIG *rig, const unsigned char *send,
+                                 int send_len)
+{
+    (void)send;
+    (void)send_len;
+    return netrigctl_reclaim_pending_drain_locked(rig, 1);
+}
+
+/*
+ * Coordinate rig_flush()/rig_flush_force() on the control socket with any
+ * pending stream_drain reply. Caller holds rig_lock(rig, 1).
+ * Returns non-zero to allow network_flush(rp), or 0 to suppress it while a
+ * drain reply is still in flight or the socket is desynchronized.
+ */
+static int netrigctl_network_flush_prepare(RIG *rig, hamlib_port_t *rp)
+{
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+
+    if (!priv || rp != RIGPORT(rig))
+    {
+        return 1;
+    }
+
+    if (priv->control_desync_err == RIG_OK
+            && priv->pending_drain_phase != NETRIGCTL_DRAIN_IDLE)
+    {
+        int pending_stream_id = priv->pending_drain_stream_id;
+        uint32_t pending_gen = priv->pending_drain_gen;
+        int rprt_status = RIG_OK;
+        int ret = netrigctl_step_pending_drain_locked(rig, rig_monotonic_ms(), 0,
+            &rprt_status);
+
+        if (ret == RIG_OK)
+        {
+            netrigctl_cache_reclaimed_drain(priv, pending_stream_id,
+                                            pending_gen, rprt_status);
+        }
+    }
+
+    return priv->control_desync_err == RIG_OK
+           && priv->pending_drain_phase == NETRIGCTL_DRAIN_IDLE;
+}
+
 /*
  * Helper function with protocol return code parsing
  */
@@ -158,6 +722,16 @@ static int netrigctl_transaction_internal(RIG *rig, char *cmd, int len,
     rig_debug(RIG_DEBUG_VERBOSE, "%s: called len=%d\n", __func__, len);
 
     rig_lock(rig, 1);
+
+    /* Consume any late stream_drain reply before flushing/writing a new CAT
+     * command so its RPRT cannot be mistaken for this command's reply. */
+    ret = netrigctl_reclaim_pending_drain_locked(rig, 1);
+
+    if (ret != RIG_OK)
+    {
+        rig_lock(rig, 0);
+        return ret;
+    }
 
     /* flush anything in the read buffer before command is sent */
     rig_flush(rp);
@@ -288,10 +862,14 @@ static int netrigctl_init(RIG *rig)
      */
     priv->vfo_curr = RIG_VFO_A;
     priv->rigctld_vfo_mode = 0;
+    netrigctl_reset_drain_state(priv);
 
     priv->model_caps = rig->caps;
     priv->caps = *rig->caps;
     rig->caps = &priv->caps;
+    RIGPORT(rig)->rig = rig;
+    rig_set_raw_hooks(rig, netrigctl_raw_prepare, NULL);
+    rig_set_network_flush_hook(rig, netrigctl_network_flush_prepare);
 
     return RIG_OK;
 }
@@ -299,6 +877,9 @@ static int netrigctl_init(RIG *rig)
 static int netrigctl_cleanup(RIG *rig)
 {
     struct netrigctl_priv_data *priv = STATE(rig)->priv;
+
+    rig_set_raw_hooks(rig, NULL, NULL);
+    rig_set_network_flush_hook(rig, NULL);
 
     if (priv)
     {
@@ -424,6 +1005,7 @@ static int netrigctl_open(RIG *rig)
     priv = (struct netrigctl_priv_data *)STATE(rig)->priv;
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
+    netrigctl_reset_drain_state(priv);
     /* Start from the model's caps: dump_state below takes out what the
      * server lacks, and a reopen must not keep what an earlier server
      * took out. */
@@ -1154,20 +1736,66 @@ static int netrigctl_open(RIG *rig)
 static int netrigctl_close(RIG *rig)
 {
     const struct rig_state *rs = STATE(rig);
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
     int ret;
     char buf[BUF_MAX];
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
+
+    /* The session caps described the connection being torn down. */
+    stream_set_session_caps(rig, NULL, 0);
+
+    rig_lock(rig, 1);
+
+    /* Do not block teardown waiting on an already stalled or desynchronized
+     * control socket, except for the remaining drain window when auto_power_off
+     * is requested. */
+    if (priv && (priv->control_desync_err != RIG_OK
+                 || priv->pending_drain_phase != NETRIGCTL_DRAIN_IDLE))
+    {
+        int skip_wire = (priv->control_desync_err != RIG_OK);
+        int skip_err = priv->control_desync_err;
+
+        if (!skip_wire)
+        {
+            int ignored_status = RIG_OK;
+            int64_t close_deadline = netrigctl_reclaim_deadline_locked(rig, priv, 1);
+            int step_ret = netrigctl_step_pending_drain_locked(rig,
+                close_deadline, 0,
+                &ignored_status);
+
+            if (step_ret != RIG_OK)
+            {
+                skip_wire = 1;
+                skip_err = step_ret;
+            }
+        }
+
+        if (skip_wire)
+        {
+            rig_debug(RIG_DEBUG_WARN,
+                      "%s: skipping %squit on %s control socket (%s)\n",
+                      __func__,
+                      (rs->auto_power_off && rs->comm_state)
+                      ? "auto_power_off and " : "",
+                      priv->control_desync_err != RIG_OK
+                      ? "desynchronized" : "stalled",
+                      rigerror2(skip_err));
+            netrigctl_reset_drain_state(priv);
+            rig_lock(rig, 0);
+            return RIG_OK;
+        }
+    }
 
     if (rs->auto_power_off && rs->comm_state)
     {
         rig_set_powerstat(rig, 0);
     }
 
-    /* The session caps described the connection being torn down. */
-    stream_set_session_caps(rig, NULL, 0);
-
     ret = netrigctl_transaction(rig, "q\n", 2, buf);
+    netrigctl_reset_drain_state(priv);
+    rig_lock(rig, 0);
 
     if (ret != RIG_OK)
     {
@@ -2386,9 +3014,19 @@ static int netrigctl_get_powerstat(RIG *rig, powerstat_t *status)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s called\n", __func__);
 
+    rig_lock(rig, 1);
+    ret = netrigctl_reclaim_pending_drain_locked(rig, 1);
+
+    if (ret != RIG_OK)
+    {
+        rig_lock(rig, 0);
+        return ret;
+    }
+
     SNPRINTF(cmd, sizeof(cmd), "\\get_powerstat\n");
 
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
+    rig_lock(rig, 0);
 
     if (ret > 0)
     {
@@ -3327,10 +3965,12 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
         return -RIG_EINVAL;
     }
 
+    rig_lock(rig, 1);
     ret = netrigctl_transaction(rig, cmd, len, buf);
 
     if (ret < 0)
     {
+        rig_lock(rig, 0);
         rig_debug(RIG_DEBUG_ERR, "%s: stream_open failed: %s\n",
                   __func__, rigerror(ret));
         return ret;
@@ -3352,6 +3992,7 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
 
             if (rprt != 0)
             {
+                rig_lock(rig, 0);
                 return rprt;
             }
 
@@ -3402,6 +4043,19 @@ static int netrigctl_stream_open(RIG *rig, struct rig_stream *stream)
         }
     }
     while (1);
+
+    {
+        struct netrigctl_priv_data *priv =
+            (struct netrigctl_priv_data *)STATE(rig)->priv;
+
+        if (priv && stream_id >= 0 && priv->reclaimed_drain_valid
+                && priv->reclaimed_drain_stream_id == stream_id)
+        {
+            netrigctl_clear_reclaimed_drain(priv);
+        }
+    }
+
+    rig_lock(rig, 0);
 
     if (stream_id < 0 || udp_port <= 0 || udp_port > 65535)
     {
@@ -3525,6 +4179,8 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
     int ret;
     char cmd[CMD_MAX];
     char buf[BUF_MAX];
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
     struct rig_stream_net_session *sess;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: called\n", __func__);
@@ -3541,6 +4197,14 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
     {
         rig_stream_net_wake_rx(sess);
         pthread_join(sess->rx_thread, NULL);
+    }
+
+    rig_lock(rig, 1);
+
+    if (priv && priv->reclaimed_drain_valid
+            && priv->reclaimed_drain_stream_id == sess->remote_stream_id)
+    {
+        netrigctl_clear_reclaimed_drain(priv);
     }
 
     /* Streaming commands require '+' ext_resp prefix. */
@@ -3561,6 +4225,14 @@ static int netrigctl_stream_close(RIG *rig, struct rig_stream *stream)
                   ? parse_rprt_status(buf) : -RIG_EPROTO;
         }
     }
+
+    if (priv && priv->reclaimed_drain_valid
+            && priv->reclaimed_drain_stream_id == sess->remote_stream_id)
+    {
+        netrigctl_clear_reclaimed_drain(priv);
+    }
+
+    rig_lock(rig, 0);
 
     if (ret < 0)
     {
@@ -3601,6 +4273,8 @@ static int netrigctl_stream_write(RIG *rig, struct rig_stream *stream,
                                            info);
 
         if (ret < 0) { return -RIG_EIO; }
+
+        __atomic_add_fetch(&sess->tx_write_gen, 1, __ATOMIC_RELEASE);
 
         if (bytes_written) { *bytes_written = (size_t)ret; }
 
@@ -3644,6 +4318,8 @@ static int netrigctl_stream_write(RIG *rig, struct rig_stream *stream,
             {
                 return -RIG_EIO;
             }
+
+            __atomic_add_fetch(&sess->tx_write_gen, 1, __ATOMIC_RELEASE);
         }
 
         if (bytes_written)
@@ -3692,6 +4368,11 @@ static int netrigctl_stream_write(RIG *rig, struct rig_stream *stream,
         sent += n;
     }
 
+    if (sent > 0)
+    {
+        __atomic_add_fetch(&sess->tx_write_gen, 1, __ATOMIC_RELEASE);
+    }
+
     if (bytes_written)
     {
         *bytes_written = sent;
@@ -3717,6 +4398,7 @@ static int netrigctl_stream_simple_cmd(RIG *rig, struct rig_stream *stream,
         return -RIG_EINVAL;
     }
 
+    rig_lock(rig, 1);
     SNPRINTF(cmd, sizeof(cmd), "+\\%s %d\n", cmd_name, sess->remote_stream_id);
     ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
 
@@ -3737,6 +4419,7 @@ static int netrigctl_stream_simple_cmd(RIG *rig, struct rig_stream *stream,
         }
     }
 
+    rig_lock(rig, 0);
     return ret;
 }
 
@@ -3755,12 +4438,158 @@ static int netrigctl_stream_resume(RIG *rig, struct rig_stream *stream)
 
 /* TX bypasses the local ring buffer (stream_write sends directly over UDP), so
  * the frontend's default flush would never drain the remote radio's TX FIFO.
- * Forward the flush so the daemon drains the real backend stream. */
+ * Forward the flush while bounding the wait to timeout_ms and tracking any
+ * unfinished reply so retries reuse it and later CAT commands cannot misread
+ * a late RPRT status. */
 static int netrigctl_stream_drain(RIG *rig, struct rig_stream *stream,
                                   int timeout_ms)
 {
-    (void)timeout_ms;  /* the daemon applies its own flush timeout */
-    return netrigctl_stream_simple_cmd(rig, stream, "stream_drain");
+    struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+    hamlib_port_t *rp = RIGPORT(rig);
+    struct rig_stream_net_session *sess;
+    int64_t deadline_ms;
+    uint32_t current_gen;
+    int ret;
+    int rprt_status = RIG_OK;
+
+    if (!priv || !stream || !stream->backend_priv)
+    {
+        return -RIG_EINVAL;
+    }
+
+    sess = (struct rig_stream_net_session *)stream->backend_priv;
+    int budget_ms = timeout_ms < 0
+                    ? (rp->timeout > 0 ? rp->timeout : 10000)
+                    : timeout_ms;
+    deadline_ms = rig_monotonic_ms() + budget_ms;
+
+    ret = rig_lock_until(rig, deadline_ms);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    if (rig_is_closing(rig))
+    {
+        rig_lock(rig, 0);
+        return -RIG_ENAVAIL;
+    }
+
+    if (priv->control_desync_err != RIG_OK)
+    {
+        ret = priv->control_desync_err;
+        rig_lock(rig, 0);
+        return ret;
+    }
+
+    current_gen = __atomic_load_n(&sess->tx_write_gen, __ATOMIC_ACQUIRE);
+
+    /* If an interleaved CAT command or another stream's drain reclaimed our
+     * in-flight drain reply and no newer writes happened since, return that
+     * cached terminal result directly without disturbing any other stream's
+     * pending drain. */
+    if (priv->reclaimed_drain_valid
+            && priv->reclaimed_drain_stream_id == sess->remote_stream_id
+            && priv->reclaimed_drain_gen == current_gen)
+    {
+        rprt_status = priv->reclaimed_drain_status;
+        netrigctl_clear_reclaimed_drain(priv);
+        rig_lock(rig, 0);
+        return rprt_status;
+    }
+
+    /* Finish any prior drain for a different stream or an older write
+     * generation before issuing a new \stream_drain command. */
+    if (priv->pending_drain_phase != NETRIGCTL_DRAIN_IDLE
+            && (priv->pending_drain_stream_id != sess->remote_stream_id
+                || priv->pending_drain_gen != current_gen))
+    {
+        int stale_stream_id = priv->pending_drain_stream_id;
+        uint32_t stale_gen = priv->pending_drain_gen;
+        int stale_status = RIG_OK;
+
+        ret = netrigctl_step_pending_drain_locked(rig, deadline_ms, 1,
+            &stale_status);
+
+        if (ret != RIG_OK)
+        {
+            rig_lock(rig, 0);
+            return ret;
+        }
+
+        if (stale_stream_id != sess->remote_stream_id)
+        {
+            netrigctl_cache_reclaimed_drain(priv, stale_stream_id,
+                                            stale_gen, stale_status);
+        }
+    }
+
+    /* Reuse an already in-flight drain for this stream and write generation
+     * instead of pipelining duplicate \stream_drain commands across short
+     * timeout slices. If that earlier drain finished with a stale
+     * -RIG_ETIMEOUT and budget remains, discard it and issue a fresh drain. */
+    if (priv->pending_drain_phase != NETRIGCTL_DRAIN_IDLE)
+    {
+        ret = netrigctl_step_pending_drain_locked(rig, deadline_ms, 1,
+            &rprt_status);
+
+        if (ret != RIG_OK || rprt_status != -RIG_ETIMEOUT
+                || rig_monotonic_ms() >= deadline_ms)
+        {
+            rig_lock(rig, 0);
+            return ret == RIG_OK ? rprt_status : ret;
+        }
+    }
+
+    if (timeout_ms != 0 && rig_monotonic_ms() >= deadline_ms)
+    {
+        rig_lock(rig, 0);
+        return -RIG_ETIMEOUT;
+    }
+
+    {
+        char cmd[CMD_MAX];
+        int len = snprintf(cmd, sizeof(cmd), "+\\stream_drain %d\n",
+                           sess->remote_stream_id);
+
+        if (len < 0 || (size_t)len >= sizeof(cmd))
+        {
+            rig_lock(rig, 0);
+            return -RIG_EINVAL;
+        }
+
+        if (priv->reclaimed_drain_valid
+                && priv->reclaimed_drain_stream_id == sess->remote_stream_id)
+        {
+            netrigctl_clear_reclaimed_drain(priv);
+        }
+
+        ret = netrigctl_send_drain_locked(rig, rp->fd, cmd, len, deadline_ms);
+
+        if (ret != RIG_OK)
+        {
+            if (ret != -RIG_ETIMEOUT && ret != -RIG_ENAVAIL)
+            {
+                priv->control_desync_err = ret;
+            }
+
+            rig_lock(rig, 0);
+            return ret;
+        }
+
+        priv->pending_drain_phase = NETRIGCTL_DRAIN_WAIT_FIRST;
+        priv->pending_drain_stream_id = sess->remote_stream_id;
+        priv->pending_drain_gen = current_gen;
+        priv->pending_drain_len = 0;
+        priv->pending_drain_skipped = 0;
+        priv->pending_drain_sent_ms = rig_monotonic_ms();
+    }
+
+    ret = netrigctl_step_pending_drain_locked(rig, deadline_ms, 1, &rprt_status);
+    rig_lock(rig, 0);
+    return ret == RIG_OK ? rprt_status : ret;
 }
 
 

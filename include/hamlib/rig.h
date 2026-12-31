@@ -3839,9 +3839,10 @@ rig_stream_write(RIG *rig,
  *
  * For local resampler and default ring drains, a positive timeout bounds
  * the wait in milliseconds, zero polls, and a negative value waits
- * indefinitely. With netrigctl, the daemon applies its own timeout and
- * drains the backend while keeping the segment open for incoming UDP audio.
- * Completion need not include radio playout.
+ * indefinitely. With netrigctl, \a timeout_ms bounds the client wait (zero
+ * polls and a negative value falls back to the port timeout), while the
+ * daemon still applies its own backend flush timeout and keeps the segment
+ * open for incoming UDP audio. Completion need not include radio playout.
  *
  * \return RIG_OK when drained, -RIG_ETIMEOUT if still pending, -RIG_ENAVAIL
  *         when closing, -RIG_EIO on a failed stream, or -RIG_EINVAL on bad args.

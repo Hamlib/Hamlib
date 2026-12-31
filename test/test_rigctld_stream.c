@@ -29,6 +29,7 @@
 #include "acutest.h"
 #include "test_debug.h"
 #include <hamlib/port.h>
+#include <hamlib/rig_state.h>
 /* Socket headers come from stream_proto.h (via rigctld_stream.h), which picks
  * the right set for the host; do not include them directly. */
 #include "../tests/rigctld_stream.h"
@@ -3534,13 +3535,12 @@ static const char *drain_replies[] =
     "stream_drain: 6\nRPRT -5\n",
     "stream_drain: 6\nRPRT 0\n",
     "stream_drain: 6\nRPRT -6\n",
-    "stream_drain: 6\ninvalid status\n",
-    "RPRT 0\n",
-    "RPRT -5\n",
+    "stream_drain: currVFO:6\nRPRT 0\n",
+    "stream_drain: 6\nremaining: 0\nRPRT 0\n",
     "stream_drain: 6\nRPRT \n",
-    "RPRT \t \r\n",
-    "RPRT 0 \t\r\n",
-    "stream_drain: 6\n"
+    "stream_drain: 6\nRPRT \t \r\n",
+    "stream_drain: 6\nRPRT 0 \t\r\n",
+    "stream_drain: 6\ninvalid status\n"
 };
 
 static void *serve_drain_replies(void *arg)
@@ -3618,9 +3618,9 @@ void test_net_stream_drain_status(void)
     TEST_ASSERT(pthread_create(&server, NULL, serve_drain_replies, &fixture) == 0);
     const int expected[] =
     {
-        -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, -RIG_EPROTO,
-        RIG_OK, -RIG_ETIMEOUT, -RIG_EPROTO, -RIG_EPROTO,
-        RIG_OK, -RIG_ETIMEOUT
+        -RIG_ETIMEOUT, RIG_OK, -RIG_EIO, RIG_OK,
+        RIG_OK, -RIG_EPROTO, -RIG_EPROTO, RIG_OK,
+        -RIG_ETIMEOUT
     };
 
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
@@ -3637,6 +3637,2096 @@ void test_net_stream_drain_status(void)
     socket_close(RIGPORT(rig)->fd);
     socket_close(fixture.peer);
     RIGPORT(rig)->fd = -1;
+    rig_cleanup(rig);
+}
+
+static int64_t drain_test_now_ms(void)
+{
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static void drain_test_sleep_ms(int ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((useconds_t)ms * 1000);
+#endif
+}
+
+static int send_all_text(int peer, const char *text)
+{
+    size_t sent = 0;
+    size_t length = strlen(text);
+
+    while (sent < length)
+    {
+        int count = send(peer, text + sent, (int)(length - sent), 0);
+
+        if (count <= 0)
+        {
+            return -1;
+        }
+
+        sent += (size_t)count;
+    }
+
+    return 0;
+}
+
+struct drain_gate
+{
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int stage;
+};
+
+static void drain_gate_init(struct drain_gate *gate)
+{
+    TEST_ASSERT(pthread_mutex_init(&gate->lock, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&gate->cond, NULL) == 0);
+    gate->stage = 0;
+}
+
+static void drain_gate_destroy(struct drain_gate *gate)
+{
+    pthread_cond_destroy(&gate->cond);
+    pthread_mutex_destroy(&gate->lock);
+}
+
+static void drain_gate_advance(struct drain_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->lock);
+
+    if (gate->stage < stage)
+    {
+        gate->stage = stage;
+    }
+
+    pthread_cond_broadcast(&gate->cond);
+    pthread_mutex_unlock(&gate->lock);
+}
+
+static void drain_gate_wait(struct drain_gate *gate, int stage)
+{
+    pthread_mutex_lock(&gate->lock);
+
+    while (gate->stage < stage)
+    {
+        pthread_cond_wait(&gate->cond, &gate->lock);
+    }
+
+    pthread_mutex_unlock(&gate->lock);
+}
+
+static int drain_gate_wait_with_watchdog(struct drain_gate *gate, int stage)
+{
+    struct timespec watchdog;
+    clock_gettime(CLOCK_REALTIME, &watchdog);
+    watchdog.tv_sec += 2;
+    pthread_mutex_lock(&gate->lock);
+    int ret = 0;
+
+    while (gate->stage < stage && ret == 0)
+    {
+        ret = pthread_cond_timedwait(&gate->cond, &gate->lock, &watchdog);
+    }
+
+    int reached = gate->stage >= stage;
+    pthread_mutex_unlock(&gate->lock);
+    return reached;
+}
+
+/* Balance network_close()'s WSACleanup() on MinGW when a test injects a raw
+ * socket into RIGPORT(rig)->fd without going through network_open(). */
+static void balance_winsock_for_public_close(void)
+{
+#ifdef __MINGW32__
+    WSADATA wsadata;
+    TEST_ASSERT(WSAStartup(MAKEWORD(1, 1), &wsadata) == 0);
+#endif
+}
+
+static int wait_socket_readable(int fd, int timeout_ms)
+{
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    return select(fd + 1, &readable, NULL, NULL, &tv) == 1;
+}
+
+static struct rig_stream *attach_test_tx_stream(RIG *rig, int remote_stream_id)
+{
+    struct rig_stream_state *ss = NULL;
+    TEST_ASSERT(rig_stream_state_init(&ss) == 0);
+    STATE(rig)->stream_state = ss;
+    struct rig_stream *stream = calloc(1, sizeof(*stream));
+    struct rig_stream_net_session *session = calloc(1, sizeof(*session));
+    TEST_ASSERT(stream != NULL && session != NULL);
+    TEST_ASSERT(stream_ringbuf_init(&stream->ringbuf, 1024) == 0);
+    TEST_ASSERT(pthread_cond_init(&stream->write_event_available, NULL) == 0);
+    TEST_ASSERT(pthread_cond_init(&stream->quiesced, NULL) == 0);
+    stream->rig = rig;
+    stream->active = 1;
+    stream->type = RIG_STREAM_TYPE_AUDIO_TX;
+    session->udp_sock = -1;
+    session->remote_stream_id = remote_stream_id;
+    stream->backend_priv = session;
+    ss->streams[RIG_STREAM_TYPE_AUDIO_TX][0] = stream;
+    return stream;
+}
+
+struct drain_stall_fixture
+{
+    int peer;
+    int send_echo;
+    int failed;
+    int saw_extra_data;
+};
+
+static void *serve_stalled_drain(void *arg)
+{
+    struct drain_stall_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->send_echo && send_all_text(fixture->peer, "stream_drain: 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Hold the connection open until the client closes; any bytes arriving
+     * indicate the client wrote onto a desynchronized socket. */
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_extra_data = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_bounded_timeout(void)
+{
+    for (int send_echo = 0; send_echo <= 1; ++send_echo)
+    {
+        struct drain_stall_fixture fixture = { .send_echo = send_echo };
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 5000;
+        RIGPORT(rig)->write_delay = send_echo ? 40 : 0;
+        RIGPORT(rig)->post_write_delay = send_echo ? 0 : 600;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_stalled_drain,
+                                   &fixture) == 0);
+
+        int64_t start_ms = drain_test_now_ms();
+        int result = rig->caps->stream_drain(rig, &stream, 40);
+        int64_t elapsed_ms = drain_test_now_ms() - start_ms;
+
+        TEST_CHECK(result == -RIG_ETIMEOUT);
+        TEST_MSG("send_echo=%d returned %d, expected -RIG_ETIMEOUT",
+                 send_echo, result);
+        TEST_CHECK(elapsed_ms < 500);
+        TEST_MSG("send_echo=%d took %lld ms (40 ms budget with port pacing)",
+                 send_echo, (long long)elapsed_ms);
+
+        socket_close(RIGPORT(rig)->fd);
+        RIGPORT(rig)->fd = -1;
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        TEST_CHECK(!fixture.saw_extra_data);
+        socket_close(fixture.peer);
+        rig_cleanup(rig);
+    }
+}
+
+struct drain_retry_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int failed;
+    int duplicate_command;
+};
+
+static void *serve_chunked_drain_reply(void *arg)
+{
+    struct drain_retry_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_dr") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 2);
+
+    if (send_all_text(fixture->peer, "ain: 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 3);
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Confirm the client did not pipeline a second \stream_drain command. */
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->duplicate_command = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_retry_reuses_inflight(void)
+{
+    struct drain_retry_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 5000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_chunked_drain_reply,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+
+    drain_gate_advance(&fixture.gate, 1);
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+
+    drain_gate_advance(&fixture.gate, 2);
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+
+    drain_gate_advance(&fixture.gate, 3);
+    int result = rig->caps->stream_drain(rig, &stream, 500);
+    TEST_CHECK(result == RIG_OK);
+    TEST_MSG("final drain returned %d, expected RIG_OK", result);
+
+    drain_gate_advance(&fixture.gate, 99);
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.duplicate_command);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_late_cat_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int send_echo_early;
+    const char *late_drain_tail;
+    const char *ptt_reply;
+    const char *freq_reply;
+    int failed;
+};
+
+static void *serve_late_drain_then_cat(void *arg)
+{
+    struct drain_late_cat_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->send_echo_early &&
+            send_all_text(fixture->peer, "stream_drain: 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Hold the rest of the reply until the client's 20 ms drain times out. */
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, fixture->late_drain_tail) != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, fixture->ptt_reply) != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "f\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, fixture->freq_reply) != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_late_rprt_isolated_from_cat(void)
+{
+    /* Case 1: drain echoes early, sends late RPRT 0 after timeout; PTT-off
+     * returns distinct RPRT -6 so any misread of late RPRT 0 fails.
+     * Case 2: drain withholds the full reply until after timeout and returns
+     * RPRT -5; PTT-off returns RPRT 0 and must not inherit the stale -5. */
+    static const struct
+    {
+        int send_echo_early;
+        const char *late_drain_tail;
+        const char *ptt_reply;
+        int expected_ptt;
+    } cases[] =
+    {
+        { 1, "RPRT 0\n",                 "RPRT -6\n", -RIG_EIO },
+        { 0, "stream_drain: 6\nRPRT -5\n", "RPRT 0\n",  RIG_OK },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        struct drain_late_cat_fixture fixture =
+        {
+            .send_echo_early = cases[i].send_echo_early,
+            .late_drain_tail = cases[i].late_drain_tail,
+            .ptt_reply = cases[i].ptt_reply,
+            .freq_reply = "14074000\n",
+        };
+        drain_gate_init(&fixture.gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_late_drain_then_cat,
+                                   &fixture) == 0);
+
+        int drain_ret = rig->caps->stream_drain(rig, &stream, 20);
+        TEST_CHECK(drain_ret == -RIG_ETIMEOUT);
+        TEST_MSG("case %zu: drain returned %d, expected -RIG_ETIMEOUT",
+                 i, drain_ret);
+
+        drain_gate_advance(&fixture.gate, 1);
+
+        int ptt_ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+        TEST_CHECK(ptt_ret == cases[i].expected_ptt);
+        TEST_MSG("case %zu: set_ptt returned %d, expected %d",
+                 i, ptt_ret, cases[i].expected_ptt);
+
+        freq_t freq = 0;
+        int freq_ret = rig->caps->get_freq(rig, RIG_VFO_A, &freq);
+        TEST_CHECK(freq_ret == RIG_OK);
+        TEST_CHECK(freq == 14074000.0);
+        TEST_MSG("case %zu: get_freq returned %d freq=%.0f",
+                 i, freq_ret, freq);
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        drain_gate_destroy(&fixture.gate);
+        rig_cleanup(rig);
+    }
+}
+
+void test_net_stream_drain_stalled_cat_and_fast_close(void)
+{
+    struct drain_stall_fixture fixture = { .send_echo = 1 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 150;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_stalled_drain,
+                               &fixture) == 0);
+
+    int drain_ret = rig->caps->stream_drain(rig, &stream, 20);
+    TEST_CHECK(drain_ret == -RIG_ETIMEOUT);
+
+    /* First CAT command waits up to the drain-anchored 1500 ms reclaim window
+     * and refuses to write onto the still-pending drain. */
+    int64_t ptt_start = drain_test_now_ms();
+    int ptt_ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+    int64_t ptt_elapsed = drain_test_now_ms() - ptt_start;
+    TEST_CHECK(ptt_ret == -RIG_ETIMEOUT);
+    TEST_CHECK(ptt_elapsed >= 1300 && ptt_elapsed < 2200);
+    TEST_MSG("stalled set_ptt returned %d in %lld ms",
+             ptt_ret, (long long)ptt_elapsed);
+
+    /* A subsequent stalled CAT command pays only the short post-window probe
+     * (min(rp->timeout, 250 ms)), not another 1500 ms wait. */
+    freq_t freq = 0;
+    int64_t freq_start = drain_test_now_ms();
+    int freq_ret = rig->caps->get_freq(rig, RIG_VFO_A, &freq);
+    int64_t freq_elapsed = drain_test_now_ms() - freq_start;
+    TEST_CHECK(freq_ret == -RIG_ETIMEOUT);
+    TEST_CHECK(freq_elapsed < 500);
+    TEST_MSG("second stalled get_freq returned %d in %lld ms",
+             freq_ret, (long long)freq_elapsed);
+
+    /* Closing a rig with a stalled drain must not hang waiting on "q\n". */
+    int64_t close_start = drain_test_now_ms();
+    int close_ret = rig->caps->rig_close(rig);
+    int64_t close_elapsed = drain_test_now_ms() - close_start;
+    TEST_CHECK(close_ret == RIG_OK);
+    TEST_CHECK(close_elapsed < 100);
+    TEST_MSG("rig_close returned %d in %lld ms",
+             close_ret, (long long)close_elapsed);
+
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_extra_data);
+    TEST_MSG("client wrote bytes onto a desynchronized socket");
+    socket_close(fixture.peer);
+    rig_cleanup(rig);
+}
+
+struct drain_new_write_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int failed;
+    int drain_count;
+};
+
+static void *serve_stale_then_fresh_drain(void *arg)
+{
+    struct drain_new_write_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->drain_count++;
+    drain_gate_wait(&fixture->gate, 1);
+
+    /* Finish the first (now-stale) drain with RPRT 0. */
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Expect a second drain command for the newer write generation. */
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->drain_count++;
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT -6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_new_write_invalidates_stale_drain(void)
+{
+    struct drain_new_write_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 1000;
+
+    int udp_sink = socket(AF_INET, SOCK_DGRAM, 0);
+    TEST_ASSERT(udp_sink >= 0);
+    struct sockaddr_in udp_addr = { 0 };
+    socklen_t udp_len = sizeof(udp_addr);
+    udp_addr.sin_family = AF_INET;
+    udp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_ASSERT(bind(udp_sink, (struct sockaddr *)&udp_addr,
+                     sizeof(udp_addr)) == 0);
+    TEST_ASSERT(getsockname(udp_sink, (struct sockaddr *)&udp_addr,
+                            &udp_len) == 0);
+
+    struct rig_stream_net_session session = { 0 };
+    session.remote_stream_id = 6;
+    session.udp_sock = -1;
+    session.format_id = stream_format_to_id(RIG_STREAM_FORMAT_PCM_S16);
+    session.sample_size = 2;
+    TEST_ASSERT(rig_stream_net_udp_connect(&session, "127.0.0.1",
+                                           ntohs(udp_addr.sin_port)) == 0);
+
+    struct rig_stream stream = { 0 };
+    stream.type = RIG_STREAM_TYPE_AUDIO_TX;
+    stream.config.sample_rate = 48000;
+    stream.config.format = RIG_STREAM_FORMAT_PCM_S16;
+    stream.config.channels = 1;
+    stream.frame_bytes = 2;
+    stream.max_payload = RIG_STREAM_MAX_PAYLOAD_DEFAULT;
+    stream.backend_priv = &session;
+
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_stale_then_fresh_drain,
+                               &fixture) == 0);
+
+    /* First drain times out before server replies. */
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+
+    /* A newer write advances tx_write_gen, invalidating the in-flight drain. */
+    int16_t pcm[16] = { 0 };
+    size_t written = 0;
+    TEST_CHECK(rig->caps->stream_write(rig, &stream, pcm, sizeof(pcm),
+                                       &written, 0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(pcm));
+
+    drain_gate_advance(&fixture.gate, 1);
+
+    /* Next drain must reclaim the old RPRT 0 and wait for the fresh RPRT -6. */
+    int second_ret = rig->caps->stream_drain(rig, &stream, 500);
+    TEST_CHECK(second_ret == -RIG_EIO);
+    TEST_MSG("second drain returned %d, expected -RIG_EIO from fresh drain",
+             second_ret);
+
+    drain_gate_advance(&fixture.gate, 99);
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(fixture.drain_count == 2);
+    socket_close(session.udp_sock);
+    socket_close(udp_sink);
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_cached_reclaim_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int failed;
+    int saw_second_drain;
+};
+
+static void *serve_late_drain_cat_no_dup(void *arg)
+{
+    struct drain_cached_reclaim_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT -6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Client should return the cached reclaimed status without issuing another
+     * \stream_drain command before closing. */
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_second_drain = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_reclaimed_result_cached(void)
+{
+    struct drain_cached_reclaim_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 1000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_late_drain_cat_no_dup,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+    drain_gate_advance(&fixture.gate, 1);
+    TEST_CHECK(rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF) == RIG_OK);
+
+    /* Calling stream_drain again with no new writes returns the cached -RIG_EIO
+     * from the reclaimed reply instead of sending a duplicate \stream_drain. */
+    int cached_ret = rig->caps->stream_drain(rig, &stream, 50);
+    TEST_CHECK(cached_ret == -RIG_EIO);
+    TEST_MSG("cached drain returned %d, expected -RIG_EIO", cached_ret);
+
+    drain_gate_advance(&fixture.gate, 99);
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_second_drain);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_raw_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int failed;
+};
+
+static void *serve_late_drain_then_raw(void *arg)
+{
+    struct drain_raw_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "f\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "14074000\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_raw_reclaims_pending(void)
+{
+    struct drain_raw_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->rig = rig;
+    RIGPORT(rig)->timeout = 1000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_late_drain_then_raw,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+    drain_gate_advance(&fixture.gate, 1);
+
+    unsigned char reply[64] = { 0 };
+    unsigned char term = '\n';
+    int n = rig_send_raw(rig, (const unsigned char *)"f\n", 2,
+                         reply, (int)sizeof(reply) - 1, &term);
+    TEST_CHECK(n > 0);
+    TEST_CHECK(strcmp((char *)reply, "14074000\n") == 0);
+    TEST_MSG("rig_send_raw returned %d reply='%s'", n, (char *)reply);
+
+    drain_gate_advance(&fixture.gate, 99);
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+enum drain_desync_mode
+{
+    DRAIN_DESYNC_OVERLONG_LINE = 0,
+    DRAIN_DESYNC_TOO_MANY_BEFORE_ECHO = 1,
+    DRAIN_DESYNC_TOO_MANY_AFTER_ECHO = 2,
+};
+
+struct drain_desync_fixture
+{
+    int peer;
+    enum drain_desync_mode mode;
+    int failed;
+    int saw_extra_data;
+};
+
+static void *serve_framing_desync(void *arg)
+{
+    struct drain_desync_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->mode == DRAIN_DESYNC_OVERLONG_LINE)
+    {
+        char overlong[1040];
+        memset(overlong, 'x', sizeof(overlong) - 1);
+        overlong[sizeof(overlong) - 1] = '\0';
+
+        if (send_all_text(fixture->peer, overlong) != 0 ||
+                send_all_text(fixture->peer, "\nRPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+    else if (fixture->mode == DRAIN_DESYNC_TOO_MANY_BEFORE_ECHO)
+    {
+        for (int i = 0; i < 65; ++i)
+        {
+            if (send_all_text(fixture->peer, "14074000\n") != 0)
+            {
+                fixture->failed = 1;
+                return NULL;
+            }
+        }
+
+        if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+    else
+    {
+        if (send_all_text(fixture->peer, "stream_drain: 6\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        for (int i = 0; i < 65; ++i)
+        {
+            if (send_all_text(fixture->peer, "noise_line\n") != 0)
+            {
+                fixture->failed = 1;
+                return NULL;
+            }
+        }
+
+        if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_extra_data = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_framing_desync_blocks_reuse(void)
+{
+    static const enum drain_desync_mode modes[] =
+    {
+        DRAIN_DESYNC_OVERLONG_LINE,
+        DRAIN_DESYNC_TOO_MANY_BEFORE_ECHO,
+        DRAIN_DESYNC_TOO_MANY_AFTER_ECHO,
+    };
+
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
+    {
+        struct drain_desync_fixture fixture = { .mode = modes[i] };
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 500;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_framing_desync,
+                                   &fixture) == 0);
+
+        int drain_ret = rig->caps->stream_drain(rig, &stream, 200);
+        TEST_CHECK(drain_ret == -RIG_EPROTO);
+        TEST_MSG("mode %zu: drain returned %d, expected -RIG_EPROTO",
+                 i, drain_ret);
+
+        /* Subsequent CAT command must fail immediately without writing onto
+         * the desynchronized control socket. */
+        int ptt_ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+        TEST_CHECK(ptt_ret == -RIG_EPROTO);
+        TEST_MSG("mode %zu: set_ptt returned %d, expected -RIG_EPROTO",
+                 i, ptt_ret);
+
+        socket_close(RIGPORT(rig)->fd);
+        RIGPORT(rig)->fd = -1;
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        TEST_CHECK(!fixture.saw_extra_data);
+        socket_close(fixture.peer);
+        rig_cleanup(rig);
+    }
+}
+
+void test_net_stream_drain_public_close_and_reclaim_errors(void)
+{
+    struct drain_stall_fixture fixture = { .send_echo = 1 };
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 40;
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->auto_power_off = 1;
+
+    /* Register an active TX stream in rig->state.stream_state so public
+     * rig_close() exercises rig_stream_state_cleanup() -> netrigctl_stream_close()
+     * before netrigctl_close(). */
+    struct rig_stream *stream = attach_test_tx_stream(rig, 6);
+
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_stalled_drain,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, stream, 20) == -RIG_ETIMEOUT);
+
+    /* Reclaim failures must propagate instead of being swallowed or reading
+     * uninitialized buffers. */
+    powerstat_t power = RIG_POWER_ON;
+    TEST_CHECK(rig->caps->get_powerstat(rig, &power) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig->caps->set_vfo_opt(rig, 1) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig->caps->set_lock_mode(rig, 1) == -RIG_ETIMEOUT);
+    int lock = 0;
+    TEST_CHECK(rig->caps->get_lock_mode(rig, &lock) == -RIG_ETIMEOUT);
+    freq_t freq = 0;
+    TEST_CHECK(rig->caps->get_freq(rig, RIG_VFO_A, &freq) == -RIG_ETIMEOUT);
+    /* rig_set_mode() must not treat a failed rig_get_lock_mode() as locked
+     * and return a false RIG_OK. */
+    TEST_CHECK(rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_USB, 2400)
+               == -RIG_ETIMEOUT);
+
+    /* Once the 1500 ms drain window has elapsed, public rig_close() must finish
+     * fast even with auto_power_off=1 and a large port timeout. */
+    RIGPORT(rig)->timeout = 1000;
+    balance_winsock_for_public_close();
+    int64_t close_start = drain_test_now_ms();
+    int close_ret = rig_close(rig);
+    int64_t close_elapsed = drain_test_now_ms() - close_start;
+    TEST_CHECK(close_ret == RIG_OK);
+    TEST_CHECK(close_elapsed < 150);
+    TEST_MSG("public rig_close returned %d in %lld ms",
+             close_ret, (long long)close_elapsed);
+
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_extra_data);
+    TEST_MSG("public rig_close wrote bytes onto a desynchronized socket");
+    socket_close(fixture.peer);
+    rig_cleanup(rig);
+}
+
+struct drain_resync_fixture
+{
+    int peer;
+    int case_id;
+    int failed;
+};
+
+static void *serve_resync_cases(void *arg)
+{
+    struct drain_resync_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->case_id == 0)
+    {
+        /* Twelve stale poll replies arrive before the drain echo. */
+        for (int i = 0; i < 12; ++i)
+        {
+            if (send_all_text(fixture->peer, "14074000\n") != 0)
+            {
+                fixture->failed = 1;
+                return NULL;
+            }
+        }
+
+        if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+    else if (fixture->case_id == 1)
+    {
+        /* Late bare RPRT 0 before the echo must be skipped; real drain fails. */
+        if (send_all_text(fixture->peer,
+                          "RPRT 0\nstream_drain: 6\nRPRT -6\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+    else
+    {
+        /* Stray line after the echo must not leave RPRT 0 unread for PTT-off. */
+        if (send_all_text(fixture->peer,
+                          "stream_drain: 6\nstray_line\nRPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    const char *ptt_reply = (fixture->case_id == 2) ? "RPRT -9\n" : "RPRT 0\n";
+
+    if (send_all_text(fixture->peer, ptt_reply) != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_resyncs_past_stray_and_late_rprt(void)
+{
+    static const struct
+    {
+        int expected_drain;
+        int expected_ptt;
+    } cases[] =
+    {
+        { RIG_OK,    RIG_OK },
+        { -RIG_EIO,  RIG_OK },
+        { RIG_OK,    -RIG_ERJCTED },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        struct drain_resync_fixture fixture = { .case_id = (int)i };
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_resync_cases,
+                                   &fixture) == 0);
+
+        int drain_ret = rig->caps->stream_drain(rig, &stream, 500);
+        TEST_CHECK(drain_ret == cases[i].expected_drain);
+        TEST_MSG("case %zu: drain returned %d, expected %d",
+                 i, drain_ret, cases[i].expected_drain);
+
+        int ptt_ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+        TEST_CHECK(ptt_ret == cases[i].expected_ptt);
+        TEST_MSG("case %zu: set_ptt returned %d, expected %d",
+                 i, ptt_ret, cases[i].expected_ptt);
+
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        rig_cleanup(rig);
+    }
+}
+
+struct drain_short_timeout_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int test_stream_close;
+    int failed;
+};
+
+static void *serve_slow_daemon_drain_then_cmd(void *arg)
+{
+    struct drain_short_timeout_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+    /* Simulate rigctld's ~1000 ms drain cap plus modest jitter. */
+    drain_test_sleep_ms(1050);
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->test_stream_close)
+    {
+        if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+                strcmp(command, "+\\stream_close 6\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        if (send_all_text(fixture->peer, "stream_close: 6\nRPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+    else
+    {
+        if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+                strcmp(command, "T 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_short_timeout_reclaims_full_daemon_drain(void)
+{
+    for (int test_close = 0; test_close <= 1; ++test_close)
+    {
+        struct drain_short_timeout_fixture fixture =
+        {
+            .test_stream_close = test_close,
+        };
+        drain_gate_init(&fixture.gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 300;
+        RIGPORT(rig)->timeout_retry = 0;
+
+        struct rig_stream stream = { 0 };
+        struct rig_stream_net_session *session = calloc(1, sizeof(*session));
+        TEST_ASSERT(session != NULL);
+        session->udp_sock = -1;
+        session->remote_stream_id = 6;
+        stream.backend_priv = session;
+
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL,
+                                   serve_slow_daemon_drain_then_cmd,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+        drain_gate_advance(&fixture.gate, 1);
+
+        if (test_close)
+        {
+            int ret = rig->caps->stream_close(rig, &stream);
+            TEST_CHECK(ret == RIG_OK);
+            TEST_MSG("stream_close returned %d with timeout=300", ret);
+            session = NULL;
+        }
+        else
+        {
+            int ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+            TEST_CHECK(ret == RIG_OK);
+            TEST_MSG("set_ptt returned %d with timeout=300", ret);
+        }
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        free(session);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        drain_gate_destroy(&fixture.gate);
+        rig_cleanup(rig);
+    }
+}
+
+struct drain_close_power_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int active_drain;
+    int drain_watchdog_expired;
+    int saw_stream_close;
+    int saw_power_off;
+    int saw_quit;
+    int failed;
+};
+
+static void *serve_close_auto_power_off(void *arg)
+{
+    struct drain_close_power_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    const char *reply = "stream_drain: 6\nRPRT 0\n";
+
+    if (fixture->active_drain)
+    {
+        if (send_all_text(fixture->peer, "stream_drain: 6\nRPR") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        drain_gate_advance(&fixture->gate, 1);
+        fixture->drain_watchdog_expired =
+            !drain_gate_wait_with_watchdog(&fixture->gate, 2);
+        reply = "T 0\n";
+    }
+    else
+    {
+        drain_gate_wait(&fixture->gate, 1);
+        /* Delay past 0 ms so rig_close() genuinely exercises the bounded wait. */
+        drain_test_sleep_ms(40);
+    }
+
+    if (send_all_text(fixture->peer, reply) != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_close 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->saw_stream_close = 1;
+
+    if (send_all_text(fixture->peer, "stream_close: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "\\set_powerstat 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->saw_power_off = 1;
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "q\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->saw_quit = 1;
+    (void)send_all_text(fixture->peer, "RPRT 0\n");
+    return NULL;
+}
+
+void test_net_stream_drain_close_auto_power_off_vs_instant(void)
+{
+    /* Subcase 1: auto_power_off=0 closes immediately even when called inside
+     * the 1500 ms drain window with a 1000 ms port timeout. */
+    {
+        struct drain_stall_fixture fixture = { .send_echo = 1 };
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        STATE(rig)->comm_state = 1;
+        STATE(rig)->auto_power_off = 0;
+        struct rig_stream *stream = attach_test_tx_stream(rig, 6);
+
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_stalled_drain,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, stream, 20) == -RIG_ETIMEOUT);
+
+        balance_winsock_for_public_close();
+        int64_t close_start = drain_test_now_ms();
+        int close_ret = rig_close(rig);
+        int64_t close_elapsed = drain_test_now_ms() - close_start;
+        TEST_CHECK(close_ret == RIG_OK);
+        TEST_CHECK(close_elapsed < 150);
+        TEST_MSG("auto_power_off=0 rig_close returned %d in %lld ms",
+                 close_ret, (long long)close_elapsed);
+
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        TEST_CHECK(!fixture.saw_extra_data);
+        socket_close(fixture.peer);
+        rig_cleanup(rig);
+    }
+
+    /* Subcase 2: auto_power_off=1 waits for a timely drain reply during close
+     * so stream_close, \set_powerstat 0, and q all execute cleanly. */
+    {
+        struct drain_close_power_fixture fixture = { 0 };
+        drain_gate_init(&fixture.gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 300;
+        STATE(rig)->comm_state = 1;
+        STATE(rig)->auto_power_off = 1;
+        struct rig_stream *stream = attach_test_tx_stream(rig, 6);
+
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_close_auto_power_off,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, stream, 20) == -RIG_ETIMEOUT);
+        drain_gate_advance(&fixture.gate, 1);
+
+        balance_winsock_for_public_close();
+        int close_ret = rig_close(rig);
+        TEST_CHECK(close_ret == RIG_OK);
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        TEST_CHECK(fixture.saw_stream_close);
+        TEST_CHECK(fixture.saw_power_off);
+        TEST_CHECK(fixture.saw_quit);
+        socket_close(fixture.peer);
+        drain_gate_destroy(&fixture.gate);
+        rig_cleanup(rig);
+    }
+}
+
+struct active_drain_worker
+{
+    RIG *rig;
+    struct rig_stream *stream;
+    struct drain_gate *gate;
+    int ret;
+};
+
+static void *run_active_drain(void *arg)
+{
+    struct active_drain_worker *worker = arg;
+    worker->ret = rig_stream_drain(worker->rig, worker->stream, 10000);
+    drain_gate_advance(worker->gate, 2);
+    return NULL;
+}
+
+void test_net_stream_drain_active_close(void)
+{
+    struct drain_close_power_fixture fixture = { .active_drain = 1 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->auto_power_off = 1;
+    struct active_drain_worker worker =
+    {
+        .rig = rig,
+        .stream = attach_test_tx_stream(rig, 6),
+        .gate = &fixture.gate
+    };
+
+    pthread_t server;
+    pthread_t drain;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_close_auto_power_off,
+                               &fixture) == 0);
+    TEST_ASSERT(pthread_create(&drain, NULL, run_active_drain, &worker) == 0);
+    TEST_CHECK_(drain_gate_wait_with_watchdog(&fixture.gate, 1),
+                "peer must receive the drain command before close");
+
+    balance_winsock_for_public_close();
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(pthread_join(drain, NULL) == 0);
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK_(worker.ret == -RIG_ENAVAIL,
+                "active drain returned %d instead of -RIG_ENAVAIL", worker.ret);
+    TEST_CHECK_(!fixture.drain_watchdog_expired,
+                "active drain must exit before the peer sends the rest");
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(fixture.saw_stream_close);
+    TEST_CHECK(fixture.saw_power_off);
+    TEST_CHECK(fixture.saw_quit);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_multiline_fixture
+{
+    int peer;
+    struct drain_gate server_gate;
+    int failed;
+};
+
+struct split_vfo_worker_args
+{
+    RIG *rig;
+    split_t split;
+    vfo_t tx_vfo;
+    int ret;
+};
+
+static void *run_get_split_vfo_worker(void *arg)
+{
+    struct split_vfo_worker_args *w = arg;
+    w->ret = w->rig->caps->get_split_vfo(w->rig, RIG_VFO_A,
+                                         &w->split, &w->tx_vfo);
+    return NULL;
+}
+
+static void *serve_multiline_getter_then_drain(void *arg)
+{
+    struct drain_multiline_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "s\n") != 0)
+    {
+        fixture->failed = 1;
+        drain_gate_advance(&fixture->server_gate, 1);
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "1\n") != 0)
+    {
+        fixture->failed = 1;
+        drain_gate_advance(&fixture->server_gate, 1);
+        return NULL;
+    }
+
+    /* Notify main thread to invoke stream_drain while get_split_vfo is
+     * between its first and second reply lines. */
+    drain_gate_advance(&fixture->server_gate, 1);
+    drain_test_sleep_ms(60);
+
+    if (send_all_text(fixture->peer, "VFOB\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_multiline_getter_serialized(void)
+{
+    struct drain_multiline_fixture fixture = { 0 };
+    drain_gate_init(&fixture.server_gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 1000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+
+    pthread_t server;
+    pthread_t getter;
+    struct split_vfo_worker_args worker = { .rig = rig };
+    TEST_ASSERT(pthread_create(&server, NULL,
+                               serve_multiline_getter_then_drain,
+                               &fixture) == 0);
+    TEST_ASSERT(pthread_create(&getter, NULL, run_get_split_vfo_worker,
+                               &worker) == 0);
+
+    drain_gate_wait(&fixture.server_gate, 1);
+    int drain_ret = rig->caps->stream_drain(rig, &stream, 500);
+    TEST_CHECK(drain_ret == RIG_OK);
+    TEST_MSG("concurrent stream_drain returned %d", drain_ret);
+
+    TEST_CHECK(pthread_join(getter, NULL) == 0);
+    TEST_CHECK(worker.ret == RIG_OK);
+    TEST_CHECK(worker.split == RIG_SPLIT_ON);
+    TEST_CHECK(worker.tx_vfo == RIG_VFO_B);
+
+    int ptt_ret = rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF);
+    TEST_CHECK(ptt_ret == RIG_OK);
+
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    socket_close(RIGPORT(rig)->fd);
+    socket_close(fixture.peer);
+    RIGPORT(rig)->fd = -1;
+    drain_gate_destroy(&fixture.server_gate);
+    rig_cleanup(rig);
+}
+
+struct drain_flush_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    struct drain_gate sent_gate;
+    const char *drain_reply;
+    int failed;
+};
+
+static void *serve_drain_external_flush(void *arg)
+{
+    struct drain_flush_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        drain_gate_advance(&fixture->sent_gate, 1);
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, fixture->drain_reply) != 0)
+    {
+        fixture->failed = 1;
+        drain_gate_advance(&fixture->sent_gate, 1);
+        return NULL;
+    }
+
+    drain_gate_advance(&fixture->sent_gate, 1);
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_external_flush_preserves_pending(void)
+{
+    /* Subcase 1: rig_flush() while drain reply is still in flight suppresses
+     * network_flush() and leaves pending state intact for subsequent PTT-off. */
+    {
+        struct drain_flush_fixture fixture =
+        {
+            .drain_reply = "stream_drain: 6\nRPRT 0\n",
+        };
+        drain_gate_init(&fixture.gate);
+        drain_gate_init(&fixture.sent_gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_drain_external_flush,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+        TEST_CHECK(rig_flush(RIGPORT(rig)) == RIG_OK);
+        drain_gate_advance(&fixture.gate, 1);
+        TEST_CHECK(rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF) == RIG_OK);
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        drain_gate_destroy(&fixture.gate);
+        drain_gate_destroy(&fixture.sent_gate);
+        rig_cleanup(rig);
+    }
+
+    /* Subcase 2: rig_flush() after the drain reply arrives in the socket buffer
+     * reclaims and caches the reply instead of discarding it. */
+    {
+        struct drain_flush_fixture fixture =
+        {
+            .drain_reply = "stream_drain: 6\nRPRT -6\n",
+        };
+        drain_gate_init(&fixture.gate);
+        drain_gate_init(&fixture.sent_gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_drain_external_flush,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+        drain_gate_advance(&fixture.gate, 1);
+        drain_gate_wait(&fixture.sent_gate, 1);
+        TEST_ASSERT(wait_socket_readable(RIGPORT(rig)->fd, 1000));
+
+        TEST_CHECK(rig_flush(RIGPORT(rig)) == RIG_OK);
+        TEST_CHECK(rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF) == RIG_OK);
+        TEST_CHECK(rig->caps->stream_drain(rig, &stream, 50) == -RIG_EIO);
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        drain_gate_destroy(&fixture.gate);
+        drain_gate_destroy(&fixture.sent_gate);
+        rig_cleanup(rig);
+    }
+}
+
+struct drain_stale_timeout_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int with_interleaved_cat;
+    int drain_count;
+    int failed;
+};
+
+static void *serve_stale_timeout_then_ok(void *arg)
+{
+    struct drain_stale_timeout_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->drain_count++;
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT -5\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (fixture->with_interleaved_cat)
+    {
+        if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+                strcmp(command, "T 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+
+        if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+        {
+            fixture->failed = 1;
+            return NULL;
+        }
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    fixture->drain_count++;
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_stale_timeout_not_reused(void)
+{
+    for (int with_cat = 0; with_cat <= 1; ++with_cat)
+    {
+        struct drain_stale_timeout_fixture fixture =
+        {
+            .with_interleaved_cat = with_cat,
+        };
+        drain_gate_init(&fixture.gate);
+        RIG *rig = create_stream_command_rig(&fixture.peer);
+        RIGPORT(rig)->timeout = 1000;
+        struct rig_stream_net_session session = { .remote_stream_id = 6 };
+        struct rig_stream stream = { .backend_priv = &session };
+        pthread_t server;
+        TEST_ASSERT(pthread_create(&server, NULL, serve_stale_timeout_then_ok,
+                                   &fixture) == 0);
+
+        TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+        drain_gate_advance(&fixture.gate, 1);
+
+        if (with_cat)
+        {
+            TEST_CHECK(rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF)
+                       == RIG_OK);
+        }
+
+        int second_ret = rig->caps->stream_drain(rig, &stream, 500);
+        TEST_CHECK(second_ret == RIG_OK);
+        TEST_MSG("with_cat=%d: second drain returned %d, expected RIG_OK",
+                 with_cat, second_ret);
+
+        drain_gate_advance(&fixture.gate, 99);
+        TEST_CHECK(pthread_join(server, NULL) == 0);
+        TEST_CHECK(!fixture.failed);
+        TEST_CHECK(fixture.drain_count == 2);
+        socket_close(RIGPORT(rig)->fd);
+        socket_close(fixture.peer);
+        RIGPORT(rig)->fd = -1;
+        drain_gate_destroy(&fixture.gate);
+        rig_cleanup(rig);
+    }
+}
+
+static void *serve_malformed_reclaimed_rprt(void *arg)
+{
+    struct drain_cached_reclaim_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT bad\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "T 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (send_all_text(fixture->peer, "RPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_second_drain = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_malformed_reclaimed_rprt_isolates_cat(void)
+{
+    struct drain_cached_reclaim_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 1000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL, serve_malformed_reclaimed_rprt,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 20) == -RIG_ETIMEOUT);
+    drain_gate_advance(&fixture.gate, 1);
+
+    /* Consuming RPRT bad puts the socket back in step so set_ptt succeeds on
+     * the first attempt, while caching -RIG_EPROTO for the next drain. */
+    TEST_CHECK(rig->caps->set_ptt(rig, RIG_VFO_A, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream, 50) == -RIG_EPROTO);
+
+    drain_gate_advance(&fixture.gate, 99);
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_second_drain);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_two_streams_fixture
+{
+    int peer;
+    struct drain_gate gate;
+    int failed;
+    int saw_extra_data;
+};
+
+static void *serve_two_streams_cached_vs_pending(void *arg)
+{
+    struct drain_two_streams_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 6\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    drain_gate_wait(&fixture->gate, 1);
+
+    if (send_all_text(fixture->peer, "stream_drain: 6\nRPRT 0\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "+\\stream_drain 7\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* Stall stream 7 until client closes; stream 6 must read its cache without
+     * issuing a duplicate drain. */
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_extra_data = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_cached_result_not_blocked_by_other_stream(void)
+{
+    struct drain_two_streams_fixture fixture = { 0 };
+    drain_gate_init(&fixture.gate);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 1000;
+    struct rig_stream_net_session session6 = { .remote_stream_id = 6 };
+    struct rig_stream_net_session session7 = { .remote_stream_id = 7 };
+    struct rig_stream stream6 = { .backend_priv = &session6 };
+    struct rig_stream stream7 = { .backend_priv = &session7 };
+    pthread_t server;
+    TEST_ASSERT(pthread_create(&server, NULL,
+                               serve_two_streams_cached_vs_pending,
+                               &fixture) == 0);
+
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream6, 20) == -RIG_ETIMEOUT);
+    drain_gate_advance(&fixture.gate, 1);
+
+    /* Draining stream 7 reclaims and caches stream 6's RIG_OK, then stalls on
+     * stream 7's own drain. */
+    TEST_CHECK(rig->caps->stream_drain(rig, &stream7, 40) == -RIG_ETIMEOUT);
+
+    int64_t start_ms = drain_test_now_ms();
+    int ret6 = rig->caps->stream_drain(rig, &stream6, 100);
+    int64_t elapsed_ms = drain_test_now_ms() - start_ms;
+    TEST_CHECK(ret6 == RIG_OK);
+    TEST_CHECK(elapsed_ms < 50);
+    TEST_MSG("cached stream 6 drain returned %d in %lld ms",
+             ret6, (long long)elapsed_ms);
+
+    drain_gate_advance(&fixture.gate, 99);
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_extra_data);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.gate);
+    rig_cleanup(rig);
+}
+
+struct drain_lock_wait_fixture
+{
+    int peer;
+    struct drain_gate server_gate;
+    struct drain_gate client_done;
+    RIG *rig;
+    struct rig_stream *stream;
+    int poll_ret;
+    int drain_ret;
+    int64_t poll_ms;
+    int64_t drain_ms;
+    int failed;
+    int saw_extra_data;
+};
+
+struct get_freq_worker_args
+{
+    RIG *rig;
+    freq_t freq;
+    int ret;
+};
+
+static void *run_get_freq_worker(void *arg)
+{
+    struct get_freq_worker_args *w = arg;
+    w->ret = w->rig->caps->get_freq(w->rig, RIG_VFO_A, &w->freq);
+    return NULL;
+}
+
+static void *run_contended_drains(void *arg)
+{
+    struct drain_lock_wait_fixture *fixture = arg;
+    int64_t start_ms = drain_test_now_ms();
+    fixture->poll_ret = fixture->rig->caps->stream_drain(fixture->rig,
+                        fixture->stream, 0);
+    fixture->poll_ms = drain_test_now_ms() - start_ms;
+    start_ms = drain_test_now_ms();
+    fixture->drain_ret = fixture->rig->caps->stream_drain(fixture->rig,
+                         fixture->stream, 25);
+    fixture->drain_ms = drain_test_now_ms() - start_ms;
+    drain_gate_advance(&fixture->client_done, 1);
+    return NULL;
+}
+
+static void *serve_slow_get_freq_no_drain(void *arg)
+{
+    struct drain_lock_wait_fixture *fixture = arg;
+    char command[64];
+
+    if (receive_stream_command(fixture->peer, command, sizeof(command)) ||
+            strcmp(command, "f\n") != 0)
+    {
+        fixture->failed = 1;
+        drain_gate_advance(&fixture->server_gate, 1);
+        return NULL;
+    }
+
+    drain_gate_advance(&fixture->server_gate, 1);
+    drain_gate_wait(&fixture->server_gate, 2);
+
+    if (send_all_text(fixture->peer, "14074000\n") != 0)
+    {
+        fixture->failed = 1;
+        return NULL;
+    }
+
+    /* A contended drain must leave the control socket to the CAT getter. */
+    char extra[16];
+    int n = recv(fixture->peer, extra, sizeof(extra), 0);
+
+    if (n > 0)
+    {
+        fixture->saw_extra_data = 1;
+    }
+
+    return NULL;
+}
+
+void test_net_stream_drain_lock_wait_counts_against_timeout(void)
+{
+    struct drain_lock_wait_fixture fixture = { 0 };
+    drain_gate_init(&fixture.server_gate);
+    drain_gate_init(&fixture.client_done);
+    RIG *rig = create_stream_command_rig(&fixture.peer);
+    RIGPORT(rig)->timeout = 10000;
+    struct rig_stream_net_session session = { .remote_stream_id = 6 };
+    struct rig_stream stream = { .backend_priv = &session };
+    fixture.rig = rig;
+    fixture.stream = &stream;
+
+    pthread_t server;
+    pthread_t worker_thread;
+    pthread_t drains;
+    struct get_freq_worker_args worker = { .rig = rig };
+    TEST_ASSERT(pthread_create(&server, NULL, serve_slow_get_freq_no_drain,
+                               &fixture) == 0);
+    TEST_ASSERT(pthread_create(&worker_thread, NULL, run_get_freq_worker,
+                               &worker) == 0);
+
+    drain_gate_wait(&fixture.server_gate, 1);
+    TEST_ASSERT(pthread_create(&drains, NULL, run_contended_drains, &fixture) == 0);
+
+    struct timespec watchdog;
+    clock_gettime(CLOCK_REALTIME, &watchdog);
+    watchdog.tv_sec += 2;
+    pthread_mutex_lock(&fixture.client_done.lock);
+    int wait_ret = 0;
+
+    while (fixture.client_done.stage == 0 && wait_ret == 0)
+    {
+        wait_ret = pthread_cond_timedwait(&fixture.client_done.cond,
+                                         &fixture.client_done.lock, &watchdog);
+    }
+
+    int completed = fixture.client_done.stage > 0;
+    pthread_mutex_unlock(&fixture.client_done.lock);
+    drain_gate_advance(&fixture.server_gate, 2);
+
+    TEST_CHECK(pthread_join(drains, NULL) == 0);
+    TEST_CHECK_(completed, "both drains must return while CAT holds the lock");
+    TEST_MSG("contended poll returned %d in %lld ms, 25 ms drain returned %d in %lld ms",
+             fixture.poll_ret, (long long)fixture.poll_ms,
+             fixture.drain_ret, (long long)fixture.drain_ms);
+    TEST_CHECK(fixture.poll_ret == -RIG_ETIMEOUT);
+    TEST_CHECK(fixture.drain_ret == -RIG_ETIMEOUT);
+    TEST_CHECK(fixture.poll_ms < 300);
+    TEST_CHECK(fixture.drain_ms < 300);
+
+    TEST_CHECK(pthread_join(worker_thread, NULL) == 0);
+    TEST_CHECK(worker.ret == RIG_OK);
+    TEST_CHECK(worker.freq == 14074000.0);
+
+    socket_close(RIGPORT(rig)->fd);
+    RIGPORT(rig)->fd = -1;
+    TEST_CHECK(pthread_join(server, NULL) == 0);
+    TEST_CHECK(!fixture.failed);
+    TEST_CHECK(!fixture.saw_extra_data);
+    socket_close(fixture.peer);
+    drain_gate_destroy(&fixture.server_gate);
+    drain_gate_destroy(&fixture.client_done);
     rig_cleanup(rig);
 }
 
@@ -3894,6 +5984,25 @@ TEST_LIST =
     { "net_send_data_packet_format",   test_net_send_data_packet_format },
     { "net_session_cleanup",           test_net_session_cleanup },
     { "net_stream_drain_status",       test_net_stream_drain_status },
+    { "net_stream_drain_bounded_timeout", test_net_stream_drain_bounded_timeout },
+    { "net_stream_drain_retry_reuses_inflight", test_net_stream_drain_retry_reuses_inflight },
+    { "net_stream_drain_late_rprt_isolated_from_cat", test_net_stream_drain_late_rprt_isolated_from_cat },
+    { "net_stream_drain_stalled_cat_and_fast_close", test_net_stream_drain_stalled_cat_and_fast_close },
+    { "net_stream_drain_new_write_invalidates_stale_drain", test_net_stream_drain_new_write_invalidates_stale_drain },
+    { "net_stream_drain_reclaimed_result_cached", test_net_stream_drain_reclaimed_result_cached },
+    { "net_stream_drain_raw_reclaims_pending", test_net_stream_drain_raw_reclaims_pending },
+    { "net_stream_drain_framing_desync_blocks_reuse", test_net_stream_drain_framing_desync_blocks_reuse },
+    { "net_stream_drain_public_close_and_reclaim_errors", test_net_stream_drain_public_close_and_reclaim_errors },
+    { "net_stream_drain_resyncs_past_stray_and_late_rprt", test_net_stream_drain_resyncs_past_stray_and_late_rprt },
+    { "net_stream_drain_short_timeout_reclaims_full_daemon_drain", test_net_stream_drain_short_timeout_reclaims_full_daemon_drain },
+    { "net_stream_drain_close_auto_power_off_vs_instant", test_net_stream_drain_close_auto_power_off_vs_instant },
+    { "net_stream_drain_active_close", test_net_stream_drain_active_close },
+    { "net_stream_drain_multiline_getter_serialized", test_net_stream_drain_multiline_getter_serialized },
+    { "net_stream_drain_external_flush_preserves_pending", test_net_stream_drain_external_flush_preserves_pending },
+    { "net_stream_drain_stale_timeout_not_reused", test_net_stream_drain_stale_timeout_not_reused },
+    { "net_stream_drain_malformed_reclaimed_rprt_isolates_cat", test_net_stream_drain_malformed_reclaimed_rprt_isolates_cat },
+    { "net_stream_drain_cached_result_not_blocked_by_other_stream", test_net_stream_drain_cached_result_not_blocked_by_other_stream },
+    { "net_stream_drain_lock_wait_counts_against_timeout", test_net_stream_drain_lock_wait_counts_against_timeout },
 
     /* stream_caps line parser */
     { "net_parse_caps_line_audio_rx",  test_net_parse_caps_line_audio_rx },
