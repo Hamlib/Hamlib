@@ -117,6 +117,14 @@ start_daemon()
 unavailable="not available, this Hamlib was built without DNS-SD"
 unavailable="$unavailable (Bonjour, Avahi, Windows) support"
 
+# The daemon's --announce lines.  Only printable characters are looked at:
+# rigctld's stderr buffer is local to its main(), so what it prints while it
+# exits can come out as stray bytes, and grep gives no lines of a binary file.
+report_lines()
+{
+    LC_ALL=C tr -cd '\11\12\40-\176' <"$tmp_dir/stderr" | grep "^$prefix" || :
+}
+
 # Exactly one --announce line, and one of those a loopback start can give.  A
 # name given after a space has a line of its own before it.
 check_report()
@@ -127,16 +135,16 @@ check_report()
     if test "$option" = "--announce Shack"
     then
         expected=2
-        line=$(grep "^$prefix" "$tmp_dir/stderr" | sed 1q)
+        line=$(report_lines | sed 1q)
         hint='"Shack" is not taken as the name, write --announce=Shack'
         test "$line" = "$prefix$hint" || fail "no line about the name"
     fi
 
-    count=$(grep -c "^$prefix" "$tmp_dir/stderr") || :
+    count=$(report_lines | grep -c "^$prefix") || :
     test "$count" -eq "$expected" \
         || fail "expected $expected --announce line(s), got $count"
 
-    line=$(grep "^$prefix" "$tmp_dir/stderr" | sed -n '$p')
+    line=$(report_lines | sed -n '$p')
 
     case ${line#"$prefix"} in
     "$unavailable")
