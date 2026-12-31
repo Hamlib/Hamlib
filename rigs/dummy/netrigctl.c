@@ -152,6 +152,11 @@ static int netrigctl_transaction_internal(RIG *rig, char *cmd, int len,
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: called len=%d\n", __func__, len);
 
+    if (buf)
+    {
+        buf[0] = '\0';
+    }
+
     /* flush anything in the read buffer before command is sent */
     rig_flush(rp);
 
@@ -3043,9 +3048,9 @@ static int netrigctl_set_vfo_opt(RIG *rig, int status)
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "\\set_vfo_opt %d\n", status);
     ret = netrigctl_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
 
-    if (ret > 0)
+    if (ret != RIG_OK)
     {
-        return -RIG_EPROTO;
+        return (ret > 0) ? -RIG_EPROTO : ret;
     }
 
     STATE(rig)->vfo_opt = status;
@@ -3199,9 +3204,9 @@ int netrigctl_set_lock_mode(RIG *rig, int lock)
 
     ret = netrigctl_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
 
-    if (ret > 0)
+    if (ret != RIG_OK)
     {
-        return -RIG_EPROTO;
+        return (ret > 0) ? -RIG_EPROTO : ret;
     }
 
     return (RIG_OK);
@@ -3217,9 +3222,9 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     SNPRINTF(cmdbuf, sizeof(cmdbuf), "\\get_lock_mode\n");
     ret = netrigctl_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
 
-    if (ret == 0)
+    if (ret <= 0)
     {
-        return -RIG_EPROTO;
+        return (ret < 0) ? ret : -RIG_EPROTO;
     }
 
     sscanf(buf, "%d", lock);
