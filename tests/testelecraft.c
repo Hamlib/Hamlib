@@ -493,6 +493,76 @@ static int test_k3s_apf(void)
     return failed || peer.status != 0;
 }
 
+/* SW (SWR) came with K3 firmware 5.66; a K3 on 5.62 must not be asked. */
+static int test_k3_swr_firmware(void)
+{
+    static const char *commands[] = { "SW;" };
+    static const char *responses[] = { "SW015;" };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = 1,
+        .status = -1
+    };
+    int sockets[2], failed = 0;
+    pthread_t thread;
+    value_t val = { .f = -1 };
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (rig == NULL) { return 1; }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 200;
+    RIGPORT(rig)->retry = 5;
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    int retval;
+
+    priv->fw_rev_uint = 562;
+    retval = rig->caps->get_level(rig, RIG_VFO_A, RIG_LEVEL_SWR, &val);
+
+    if (retval != -RIG_ENAVAIL)
+    {
+        fprintf(stderr, "K3 5.62 SWR: expected %d, got %d\n", -RIG_ENAVAIL, retval);
+        failed = 1;
+    }
+
+    priv->fw_rev_uint = 566;
+    retval = rig->caps->get_level(rig, RIG_VFO_A, RIG_LEVEL_SWR, &val);
+
+    if (retval != RIG_OK || val.f < 1.49f || val.f > 1.51f)
+    {
+        fprintf(stderr, "K3 5.66 SWR: got %d, %.2f\n", retval, val.f);
+        failed = 1;
+    }
+
+    RIGPORT(rig)->fd = -1;
+    close_test_socket(sockets[0]);
+    pthread_join(thread, NULL);
+    close_test_socket(sockets[1]);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
+}
+
 static int run_cat_case(const char *name, const char *const *commands,
                         const char *const *replies, size_t count,
                         int (*exercise)(RIG *))
@@ -4976,6 +5046,12 @@ int main(void)
     }
 
     if (test_k3s_apf() != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3_swr_firmware() != 0)
     {
         failed = 1;
         goto cleanup;

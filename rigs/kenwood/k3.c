@@ -3119,6 +3119,13 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         }
         else
         {
+            /* SW came with K3/K3S 5.66, KX2 2.92 and KX3 2.93 (K3 Programmer's
+             * Reference G4).  A K3 on 5.62 left it unanswered. */
+            if (priv->fw_rev_uint < (RIG_IS_KX2 ? 292 : RIG_IS_KX3 ? 293 : 566))
+            {
+                return -RIG_ENAVAIL;
+            }
+
             retval = kenwood_safe_transaction(rig, "SW", levelbuf, sizeof(levelbuf), 5);
 
             if (retval != RIG_OK)
