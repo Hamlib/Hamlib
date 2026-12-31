@@ -1866,8 +1866,8 @@ static void usage(FILE *fout)
             "                                packet (0-65535; -1 = derive from static\n"
             "                                configuration, the default; 0 = unset)\n"
             "      --announce[=NAME]         announce the daemon on the local network by\n"
-            "                                DNS-SD (Bonjour, Avahi); NAME replaces the\n"
-            "                                default name \"<model> (<host>)\"\n"
+            "                                DNS-SD (Bonjour, Avahi, Windows); NAME\n"
+            "                                replaces the default name \"<model> (<host>)\"\n"
             "  -h, --help                    display this help and exit\n"
             "  -V, --version                 output version information and exit\n\n",
             portno,

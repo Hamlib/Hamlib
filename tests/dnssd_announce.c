@@ -30,6 +30,14 @@
 
 #include "dnssd_announce.h"
 
+#ifdef _WIN32
+#  include <windows.h>
+#endif
+
+#ifdef HAVE_DNSSD_WINDNS
+#  include <iphlpapi.h>
+#endif
+
 #ifdef HAVE_NETINET_IN_H
 #  include <netinet/in.h>
 #endif
@@ -59,6 +67,8 @@ static const struct dnssd_announce_backend *current_backend =
     &dnssd_announce_backend_dns_sd;
 #elif defined(HAVE_DNSSD_AVAHI)
     &dnssd_announce_backend_avahi;
+#elif defined(HAVE_DNSSD_WINDNS)
+    &dnssd_announce_backend_windns;
 #else
     NULL;       /* built without a DNS-SD API */
 #endif
@@ -337,6 +347,56 @@ int dnssd_announce_txt_add(unsigned char *txt, size_t size, size_t *len,
     return 0;
 }
 
+int dnssd_announce_txt_next(const unsigned char *txt, size_t txt_len,
+                            size_t *pos, char *key, size_t key_size,
+                            char *value, size_t value_size)
+{
+    const unsigned char *entry;
+    const unsigned char *equals;
+    size_t entry_len;
+    size_t key_len;
+    size_t value_len;
+
+    if (!txt || !pos || !key || !value || *pos > txt_len)
+    {
+        return -1;
+    }
+
+    if (*pos == txt_len)
+    {
+        return 0;
+    }
+
+    entry_len = txt[*pos];
+    entry = txt + *pos + 1;
+
+    if (entry_len > txt_len - *pos - 1)
+    {
+        return -1;
+    }
+
+    equals = memchr(entry, '=', entry_len);
+    key_len = equals ? (size_t)(equals - entry) : entry_len;
+    value_len = equals ? entry_len - key_len - 1 : 0;
+
+    if (key_len >= key_size || value_len >= value_size)
+    {
+        return -1;
+    }
+
+    memcpy(key, entry, key_len);
+    key[key_len] = '\0';
+
+    if (value_len > 0)
+    {
+        memcpy(value, equals + 1, value_len);
+    }
+
+    value[value_len] = '\0';
+    *pos += 1 + entry_len;
+    return 1;
+}
+
 int dnssd_announce_addr_is_loopback(const struct sockaddr *addr)
 {
     /* ::1, and the prefix of an IPv4-mapped address */
@@ -384,6 +444,12 @@ static int addr_is_wildcard(const struct sockaddr *addr)
 
 #if defined(HAVE_GETIFADDRS) && defined(HAVE_IF_NAMETOINDEX) \
     && defined(HAVE_IFADDRS_H) && defined(HAVE_NET_IF_H)
+#  define FIND_IFINDEX_GETIFADDRS
+#elif defined(HAVE_DNSSD_WINDNS)
+#  define FIND_IFINDEX_WINDOWS
+#endif
+
+#if defined(FIND_IFINDEX_GETIFADDRS) || defined(FIND_IFINDEX_WINDOWS)
 static int same_address(const struct sockaddr *a, const struct sockaddr *b)
 {
     if (a->sa_family != b->sa_family)
@@ -404,6 +470,70 @@ static int same_address(const struct sockaddr *a, const struct sockaddr *b)
 }
 #endif
 
+#ifdef FIND_IFINDEX_WINDOWS
+/* The list of this computer's adapters, to be freed, or NULL. */
+static IP_ADAPTER_ADDRESSES *adapter_list(void)
+{
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST
+                        | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG size = 16384;
+    int tries;
+
+    /* the list can grow between two calls */
+    for (tries = 0; tries < 3; tries++)
+    {
+        IP_ADAPTER_ADDRESSES *list = malloc(size);
+        ULONG error;
+
+        if (!list)
+        {
+            return NULL;
+        }
+
+        error = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, list, &size);
+
+        if (error == ERROR_SUCCESS)
+        {
+            return list;
+        }
+
+        free(list);
+
+        if (error != ERROR_BUFFER_OVERFLOW)
+        {
+            return NULL;
+        }
+    }
+
+    return NULL;
+}
+
+static unsigned int adapter_ifindex(const struct sockaddr *addr)
+{
+    IP_ADAPTER_ADDRESSES *list = adapter_list();
+    const IP_ADAPTER_ADDRESSES *adapter;
+    unsigned int index = 0;
+
+    for (adapter = list; adapter && index == 0; adapter = adapter->Next)
+    {
+        const IP_ADAPTER_UNICAST_ADDRESS *own;
+
+        for (own = adapter->FirstUnicastAddress; own; own = own->Next)
+        {
+            if (same_address(own->Address.lpSockaddr, addr))
+            {
+                index = addr->sa_family == AF_INET6 ? adapter->Ipv6IfIndex
+                        : adapter->IfIndex;
+                break;
+            }
+        }
+    }
+
+    free(list);
+    return index;
+}
+#endif
+
 unsigned int dnssd_announce_addr_ifindex(const struct sockaddr *addr)
 {
     unsigned int index = 0;
@@ -419,8 +549,7 @@ unsigned int dnssd_announce_addr_ifindex(const struct sockaddr *addr)
         return ((const struct sockaddr_in6 *) addr)->sin6_scope_id;
     }
 
-#if defined(HAVE_GETIFADDRS) && defined(HAVE_IF_NAMETOINDEX) \
-    && defined(HAVE_IFADDRS_H) && defined(HAVE_NET_IF_H)
+#if defined(FIND_IFINDEX_GETIFADDRS)
     {
         struct ifaddrs *list;
         const struct ifaddrs *ifa;
@@ -441,10 +570,53 @@ unsigned int dnssd_announce_addr_ifindex(const struct sockaddr *addr)
 
         freeifaddrs(list);
     }
+#elif defined(FIND_IFINDEX_WINDOWS)
+    index = adapter_ifindex(addr);
 #endif
 
     return index;
 }
+
+#ifdef _WIN32
+/* The string in UTF-8, to be freed; NULL when it cannot be converted. Windows
+ * gives a program its command line and host name in the ANSI code page. */
+static char *ansi_to_utf8(const char *ansi)
+{
+    WCHAR *wide = NULL;
+    char *utf8 = NULL;
+    int size = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansi, -1,
+                                   NULL, 0);
+
+    if (size > 0)
+    {
+        wide = malloc(size * sizeof(*wide));
+    }
+
+    if (!wide || MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansi, -1,
+                                     wide, size) == 0)
+    {
+        free(wide);
+        return NULL;
+    }
+
+    size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+
+    if (size > 0)
+    {
+        utf8 = malloc(size);
+    }
+
+    if (utf8 && WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, size, NULL,
+                                    NULL) == 0)
+    {
+        free(utf8);
+        utf8 = NULL;
+    }
+
+    free(wide);
+    return utf8;
+}
+#endif
 
 /* The request's name, or the default one. */
 static int service_name(const struct dnssd_announce_request *request,
@@ -472,6 +644,18 @@ static int service_name(const struct dnssd_announce_request *request,
         }
 
         hostname[sizeof(hostname) - 1] = '\0';
+#ifdef _WIN32
+        {
+            char *utf8 = ansi_to_utf8(hostname);
+
+            if (utf8 && strlen(utf8) < sizeof(hostname))
+            {
+                strcpy(hostname, utf8);
+            }
+
+            free(utf8);
+        }
+#endif
         host = hostname;
     }
 
@@ -528,10 +712,11 @@ static int service_txt(const struct dnssd_announce_request *request,
     return 0;
 }
 
-enum dnssd_announce_status
-dnssd_announce_prepare(const struct dnssd_announce_request *request,
-                       struct dnssd_announce_service *service,
-                       char *message, size_t message_size)
+/* dnssd_announce_prepare with the request's name in UTF-8 */
+static enum dnssd_announce_status
+prepare_service(const struct dnssd_announce_request *request,
+                struct dnssd_announce_service *service,
+                char *message, size_t message_size)
 {
     struct sockaddr_storage storage;
     const struct sockaddr *addr = (const struct sockaddr *) &storage;
@@ -597,6 +782,19 @@ dnssd_announce_prepare(const struct dnssd_announce_request *request,
         return DNSSD_ANNOUNCE_FAILED;
     }
 
+#ifdef HAVE_DNSSD_WINDNS
+    {
+        char *dot;
+
+        /* Windows splits the name at a dot, escaped or not, and others then
+         * do not find the service */
+        while ((dot = strchr(service->name, '.')) != NULL)
+        {
+            *dot = '_';
+        }
+    }
+#endif
+
     if (service_txt(request, service) != 0)
     {
         set_message(message, message_size,
@@ -607,6 +805,30 @@ dnssd_announce_prepare(const struct dnssd_announce_request *request,
     set_message(message, message_size, "announcing \"%s\" as %s on port %u",
                 service->name, service->type, (unsigned) service->port);
     return DNSSD_ANNOUNCE_STARTED;
+}
+
+enum dnssd_announce_status
+dnssd_announce_prepare(const struct dnssd_announce_request *request,
+                       struct dnssd_announce_service *service,
+                       char *message, size_t message_size)
+{
+#ifdef _WIN32
+    char *name = request && request->name ? ansi_to_utf8(request->name) : NULL;
+
+    /* a name that cannot be converted is left to the UTF-8 check */
+    if (name)
+    {
+        struct dnssd_announce_request converted = *request;
+        enum dnssd_announce_status status;
+
+        converted.name = name;
+        status = prepare_service(&converted, service, message, message_size);
+        free(name);
+        return status;
+    }
+
+#endif
+    return prepare_service(request, service, message, message_size);
 }
 
 enum dnssd_announce_status
@@ -625,7 +847,7 @@ dnssd_announce_start(const struct dnssd_announce_request *request,
     if (!current_backend)
     {
         set_message(message, message_size, "not available, this Hamlib was "
-                    "built without DNS-SD (Bonjour, Avahi) support");
+                    "built without DNS-SD (Bonjour, Avahi, Windows) support");
         return DNSSD_ANNOUNCE_UNAVAILABLE;
     }
 

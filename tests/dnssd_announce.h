@@ -95,6 +95,9 @@ extern const struct dnssd_announce_backend dnssd_announce_backend_dns_sd;
 #ifdef HAVE_DNSSD_AVAHI
 extern const struct dnssd_announce_backend dnssd_announce_backend_avahi;
 #endif
+#ifdef HAVE_DNSSD_WINDNS
+extern const struct dnssd_announce_backend dnssd_announce_backend_windns;
+#endif
 
 struct dnssd_announce;       /* opaque: one running announcement */
 
@@ -116,6 +119,11 @@ int dnssd_announce_streams(char *value, size_t size, const char *const *names,
                            int count);
 int dnssd_announce_txt_add(unsigned char *txt, size_t size, size_t *len,
                            const char *key, const char *value);
+/* Read the entry at *pos and advance *pos. Returns 1 for an entry, 0 at the
+ * end, -1 for a malformed record or a buffer too small (*pos is kept). */
+int dnssd_announce_txt_next(const unsigned char *txt, size_t txt_len,
+                            size_t *pos, char *key, size_t key_size,
+                            char *value, size_t value_size);
 int dnssd_announce_addr_is_loopback(const struct sockaddr *addr);
 unsigned int dnssd_announce_addr_ifindex(const struct sockaddr *addr);
 enum dnssd_announce_status

@@ -230,8 +230,8 @@ option as it generates no output on its own.
 .TP
 .BR \-\-announce [ =\fIname\fP ]
 Announce the daemon on the local network by DNS\-SD over multicast DNS,
-through the system's responder (Bonjour on macOS, Avahi on Linux; on Windows
-Hamlib has to be built with Apple's Bonjour SDK),
+through the system's responder (Bonjour on macOS, Avahi on Linux; on Windows 10
+or later Windows' own DNS\-SD functions, without extra software),
 so that a client can list the daemons on the local network and connect without
 an address and a port being typed.
 .IP
@@ -247,12 +247,21 @@ replaces it and must be written with the equals sign.
 .IP
 A name longer than 63 bytes is cut to 63 bytes.  The name must be valid UTF\-8;
 one that is not is refused, and the daemon serves without the announcement.
+On Windows a name typed on the command line is taken in the system's code page.
 If another service of the same type on the network already has the name, the
 responder changes it, for example to
 .RI \(lq "Name (2)" \(rq
 with Bonjour or
 .RI \(lq "Name #2" \(rq
 with Avahi.
+.IP
+On Windows (seen on Windows 11) some names are treated differently.
+A dot in the name is announced as an underscore.
+A name with a non-ASCII letter is announced entirely in lower case; the service
+is still found, with the right port and TXT record.
+A second daemon with the same name is renamed by Windows to
+.RI \(lq "Name(1)" \(rq,
+while the daemon's own message still shows the name it asked for.
 .IP
 The TXT record has four keys:
 .B txtvers=1

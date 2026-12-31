@@ -831,8 +831,8 @@ static void usage(FILE *fout)
         "  -v, --verbose                 set verbose mode, cumulative (-v to -vvvvv)\n"
         "  -Z, --debug-time-stamps       enable time stamps for debug messages\n"
         "      --announce[=NAME]         announce the daemon on the local network by\n"
-        "                                DNS-SD (Bonjour, Avahi); NAME replaces the\n"
-        "                                default name \"<model> (<host>)\"\n"
+        "                                DNS-SD (Bonjour, Avahi, Windows); NAME\n"
+        "                                replaces the default name \"<model> (<host>)\"\n"
         "  -h, --help                    display this help and exit\n"
         "  -V, --version                 output version information and exit\n\n",
         portno,

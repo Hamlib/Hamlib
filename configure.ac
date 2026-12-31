@@ -653,12 +653,12 @@ AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
 
 dnl DNS-SD announcement of the network daemons (--announce), by the system's
-dnl responder: the dns_sd.h API or Avahi's client library.
+dnl responder: the dns_sd.h API, Avahi's client library or Windows' own functions.
 dnl Default is to look for them.
 AC_MSG_CHECKING([whether to look for a DNS-SD responder API])
 AC_ARG_WITH([dnssd],
     [AS_HELP_STRING([--without-dnssd],
-        [disable the DNS-SD (Bonjour, Avahi) announcement of rigctld, rotctld and ampctld @<:@default=check@:>@])],
+        [disable the DNS-SD (Bonjour, Avahi, Windows) announcement of rigctld, rotctld and ampctld @<:@default=check@:>@])],
         [cf_with_dnssd=$with_dnssd],
         [cf_with_dnssd=yes]
     )
@@ -706,6 +706,28 @@ AC_DEFUN([HL_TRY_AVAHI], [
     LIBS="$hamlib_saved_LIBS"
 ])
 
+dnl HL_TRY_WINDNS: does windns.h declare Windows' own DNS-SD functions?  They are
+dnl looked up in dnsapi.dll at run time, so that the daemons still start on a
+dnl Windows without them: nothing to link here.  The adapter list is iphlpapi's.
+dnl Cygwin has the header too, but its sockets do not go with winsock2.h.
+AC_DEFUN([HL_TRY_WINDNS], [
+    AC_MSG_CHECKING([for the DNS-SD types in windns.h])
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#ifndef _WIN32
+#error "not Windows"
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <windns.h>]],
+        [[DNS_SERVICE_INSTANCE instance = { 0 };
+          DNS_SERVICE_REGISTER_REQUEST request = { 0 };
+          request.pServiceInstance = &instance;
+          return request.pServiceInstance->wPort;]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=windns
+         DNSSD_LIBS="-liphlpapi"],
+        [AC_MSG_RESULT([no])])
+])
+
 DNSSD_CFLAGS=""
 DNSSD_LIBS=""
 
@@ -721,11 +743,13 @@ AS_IF([test x"${cf_with_dnssd}" != "xno"], [
                           [HL_TRY_AVAHI], [:])
         ])
 
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_WINDNS])
+
     AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldns_sd])])
     AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldnssd])])
 
     AS_IF([test x"${cf_with_dnssd}" = "xno"],
-          [AC_MSG_WARN([neither dns_sd.h nor avahi-client found, the --announce option of rigctld, rotctld and ampctld will not be available])])
+          [AC_MSG_WARN([neither dns_sd.h, avahi-client nor windns.h with DNS-SD functions found, the --announce option of rigctld, rotctld and ampctld will not be available])])
     ])
 
 AS_IF([test x"${cf_with_dnssd}" = "xdns_sd"],
@@ -734,11 +758,15 @@ AS_IF([test x"${cf_with_dnssd}" = "xdns_sd"],
 AS_IF([test x"${cf_with_dnssd}" = "xavahi"],
       [AC_DEFINE([HAVE_DNSSD_AVAHI], [1],
                  [Define if DNS-SD announcements use Avahi's client library])])
+AS_IF([test x"${cf_with_dnssd}" = "xwindns"],
+      [AC_DEFINE([HAVE_DNSSD_WINDNS], [1],
+                 [Define if DNS-SD announcements use Windows' own functions])])
 
 AC_SUBST([DNSSD_CFLAGS])
 AC_SUBST([DNSSD_LIBS])
 AM_CONDITIONAL([DNSSD_DNS_SD], [test x"${cf_with_dnssd}" = "xdns_sd"])
 AM_CONDITIONAL([DNSSD_AVAHI], [test x"${cf_with_dnssd}" = "xavahi"])
+AM_CONDITIONAL([DNSSD_WINDNS], [test x"${cf_with_dnssd}" = "xwindns"])
 
 
 dnl libxml2 required for rigmem XML support; make it build time optional.

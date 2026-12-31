@@ -38,6 +38,9 @@
 
 #include "dnssd_announce.h"
 
+/* the longest TXT entry and a terminating zero */
+#define TXT_TEXT_SIZE 256
+
 static int failures;
 
 static int fake_starts;
@@ -345,6 +348,64 @@ static void test_txt(void)
           && len == 5 && memcmp(txt, "\x04key=", 5) == 0, "NULL TXT value");
 }
 
+/* The next entry of the record is this key and value. */
+static void check_next(const unsigned char *txt, size_t len, size_t *pos,
+                       const char *key, const char *value)
+{
+    char got_key[TXT_TEXT_SIZE] = "";
+    char got_value[TXT_TEXT_SIZE] = "";
+
+    check(dnssd_announce_txt_next(txt, len, pos, got_key, sizeof(got_key),
+                                  got_value, sizeof(got_value)) == 1
+          && strcmp(got_key, key) == 0 && strcmp(got_value, value) == 0, key);
+}
+
+static void test_txt_next(void)
+{
+    static const unsigned char plain[] = "\x04" "flag" "\x05" "a=b=c";
+    static const unsigned char overrun[] = "\x03" "a=b" "\x05" "c=d";
+    unsigned char txt[DNSSD_ANNOUNCE_TXT_MAX];
+    char key[TXT_TEXT_SIZE];
+    char value[TXT_TEXT_SIZE];
+    size_t len = 0;
+    size_t pos = 0;
+
+    dnssd_announce_txt_add(txt, sizeof(txt), &len, "txtvers", "1");
+    dnssd_announce_txt_add(txt, sizeof(txt), &len, "protocol", "hamlib,5.0");
+    dnssd_announce_txt_add(txt, sizeof(txt), &len, "streams", "NONE");
+    check_next(txt, len, &pos, "txtvers", "1");
+    check_next(txt, len, &pos, "protocol", "hamlib,5.0");
+    check_next(txt, len, &pos, "streams", "NONE");
+    check(dnssd_announce_txt_next(txt, len, &pos, key, sizeof(key), value,
+                                  sizeof(value)) == 0 && pos == len,
+          "end of the TXT record");
+
+    pos = 0;
+    check(dnssd_announce_txt_next(txt, len, &pos, key, 2, value,
+                                  sizeof(value)) == -1 && pos == 0,
+          "small TXT key buffer");
+    check(dnssd_announce_txt_next(txt, len, &pos, key, 7, value,
+                                  sizeof(value)) == -1,
+          "TXT key buffer without room for the end");
+    check(dnssd_announce_txt_next(txt, len, &pos, key, 8, value, 1) == -1,
+          "small TXT value buffer");
+    check(dnssd_announce_txt_next(txt, len, &pos, key, 8, value, 2) == 1,
+          "TXT buffers that just fit");
+
+    /* without the terminating zero of the string */
+    len = sizeof(plain) - 1;
+    pos = 0;
+    check_next(plain, len, &pos, "flag", "");
+    check_next(plain, len, &pos, "a", "b=c");
+
+    len = sizeof(overrun) - 1;
+    pos = 0;
+    check_next(overrun, len, &pos, "a", "b");
+    check(dnssd_announce_txt_next(overrun, len, &pos, key, sizeof(key), value,
+                                  sizeof(value)) == -1,
+          "TXT entry past the end of the record");
+}
+
 static void check_loopback4(struct sockaddr_in addr, int expected,
                             const char *message)
 {
@@ -499,6 +560,34 @@ static void check_refused_name(const struct dnssd_announce_request *request,
     check(fake_starts == starts, what);
 }
 
+#ifdef _WIN32
+/* On Windows a given name is in the ANSI code page. */
+static void test_given_name_encoding(
+    const struct dnssd_announce_request *request)
+{
+    static const WCHAR wide[] = L"K\u00fc" L"che";
+    struct dnssd_announce_request changed = *request;
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+    char ansi[32] = "";
+    WCHAR back[32] = L"";
+
+    WideCharToMultiByte(CP_ACP, 0, wide, -1, ansi, sizeof(ansi), NULL, NULL);
+    MultiByteToWideChar(CP_ACP, 0, ansi, -1, back, 32);
+
+    if (wcscmp(wide, back) != 0)
+    {
+        printf("name in the ANSI code page skipped: code page %u has no "
+               "u-umlaut\n", GetACP());
+        return;
+    }
+
+    changed.name = ansi;
+    dnssd_announce_stop(start(&changed, DNSSD_ANNOUNCE_STARTED, message,
+                              "name in the ANSI code page"));
+    check(strcmp(fake_service.name, "K\xc3\xbc" "che") == 0,
+          "name in the ANSI code page differs");
+}
+#else
 static void check_kept_name(const struct dnssd_announce_request *request,
                             const char *name, const char *what)
 {
@@ -511,10 +600,9 @@ static void check_kept_name(const struct dnssd_announce_request *request,
     check(strcmp(fake_service.name, name) == 0, what);
 }
 
-static void test_name_encoding(const struct dnssd_announce_request *request)
+static void test_given_name_encoding(
+    const struct dnssd_announce_request *request)
 {
-    struct dnssd_announce_request changed = *request;
-    char message[DNSSD_ANNOUNCE_MSG_MAX];
     char long_name[71];
 
     check_refused_name(request, "K\xfc" "che", "Latin-1 name");
@@ -538,6 +626,46 @@ static void test_name_encoding(const struct dnssd_announce_request *request)
     long_name[69] = '\xfc';
     long_name[70] = '\0';
     check_refused_name(request, long_name, "bad byte after the cut");
+}
+#endif
+
+/* Windows' functions take no dot in a name: there it becomes an underscore.
+ * Everywhere else it stays. */
+static void test_name_with_dot(const struct dnssd_announce_request *request)
+{
+#ifdef HAVE_DNSSD_WINDNS
+    static const char given[] = "Kit_Dot_2 \\ back";
+    static const char standard[] = "Hamlib Model 1_5 (shack-pi)";
+#else
+    static const char given[] = "Kit.Dot.2 \\ back";
+    static const char standard[] = "Hamlib Model 1.5 (shack-pi)";
+#endif
+    struct dnssd_announce_request changed = *request;
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+    changed.name = "Kit.Dot.2 \\ back";
+    dnssd_announce_stop(start(&changed, DNSSD_ANNOUNCE_STARTED, message,
+                              "given name with a dot"));
+    check(strcmp(fake_service.name, given) == 0,
+          "given name with a dot differs");
+    check(strstr(message, given) != NULL, "message for a name with a dot");
+
+    changed.name = NULL;
+    changed.model_name = "Model 1.5";
+    dnssd_announce_stop(start(&changed, DNSSD_ANNOUNCE_STARTED, message,
+                              "default name with a dot"));
+    check(strcmp(fake_service.name, standard) == 0,
+          "default name with a dot differs");
+    check(last_entry_begins(&fake_service, "rig=Hamlib Model 1.5"),
+          "dot in the TXT record");
+}
+
+static void test_name_encoding(const struct dnssd_announce_request *request)
+{
+    struct dnssd_announce_request changed = *request;
+    char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+    test_given_name_encoding(request);
 
     /* the default name can only be bad through the host name */
     changed.host = "K\xfc" "che";
@@ -565,6 +693,20 @@ static void test_system_host(const struct dnssd_announce_request *request)
     }
 
     hostname[sizeof(hostname) - 1] = '\0';
+#ifdef _WIN32
+    {
+        const char *c;
+
+        /* one that is not ASCII is converted from the ANSI code page */
+        for (c = hostname; *c; c++)
+        {
+            if ((unsigned char) *c >= 0x80)
+            {
+                return;
+            }
+        }
+    }
+#endif
     check(dnssd_announce_default_name(name, sizeof(name), "Hamlib", "Dummy",
                                       hostname) == 0, "system's host refused");
 
@@ -741,7 +883,7 @@ static void test_start(void)
 
     start(&request, DNSSD_ANNOUNCE_UNAVAILABLE, message, "no backend");
     check(strcmp(message, "not available, this Hamlib was built without "
-                 "DNS-SD (Bonjour, Avahi) support") == 0,
+                 "DNS-SD (Bonjour, Avahi, Windows) support") == 0,
           "unavailable message");
 
     changed = request;
@@ -799,6 +941,8 @@ static void test_start(void)
           "long given name is not cut");
 
     test_name_encoding(&request);
+
+    test_name_with_dot(&request);
 
     test_system_host(&request);
 
@@ -872,6 +1016,7 @@ int main(void)
     test_default_name();
     test_protocol();
     test_txt();
+    test_txt_next();
     test_streams();
     test_addresses();
     test_start();

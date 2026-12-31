@@ -115,7 +115,7 @@ start_daemon()
 }
 
 unavailable="not available, this Hamlib was built without DNS-SD"
-unavailable="$unavailable (Bonjour, Avahi) support"
+unavailable="$unavailable (Bonjour, Avahi, Windows) support"
 
 # Exactly one --announce line, and one of those a loopback start can give.  A
 # name given after a space has a line of its own before it.
@@ -166,7 +166,8 @@ check_daemon()
 check_daemon rigctld rigctl f --announce
 check_daemon rigctld rigctl f --announce=Shack
 check_daemon rigctld rigctl f "--announce Shack"
-# with a password, which the TXT record names; no browser here to read it
+# With a password.  On loopback no TXT record is built, so this shows only that
+# rigctld starts with both options, answers and prints its one line.
 check_daemon rigctld rigctl f "--announce -A throwaway"
 check_daemon rotctld rotctl p --announce
 
