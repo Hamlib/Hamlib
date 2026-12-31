@@ -210,6 +210,30 @@ struct rig_stream
 };
 
 
+/* The callbacks that serve a rig's streams, with the signatures and the
+ * meaning of their rig_caps.stream_* namesakes. */
+struct rig_stream_ops
+{
+    int (*stream_open)(RIG *rig, struct rig_stream *stream);
+    int (*stream_close)(RIG *rig, struct rig_stream *stream);
+    int (*stream_read)(RIG *rig, struct rig_stream *stream,
+                       void *buffer, size_t buffer_size,
+                       size_t *bytes_read, int timeout_ms,
+                       struct rig_stream_read_info *info);
+    int (*stream_write)(RIG *rig, struct rig_stream *stream,
+                        const void *buffer, size_t buffer_size,
+                        size_t *bytes_written, int timeout_ms,
+                        const struct rig_stream_write_info *info);
+    int (*stream_drain)(RIG *rig, struct rig_stream *stream, int timeout_ms);
+    int (*stream_pause)(RIG *rig, struct rig_stream *stream);
+    int (*stream_resume)(RIG *rig, struct rig_stream *stream);
+    int (*stream_apply_metadata)(RIG *rig, struct rig_stream *stream,
+                                 const struct rig_stream_metadata *meta);
+    int (*stream_hardware_time)(RIG *rig, struct rig_stream *stream,
+                                struct rig_stream_time_anchor *now);
+};
+
+
 /* Per-rig streaming state (pointed to by rig_state.stream_state). */
 struct rig_stream_state
 {
@@ -231,6 +255,13 @@ struct rig_stream_state
      * Allocated on first use and owned here; NULL means derive from
      * rig->caps->stream_caps. */
     struct rig_stream_caps *session_caps;
+
+    /* Callbacks of a stream source that stands in for a driver without
+     * streams, used in place of the model's. NULL (the default): the model's.
+     * Set before rig_open() returns and constant from then on. */
+    const struct rig_stream_ops *fallback_ops;
+    void *fallback_priv;            /* That source's own data for the session;
+                                     * released with free() in the cleanup */
 };
 
 
@@ -239,6 +270,16 @@ int rig_stream_state_init(struct rig_stream_state **state);
 
 /* Free stream state and close any open streams. */
 void rig_stream_state_cleanup(struct rig_stream_state *state);
+
+/* The callbacks of this rig's fallback source; NULL when it has none, as
+ * every model with streams of its own and every rig that is not open. */
+const struct rig_stream_ops *stream_fallback_ops(RIG *rig);
+
+/* The callback `op` that serves this rig's streams: the fallback source's when
+ * the rig has one, else the model's. Everything that calls or tests a stream
+ * callback asks here, never rig->caps alone. Evaluates `rig` twice. */
+#define STREAM_OP(rig, op) \
+    (stream_fallback_ops(rig) ? stream_fallback_ops(rig)->op : (rig)->caps->op)
 
 /* Publish the capabilities this session can actually serve, replacing the
  * model declaration as the input rig_stream_caps_at() derives from. A backend
