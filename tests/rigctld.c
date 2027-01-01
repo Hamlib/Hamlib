@@ -979,6 +979,8 @@ int main(int argc, char *argv[])
     }
 
     saved_result = result;
+    int bound = 0;
+    int bind_errno = 0;
 
     do
     {
@@ -1003,22 +1005,9 @@ int main(int argc, char *argv[])
                        sizeof(optval)) < 0)
 #endif
         {
-            rig_debug(RIG_DEBUG_ERR, "%s: error enabling UDP address reuse: %s\n", __func__,
+            rig_debug(RIG_DEBUG_ERR, "%s: error enabling address reuse: %s\n", __func__,
                       strerror(errno));
         }
-
-        // Windows does not have SO_REUSEPORT. However, SO_REUSEADDR works in a similar way.
-#if defined(SO_REUSEPORT)
-
-        if (setsockopt(sock_listen, SOL_SOCKET, SO_REUSEPORT, &optval,
-                       sizeof(optval)) < 0)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: error enabling UDP port reuse: %s\n", __func__,
-                      strerror(errno));
-        }
-
-#endif
-
 
 #if 0
 
@@ -1065,12 +1054,12 @@ int main(int argc, char *argv[])
 
         if (retval == 0)
         {
+            bound = 1;
             break;
         }
 
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: bind: %s\n", __func__, strerror(errno));
-        }
+        bind_errno = errno;
+        rig_debug(RIG_DEBUG_ERR, "%s: bind: %s\n", __func__, strerror(bind_errno));
 
         if (bind_all)
         {
@@ -1087,9 +1076,10 @@ int main(int argc, char *argv[])
 
     freeaddrinfo(saved_result);     /* No longer needed */
 
-    if (NULL == result)
+    if (!bound)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: bind error - no available interface\n", __func__);
+        fprintf(stderr, "rigctld: cannot listen on %s port %s: %s\n",
+                src_addr ? src_addr : "any address", portno, strerror(bind_errno));
         exit(1);
     }
 
