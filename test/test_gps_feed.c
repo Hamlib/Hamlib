@@ -22,6 +22,12 @@
 /* Tests of the thread that reads a GPS feed. The only devices opened are */
 /* pseudo-terminals made here and sockets on 127.0.0.1 with a free port. */
 
+/* Before the system headers: with glibc it makes them declare the functions
+ * for pseudo-terminals */
+#ifdef HAVE_CONFIG_H
+#  include "hamlib/config.h"
+#endif
+
 #ifndef _WIN32
 static void remove_link(void);
 /* After every test, also one that a failed assertion ends. */
@@ -1128,46 +1134,55 @@ void test_two_rigs(void)
 
 /* Two threads that open and close serial ports at the same time. The library
  * keeps the settings of all open ports in one list; ThreadSanitizer reports it
- * when that is not guarded, a normal build only crashes now and then. */
+ * when that is not guarded, a normal build only crashes now and then.
+ *
+ * Each round has pseudo-terminals of its own: a port is opened for exclusive
+ * use, and on Linux one whose master stays open keeps that after the close. */
 void test_serial_ports_in_two_threads(void)
 {
     enum { CYCLES = 10 };
-    char slave[2][128];
+    char slave[128];
     int master[2];
     RIG *rig[2];
     struct gps_feed *feed[2];
     int descriptors;
 
-    for (int i = 0; i < 2; i++)
-    {
-        master[i] = open_pty(slave[i], sizeof(slave[i]));
-        rig[i] = new_rig();
-        set_pty_conf(rig[i], slave[i]);
-    }
-
+    rig[0] = new_rig();
+    rig[1] = new_rig();
     descriptors = count_descriptors();
 
-    for (int cycle = 0; cycle < CYCLES; cycle++)
+    /* in the last round both ports are seen to open */
+    for (int cycle = 0; cycle <= CYCLES; cycle++)
     {
+        for (int i = 0; i < 2; i++)
+        {
+            master[i] = open_pty(slave, sizeof(slave));
+            set_pty_conf(rig[i], slave);
+        }
+
         feed[0] = start_feed(rig[0]);
         feed[1] = start_feed(rig[1]);
-        hl_usleep(20 * 1000);   /* they are opening: it takes 50 ms */
+
+        if (cycle < CYCLES)
+        {
+            hl_usleep(20 * 1000);       /* they are opening: it takes 50 ms */
+        }
+        else
+        {
+            wait_opens(feed[0], 1);
+            wait_opens(feed[1], 1);
+        }
+
         gps_feed_stop(feed[0]);
         gps_feed_stop(feed[1]);
+        close(master[0]);
+        close(master[1]);
     }
 
     TEST_CHECK_(count_descriptors() == descriptors, "%d descriptors, %d before",
                 count_descriptors(), descriptors);
-
-    /* and both ports can still be opened */
-    for (int i = 0; i < 2; i++)
-    {
-        feed[i] = start_feed(rig[i]);
-        wait_opens(feed[i], 1);
-        gps_feed_stop(feed[i]);
-        TEST_CHECK(rig_cleanup(rig[i]) == RIG_OK);
-        close(master[i]);
-    }
+    TEST_CHECK(rig_cleanup(rig[0]) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig[1]) == RIG_OK);
 }
 
 

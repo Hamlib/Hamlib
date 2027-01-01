@@ -40,7 +40,7 @@
 #define SKY_U "{\"class\":\"SKY\",\"hdop\":1.1,\"uSat\":9,\"nSat\":14}"
 #define SKY_L "{\"class\":\"SKY\",\"hdop\":2.0,\"satellites\":[{\"PRN\":1,\"used\":true},{\"PRN\":2,\"used\":false},{\"PRN\":3,\"used\":true}]}"
 
-#define NEAR(a, b, eps) TEST_CHECK(fabs((a) - (b)) <= (eps))
+#define CHECK_NEAR(a, b, eps) TEST_CHECK(fabs((a) - (b)) <= (eps))
 
 #define TIME_BITS (RIG_POSITION_VALID_FIX_TIME | RIG_POSITION_VALID_TIME_IS_GPS)
 
@@ -73,11 +73,11 @@ void test_tpv_3d(void)
 
     memset(&pos, 0xff, sizeof(pos));
     TEST_ASSERT(parse_one(TPV3, &pos) == 1);
-    NEAR(pos.latitude, 41.406667, 1e-9);
-    NEAR(pos.longitude, -81.654317, 1e-9);
-    NEAR(pos.altitude, 312.0, 1e-9);
-    NEAR(pos.speed, 0.051, 1e-9);
-    NEAR(pos.course, 84.4, 1e-9);
+    CHECK_NEAR(pos.latitude, 41.406667, 1e-9);
+    CHECK_NEAR(pos.longitude, -81.654317, 1e-9);
+    CHECK_NEAR(pos.altitude, 312.0, 1e-9);
+    CHECK_NEAR(pos.speed, 0.051, 1e-9);
+    CHECK_NEAR(pos.course, 84.4, 1e-9);
     TEST_CHECK(pos.fix == RIG_POSITION_FIX_3D);
     TEST_CHECK(pos.fix_seconds == 1798808801);
     TEST_CHECK(pos.fix_millis == 0);
@@ -108,8 +108,8 @@ void test_tpv_2d_alt(void)
 
     TEST_ASSERT(parse_one(TPV2_OLD, &pos) == 1);
     TEST_CHECK(pos.fix == RIG_POSITION_FIX_2D);
-    NEAR(pos.latitude, -33.8688, 1e-9);
-    NEAR(pos.altitude, 58.2, 1e-9);
+    CHECK_NEAR(pos.latitude, -33.8688, 1e-9);
+    CHECK_NEAR(pos.altitude, 58.2, 1e-9);
     TEST_CHECK(pos.valid == (RIG_POSITION_VALID_LATLON
                              | RIG_POSITION_VALID_ALTITUDE));
 }
@@ -126,13 +126,13 @@ void test_sky_then_tpv(void)
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_SATELLITES);
     TEST_CHECK(pos.satellites == 9);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_HDOP);
-    NEAR(pos.hdop, 1.1, 1e-6);
+    CHECK_NEAR(pos.hdop, 1.1, 1e-6);
 
     gps_gpsd_init(&g);
     TEST_CHECK(gps_gpsd_feed_line(&g, SKY_L, &pos) == 0);
     TEST_ASSERT(gps_gpsd_feed_line(&g, TPV3, &pos) == 1);
     TEST_CHECK(pos.satellites == 2);
-    NEAR(pos.hdop, 2.0, 1e-6);
+    CHECK_NEAR(pos.hdop, 2.0, 1e-6);
 
     /* a record without a fix carries the fix time and nothing else */
     TEST_ASSERT(gps_gpsd_feed_line(&g, TPV1, &pos) == 1);
@@ -171,7 +171,7 @@ void test_sky_bad_values(void)
         TEST_CHECK(gps_gpsd_feed_line(&g, ignored[i], &pos) == 0);
         TEST_ASSERT(gps_gpsd_feed_line(&g, TPV3, &pos) == 1);
         TEST_CHECK(pos.satellites == 9);
-        NEAR(pos.hdop, 1.1, 1e-6);
+        CHECK_NEAR(pos.hdop, 1.1, 1e-6);
     }
 
     /* junk in the list counts as not used */
@@ -374,23 +374,23 @@ void test_number_forms(void)
 
     TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":4.1406667e1,"
                           "\"lon\":-816.54317E-1}", &pos) == 1);
-    NEAR(pos.latitude, 41.406667, 1e-9);
-    NEAR(pos.longitude, -81.654317, 1e-9);
+    CHECK_NEAR(pos.latitude, 41.406667, 1e-9);
+    CHECK_NEAR(pos.longitude, -81.654317, 1e-9);
 
     TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":0.000,"
                           "\"lon\":-0.5,\"alt\":1.5e3,\"speed\":2.5E-3,"
                           "\"track\":0.051e+1}", &pos) == 1);
     TEST_CHECK(pos.latitude == 0);
-    NEAR(pos.longitude, -0.5, 1e-12);
-    NEAR(pos.altitude, 1500, 1e-9);
-    NEAR(pos.speed, 0.0025, 1e-12);
-    NEAR(pos.course, 0.51, 1e-12);
+    CHECK_NEAR(pos.longitude, -0.5, 1e-12);
+    CHECK_NEAR(pos.altitude, 1500, 1e-9);
+    CHECK_NEAR(pos.speed, 0.0025, 1e-12);
+    CHECK_NEAR(pos.course, 0.51, 1e-12);
 
     TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":41.40666712345678,"
                           "\"lon\":1.1234567890123456789012345678901234567890}",
                           &pos) == 1);
-    NEAR(pos.latitude, 41.40666712345678, 1e-12);
-    NEAR(pos.longitude, 1.1234567890123457, 1e-12);
+    CHECK_NEAR(pos.latitude, 41.40666712345678, 1e-12);
+    CHECK_NEAR(pos.longitude, 1.1234567890123457, 1e-12);
 }
 
 
@@ -401,8 +401,8 @@ void test_strings_untouched(void)
     TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"device\":\"/dev/tty\\\"1.5\\\\\","
                           "\"mode\":3,\"lat\":1.5,\"lon\":2.25,"
                           "\"time\":\"2027-01-01T13:06:41.250Z\"}", &pos) == 1);
-    NEAR(pos.latitude, 1.5, 1e-12);
-    NEAR(pos.longitude, 2.25, 1e-12);
+    CHECK_NEAR(pos.latitude, 1.5, 1e-12);
+    CHECK_NEAR(pos.longitude, 2.25, 1e-12);
     TEST_CHECK(pos.fix_millis == 250);
 }
 

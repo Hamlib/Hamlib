@@ -330,7 +330,7 @@ static void test_client_finds_it_stale(void)
     TEST_CHECK(pos.flags == 0);
 
     set_conf(rig, "gps_stale_ms", "300");
-    hl_usleep(500 * 1000);
+    hl_usleep(600 * 1000);
     TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
     TEST_CHECK_(pos.flags == RIG_POSITION_FLAG_STALE, "age %u",
                 (unsigned) pos.age_ms);

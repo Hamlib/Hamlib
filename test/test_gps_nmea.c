@@ -41,7 +41,7 @@
 #define GGA_0 "$GPGGA,130642.00,,,,,0,00,99.9,,,,,,*5D"
 #define ZDA1  "$GNZDA,130641.00,01,01,2027,00,00*7E"
 
-#define NEAR(a, b, eps) TEST_CHECK(fabs((a) - (b)) <= (eps))
+#define CHECK_NEAR(a, b, eps) TEST_CHECK(fabs((a) - (b)) <= (eps))
 
 
 /* "$" + body + "*XX", XX being the XOR of the body's characters. */
@@ -83,10 +83,10 @@ void test_rmc(void)
 
     gps_nmea_init(&n);
     TEST_ASSERT(gps_nmea_feed_line(&n, RMC1, &pos) == 1);
-    NEAR(pos.latitude, 48.1173, 1e-6);
-    NEAR(pos.longitude, 11.516667, 1e-6);
-    NEAR(pos.speed, 11.5235, 1e-3);
-    NEAR(pos.course, 84.4, 1e-9);
+    CHECK_NEAR(pos.latitude, 48.1173, 1e-6);
+    CHECK_NEAR(pos.longitude, 11.516667, 1e-6);
+    CHECK_NEAR(pos.speed, 11.5235, 1e-3);
+    CHECK_NEAR(pos.course, 84.4, 1e-9);
     TEST_CHECK(pos.fix == RIG_POSITION_FIX_UNKNOWN);
     TEST_CHECK(pos.valid == (RIG_POSITION_VALID_LATLON
                              | RIG_POSITION_VALID_SPEED
@@ -107,14 +107,14 @@ void test_gga_after_rmc(void)
     gps_nmea_init(&n);
     TEST_ASSERT(gps_nmea_feed_line(&n, RMC1, &pos) == 1);
     TEST_ASSERT(gps_nmea_feed_line(&n, GGA1, &pos) == 1);
-    NEAR(pos.altitude, 545.4, 1e-9);
+    CHECK_NEAR(pos.altitude, 545.4, 1e-9);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_ALTITUDE);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_SATELLITES);
     TEST_CHECK(pos.satellites == 8);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_HDOP);
-    NEAR(pos.hdop, 0.9, 1e-6);
+    CHECK_NEAR(pos.hdop, 0.9, 1e-6);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_SPEED);
-    NEAR(pos.speed, 11.5235, 1e-3);
+    CHECK_NEAR(pos.speed, 11.5235, 1e-3);
     TEST_CHECK(pos.fix_seconds == 764426119);
 }
 
@@ -152,8 +152,8 @@ void test_south_east(void)
 
     gps_nmea_init(&n);
     TEST_ASSERT(gps_nmea_feed_line(&n, RMC_S, &pos) == 1);
-    NEAR(pos.latitude, -33.8688, 1e-6);
-    NEAR(pos.longitude, 151.2093, 1e-6);
+    CHECK_NEAR(pos.latitude, -33.8688, 1e-6);
+    CHECK_NEAR(pos.longitude, 151.2093, 1e-6);
     TEST_CHECK(pos.fix_seconds == 1798808801);
     TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_COURSE));
 }
@@ -166,8 +166,8 @@ void test_north_west(void)
 
     gps_nmea_init(&n);
     TEST_ASSERT(gps_nmea_feed_line(&n, RMC_W, &pos) == 1);
-    NEAR(pos.latitude, 41.406667, 1e-6);
-    NEAR(pos.longitude, -81.654317, 1e-6);
+    CHECK_NEAR(pos.latitude, 41.406667, 1e-6);
+    CHECK_NEAR(pos.longitude, -81.654317, 1e-6);
 }
 
 
@@ -333,8 +333,8 @@ void test_long_sentence(void)
 
     gps_nmea_init(&n);
     TEST_ASSERT(gps_nmea_feed_line(&n, gga, &pos) == 1);
-    NEAR(pos.latitude, -33.8688, 1e-6);
-    NEAR(pos.longitude, 151.2093, 1e-6);
+    CHECK_NEAR(pos.latitude, -33.8688, 1e-6);
+    CHECK_NEAR(pos.longitude, 151.2093, 1e-6);
 }
 
 
@@ -386,8 +386,8 @@ void test_other_sentences(void)
     TEST_ASSERT(gps_nmea_feed_line(&n, GGA1, &pos) == 1);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_SPEED);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_COURSE);
-    NEAR(pos.speed, 11.5235, 1e-3);
-    NEAR(pos.course, 84.4, 1e-9);
+    CHECK_NEAR(pos.speed, 11.5235, 1e-3);
+    CHECK_NEAR(pos.course, 84.4, 1e-9);
 }
 
 

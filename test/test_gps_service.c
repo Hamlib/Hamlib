@@ -417,7 +417,7 @@ static void test_command_is_cached(void)
     TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_RIG);
     TEST_CHECK(pos.age_ms == 0);
 
-    hl_usleep(100 * 1000);
+    hl_usleep(150 * 1000);      /* the clock may tick in 16 ms steps */
     memset(&pos, 0xff, sizeof(pos));
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.latitude == 41.406667);
@@ -451,7 +451,7 @@ static void test_command_age_and_stale(void)
     TEST_CHECK_(pos.flags == RIG_POSITION_FLAG_STALE, "the first caller too");
     TEST_CHECK(pos.latitude == 41.406667);
 
-    hl_usleep(100 * 1000);
+    hl_usleep(150 * 1000);
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK_(pos.age_ms >= 5100 && pos.age_ms < 5700, "age_ms %u",
                 (unsigned) pos.age_ms);
