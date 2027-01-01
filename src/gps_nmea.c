@@ -28,6 +28,7 @@
 
 #include "hamlib/rig.h"
 #include "gps_nmea.h"
+#include "gps_time.h"
 
 #define NMEA_MAX_LINE    255        /* more than the standard's 82 */
 #define NMEA_MAX_FIELDS  24
@@ -62,25 +63,6 @@ static int hex_value(char c)
     }
 
     return -1;
-}
-
-
-/* The number in count digits at s, or -1. */
-static int parse_digits(const char *s, int count)
-{
-    int value = 0;
-
-    while (count-- > 0)
-    {
-        if (!is_digit(*s))
-        {
-            return -1;
-        }
-
-        value = value * 10 + (*s++ - '0');
-    }
-
-    return value;
 }
 
 
@@ -134,14 +116,19 @@ static int parse_time(const char *s)
         return -1;
     }
 
-    hour = parse_digits(s, 2);
-    minute = parse_digits(s + 2, 2);
-    second = parse_digits(s + 4, 2);
+    hour = gps_time_digits(s, 2);
+    minute = gps_time_digits(s + 2, 2);
+    second = gps_time_digits(s + 4, 2);
 
     if (hour < 0 || hour > 23 || minute < 0 || minute > 59
-            || second < 0 || second > 60)       /* 60: a leap second */
+            || second < 0 || second > 60)
     {
         return -1;
+    }
+
+    if (second == 60)
+    {
+        second = 59;            /* a leap second, as in gps_time.h */
     }
 
     s += 6;
@@ -163,39 +150,16 @@ static int parse_time(const char *s)
 }
 
 
-/* Days from 1970-01-01 to a Gregorian date (there is no timegm on Windows). */
-static int64_t days_from_civil(int year, int month, int day)
-{
-    int64_t y = month <= 2 ? year - 1 : year;   /* the year starts in March */
-    int64_t era = y / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-
-    return era * 146097 + doe - 719468;
-}
-
-
-static int month_length(int year, int month)
-{
-    static const int length[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-
-    return length[month - 1] + (month == 2 && leap);
-}
-
-
 /* An impossible date is ignored: the date known before is kept. */
 static void set_date(struct gps_nmea *n, int year, int month, int day)
 {
-    if (year < 1970 || month < 1 || month > 12 || day < 1
-            || day > month_length(year, month))
-    {
-        return;
-    }
+    int64_t seconds;
 
-    n->date_days = days_from_civil(year, month, day);
-    n->has_date = 1;
+    if (gps_time_from_utc(year, month, day, 0, 0, 0, &seconds))
+    {
+        n->date_days = seconds / 86400;
+        n->has_date = 1;
+    }
 }
 
 
@@ -333,9 +297,9 @@ static void parse_rmc(struct gps_nmea *n, char *const *field,
 
     if (tod_ms >= 0 && strlen(field[9]) == 6)
     {
-        int day = parse_digits(field[9], 2);
-        int month = parse_digits(field[9] + 2, 2);
-        int year = parse_digits(field[9] + 4, 2);
+        int day = gps_time_digits(field[9], 2);
+        int month = gps_time_digits(field[9] + 2, 2);
+        int year = gps_time_digits(field[9] + 4, 2);
 
         if (year >= 0)
         {
@@ -439,8 +403,8 @@ static void parse_zda(struct gps_nmea *n, char *const *field)
     if (tod_ms >= 0 && strlen(field[2]) == 2 && strlen(field[3]) == 2
             && strlen(field[4]) == 4)
     {
-        set_date(n, parse_digits(field[4], 4), parse_digits(field[3], 2),
-                 parse_digits(field[2], 2));
+        set_date(n, gps_time_digits(field[4], 4), gps_time_digits(field[3], 2),
+                 gps_time_digits(field[2], 2));
     }
 }
 
@@ -553,7 +517,7 @@ int gps_nmea_feed_line(struct gps_nmea *n, const char *line,
     {
         if (strcmp(type, "GSA") == 0)
         {
-            n->gsa_mode = parse_digits(field[2], 1);
+            n->gsa_mode = gps_time_digits(field[2], 1);
         }
         else if (strcmp(type, "ZDA") == 0)
         {

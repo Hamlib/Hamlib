@@ -292,6 +292,12 @@ void test_fraction(void)
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_TIME_IS_GPS);
     TEST_ASSERT(parse_time_of("2028-02-29T12:35:19Z", &pos) == 1);
     TEST_CHECK(pos.fix_seconds == 1835440519);
+
+    /* a leap second counts as the second before it */
+    TEST_ASSERT(parse_time_of("2027-12-31T23:59:60Z", &pos) == 1);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_FIX_TIME);
+    TEST_CHECK_(pos.fix_seconds == 1830297599, "%lld",
+                (long long) pos.fix_seconds);
 }
 
 

@@ -39,6 +39,7 @@
 #include "misc.h"
 #include "rigctl_protocol.h"
 #include "gps_text.h"
+#include "gps_time.h"
 
 #include "dummy.h"
 #include "dummy_common.h"
@@ -3901,63 +3902,17 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     return (RIG_OK);
 }
 
-/* Days from 1970-01-01 to a Gregorian date (there is no timegm on Windows). */
-static int64_t netrigctl_days_from_civil(int year, int month, int day)
-{
-    int y = month <= 2 ? year - 1 : year;
-    int era = (y >= 0 ? y : y - 399) / 400;
-    int yoe = y - era * 400;
-    int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
-    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-
-    return (int64_t) era * 146097 + doe - 719468;
-}
-
-
-/* The FixTime of \get_position, as in 2027-01-01T13:06:41.000Z.  Anything
- * else, and a date or time that does not exist, leaves the time unknown. */
+/* The FixTime of \get_position, in exactly the form that the server prints,
+ * 2027-01-01T13:06:41.000Z.  Anything else, and a date or time that does not
+ * exist, leaves the time unknown. */
 static void netrigctl_parse_fix_time(const char *value,
                                      struct rig_position *pos)
 {
-    static const char form[] = "0000-00-00T00:00:00.000Z";
-    static const int month_length[] =
-    { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int year, month, day, hour, minute, second, millis, leap;
-
-    if (strlen(value) != sizeof(form) - 1)
+    if (strlen(value) == strlen("2027-01-01T13:06:41.000Z")
+            && gps_time_parse(value, &pos->fix_seconds, &pos->fix_millis))
     {
-        return;
+        pos->valid |= RIG_POSITION_VALID_FIX_TIME;
     }
-
-    for (size_t i = 0; i < sizeof(form) - 1; i++)
-    {
-        int digit = value[i] >= '0' && value[i] <= '9';
-
-        if (form[i] == '0' ? !digit : value[i] != form[i])
-        {
-            return;
-        }
-    }
-
-    if (sscanf(value, "%d-%d-%dT%d:%d:%d.%d", &year, &month, &day, &hour,
-               &minute, &second, &millis) != 7
-            || month < 1 || month > 12)
-    {
-        return;
-    }
-
-    leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-
-    if (day < 1 || day > month_length[month - 1] + (month == 2 && leap)
-            || hour > 23 || minute > 59 || second > 60) /* 60: a leap second */
-    {
-        return;
-    }
-
-    pos->fix_seconds = netrigctl_days_from_civil(year, month, day) * 86400
-                       + hour * 3600 + minute * 60 + second;
-    pos->fix_millis = millis;
-    pos->valid |= RIG_POSITION_VALID_FIX_TIME;
 }
 
 

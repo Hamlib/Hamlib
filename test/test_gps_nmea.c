@@ -212,6 +212,30 @@ void test_midnight(void)
 }
 
 
+/* A leap second counts as the second before it. */
+void test_leap_second(void)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char rmc[100], gga[100];
+
+    sentence(rmc, sizeof(rmc),
+             "GPRMC,235960,A,4807.038,N,01131.000,E,022.4,084.4,311227,,");
+    sentence(gga, sizeof(gga),
+             "GPGGA,000000.00,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,");
+
+    gps_nmea_init(&n);
+    TEST_ASSERT(gps_nmea_feed_line(&n, rmc, &pos) == 1);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_FIX_TIME);
+    TEST_CHECK_(pos.fix_seconds == 1830297599, "%lld",
+                (long long) pos.fix_seconds);
+
+    /* and the new day begins one second later */
+    TEST_ASSERT(gps_nmea_feed_line(&n, gga, &pos) == 1);
+    TEST_CHECK(pos.fix_seconds == 1830297600);
+}
+
+
 void test_bad_lines(void)
 {
     struct gps_nmea n;
@@ -559,6 +583,7 @@ TEST_LIST =
     { "no_fix", test_no_fix },
     { "zda_gives_date", test_zda_gives_date },
     { "midnight", test_midnight },
+    { "leap_second", test_leap_second },
     { "bad_lines", test_bad_lines },
     { "long_sentence", test_long_sentence },
     { "line_end_is_ignored", test_line_end_is_ignored },

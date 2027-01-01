@@ -30,6 +30,7 @@
 #include "hamlib/rig.h"
 #include "cJSON.h"
 #include "gps_gpsd.h"
+#include "gps_time.h"
 
 #define GPSD_MAX_SATELLITES  255
 #define GPSD_LINE_SIZE       16384  /* a SKY line can run to many kilobytes */
@@ -50,101 +51,6 @@ static int get_number(const cJSON *object, const char *name, double min,
     }
 
     *value = item->valuedouble;
-    return 1;
-}
-
-
-/* The number in count digits at s, or -1. Stops at the first non-digit. */
-static int parse_digits(const char *s, int count)
-{
-    int value = 0;
-
-    while (count-- > 0)
-    {
-        if (*s < '0' || *s > '9')
-        {
-            return -1;
-        }
-
-        value = value * 10 + (*s++ - '0');
-    }
-
-    return value;
-}
-
-
-/* Days from 1970-01-01 to a Gregorian date (there is no timegm on Windows). */
-static int64_t days_from_civil(int year, int month, int day)
-{
-    int64_t y = month <= 2 ? year - 1 : year;   /* the year starts in March */
-    int64_t era = y / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-
-    return era * 146097 + doe - 719468;
-}
-
-
-static int month_length(int year, int month)
-{
-    static const int length[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-
-    return length[month - 1] + (month == 2 && leap);
-}
-
-
-/* "yyyy-mm-ddThh:mm:ss[.f]Z", one to nine digits of fraction. Returns 1 on
- * success. Each test relies on the ones before it not to pass the end. */
-static int parse_time(const char *s, int64_t *seconds, uint32_t *millis)
-{
-    int year, month, day, hour, minute, second;
-    int ms = 0, scale = 100, digits = 0;
-
-    if ((year = parse_digits(s, 4)) < 1970 || s[4] != '-'
-            || (month = parse_digits(s + 5, 2)) < 1 || month > 12
-            || s[7] != '-'
-            || (day = parse_digits(s + 8, 2)) < 1
-            || day > month_length(year, month) || s[10] != 'T'
-            || (hour = parse_digits(s + 11, 2)) < 0 || hour > 23
-            || s[13] != ':'
-            || (minute = parse_digits(s + 14, 2)) < 0 || minute > 59
-            || s[16] != ':'
-            || (second = parse_digits(s + 17, 2)) < 0
-            || second > 60)                     /* 60: a leap second */
-    {
-        return 0;
-    }
-
-    s += 19;
-
-    if (*s == '.')
-    {
-        for (s++; *s >= '0' && *s <= '9'; s++, scale /= 10)
-        {
-            ms += (*s - '0') * scale;
-
-            if (++digits > 9)
-            {
-                return 0;
-            }
-        }
-
-        if (digits == 0)
-        {
-            return 0;
-        }
-    }
-
-    if (strcmp(s, "Z") != 0)
-    {
-        return 0;
-    }
-
-    *seconds = days_from_civil(year, month, day) * 86400
-               + hour * 3600 + minute * 60 + second;
-    *millis = ms;
     return 1;
 }
 
@@ -253,8 +159,8 @@ static void parse_tpv(const struct gps_gpsd *g, const cJSON *tpv,
     }
 
     if (cJSON_IsString(time)
-            && parse_time(time->valuestring, &pos->fix_seconds,
-                          &pos->fix_millis))
+            && gps_time_parse(time->valuestring, &pos->fix_seconds,
+                              &pos->fix_millis))
     {
         pos->valid |= RIG_POSITION_VALID_FIX_TIME;
 
