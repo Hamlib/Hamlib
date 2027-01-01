@@ -1,4 +1,6 @@
 name: Android NDK cross-compile
+permissions:
+  contents: read
 
 on:
   push:
@@ -22,7 +24,7 @@ jobs:
       fail-fast: false
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up NDK toolchain
       run: |
@@ -56,7 +58,7 @@ jobs:
         make install DESTDIR=/tmp/hamlib-android-${{ matrix.target.tag }}
 
     - name: 'Upload build artifacts'
-      uses: actions/upload-artifact@v4.6.2
+      uses: actions/upload-artifact@v7
       with:
         name: hamlib-android-${{ matrix.target.tag }}
         path: /tmp/hamlib-android-${{ matrix.target.tag }}

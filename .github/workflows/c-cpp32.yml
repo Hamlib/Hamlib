@@ -1,4 +1,6 @@
 name: C/C++ CI 32-bit
+permissions:
+  contents: read
 
 on:
   push:
@@ -10,7 +12,7 @@ jobs:
     runs-on: fedora:32
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
     - name: bootstrap
       run: |
         sudo apt install libusb-1.0-0-dev

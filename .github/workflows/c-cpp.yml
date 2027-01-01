@@ -1,4 +1,6 @@
 name: C/C++ CI
+permissions:
+  contents: read
 
 on:
   push:
@@ -49,7 +51,7 @@ jobs:
             --with-xml-support=yes
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install dependencies on Linux
       if: runner.os == 'Linux'
       run: |
