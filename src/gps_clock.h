@@ -1,0 +1,103 @@
+/*
+ *  Hamlib GPS clock
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* Pairs GPS time marks with the steady clock, to tell UTC between marks. */
+/* No clock, no lock and no I/O in here: every time is a parameter. */
+
+#ifndef HAMLIB_GPS_CLOCK_H
+#define HAMLIB_GPS_CLOCK_H
+
+#include <stdint.h>
+
+#include "hamlib/rig.h"
+
+#define GPS_CLOCK_WINDOW_MS  60000              /* the least-late mark of this long counts */
+#define GPS_CLOCK_STEP_MS    500                /* a mark further off than this disagrees */
+#define GPS_CLOCK_STEP_COUNT 3                  /* so many in a row that agree with each other: a step */
+#define GPS_CLOCK_FLOOR_MS   1798761600000LL    /* 2027-01-01T00:00:00Z: no true mark is older */
+#define GPS_CLOCK_ERA_MS     619315200000LL     /* 1024 weeks */
+
+/* The seconds of steady time that a window can touch */
+#define GPS_CLOCK_SLOTS      (GPS_CLOCK_WINDOW_MS / 1000 + 1)
+
+struct gps_clock_mark
+{
+    int64_t diff_ms;            /* UTC minus steady time: larger is less late */
+    int64_t mono_ms;
+    uint32_t uncertainty_ms;
+    uint8_t label;
+    uint8_t used;
+};
+
+/* Each second of steady time keeps one mark, its least late one. When that
+ * mark gets too old for the window, the other marks of its second are gone
+ * with it, up to a second early. The time told can then be a little behind
+ * what the least late mark of the last minute gives, never ahead of it. */
+struct gps_clock
+{
+    struct gps_clock_mark slots[GPS_CLOCK_SLOTS];
+    struct gps_clock_mark aside[GPS_CLOCK_STEP_COUNT - 1];  /* oldest first */
+    int aside_count;            /* marks set aside since the last one taken */
+    int has_mark;
+    int64_t newest_mono_ms;     /* of the newest taken mark, as is the label */
+    uint8_t newest_label;
+};
+
+struct gps_clock_params
+{
+    int offset_ms;              /* added to the time told */
+    int holdover_ms;            /* at this age the time is no longer locked */
+    int withdraw_ms;            /* at this age there is no time any more */
+};
+
+struct gps_clock_reading
+{
+    int64_t utc_ms;             /* UTC now, ms since 1970 */
+    uint32_t age_ms;            /* since the newest mark that was taken */
+    uint32_t uncertainty_ms;
+    uint8_t label;              /* of that mark: RIG_STREAM_TIME_SRC_GPS or _RADIO */
+    uint8_t flags;              /* RIG_STREAM_TIME_FLAG_LOCKED, _HOLDOVER or 0 */
+};
+
+enum
+{
+    GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark */
+    GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first */
+    GPS_CLOCK_MARK_ASIDE,       /* disagrees: changes nothing yet */
+    GPS_CLOCK_MARK_STEP         /* the third that disagrees alike: a new pairing */
+};
+
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_clock_init(struct gps_clock *c);
+
+/* utc_ms was true no later than steady time mono_ms. Returns one of
+ * GPS_CLOCK_MARK_*. Marks count in the order of the calls. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
+               uint8_t label, uint32_t uncertainty_ms);
+
+/* 1 and *out filled, or 0 without a mark or when the newest taken mark is
+ * withdraw_ms old or older. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_clock_read(const struct gps_clock *c, int64_t now_mono_ms,
+               const struct gps_clock_params *p,
+               struct gps_clock_reading *out);
+
+#endif /* HAMLIB_GPS_CLOCK_H */

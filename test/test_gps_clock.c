@@ -1,0 +1,408 @@
+/*
+ *  Hamlib GPS clock tests
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* Unit tests for the pairing of GPS time marks with the steady clock. */
+
+#include "hamlib/config.h"
+
+#include "acutest.h"
+
+#include <stdint.h>
+
+#include "hamlib/rig.h"
+#include "gps_clock.h"
+
+#define U       1798808801000LL     /* 2027-01-01T13:06:41Z */
+#define LOCKED    RIG_STREAM_TIME_FLAG_LOCKED
+#define HOLDOVER  RIG_STREAM_TIME_FLAG_HOLDOVER
+
+static const struct gps_clock_params P = { 0, 5000, 600000 };
+
+
+/* Hands over a GPS mark and checks what became of it. */
+static void mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
+                 int expected)
+{
+    int result = gps_clock_mark(c, utc_ms, mono_ms, RIG_STREAM_TIME_SRC_GPS,
+                                500);
+
+    TEST_CHECK_(result == expected, "mark at %lld: %d, expected %d",
+                (long long) mono_ms, result, expected);
+}
+
+
+/* Reads the clock, which must have a time, and checks the time. */
+static struct gps_clock_reading read_utc(const struct gps_clock *c,
+        int64_t now_ms, int64_t expected_utc_ms)
+{
+    struct gps_clock_reading r = { 0 };
+
+    TEST_ASSERT_(gps_clock_read(c, now_ms, &P, &r) == 1, "no time at %lld",
+                 (long long) now_ms);
+    TEST_CHECK_(r.utc_ms == expected_utc_ms, "at %lld: U%+lld, expected U%+lld",
+                (long long) now_ms, (long long)(r.utc_ms - U),
+                (long long)(expected_utc_ms - U));
+    return r;
+}
+
+
+static void check_flags(const struct gps_clock_reading *r, int expected)
+{
+    TEST_CHECK_(r->flags == expected, "flags %d, expected %d", r->flags,
+                expected);
+}
+
+
+static void test_no_mark(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    TEST_CHECK(gps_clock_read(&c, 1000, &P, &r) == 0);
+}
+
+
+static void test_one_mark(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 1380, U + 380);
+    TEST_CHECK(r.age_ms == 380);
+    check_flags(&r, LOCKED);
+    TEST_CHECK(r.label == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(r.uncertainty_ms == 500);
+}
+
+
+static void test_least_late_wins(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2100, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 2000, 3040, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 3040, U + 2040);
+    mark(&c, U + 3000, 3990, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 3990, U + 3000);
+}
+
+
+static void test_window(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+
+    for (int k = 1; k <= 59; k++)
+    {
+        mark(&c, U + k * 1000, 1100 + k * 1000, GPS_CLOCK_MARK_TAKEN);
+    }
+
+    read_utc(&c, 60100, U + 59100);
+
+    /* the first mark leaves the window */
+    mark(&c, U + 60000, 61100, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 61100, U + 60000);
+}
+
+
+/* A second keeps only its best mark, so its second best leaves with it. */
+static void test_window_keeps_one_per_second(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U + 10, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 909, 1900, GPS_CLOCK_MARK_TAKEN);
+
+    for (int mono = 2500; mono <= 60500; mono += 1000)
+    {
+        mark(&c, U + mono - 1000, mono, GPS_CLOCK_MARK_TAKEN);
+    }
+
+    read_utc(&c, 60500, U + 59510);
+    mark(&c, U + 60500, 61500, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 61500, U + 60500);
+}
+
+
+static void test_boundary(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2500, GPS_CLOCK_MARK_TAKEN);
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2501, GPS_CLOCK_MARK_ASIDE);
+}
+
+
+static void test_offset(void)
+{
+    struct gps_clock c;
+    struct gps_clock_params p = P;
+    struct gps_clock_reading r = { 0 };
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    p.offset_ms = 250;
+    TEST_CHECK(gps_clock_read(&c, 1380, &p, &r) == 1);
+    TEST_CHECK(r.utc_ms == U + 630);
+    p.offset_ms = -250;
+    TEST_CHECK(gps_clock_read(&c, 1380, &p, &r) == 1);
+    TEST_CHECK(r.utc_ms == U + 130);
+}
+
+
+static void test_holdover_withdraw(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 5999, U + 4999);
+    check_flags(&r, LOCKED);
+    r = read_utc(&c, 6000, U + 5000);
+    check_flags(&r, HOLDOVER);
+    TEST_CHECK(gps_clock_read(&c, 600999, &P, &r) == 1);
+    TEST_CHECK(gps_clock_read(&c, 601000, &P, &r) == 0);
+}
+
+
+static void test_uncertainty(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 21000, U + 20000);
+    TEST_CHECK_(r.uncertainty_ms == 501, "%u", (unsigned) r.uncertainty_ms);
+    r = read_utc(&c, 600999, U + 599999);
+    TEST_CHECK_(r.uncertainty_ms == 529, "%u", (unsigned) r.uncertainty_ms);
+}
+
+
+/* An inserted leap second, with second 60 counted as 59. */
+static void test_aside_then_step(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 3000, GPS_CLOCK_MARK_ASIDE);
+    r = read_utc(&c, 3000, U + 2000);
+    check_flags(&r, HOLDOVER);
+    mark(&c, U + 2000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 3000, 5000, GPS_CLOCK_MARK_STEP);
+    r = read_utc(&c, 5000, U + 3000);
+    check_flags(&r, LOCKED);
+    TEST_CHECK(r.age_ms == 0);
+}
+
+
+static void test_single_outlier(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 5000, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2000, 3000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 3000, U + 2000);
+    check_flags(&r, LOCKED);
+}
+
+
+static void test_outliers_disagree(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 5000, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 9000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 6000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 4000, 5000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 5000, U + 4000);
+    check_flags(&r, LOCKED);
+
+    /* the last three agree, the one before them does not */
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 9000, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 5000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 6000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 7000, 5000, GPS_CLOCK_MARK_STEP);
+}
+
+
+/* The computer slept for an hour while its steady clock stood still. */
+static void test_sleep_step(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 3602000, 3000, GPS_CLOCK_MARK_ASIDE);
+    r = read_utc(&c, 3000, U + 2000);
+    check_flags(&r, HOLDOVER);
+    mark(&c, U + 3603000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 3604000, 5000, GPS_CLOCK_MARK_STEP);
+    r = read_utc(&c, 5000, U + 3604000);
+    check_flags(&r, LOCKED);
+}
+
+
+static void test_restart_after_silence(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 97000, 91000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 91000, U + 97000);
+}
+
+
+static void test_out_of_order(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 2000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U - 500, 1500, GPS_CLOCK_MARK_IGNORED);
+    read_utc(&c, 2000, U);
+}
+
+
+/* Marks count in the order they arrive, also against steady time. */
+static void test_taken_ends_row(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 9000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2000, 3000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 3000, U + 2000);
+    check_flags(&r, LOCKED);
+}
+
+
+/* A receiver whose date is one or two times 1024 weeks back. */
+static void test_rollover(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U - 619315200000LL, 1000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 1000, U);
+
+    gps_clock_init(&c);
+    mark(&c, U - 2 * 619315200000LL, 1000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 1000, U);
+}
+
+
+static void test_radio_label(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    TEST_CHECK(gps_clock_mark(&c, U, 1000, RIG_STREAM_TIME_SRC_RADIO, 500)
+               == GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 1380, U + 380);
+    TEST_CHECK(r.label == RIG_STREAM_TIME_SRC_RADIO);
+    check_flags(&r, 0);
+    r = read_utc(&c, 6000, U + 5000);
+    check_flags(&r, HOLDOVER);
+}
+
+
+static void test_many_marks(void)
+{
+    /* how late each of a second's ten marks is; one is on time */
+    static const int late[10] = { 0, 70, 30, 90, 10, 50, 80, 20, 60, 40 };
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+
+    for (int i = 0; i < 3000; i++)
+    {
+        int64_t mono = 1000 + i * 100 + late[i % 10];
+        int64_t utc = U + i * 100;
+        int64_t truth = U + mono - 1000;
+        struct gps_clock_reading r = { 0 };
+
+        mark(&c, utc, mono, GPS_CLOCK_MARK_TAKEN);
+        TEST_ASSERT(gps_clock_read(&c, mono, &P, &r) == 1);
+        TEST_CHECK_(r.utc_ms >= truth - 1 && r.utc_ms <= truth + 1,
+                    "mark %d: off by %lld ms", i,
+                    (long long)(r.utc_ms - truth));
+    }
+
+    TEST_CHECK_(sizeof(struct gps_clock) <= 2048, "%d bytes",
+                (int) sizeof(struct gps_clock));
+}
+
+
+TEST_LIST =
+{
+    { "no_mark", test_no_mark },
+    { "one_mark", test_one_mark },
+    { "least_late_wins", test_least_late_wins },
+    { "window", test_window },
+    { "window_keeps_one_per_second", test_window_keeps_one_per_second },
+    { "boundary", test_boundary },
+    { "offset", test_offset },
+    { "holdover_withdraw", test_holdover_withdraw },
+    { "uncertainty", test_uncertainty },
+    { "aside_then_step", test_aside_then_step },
+    { "single_outlier", test_single_outlier },
+    { "outliers_disagree", test_outliers_disagree },
+    { "sleep_step", test_sleep_step },
+    { "restart_after_silence", test_restart_after_silence },
+    { "out_of_order", test_out_of_order },
+    { "taken_ends_row", test_taken_ends_row },
+    { "rollover", test_rollover },
+    { "radio_label", test_radio_label },
+    { "many_marks", test_many_marks },
+    { NULL, NULL }
+};

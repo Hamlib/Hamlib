@@ -40,6 +40,9 @@ test_gps_service_LDADD = $(LDADD) $(PTHREAD_LIBS)
 check_PROGRAMS += test_gps_time
 test_gps_time_SOURCES = test_gps_time.c
 
+check_PROGRAMS += test_gps_clock
+test_gps_clock_SOURCES = test_gps_clock.c
+
 check_PROGRAMS += test_gps_nmea
 test_gps_nmea_SOURCES = test_gps_nmea.c
 
