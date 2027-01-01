@@ -2371,8 +2371,10 @@ enum rig_position_origin {
 /**
  * \brief A position, returned by rig_get_position()
  *
- * A field means something only when its bit in \c valid is set; \c fix,
- * \c origin, \c flags and \c age_ms always do.
+ * A field means something only when its bit in \c valid is set. \c fix
+ * always does. \c origin, \c flags and \c age_ms do once something has been
+ * received from the source; until then \c fix is RIG_POSITION_FIX_NONE and
+ * they carry no meaning.
  */
 struct rig_position {
     uint32_t valid;             /*!< RIG_POSITION_VALID_* */

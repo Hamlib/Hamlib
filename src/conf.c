@@ -323,8 +323,9 @@ static const struct confparams frontend_cfg_params[] =
     },
     {
         TOK_GPS_SOURCE, "gps_source", "GPS source",
-        "Where the position comes from: the feed at gps_pathname, the rig "
-        "itself, either of them (auto) or nowhere (none)",
+        "Where the position comes from: feed (the GPS at gps_pathname), rig "
+        "(the radio itself), auto (the feed when gps_pathname is set, "
+        "otherwise the radio's own command) or none",
         "auto", RIG_CONF_COMBO, { .c = {{ "auto", "feed", "rig", "none", NULL }} }
     },
     {
