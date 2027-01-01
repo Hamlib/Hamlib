@@ -89,6 +89,8 @@ extern int read_history();
 #endif
 
 #include "stream.h"
+#include "gps.h"
+#include "gps_text.h"
 #include "kvparse.h"
 
 /* Hash table implementation See:  http://uthash.sourceforge.net/ */
@@ -337,6 +339,7 @@ declare_proto_rig(password);
 //declare_proto_rig(set_password);
 declare_proto_rig(set_clock);
 declare_proto_rig(get_clock);
+declare_proto_rig(get_position);
 declare_proto_rig(set_separator);
 declare_proto_rig(get_separator);
 declare_proto_rig(set_lock_mode);
@@ -460,6 +463,7 @@ static struct test_table test_list[] =
 //    { 0xf9, "get_clock",        ACTION(get_clock),      ARG_IN | ARG_NOVFO, "local/utc" },
     { 0xf9, "get_clock",        ACTION(get_clock),      ARG_NOVFO },
     { 0xf8, "set_clock",        ACTION(set_clock),      ARG_IN | ARG_NOVFO, "local or utc or YYYY-MM-DDTHH:MM:SS.sss+ZZ or YYYY-MM-DDTHH:MM+ZZ" },
+    { 0xfa, "get_position",     ACTION(get_position),   ARG_OUT | ARG_NOVFO, "Latitude", "Longitude", "Altitude" },
     { 0xf1, "halt",             ACTION(halt),           ARG_NOVFO },   /* rigctld only--halt the daemon */
     { 0x8c, "pause",            ACTION(pause),          ARG_IN | ARG_NOVFO | CMD_NO_RIG_LOCK, "Seconds" },
     { 0x98, "password",         ACTION(password),       ARG_IN | ARG_NOVFO | CMD_PREAUTH | CMD_SENSITIVE, "Password" },
@@ -1191,6 +1195,7 @@ static int rigctl_dispatch_ready(RIG *rig, const struct test_table *cmd_entry,
             && cmd_entry->cmd != 0x88
             && cmd_entry->cmd != 0xa5
             && cmd_entry->cmd != 0xf2
+            && cmd_entry->cmd != 0xfa
             && rig->caps->rig_model != RIG_MODEL_POWERSDR)
     {
         rig_debug(RIG_DEBUG_WARN,
@@ -5584,6 +5589,7 @@ declare_proto_rig(dump_state)
         fprintf(fout, "has_get_freq=%d\n", rig->caps->get_freq != NULL);
         fprintf(fout, "has_set_conf=%d\n", rig->caps->set_conf != NULL);
         fprintf(fout, "has_get_conf=%d\n", rig->caps->get_conf != NULL);
+        fprintf(fout, "has_get_position=%d\n", gps_service_has_source(rig));
 #if 0
         fprintf(fout, "has_set_parm=%d\n", rig->caps->set_parm != NULL);
         fprintf(fout, "has_get_parm=%d\n", rig->caps->get_parm != NULL);
@@ -6879,6 +6885,140 @@ declare_proto_rig(get_clock)
             aoffset / 100, aoffset % 100);
 
     return retval;
+}
+
+/* One line of \get_position: the key when the output is labelled, then the
+ * value, which is empty when it is not known. */
+static void print_position_line(FILE *fout, int labelled, const char *key,
+                                const char *value, char resp_sep)
+{
+    if (labelled)
+    {
+        fprintf(fout, "%s: ", key);
+    }
+
+    fprintf(fout, "%s%c", value, resp_sep);
+}
+
+
+/* The same for a number, with a decimal point in any locale. */
+static void print_position_number(FILE *fout, int labelled, const char *key,
+                                  int known, const char *format, double number,
+                                  char resp_sep)
+{
+    char value[64] = "";
+
+    if (known && rigctl_format_decimal(value, sizeof(value), format,
+                                       number) != RIG_OK)
+    {
+        value[0] = '\0';
+    }
+
+    print_position_line(fout, labelled, key, value, resp_sep);
+}
+
+
+/* The fix time as ISO 8601 UTC. Leaves value empty if it cannot be told. */
+static void format_position_time(char *value, size_t value_size,
+                                 const struct rig_position *pos)
+{
+    time_t seconds = (time_t) pos->fix_seconds;
+    struct tm utc;
+#ifdef _WIN32
+    /* gmtime is thread-safe on Windows, and mingw may lack gmtime_r */
+    const struct tm *result = gmtime(&seconds);
+
+    if (result == NULL)
+    {
+        return;
+    }
+
+    utc = *result;
+#else
+
+    if (gmtime_r(&seconds, &utc) == NULL)
+    {
+        return;
+    }
+
+#endif
+
+    snprintf(value, value_size, "%04d-%02d-%02dT%02d:%02d:%02d.%03uZ",
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
+             utc.tm_min, utc.tm_sec, (unsigned)(pos->fix_millis % 1000));
+}
+
+
+/* '0xfa' */
+declare_proto_rig(get_position)
+{
+    struct rig_position pos;
+    char locator[7] = "";
+    char satellites[16] = "";
+    char fix_time[64] = "";
+    char age[16];
+    int labelled = (interactive && prompt)
+                   || (interactive && !prompt && ext_resp);
+    int retval;
+
+    ENTERFUNC2;
+
+    memset(&pos, 0, sizeof(pos));
+    retval = rig_get_position(rig, &pos);
+
+    if (retval != RIG_OK)
+    {
+        RETURNFUNC2(retval);
+    }
+
+    int has_latlon = (pos.valid & RIG_POSITION_VALID_LATLON) != 0;
+
+    if (has_latlon && longlat2locator(pos.longitude, pos.latitude, locator,
+                                      3) != RIG_OK)
+    {
+        locator[0] = '\0';
+    }
+
+    if (pos.valid & RIG_POSITION_VALID_SATELLITES)
+    {
+        snprintf(satellites, sizeof(satellites), "%d", (int) pos.satellites);
+    }
+
+    if (pos.valid & RIG_POSITION_VALID_FIX_TIME)
+    {
+        format_position_time(fix_time, sizeof(fix_time), &pos);
+    }
+
+    snprintf(age, sizeof(age), "%u", (unsigned) pos.age_ms);
+
+    print_position_number(fout, labelled, "Latitude", has_latlon, "%.6f",
+                          pos.latitude, resp_sep);
+    print_position_number(fout, labelled, "Longitude", has_latlon, "%.6f",
+                          pos.longitude, resp_sep);
+    print_position_number(fout, labelled, "Altitude",
+                          pos.valid & RIG_POSITION_VALID_ALTITUDE, "%.1f",
+                          pos.altitude, resp_sep);
+    print_position_line(fout, labelled, "Locator", locator, resp_sep);
+    print_position_line(fout, labelled, "Fix", gps_fix_str(pos.fix), resp_sep);
+    print_position_line(fout, labelled, "Origin", gps_origin_str(pos.origin),
+                        resp_sep);
+    print_position_line(fout, labelled, "Satellites", satellites, resp_sep);
+    print_position_number(fout, labelled, "HDOP",
+                          pos.valid & RIG_POSITION_VALID_HDOP, "%.1f",
+                          pos.hdop, resp_sep);
+    print_position_number(fout, labelled, "Speed",
+                          pos.valid & RIG_POSITION_VALID_SPEED, "%.2f",
+                          pos.speed, resp_sep);
+    print_position_number(fout, labelled, "Course",
+                          pos.valid & RIG_POSITION_VALID_COURSE, "%.1f",
+                          pos.course, resp_sep);
+    print_position_line(fout, labelled, "FixTime", fix_time, resp_sep);
+    print_position_line(fout, labelled, "Age", age, resp_sep);
+    print_position_line(fout, labelled, "Stale",
+                        pos.flags & RIG_POSITION_FLAG_STALE ? "1" : "0",
+                        resp_sep);
+
+    RETURNFUNC2(RIG_OK);
 }
 
 char rig_resp_sep = '\n';

@@ -1756,6 +1756,31 @@ Gets rig clock -- note that some rigs do not handle seconds or milliseconds.
 Format is ISO8601 YYYY-MM-DDTHH:MM:SS.sss+ZZ where +ZZ is either -/+ UTC offset
 .
 .TP
+.BR get_position
+Get
+.RI \(aq Latitude \(aq,
+.RI \(aq Longitude \(aq,
+.RI \(aq Altitude \(aq
+and ten more values.
+.IP
+Gets the position from the GPS that belongs to the rig, as thirteen lines in
+this order: Latitude and Longitude (degrees, north and east positive),
+Altitude (metres above mean sea level), Locator (six characters), Fix
+(NONE, 2D, 3D or UNKNOWN), Origin (UNKNOWN, RIG, EXTERNAL or MANUAL),
+Satellites, HDOP, Speed (metres per second), Course (degrees true), FixTime
+(UTC, ISO8601 YYYY-MM-DDTHH:MM:SS.sssZ), Age (milliseconds since Hamlib
+received the position) and Stale (1 if it is older than the
+.B gps_stale_ms
+option, else 0).
+An empty value means that it is not known.
+.IP
+There are three answers.
+Without a source for a position the command fails with the error
+\(lqFeature not available\(rq.
+A source without a fix answers with Fix NONE and no coordinates.
+A source with a fix answers with the coordinates.
+.
+.TP
 .BR chk_vfo
 Get
 .RI \(aq Status \(aq
