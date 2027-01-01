@@ -21,7 +21,6 @@
 
 #include "hamlib/config.h"
 #include <errno.h>
-#include <float.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +37,10 @@
 #include "iofunc.h"
 #include "misc.h"
 #include "rigctl_protocol.h"
-#include "gps_text.h"
-#include "gps_time.h"
 
 #include "dummy.h"
 #include "dummy_common.h"
+#include "netrigctl_gps.h"
 #include "stream.h"
 #include "stream_net.h"
 #include "stream_proto.h"
@@ -3902,151 +3900,6 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     return (RIG_OK);
 }
 
-/* The FixTime of \get_position, in exactly the form that the server prints,
- * 2027-01-01T13:06:41.000Z.  Anything else, and a date or time that does not
- * exist, leaves the time unknown. */
-static void netrigctl_parse_fix_time(const char *value,
-                                     struct rig_position *pos)
-{
-    if (strlen(value) == strlen("2027-01-01T13:06:41.000Z")
-            && gps_time_parse(value, &pos->fix_seconds, &pos->fix_millis))
-    {
-        pos->valid |= RIG_POSITION_VALID_FIX_TIME;
-    }
-}
-
-
-/* A number of \get_position, from min to max, whatever the locale. */
-static int netrigctl_position_number(const char *value, double min,
-                                     double max, double *number)
-{
-    if (rigctl_parse_double(value, RIGCTL_DECIMAL_DOT_ONLY, number) != RIG_OK
-            || !(*number >= min && *number <= max))
-    {
-        return -RIG_EPROTO;
-    }
-
-    return RIG_OK;
-}
-
-
-/* One "Key: value" line of the \get_position answer.  Returns -RIG_EPROTO for
- * a value that cannot be right.  *latlon collects bit 0 for a latitude and
- * bit 1 for a longitude. */
-static int netrigctl_position_line(char *line, struct rig_position *pos,
-                                   int *latlon)
-{
-    char *value = strchr(line, ':');
-    double number;
-    int word;
-
-    if (value == NULL)
-    {
-        return RIG_OK;
-    }
-
-    *value++ = '\0';
-
-    if (*value == ' ')
-    {
-        value++;
-    }
-
-    if (*value == '\0')
-    {
-        return RIG_OK;          /* not known */
-    }
-
-    if (strcmp(line, "Latitude") == 0)
-    {
-        *latlon |= 1;
-        return netrigctl_position_number(value, -90, 90, &pos->latitude);
-    }
-
-    if (strcmp(line, "Longitude") == 0)
-    {
-        *latlon |= 2;
-        return netrigctl_position_number(value, -180, 180, &pos->longitude);
-    }
-
-    if (strcmp(line, "Altitude") == 0)
-    {
-        pos->valid |= RIG_POSITION_VALID_ALTITUDE;
-        return netrigctl_position_number(value, -DBL_MAX, DBL_MAX,
-                                         &pos->altitude);
-    }
-
-    if (strcmp(line, "Speed") == 0)
-    {
-        pos->valid |= RIG_POSITION_VALID_SPEED;
-        return netrigctl_position_number(value, 0, DBL_MAX, &pos->speed);
-    }
-
-    if (strcmp(line, "Course") == 0)
-    {
-        pos->valid |= RIG_POSITION_VALID_COURSE;
-        return netrigctl_position_number(value, -360, 360, &pos->course);
-    }
-
-    if (strcmp(line, "Fix") == 0)
-    {
-        word = gps_fix_parse(value);
-
-        if (word < 0)
-        {
-            return -RIG_EPROTO;
-        }
-
-        pos->fix = word;
-    }
-    else if (strcmp(line, "Origin") == 0)
-    {
-        word = gps_origin_parse(value);
-        pos->origin = word < 0 ? RIG_POSITION_ORIGIN_UNKNOWN : word;
-    }
-    else if (strcmp(line, "Satellites") == 0)
-    {
-        if (netrigctl_position_number(value, 0, INT32_MAX, &number) != RIG_OK)
-        {
-            return -RIG_EPROTO;
-        }
-
-        pos->satellites = (int32_t) number;
-        pos->valid |= RIG_POSITION_VALID_SATELLITES;
-    }
-    else if (strcmp(line, "HDOP") == 0)
-    {
-        if (netrigctl_position_number(value, 0, FLT_MAX, &number) != RIG_OK)
-        {
-            return -RIG_EPROTO;
-        }
-
-        pos->hdop = (float) number;
-        pos->valid |= RIG_POSITION_VALID_HDOP;
-    }
-    else if (strcmp(line, "FixTime") == 0)
-    {
-        netrigctl_parse_fix_time(value, pos);
-    }
-    else if (strcmp(line, "Age") == 0)
-    {
-        if (netrigctl_position_number(value, 0, UINT32_MAX, &number) != RIG_OK)
-        {
-            return -RIG_EPROTO;
-        }
-
-        pos->age_ms = (uint32_t) number;
-    }
-    else if (strcmp(line, "Stale") == 0 && strcmp(value, "1") == 0)
-    {
-        pos->flags |= RIG_POSITION_FLAG_STALE;
-    }
-
-    /* Locator follows from the coordinates; other keys are of a newer server */
-    return RIG_OK;
-}
-
-
 /* Asks the server's rigctld for its position.  The thirteen lines do not say
  * whether the fix time is GPS time, so RIG_POSITION_VALID_TIME_IS_GPS stays
  * clear: the time part of this work adds its own command for that. */
@@ -4055,19 +3908,19 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
     const struct netrigctl_priv_data *priv =
         (struct netrigctl_priv_data *)STATE(rig)->priv;
     hamlib_port_t *rp = RIGPORT(rig);
+    struct netrigctl_position answer;
     char cmd[CMD_MAX];
     char buf[BUF_MAX];
     int status = RIG_OK;
-    int latlon = 0;
     int lines;
     int ret;
-
-    memset(pos, 0, sizeof(*pos));
 
     if (!priv->has_get_position)
     {
         return -RIG_ENAVAIL;
     }
+
+    netrigctl_position_init(&answer);
 
     /* held up to the RPRT line: no other command may read these lines */
     rig_lock(rig, 1);
@@ -4087,22 +3940,12 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
 
         if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
         {
-            ret = parse_rprt_status(buf);
-
-            if (ret != RIG_OK)
-            {
-                status = ret;
-            }
-
+            status = parse_rprt_status(buf);
             break;
         }
 
-        /* read on after a bad line, so that the answer is used up */
-        if (netrigctl_position_line(buf, pos, &latlon) != RIG_OK)
-        {
-            status = -RIG_EPROTO;
-        }
-
+        /* a bad line is remembered and the rest of the answer used up */
+        netrigctl_position_line(&answer, buf);
         ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
 
         if (ret <= 0)
@@ -4119,12 +3962,7 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
         return -RIG_EPROTO;
     }
 
-    if (latlon == 3)
-    {
-        pos->valid |= RIG_POSITION_VALID_LATLON;
-    }
-
-    return status;
+    return status != RIG_OK ? status : netrigctl_position_finish(&answer, pos);
 }
 
 

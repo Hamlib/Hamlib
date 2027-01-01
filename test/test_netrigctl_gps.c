@@ -743,6 +743,13 @@ static void test_answer_is_read(void)
     TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
     check_good(&pos);
 
+    /* a radio that does not say whether it has a fix */
+    stand_in_set(&server, 1, REPLY("-33.868800", "151.209300", "UNKNOWN",
+                                   "RIG", ""));
+    TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.fix == RIG_POSITION_FIX_UNKNOWN);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+
     /* empty values leave their bits clear */
     stand_in_set(&server, 1, empty_reply);
     memset(&pos, 0xff, sizeof(pos));
@@ -778,7 +785,7 @@ static void test_origin_words(void)
     } cases[] =
     {
         {
-            "Fix: 3D\nOrigin: RIG\nRPRT 0\n",
+            "Fix: NONE\nOrigin: RIG\nRPRT 0\n",
             RIG_POSITION_ORIGIN_RIG, RIG_POSITION_ORIGIN_RIG
         },
         {
@@ -832,7 +839,7 @@ static void test_bad_fix_time(void)
         struct rig_position pos;
         char reply[128];
 
-        snprintf(reply, sizeof(reply), "Fix: 3D\nFixTime: %s\nRPRT 0\n",
+        snprintf(reply, sizeof(reply), "Fix: NONE\nFixTime: %s\nRPRT 0\n",
                  times[i]);
         stand_in_set(&server, 1, reply);
         TEST_CHECK_(ask_again(rig, &pos) == RIG_OK, "%s", times[i]);
@@ -896,6 +903,26 @@ static void test_bad_answers(void)
         { "satellites", "Satellites: 7x\nRPRT 0\n", -RIG_EPROTO },
         { "age", "Age: -1\nRPRT 0\n", -RIG_EPROTO },
         { "nothing", "RPRT 0\n", -RIG_EPROTO },
+        /* coordinates and the kind of fix contradict each other */
+        {
+            "coordinates with fix NONE", REPLY("1.0", "2.0", "NONE", "RIG", ""),
+            -RIG_EPROTO
+        },
+        {
+            "coordinates without a fix line",
+            "Latitude: 1.0\nLongitude: 2.0\nRPRT 0\n", -RIG_EPROTO
+        },
+        {
+            "fix 2D without coordinates", "Fix: 2D\nRPRT 0\n", -RIG_EPROTO
+        },
+        {
+            "fix 3D without coordinates", REPLY("", "", "3D", "RIG", ""),
+            -RIG_EPROTO
+        },
+        {
+            "fix 3D without a longitude", REPLY("1.0", "", "3D", "RIG", ""),
+            -RIG_EPROTO
+        },
         { "no rprt", endless, -RIG_EPROTO },
         /* what the server says */
         { "not available", "get_position:\nRPRT -11\n", -RIG_ENAVAIL },
