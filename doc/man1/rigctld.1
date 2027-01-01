@@ -323,6 +323,12 @@ Set configuration parameter(s). Some common ones are:
 .BR   disable_yaesu_bandselect: "True disables the automatic band select on band change for Yaesu rigs"
 .BR   dtr_state:  "ON turns on DTR, OFF turns it off, Unset disables it"
 .BR   freq_skip: "!=0 skips setting freq on TX_VFO when in RX and on RX_VFO when in TX -- for use with gpredict and rigs that do not have TARGETABLE_VFO
+.BR   gps_dtr_state: "Set the state of DTR on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from."
+.BR   gps_pathname: "Where a GPS feed is read from: a serial device that sends NMEA sentences, host:port for NMEA sentences over TCP, or gpsd://host:port for a gpsd daemon (default localhost:2947). Empty (default) for none"
+.BR   gps_rts_state: "Set the state of RTS on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from."
+.BR   gps_serial_speed: "Serial speed of the GPS port, default 9600"
+.BR   gps_source: "Where the position comes from: feed (the GPS at gps_pathname), rig (the radio itself), auto (either of them, default) or none"
+.BR   gps_stale_ms: "Age in ms after which a position is marked as stale, default 10000"
 .BR   lo_freq: "Frequency to add to the VFO frequency for use with a transverter"
 .BR   post_write_delay: "Delay in ms between each command sent out"
 .BR   ptt_share: "True enables ptt port to be shared with other apps"

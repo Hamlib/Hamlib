@@ -2369,6 +2369,7 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
 
     if (skip_init)
     {
+        gps_service_start(rig);
         add_opened_rig(rig);
         RETURNFUNC2(RIG_OK);
     }

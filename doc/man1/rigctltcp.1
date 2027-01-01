@@ -276,6 +276,44 @@ turns it off, disabled when not set.
 skips setting freq on TX_VFO when in RX and on RX_VFO when in TX\[em]for use
 with gpredict and rigs that do not have TARGETABLE_VFO.
 .br
+.BR gps_dtr_state :
+Set the state of DTR on the GPS serial port:
+.IR ON ", " OFF " or " Unset .
+Default OFF.
+Both lines are high for a moment each time the port is opened, before Hamlib
+lowers them; do not use a port the radio keys from.
+.br
+.BR gps_pathname :
+Where a GPS feed is read from: a serial device that sends NMEA sentences,
+.I host:port
+for NMEA sentences over TCP, or
+.I gpsd://host:port
+for a gpsd daemon (default localhost:2947).
+Empty (default) for none.
+.br
+.BR gps_rts_state :
+Set the state of RTS on the GPS serial port:
+.IR ON ", " OFF " or " Unset .
+Default OFF.
+Both lines are high for a moment each time the port is opened, before Hamlib
+lowers them; do not use a port the radio keys from.
+.br
+.BR gps_serial_speed :
+Serial speed of the GPS port, default 9600.
+.br
+.BR gps_source :
+Where the position comes from:
+.I feed
+(the GPS at gps_pathname),
+.I rig
+(the radio itself),
+.I auto
+(either of them, default) or
+.IR none .
+.br
+.BR gps_stale_ms :
+Age in ms after which a position is marked as stale, default 10000.
+.br
 .BR lo_freq :
 Frequency to add to the VFO frequency for use with a transverter.
 .br

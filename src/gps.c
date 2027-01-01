@@ -32,6 +32,7 @@
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "gps.h"
+#include "gps_feed.h"
 #include "misc.h"
 #include "rig_internal.h"
 #include "token.h"
@@ -46,6 +47,8 @@ struct gps_service
     int has_record;                 /* something was published */
     struct rig_position record;
     int64_t rx_mono_ms;             /* when the record was received */
+    struct gps_feed *feed;          /* NULL: none runs */
+    char feed_pathname[HAMLIB_FILPATHLEN];  /* what it reads, empty: nothing */
 };
 
 /* Indexed by enum serial_control_state_e */
@@ -97,14 +100,64 @@ void gps_service_destroy(RIG *rig)
 
 int gps_service_start(RIG *rig)
 {
-    (void) rig;     /* no source needs starting yet */
+    struct gps_service *svc = rig_gps_service(rig);
+    struct gps_config config;
+    struct gps_feed *feed;
+    int wanted;
+
+    pthread_mutex_lock(&svc->mutex);
+    config = svc->config;
+    wanted = svc->feed == NULL && config.pathname[0] != '\0'
+             && (config.source == GPS_SOURCE_AUTO
+                 || config.source == GPS_SOURCE_FEED);
+
+    if (wanted)
+    {
+        strcpy(svc->feed_pathname, config.pathname);
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (!wanted)
+    {
+        return RIG_OK;
+    }
+
+    feed = gps_feed_start(svc, &config);
+
+    pthread_mutex_lock(&svc->mutex);
+    svc->feed = feed;
+
+    if (feed == NULL)
+    {
+        svc->feed_pathname[0] = '\0';
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
     return RIG_OK;
 }
 
 
 void gps_service_stop(RIG *rig)
 {
-    (void) rig;     /* no source needs stopping yet */
+    struct gps_service *svc = rig_gps_service(rig);
+    struct gps_feed *feed;
+
+    pthread_mutex_lock(&svc->mutex);
+    feed = svc->feed;
+    svc->feed = NULL;
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (feed == NULL)
+    {
+        return;
+    }
+
+    gps_feed_stop(feed);    /* without the lock: the feed may be publishing */
+
+    pthread_mutex_lock(&svc->mutex);
+    svc->feed_pathname[0] = '\0';
+    pthread_mutex_unlock(&svc->mutex);
 }
 
 
@@ -160,7 +213,12 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             break;
         }
 
-        strcpy(config->pathname, val);
+        if (strcmp(config->pathname, val) != 0)
+        {
+            strcpy(config->pathname, val);
+            svc->has_record = 0;    /* it came from the old one */
+        }
+
         break;
 
     case TOK_GPS_SERIAL_SPEED:
@@ -197,9 +255,10 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         {
             ret = index;
         }
-        else
+        else if (config->source != index)
         {
             config->source = index;
+            svc->has_record = 0;
         }
 
         break;
@@ -263,6 +322,16 @@ void gps_service_publish(struct gps_service *svc,
                          const struct rig_position *pos, int64_t rx_mono_ms)
 {
     pthread_mutex_lock(&svc->mutex);
+
+    /* The pathname was changed while the feed runs: it goes on reading the old
+     * one until the rig is closed */
+    if (svc->feed_pathname[0] != '\0'
+            && strcmp(svc->feed_pathname, svc->config.pathname) != 0)
+    {
+        pthread_mutex_unlock(&svc->mutex);
+        return;
+    }
+
     svc->record = *pos;
     /* The reader works these out, and the tail stays zero */
     svc->record.flags &= (uint8_t) ~RIG_POSITION_FLAG_STALE;
@@ -274,24 +343,40 @@ void gps_service_publish(struct gps_service *svc,
 }
 
 
-const struct gps_config *gps_service_config(const struct gps_service *svc)
+void gps_service_copy_config(struct gps_service *svc, struct gps_config *out)
 {
-    return &svc->config;
+    pthread_mutex_lock(&svc->mutex);
+    *out = svc->config;
+    pthread_mutex_unlock(&svc->mutex);
 }
 
 
 int HAMLIB_API gps_service_has_source(RIG *rig)
 {
     struct gps_service *svc = rig_gps_service(rig);
-    int has_source;
+    int has_command = rig->caps->get_position != NULL;
+    int has_feed;
+    int source;
 
     pthread_mutex_lock(&svc->mutex);
-    has_source = svc->config.source != GPS_SOURCE_NONE
-                 && (svc->config.pathname[0] != '\0'
-                     || rig->caps->get_position != NULL);
+    has_feed = svc->config.pathname[0] != '\0';
+    source = svc->config.source;
     pthread_mutex_unlock(&svc->mutex);
 
-    return has_source;
+    switch (source)
+    {
+    case GPS_SOURCE_AUTO:
+        return has_feed || has_command;
+
+    case GPS_SOURCE_FEED:
+        return has_feed;
+
+    case GPS_SOURCE_RIG:
+        return has_command;
+
+    default:
+        return 0;
+    }
 }
 
 

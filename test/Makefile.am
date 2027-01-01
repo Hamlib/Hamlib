@@ -41,6 +41,9 @@ test_gps_nmea_SOURCES = test_gps_nmea.c
 check_PROGRAMS += test_gps_gpsd
 test_gps_gpsd_SOURCES = test_gps_gpsd.c
 
+check_PROGRAMS += test_gps_feed
+test_gps_feed_SOURCES = test_gps_feed.c
+
 check_PROGRAMS += test_asyncio
 test_asyncio_SOURCES = test_asyncio.c
 test_asyncio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)

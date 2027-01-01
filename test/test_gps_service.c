@@ -20,7 +20,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 /* Unit tests for rig_get_position(), the GPS service and its options. */
-/* No device is opened: the tests publish the records themselves. */
+/* No device is opened: the tests publish the records themselves, and the */
+/* pathname they use does not exist. */
 
 #include "acutest.h"
 #include "test_debug.h"
@@ -223,7 +224,7 @@ static void test_stale(void)
     TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
     TEST_ASSERT(set_conf(rig, "gps_stale_ms", "200") == RIG_OK);
     gps_service_publish(rig_gps_service(rig), &FIX, rig_monotonic_ms());
-    hl_usleep(300 * 1000);
+    hl_usleep(350 * 1000);
 
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.flags & RIG_POSITION_FLAG_STALE);
@@ -249,16 +250,105 @@ static void test_source_none(void)
 }
 
 
-static void test_has_source(void)
+static void test_new_source_clears_record(void)
+{
+    static const char *const changes[][2] =
+    {
+        { "gps_pathname", "/nonexistent/other" },
+        { "gps_source", "feed" },
+    };
+    struct rig_position pos;
+
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++)
+    {
+        RIG *rig = new_rig();
+
+        TEST_CASE(changes[i][0]);
+        TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+        gps_service_publish(rig_gps_service(rig), &FIX, rig_monotonic_ms());
+
+        /* The same value again, a refused one and other options change nothing */
+        TEST_CHECK(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+        TEST_CHECK(set_conf(rig, "gps_source", "auto") == RIG_OK);
+        TEST_CHECK(set_conf(rig, "gps_source", "maybe") == -RIG_EINVAL);
+        TEST_CHECK(set_conf(rig, "gps_stale_ms", "5000") == RIG_OK);
+        TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+        TEST_CHECK(pos.fix == RIG_POSITION_FIX_3D);
+
+        TEST_CHECK(set_conf(rig, changes[i][0], changes[i][1]) == RIG_OK);
+        TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+        TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+        TEST_CHECK(pos.valid == 0);
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
+}
+
+
+static int fake_get_position(RIG *rig, struct rig_position *pos)
+{
+    (void) rig;
+    *pos = FIX;
+    return RIG_OK;
+}
+
+
+static void check_has_source(const char *source, const char *pathname,
+                             int has_command, int expected)
 {
     RIG *rig = new_rig();
+    struct rig_caps *caps = rig->caps;
+    struct rig_caps caps_with_command = *caps;
 
-    TEST_CHECK(gps_service_has_source(rig) == 0);
-    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
-    TEST_CHECK(gps_service_has_source(rig) == 1);
-    TEST_ASSERT(set_conf(rig, "gps_source", "none") == RIG_OK);
-    TEST_CHECK(gps_service_has_source(rig) == 0);
+    caps_with_command.get_position = fake_get_position;
+
+    if (has_command)
+    {
+        rig->caps = &caps_with_command;
+    }
+
+    TEST_ASSERT(set_conf(rig, "gps_source", source) == RIG_OK);
+    TEST_ASSERT(set_conf(rig, "gps_pathname", pathname) == RIG_OK);
+    TEST_CHECK_(gps_service_has_source(rig) == expected,
+                "gps_source %s, gps_pathname '%s', %s position command: %d",
+                source, pathname, has_command ? "a" : "no", expected);
+    rig->caps = caps;
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+static void test_has_source_auto(void)
+{
+    check_has_source("auto", "", 0, 0);
+    check_has_source("auto", NO_SUCH_GPS, 0, 1);
+    check_has_source("auto", "", 1, 1);
+    check_has_source("auto", NO_SUCH_GPS, 1, 1);
+}
+
+
+static void test_has_source_feed(void)
+{
+    check_has_source("feed", "", 0, 0);
+    check_has_source("feed", NO_SUCH_GPS, 0, 1);
+    check_has_source("feed", "", 1, 0);
+    check_has_source("feed", NO_SUCH_GPS, 1, 1);
+}
+
+
+static void test_has_source_rig(void)
+{
+    check_has_source("rig", "", 0, 0);
+    check_has_source("rig", NO_SUCH_GPS, 0, 0);
+    check_has_source("rig", "", 1, 1);
+    check_has_source("rig", NO_SUCH_GPS, 1, 1);
+}
+
+
+static void test_has_source_none(void)
+{
+    check_has_source("none", "", 0, 0);
+    check_has_source("none", NO_SUCH_GPS, 0, 0);
+    check_has_source("none", "", 1, 0);
+    check_has_source("none", NO_SUCH_GPS, 1, 0);
 }
 
 
@@ -286,7 +376,11 @@ TEST_LIST =
     { "publish_and_read", test_publish_and_read },
     { "stale", test_stale },
     { "source_none", test_source_none },
-    { "has_source", test_has_source },
+    { "new_source_clears_record", test_new_source_clears_record },
+    { "has_source_auto", test_has_source_auto },
+    { "has_source_feed", test_has_source_feed },
+    { "has_source_rig", test_has_source_rig },
+    { "has_source_none", test_has_source_none },
     { "close_and_reopen", test_close_and_reopen },
     { NULL, NULL }
 };
