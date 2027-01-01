@@ -2102,6 +2102,11 @@ TIMED_CASE(test_playback_close_during_play)
 /* The system's notices of a device that is gone                       */
 /* ------------------------------------------------------------------ */
 
+/* The line of a sign that the device is gone. A receive stream has no other,
+ * unless its queue says that it stopped. A transmit stream may fail in another
+ * way first: if its thread is late, the queue runs dry, and the source stops it
+ * and is refused when it starts it again. So there this line is a matter of
+ * timing. That there is one line is not. */
 #define GONE_LINE   ": the sound device is gone\n"
 
 /* From the end of the audio to the notices, as measured with a USB device */
@@ -2241,11 +2246,16 @@ TIMED_CASE(test_capture_device_gone_without_stop)
     check_audio_comes(rig, stream);
 
     /* In a pause no audio is missed, but the device is. */
+    memset(&lines, 0, sizeof(lines));
+    rig_set_debug_callback(capture_errors, &lines);
     TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
     coreaudio_mock_lose_device("radio1", 0);
     coreaudio_mock_device_notices("radio1");
     check_fails(rig, stream);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    rig_set_debug_callback(NULL, NULL);
+    TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
+    check_line_has(&lines, GONE_LINE);
     check_nothing_left();
     close_rig(rig);
 }
@@ -2269,7 +2279,7 @@ TIMED_CASE(test_playback_device_gone_without_stop)
     rig_set_debug_callback(NULL, NULL);
     TEST_CHECK_(ret == -RIG_EIO, "write returns %d", ret);
     TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
-    check_line_has(&lines, GONE_LINE);
+    TIMING_CHECK(strstr(lines.last, GONE_LINE), "line: %s", lines.last);
     check_failed(rig, tx, 1);
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     check_nothing_left();
@@ -2290,6 +2300,8 @@ TIMED_CASE(test_playback_device_gone_without_stop)
     coreaudio_mock_device_notices("radio1");
     ret = end_drain(&drain);
     int64_t took = now_ms() - start;
+    check_fails(rig, tx);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     rig_set_debug_callback(NULL, NULL);
 
     /* On a machine that was very busy it may all have been played. */
@@ -2298,15 +2310,16 @@ TIMED_CASE(test_playback_device_gone_without_stop)
     TEST_CHECK_(ret == -RIG_EIO || !cut, "drain returns %d", ret);
     TIMING_CHECK(took < 500, "drain took %lld ms", (long long)took);
     TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
-    TEST_CHECK_(strstr(lines.last, GONE_LINE) || !cut, "line: %s", lines.last);
-    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TIMING_CHECK(strstr(lines.last, GONE_LINE), "line: %s", lines.last);
     check_nothing_left();
     close_rig(rig);
 }
 
 
 /* The queue says that it stopped, and the system that the device is gone, in
- * either order: that is one failure. */
+ * either order: that is one failure. If threads are late there may be another
+ * sign first, and no notice from a transmit queue: it has played all it had and
+ * stopped before, or the source stops it just then. */
 TIMED_CASE(test_device_gone_is_one_failure)
 {
     static const rig_stream_type_t types[] =
@@ -2345,8 +2358,10 @@ TIMED_CASE(test_device_gone_is_one_failure)
 
         /* The listener asks whether the queue runs. */
         int asked = coreaudio_mock_count("AudioQueueGetProperty");
+        int ran = coreaudio_mock_running("radio1",
+                                         type == RIG_STREAM_TYPE_AUDIO_RX);
         coreaudio_mock_remove_device("radio1");
-        int64_t end = now_ms() + LONG_MS;
+        int64_t end = now_ms() + (ran ? 1000 : 0);
 
         while (coreaudio_mock_count("AudioQueueGetProperty") == asked
                 && now_ms() < end)
@@ -2354,7 +2369,9 @@ TIMED_CASE(test_device_gone_is_one_failure)
             sleep_us(1000);
         }
 
-        TEST_CHECK(coreaudio_mock_count("AudioQueueGetProperty") > asked);
+        TIMING_CHECK(coreaudio_mock_count("AudioQueueGetProperty") > asked,
+                     "no notice from the queue, which %s",
+                     ran ? "ran" : "did not run");
         int ret = use_until_failure(rig, stream, type);
         TEST_CHECK_(ret == -RIG_EIO, "read or write returns %d", ret);
 
@@ -2368,8 +2385,8 @@ TIMED_CASE(test_device_gone_is_one_failure)
         TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
         rig_set_debug_callback(NULL, NULL);
         TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
-        TEST_CHECK_((strstr(lines.last, GONE_LINE) != NULL) == !queue_first,
-                    "line: %s", lines.last);
+        TIMING_CHECK((strstr(lines.last, GONE_LINE) != NULL) == !queue_first,
+                     "line: %s", lines.last);
         check_nothing_left();
         close_rig(rig);
     }
@@ -2424,6 +2441,7 @@ static void test_no_device_listener_left(void)
     static const rig_stream_type_t types[] =
     { RIG_STREAM_TYPE_AUDIO_RX, RIG_STREAM_TYPE_AUDIO_TX };
     rig_stream_t *rx, *tx;
+    struct error_lines lines;
     RIG *rig = open_radio();
 
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &rx) == RIG_OK);
@@ -2439,12 +2457,18 @@ static void test_no_device_listener_left(void)
     for (int i = 0; i < 2; i++)
     {
         TEST_CASE_("type %d", (int)types[i]);
+        memset(&lines, 0, sizeof(lines));
+        rig_set_debug_callback(capture_errors, &lines);
         TEST_ASSERT(open_native(rig, types[i], &rx) == RIG_OK);
         coreaudio_mock_lose_device("radio1", 0);
         coreaudio_mock_device_notices("radio1");
         check_fails(rig, rx);
         TEST_CHECK(coreaudio_mock_device_listeners() == 2);
         TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
+        rig_set_debug_callback(NULL, NULL);
+        /* Nothing was played, so there is no other sign. */
+        TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
+        check_line_has(&lines, GONE_LINE);
         check_nothing_left();
         coreaudio_mock_add_device("Radio", "radio1", 1, 2);
     }
@@ -2475,10 +2499,15 @@ TIMED_CASE(test_device_listener_refused)
         TEST_CHECK(coreaudio_mock_device_listeners() == 1);
         check_audio_comes(rig, stream);
 
+        memset(&lines, 0, sizeof(lines));
+        rig_set_debug_callback(capture_errors, &lines);
         coreaudio_mock_lose_device("radio1", 0);
         coreaudio_mock_device_notices("radio1");
         check_fails(rig, stream);
         TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+        rig_set_debug_callback(NULL, NULL);
+        TEST_CHECK_(lines.count == 1, "%d error lines", lines.count);
+        check_line_has(&lines, GONE_LINE);
         check_nothing_left();
         close_rig(rig);
     }
@@ -2774,6 +2803,7 @@ static void test_notice_during_the_watch(void)
 TIMED_CASE(test_close_ends_the_watch)
 {
     rig_stream_t *stream;
+    struct error_lines lines;
     RIG *rig = open_radio();
 
     for (int i = 0; i < 5; i++)
@@ -2789,6 +2819,8 @@ TIMED_CASE(test_close_ends_the_watch)
     }
 
     /* While it asks for the device */
+    memset(&lines, 0, sizeof(lines));
+    rig_set_debug_callback(capture_errors, &lines);
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
     coreaudio_mock_slow_alive(300);
     int before = coreaudio_mock_count("AudioObjectGetPropertyData");
@@ -2797,6 +2829,8 @@ TIMED_CASE(test_close_ends_the_watch)
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
     TEST_CHECK(coreaudio_mock_alive_reads() == 0);
     sleep_us(2 * WATCH_MS * 1000);
+    rig_set_debug_callback(NULL, NULL);
+    TEST_CHECK_(lines.count == 0, "%d error lines", lines.count);
     check_nothing_left();
     close_rig(rig);
 }
