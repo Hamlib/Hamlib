@@ -159,9 +159,15 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
     m.label = label;
     m.used = 1;
 
-    if (c->has_mark && mono_ms < c->newest_mono_ms)
+    if (mono_ms < 0 || (c->has_mark && mono_ms < c->newest_mono_ms))
     {
         return GPS_CLOCK_MARK_IGNORED;
+    }
+
+    /* a radio's own time and GPS time are never mixed */
+    if (c->has_mark && label != c->newest_label)
+    {
+        gps_clock_init(c);
     }
 
     /* after a whole window of silence there is nothing to compare with */
@@ -192,7 +198,7 @@ int gps_clock_read(const struct gps_clock *c, int64_t now_mono_ms,
                    struct gps_clock_reading *out)
 {
     const struct gps_clock_mark *pairing;
-    int64_t age_ms, pairing_age_ms;
+    int64_t age_ms, pairing_age_ms, uncertainty_ms;
 
     if (!c->has_mark)
     {
@@ -210,11 +216,12 @@ int gps_clock_read(const struct gps_clock *c, int64_t now_mono_ms,
     pairing = find_pairing(c);
     pairing_age_ms = now_mono_ms - pairing->mono_ms;
     pairing_age_ms = pairing_age_ms < 0 ? 0 : pairing_age_ms;
+    uncertainty_ms = pairing->uncertainty_ms + pairing_age_ms / DRIFT_STEP_MS;
 
     out->utc_ms = now_mono_ms + pairing->diff_ms + p->offset_ms;
     out->age_ms = (uint32_t) age_ms;
-    out->uncertainty_ms = pairing->uncertainty_ms
-                          + (uint32_t)(pairing_age_ms / DRIFT_STEP_MS);
+    out->uncertainty_ms = uncertainty_ms > UINT32_MAX ? UINT32_MAX
+                          : (uint32_t) uncertainty_ms;
     out->label = c->newest_label;
     out->flags = 0;
 

@@ -37,15 +37,21 @@
 static const struct gps_clock_params P = { 0, 5000, 600000 };
 
 
-/* Hands over a GPS mark and checks what became of it. */
-static void mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
-                 int expected)
+/* Hands over a mark and checks what became of it. */
+static void mark_as(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
+                    uint8_t label, uint32_t uncertainty_ms, int expected)
 {
-    int result = gps_clock_mark(c, utc_ms, mono_ms, RIG_STREAM_TIME_SRC_GPS,
-                                500);
+    int result = gps_clock_mark(c, utc_ms, mono_ms, label, uncertainty_ms);
 
     TEST_CHECK_(result == expected, "mark at %lld: %d, expected %d",
                 (long long) mono_ms, result, expected);
+}
+
+
+static void mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
+                 int expected)
+{
+    mark_as(c, utc_ms, mono_ms, RIG_STREAM_TIME_SRC_GPS, 500, expected);
 }
 
 
@@ -356,6 +362,217 @@ static void test_radio_label(void)
 }
 
 
+/* The limit holds on the early side as on the late one. */
+static void test_early_boundary(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1500, 2000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 2000, U + 1500);
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1501, 2000, GPS_CLOCK_MARK_ASIDE);
+    read_utc(&c, 2000, U + 1000);
+}
+
+
+/* A step needs three marks within 500 ms and starts with all of them. */
+static void test_step_spread(void)
+{
+    struct gps_clock c;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 5500, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 6000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 7200, 4000, GPS_CLOCK_MARK_STEP);
+    read_utc(&c, 4000, U + 7500);
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 5500, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 5999, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 7200, 4000, GPS_CLOCK_MARK_ASIDE);
+    read_utc(&c, 4000, U + 3000);
+}
+
+
+static void test_step_out_of_order(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 9000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 11000, 6000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 10000, 5000, GPS_CLOCK_MARK_STEP);
+    r = read_utc(&c, 6500, U + 11500);
+    TEST_CHECK_(r.age_ms == 500, "%u", (unsigned) r.age_ms);
+}
+
+
+/* The uncertainty is the least late mark's and grows from that mark. */
+static void test_uncertainty_of_least_late(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark_as(&c, U + 900, 2000, RIG_STREAM_TIME_SRC_GPS, 20,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 21500, U + 20500);
+    TEST_CHECK_(r.uncertainty_ms == 501, "%u", (unsigned) r.uncertainty_ms);
+
+    /* of two that are equally late, the newer */
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark_as(&c, U + 1000, 2000, RIG_STREAM_TIME_SRC_GPS, 20,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 21500, U + 20500);
+    TEST_CHECK_(r.uncertainty_ms == 20, "%u", (unsigned) r.uncertainty_ms);
+}
+
+
+static void test_uncertainty_saturates(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark_as(&c, U, 1000, RIG_STREAM_TIME_SRC_GPS, UINT32_MAX - 1,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 21000, U + 20000);
+    TEST_CHECK(r.uncertainty_ms == UINT32_MAX);
+    r = read_utc(&c, 61000, U + 60000);
+    TEST_CHECK(r.uncertainty_ms == UINT32_MAX);
+}
+
+
+static void test_read_before_mark(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 30000, GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 1000, U - 29000);
+    TEST_CHECK_(r.age_ms == 0, "%u", (unsigned) r.age_ms);
+    TEST_CHECK_(r.uncertainty_ms == 500, "%u", (unsigned) r.uncertainty_ms);
+    check_flags(&r, LOCKED);
+}
+
+
+static void test_window_edge(void)
+{
+    struct gps_clock c;
+
+    /* 60000 ms older than the newest: outside */
+    gps_clock_init(&c);
+    mark(&c, U + 100, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 30000, 31000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 60000, 61000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 61000, U + 60000);
+
+    /* 60000 ms of silence: nothing to compare with */
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 97000, 60999, GPS_CLOCK_MARK_ASIDE);
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 97000, 61000, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 61000, U + 97000);
+}
+
+
+static void test_ignored_keeps_row(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 2000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 9000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 10000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U - 1000, 1000, GPS_CLOCK_MARK_IGNORED);
+    r = read_utc(&c, 4000, U + 2000);
+    check_flags(&r, HOLDOVER);
+    mark(&c, U + 11000, 5000, GPS_CLOCK_MARK_STEP);
+    read_utc(&c, 5000, U + 11000);
+}
+
+
+static void test_negative_steady_time(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, -1, GPS_CLOCK_MARK_IGNORED);
+    TEST_CHECK(gps_clock_read(&c, 0, &P, &r) == 0);
+    mark(&c, U, 0, GPS_CLOCK_MARK_TAKEN);
+    read_utc(&c, 0, U);
+}
+
+
+/* Time from a radio is never told as locked GPS time, nor the reverse. */
+static void test_label_change(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark_as(&c, U + 400, 1000, RIG_STREAM_TIME_SRC_RADIO, 1000,
+            GPS_CLOCK_MARK_TAKEN);
+    mark_as(&c, U + 1000, 2000, RIG_STREAM_TIME_SRC_GPS, 10,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 2000, U + 1000);
+    TEST_CHECK(r.label == RIG_STREAM_TIME_SRC_GPS);
+    check_flags(&r, LOCKED);
+    TEST_CHECK_(r.uncertainty_ms == 10, "%u", (unsigned) r.uncertainty_ms);
+    TEST_CHECK(r.age_ms == 0);
+
+    /* the reverse; an older mark is ignored whatever its label */
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 1000, 2000, GPS_CLOCK_MARK_TAKEN);
+    mark_as(&c, U, 1500, RIG_STREAM_TIME_SRC_RADIO, 1000,
+            GPS_CLOCK_MARK_IGNORED);
+    mark_as(&c, U + 1700, 3000, RIG_STREAM_TIME_SRC_RADIO, 1000,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 3000, U + 1700);
+    TEST_CHECK(r.label == RIG_STREAM_TIME_SRC_RADIO);
+    check_flags(&r, 0);
+    TEST_CHECK_(r.uncertainty_ms == 1000, "%u", (unsigned) r.uncertainty_ms);
+}
+
+
+static void test_label_change_ends_row(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 9000, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 10000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark_as(&c, U + 10900, 4000, RIG_STREAM_TIME_SRC_RADIO, 1000,
+            GPS_CLOCK_MARK_TAKEN);
+    r = read_utc(&c, 4000, U + 10900);      /* not U + 11000, the row's */
+    TEST_CHECK(r.label == RIG_STREAM_TIME_SRC_RADIO);
+    check_flags(&r, 0);
+
+    /* the row starts at nothing again */
+    mark_as(&c, U + 30000, 5000, RIG_STREAM_TIME_SRC_RADIO, 1000,
+            GPS_CLOCK_MARK_ASIDE);
+}
+
+
 static void test_many_marks(void)
 {
     /* how late each of a second's ten marks is; one is on time */
@@ -403,6 +620,17 @@ TEST_LIST =
     { "taken_ends_row", test_taken_ends_row },
     { "rollover", test_rollover },
     { "radio_label", test_radio_label },
+    { "early_boundary", test_early_boundary },
+    { "step_spread", test_step_spread },
+    { "step_out_of_order", test_step_out_of_order },
+    { "uncertainty_of_least_late", test_uncertainty_of_least_late },
+    { "uncertainty_saturates", test_uncertainty_saturates },
+    { "read_before_mark", test_read_before_mark },
+    { "window_edge", test_window_edge },
+    { "ignored_keeps_row", test_ignored_keeps_row },
+    { "negative_steady_time", test_negative_steady_time },
+    { "label_change", test_label_change },
+    { "label_change_ends_row", test_label_change_ends_row },
     { "many_marks", test_many_marks },
     { NULL, NULL }
 };

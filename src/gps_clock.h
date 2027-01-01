@@ -50,15 +50,16 @@ struct gps_clock_mark
 /* Each second of steady time keeps one mark, its least late one. When that
  * mark gets too old for the window, the other marks of its second are gone
  * with it, up to a second early. The time told can then be a little behind
- * what the least late mark of the last minute gives, never ahead of it. */
+ * what the least late mark of the last minute gives, never ahead of it.
+ * All marks kept here have the same label. */
 struct gps_clock
 {
     struct gps_clock_mark slots[GPS_CLOCK_SLOTS];
     struct gps_clock_mark aside[GPS_CLOCK_STEP_COUNT - 1];  /* oldest first */
     int aside_count;            /* marks set aside since the last one taken */
     int has_mark;
-    int64_t newest_mono_ms;     /* of the newest taken mark, as is the label */
-    uint8_t newest_label;
+    int64_t newest_mono_ms;     /* of the newest taken mark */
+    uint8_t newest_label;       /* of every mark kept here */
 };
 
 struct gps_clock_params
@@ -73,22 +74,25 @@ struct gps_clock_reading
     int64_t utc_ms;             /* UTC now, ms since 1970 */
     uint32_t age_ms;            /* since the newest mark that was taken */
     uint32_t uncertainty_ms;
-    uint8_t label;              /* of that mark: RIG_STREAM_TIME_SRC_GPS or _RADIO */
+    uint8_t label;              /* of every mark used: RIG_STREAM_TIME_SRC_GPS or _RADIO */
     uint8_t flags;              /* RIG_STREAM_TIME_FLAG_LOCKED, _HOLDOVER or 0 */
 };
 
 enum
 {
-    GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark */
-    GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first */
+    GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark, or below 0 */
+    GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first of
+                                 * its label */
     GPS_CLOCK_MARK_ASIDE,       /* disagrees: changes nothing yet */
     GPS_CLOCK_MARK_STEP         /* the third that disagrees alike: a new pairing */
 };
 
 HL_PRIVATE extern HAMLIB_EXPORT(void) gps_clock_init(struct gps_clock *c);
 
-/* utc_ms was true no later than steady time mono_ms. Returns one of
- * GPS_CLOCK_MARK_*. Marks count in the order of the calls. */
+/* utc_ms was true no later than steady time mono_ms, which is not negative.
+ * Returns one of GPS_CLOCK_MARK_*. Marks count in the order of the calls. A
+ * mark with another label than the marks before it drops them all and starts
+ * again alone, so that a time has one origin. */
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
                uint8_t label, uint32_t uncertainty_ms);
