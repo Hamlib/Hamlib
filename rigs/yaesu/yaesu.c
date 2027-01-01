@@ -183,7 +183,7 @@ DECLARE_PROBERIG_BACKEND(yaesu)
         retval = write_block(port, cmd, YAESU_CMD_LENGTH);
         id_len = read_block(port, idbuf, YAESU_CMD_LENGTH);
 
-        close(port->fd);
+        ser_close(port);
 
         if (retval == RIG_OK && id_len > 0)
         {

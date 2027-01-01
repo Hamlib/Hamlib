@@ -88,12 +88,12 @@ DECLARE_PROBERIG_BACKEND(anytone)
 
     retval = serial_open(port);
 
-    if (retval != RIG_OK)
+    if (retval == RIG_OK)
     {
-        retval = -RIG_EIO;
+        ser_close(port);
     }
 
-    return retval;
+    return RIG_MODEL_NONE;
 }
 
 // ---------------------------------------------------------------------------

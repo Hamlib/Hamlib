@@ -485,6 +485,7 @@ int HAMLIB_API rot_open(ROT *rot)
 
             if (status != 0)
             {
+                ser_close(rotp);
                 return status;
             }
         }
@@ -599,7 +600,7 @@ int HAMLIB_API rot_open(ROT *rot)
 
         if (status != RIG_OK)
         {
-            return status;
+            goto failed;
         }
     }
 
@@ -613,11 +614,22 @@ int HAMLIB_API rot_open(ROT *rot)
 
         if (status != RIG_OK)
         {
-            return status;
+            goto failed;
         }
     }
 
     return RIG_OK;
+
+failed:
+    if (rotp->type.rig == RIG_PORT_SERIAL)
+    {
+        if (rotp2->fd >= 0) { ser_close(rotp2); }
+        ser_close(rotp);
+        remove_opened_rot(rot);
+        rs->comm_state = 0;
+    }
+
+    return status;
 }
 
 
@@ -672,6 +684,7 @@ int HAMLIB_API rot_close(ROT *rot)
         switch (rotp->type.rig)
         {
         case RIG_PORT_SERIAL:
+            if (ROTPORT2(rot)->fd >= 0) { ser_close(ROTPORT2(rot)); }
             ser_close(rotp);
             break;
 

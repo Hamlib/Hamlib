@@ -1582,7 +1582,7 @@ DECLARE_PROBERIG_BACKEND(drake)
     retval = write_block(port, (unsigned char *) "ID" EOM, 3);
     id_len = read_string(port, (unsigned char *) idbuf, BUFSZ, LF, 1, 0, 1);
 
-    close(port->fd);
+    ser_close(port);
 
     if (retval != RIG_OK || id_len <= 1 || id_len >= BUFSZ)
     {

@@ -54,13 +54,8 @@ static int rshfiq_open(RIG *rig)
               rp->pathname);
     rp->timeout = 2000;
     rp->retry = 1;
-    retval = serial_open(rp);
-
-    if (retval != RIG_OK)
-    {
-        return retval;
-    }
-
+    /* rig_open() already owns this serial port. A second open loses
+     * the original descriptor and fails for an exclusive USB claim. */
     retval = ser_get_dtr(rp, &flag);
 
     if (retval == RIG_OK)
@@ -72,7 +67,7 @@ static int rshfiq_open(RIG *rig)
         rig_debug(RIG_DEBUG_TRACE, "%s: Could not get DTR\n", __func__);
     }
 
-    if (flag == 0)
+    if (retval == RIG_OK && flag == 0)
     {
         flag = 1; // Set DTR
         retval = ser_set_dtr(rp, flag);

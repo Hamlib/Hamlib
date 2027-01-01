@@ -336,7 +336,7 @@ DECLARE_PROBERIG_BACKEND(lowe)
     retval = write_block(port, (unsigned char *) "TYP?" EOM, 4);
     id_len = read_string(port, (unsigned char *) idbuf, BUFSZ, CR, 2, 0, 1);
 
-    close(port->fd);
+    ser_close(port);
 
     if (retval != RIG_OK || id_len <= 0 || id_len >= BUFSZ)
     {
