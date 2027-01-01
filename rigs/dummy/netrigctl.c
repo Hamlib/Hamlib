@@ -21,6 +21,7 @@
 
 #include "hamlib/config.h"
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@
 #include "iofunc.h"
 #include "misc.h"
 #include "rigctl_protocol.h"
+#include "gps_text.h"
 
 #include "dummy.h"
 #include "dummy_common.h"
@@ -51,6 +53,8 @@
 #define NETRIGCTL_DRAIN_RECLAIM_LATE_MS 250
 #define NETRIGCTL_DRAIN_RESYNC_MAX_LINES 64
 #define NETRIGCTL_DRAIN_CLOSE_POLL_MS 10
+/* The \get_position answer has fewer lines; a newer server may add some */
+#define NETRIGCTL_POSITION_MAX_LINES 64
 
 #define CHKSCN1ARG(a) if ((a) != 1) return -RIG_EPROTO; else do {} while(0)
 
@@ -97,6 +101,9 @@ struct netrigctl_priv_data
     /* Non-zero (negative Hamlib error) if control-socket framing is out of
      * sync until the next netrigctl_open(). */
     int control_desync_err;
+    /* The server said has_get_position=1.  An older one says nothing, and
+     * gives no reply at all to \get_position. */
+    int has_get_position;
 };
 
 static void netrigctl_reset_pending_drain(struct netrigctl_priv_data *priv)
@@ -1006,6 +1013,7 @@ static int netrigctl_open(RIG *rig)
     priv->rx_vfo = RIG_VFO_A;
     priv->tx_vfo = RIG_VFO_B;
     netrigctl_reset_drain_state(priv);
+    priv->has_get_position = 0;
     /* Start from the model's caps: dump_state below takes out what the
      * server lacks, and a reopen must not keep what an earlier server
      * took out. */
@@ -1410,6 +1418,10 @@ static int netrigctl_open(RIG *rig)
                 int has = strtol(value, NULL, 0);
 
                 if (!has) { rig->caps->get_conf = NULL; }
+            }
+            else if (strcmp(setting, "has_get_position") == 0)
+            {
+                priv->has_get_position = strtol(value, NULL, 0) != 0;
             }
             else if (strcmp(setting, "has_get_ant") == 0)
             {
@@ -3889,6 +3901,278 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     return (RIG_OK);
 }
 
+/* Days from 1970-01-01 to a Gregorian date (there is no timegm on Windows). */
+static int64_t netrigctl_days_from_civil(int year, int month, int day)
+{
+    int y = month <= 2 ? year - 1 : year;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = y - era * 400;
+    int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+    return (int64_t) era * 146097 + doe - 719468;
+}
+
+
+/* The FixTime of \get_position, as in 2027-01-01T13:06:41.000Z.  Anything
+ * else, and a date or time that does not exist, leaves the time unknown. */
+static void netrigctl_parse_fix_time(const char *value,
+                                     struct rig_position *pos)
+{
+    static const char form[] = "0000-00-00T00:00:00.000Z";
+    static const int month_length[] =
+    { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int year, month, day, hour, minute, second, millis, leap;
+
+    if (strlen(value) != sizeof(form) - 1)
+    {
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(form) - 1; i++)
+    {
+        int digit = value[i] >= '0' && value[i] <= '9';
+
+        if (form[i] == '0' ? !digit : value[i] != form[i])
+        {
+            return;
+        }
+    }
+
+    if (sscanf(value, "%d-%d-%dT%d:%d:%d.%d", &year, &month, &day, &hour,
+               &minute, &second, &millis) != 7
+            || month < 1 || month > 12)
+    {
+        return;
+    }
+
+    leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+
+    if (day < 1 || day > month_length[month - 1] + (month == 2 && leap)
+            || hour > 23 || minute > 59 || second > 60) /* 60: a leap second */
+    {
+        return;
+    }
+
+    pos->fix_seconds = netrigctl_days_from_civil(year, month, day) * 86400
+                       + hour * 3600 + minute * 60 + second;
+    pos->fix_millis = millis;
+    pos->valid |= RIG_POSITION_VALID_FIX_TIME;
+}
+
+
+/* A number of \get_position, from min to max, whatever the locale. */
+static int netrigctl_position_number(const char *value, double min,
+                                     double max, double *number)
+{
+    if (rigctl_parse_double(value, RIGCTL_DECIMAL_DOT_ONLY, number) != RIG_OK
+            || !(*number >= min && *number <= max))
+    {
+        return -RIG_EPROTO;
+    }
+
+    return RIG_OK;
+}
+
+
+/* One "Key: value" line of the \get_position answer.  Returns -RIG_EPROTO for
+ * a value that cannot be right.  *latlon collects bit 0 for a latitude and
+ * bit 1 for a longitude. */
+static int netrigctl_position_line(char *line, struct rig_position *pos,
+                                   int *latlon)
+{
+    char *value = strchr(line, ':');
+    double number;
+    int word;
+
+    if (value == NULL)
+    {
+        return RIG_OK;
+    }
+
+    *value++ = '\0';
+
+    if (*value == ' ')
+    {
+        value++;
+    }
+
+    if (*value == '\0')
+    {
+        return RIG_OK;          /* not known */
+    }
+
+    if (strcmp(line, "Latitude") == 0)
+    {
+        *latlon |= 1;
+        return netrigctl_position_number(value, -90, 90, &pos->latitude);
+    }
+
+    if (strcmp(line, "Longitude") == 0)
+    {
+        *latlon |= 2;
+        return netrigctl_position_number(value, -180, 180, &pos->longitude);
+    }
+
+    if (strcmp(line, "Altitude") == 0)
+    {
+        pos->valid |= RIG_POSITION_VALID_ALTITUDE;
+        return netrigctl_position_number(value, -DBL_MAX, DBL_MAX,
+                                         &pos->altitude);
+    }
+
+    if (strcmp(line, "Speed") == 0)
+    {
+        pos->valid |= RIG_POSITION_VALID_SPEED;
+        return netrigctl_position_number(value, 0, DBL_MAX, &pos->speed);
+    }
+
+    if (strcmp(line, "Course") == 0)
+    {
+        pos->valid |= RIG_POSITION_VALID_COURSE;
+        return netrigctl_position_number(value, -360, 360, &pos->course);
+    }
+
+    if (strcmp(line, "Fix") == 0)
+    {
+        word = gps_fix_parse(value);
+
+        if (word < 0)
+        {
+            return -RIG_EPROTO;
+        }
+
+        pos->fix = word;
+    }
+    else if (strcmp(line, "Origin") == 0)
+    {
+        word = gps_origin_parse(value);
+        pos->origin = word < 0 ? RIG_POSITION_ORIGIN_UNKNOWN : word;
+    }
+    else if (strcmp(line, "Satellites") == 0)
+    {
+        if (netrigctl_position_number(value, 0, INT32_MAX, &number) != RIG_OK)
+        {
+            return -RIG_EPROTO;
+        }
+
+        pos->satellites = (int32_t) number;
+        pos->valid |= RIG_POSITION_VALID_SATELLITES;
+    }
+    else if (strcmp(line, "HDOP") == 0)
+    {
+        if (netrigctl_position_number(value, 0, FLT_MAX, &number) != RIG_OK)
+        {
+            return -RIG_EPROTO;
+        }
+
+        pos->hdop = (float) number;
+        pos->valid |= RIG_POSITION_VALID_HDOP;
+    }
+    else if (strcmp(line, "FixTime") == 0)
+    {
+        netrigctl_parse_fix_time(value, pos);
+    }
+    else if (strcmp(line, "Age") == 0)
+    {
+        if (netrigctl_position_number(value, 0, UINT32_MAX, &number) != RIG_OK)
+        {
+            return -RIG_EPROTO;
+        }
+
+        pos->age_ms = (uint32_t) number;
+    }
+    else if (strcmp(line, "Stale") == 0 && strcmp(value, "1") == 0)
+    {
+        pos->flags |= RIG_POSITION_FLAG_STALE;
+    }
+
+    /* Locator follows from the coordinates; other keys are of a newer server */
+    return RIG_OK;
+}
+
+
+/* Asks the server's rigctld for its position.  The thirteen lines do not say
+ * whether the fix time is GPS time, so RIG_POSITION_VALID_TIME_IS_GPS stays
+ * clear: the time part of this work adds its own command for that. */
+static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
+{
+    const struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+    hamlib_port_t *rp = RIGPORT(rig);
+    char cmd[CMD_MAX];
+    char buf[BUF_MAX];
+    int status = RIG_OK;
+    int latlon = 0;
+    int lines;
+    int ret;
+
+    memset(pos, 0, sizeof(*pos));
+
+    if (!priv->has_get_position)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    /* held up to the RPRT line: no other command may read these lines */
+    rig_lock(rig, 1);
+
+    SNPRINTF(cmd, sizeof(cmd), "+\\get_position\n");
+    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
+
+    if (ret <= 0)
+    {
+        rig_lock(rig, 0);
+        return ret < 0 ? ret : -RIG_EPROTO;
+    }
+
+    for (lines = 0; lines < NETRIGCTL_POSITION_MAX_LINES; lines++)
+    {
+        buf[strcspn(buf, "\r\n")] = '\0';
+
+        if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
+        {
+            ret = parse_rprt_status(buf);
+
+            if (ret != RIG_OK)
+            {
+                status = ret;
+            }
+
+            break;
+        }
+
+        /* read on after a bad line, so that the answer is used up */
+        if (netrigctl_position_line(buf, pos, &latlon) != RIG_OK)
+        {
+            status = -RIG_EPROTO;
+        }
+
+        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+
+        if (ret <= 0)
+        {
+            status = ret < 0 ? ret : -RIG_EPROTO;
+            break;
+        }
+    }
+
+    rig_lock(rig, 0);
+
+    if (lines == NETRIGCTL_POSITION_MAX_LINES)
+    {
+        return -RIG_EPROTO;
+    }
+
+    if (latlon == 3)
+    {
+        pos->valid |= RIG_POSITION_VALID_LATLON;
+    }
+
+    return status;
+}
+
+
 int netrigctl_send_raw(RIG *rig, char *s)
 {
     int ret;
@@ -4605,7 +4889,7 @@ struct rig_caps netrigctl_caps =
     RIG_MODEL(RIG_MODEL_NETRIGCTL),
     .model_name =     "NET rigctl",
     .mfg_name =       "Hamlib",
-    .version =        "20250211.0",
+    .version =        "20270101.0",
     .copyright =      "LGPL",
     .status =         RIG_STATUS_STABLE,
     .rig_type =       RIG_TYPE_OTHER,
@@ -4713,6 +4997,7 @@ struct rig_caps netrigctl_caps =
     .password =   netrigctl_password,
     .set_lock_mode = netrigctl_set_lock_mode,
     .get_lock_mode = netrigctl_get_lock_mode,
+    .get_position = netrigctl_get_position,
 
     .stream_open =   netrigctl_stream_open,
     .stream_close =  netrigctl_stream_close,

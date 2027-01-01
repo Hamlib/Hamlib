@@ -39,6 +39,8 @@
 
 #define GPS_DEFAULT_SERIAL_SPEED 9600
 #define GPS_DEFAULT_STALE_MS     10000
+/* How long rig_get_position() waits for a rig that is busy with other calls */
+#define GPS_LOCK_WAIT_MS         2000
 
 struct gps_service
 {
@@ -424,13 +426,66 @@ static int read_feed_position(struct gps_service *svc,
 }
 
 
+/* 1 if the position is to be asked from the radio: it is open, its model has
+ * the command, and gps_source picks it (for "auto": no feed is configured). */
+static int wants_rig_position(RIG *rig, struct gps_service *svc)
+{
+    int wanted;
+
+    if (rig->caps->get_position == NULL || !STATE(rig)->comm_state)
+    {
+        return 0;
+    }
+
+    pthread_mutex_lock(&svc->mutex);
+    wanted = svc->config.source == GPS_SOURCE_RIG
+             || (svc->config.source == GPS_SOURCE_AUTO
+                 && svc->config.pathname[0] == '\0');
+    pthread_mutex_unlock(&svc->mutex);
+    return wanted;
+}
+
+
+/* The position from the radio's own command. */
+static int read_rig_position(RIG *rig, struct rig_position *pos)
+{
+    int ret = rig_lock_until(rig, rig_monotonic_ms() + GPS_LOCK_WAIT_MS);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    memset(pos, 0, sizeof(*pos));
+    /* it may have been closed while this waited for the lock */
+    ret = STATE(rig)->comm_state ? rig->caps->get_position(rig, pos)
+          : -RIG_ENAVAIL;
+    rig_lock(rig, 0);
+
+    if (ret == -RIG_ENIMPL)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    if (ret == RIG_OK && pos->origin != RIG_POSITION_ORIGIN_EXTERNAL
+            && pos->origin != RIG_POSITION_ORIGIN_MANUAL)
+    {
+        pos->origin = RIG_POSITION_ORIGIN_RIG;
+    }
+
+    return ret;
+}
+
+
 /**
  * \brief get the position from the GPS that belongs to the radio
  * \param rig   The rig handle
  * \param pos   The location where to store the position
  *
  *  Retrieves the latest position received from the GPS feed configured with
- *  the \c gps_pathname option.  The rig does not have to be open.
+ *  the \c gps_pathname option.  The rig does not have to be open.  An open rig
+ *  whose model has a position command is asked instead if \c gps_source is
+ *  \c rig, or \c auto without a feed.
  *
  *  A source that has no fix is not an error: the call returns RIG_OK with
  *  \c fix set to #RIG_POSITION_FIX_NONE and no coordinates marked in
@@ -459,5 +514,12 @@ int HAMLIB_API rig_get_position(RIG *rig, struct rig_position *pos)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    RETURNFUNC(read_feed_position(rig_gps_service(rig), pos));
+    struct gps_service *svc = rig_gps_service(rig);
+
+    if (wants_rig_position(rig, svc))
+    {
+        RETURNFUNC(read_rig_position(rig, pos));
+    }
+
+    RETURNFUNC(read_feed_position(svc, pos));
 }

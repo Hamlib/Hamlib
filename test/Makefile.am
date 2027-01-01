@@ -46,6 +46,11 @@ test_gps_feed_SOURCES = test_gps_feed.c
 test_gps_feed_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_gps_feed_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
+check_PROGRAMS += test_netrigctl_gps
+test_netrigctl_gps_SOURCES = test_netrigctl_gps.c
+test_netrigctl_gps_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_netrigctl_gps_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
+
 check_PROGRAMS += test_asyncio
 test_asyncio_SOURCES = test_asyncio.c
 test_asyncio_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
