@@ -56,7 +56,7 @@ struct gps_nmea
     } gga;
 };
 
-extern HAMLIB_EXPORT(void) gps_nmea_init(struct gps_nmea *n);
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_nmea_init(struct gps_nmea *n);
 
 /* line: one sentence; a CR or LF left at its end is ignored. Returns 1 when
  * *out was filled with a new record, 0 when the line was used or ignored
@@ -64,7 +64,8 @@ extern HAMLIB_EXPORT(void) gps_nmea_init(struct gps_nmea *n);
  * no '*', over 255 chars without the line end; the standard says 82, but
  * high-precision receivers send longer sentences).
  * Sets origin to RIG_POSITION_ORIGIN_EXTERNAL. No I/O, no clock. */
-extern HAMLIB_EXPORT(int) gps_nmea_feed_line(struct gps_nmea *n,
-        const char *line, struct rig_position *out);
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_nmea_feed_line(struct gps_nmea *n, const char *line,
+                   struct rig_position *out);
 
 #endif /* HAMLIB_GPS_NMEA_H */

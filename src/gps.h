@@ -50,33 +50,36 @@ struct gps_config
 struct gps_service;
 
 /* Called by rig_init(): allocates the service with the default options. */
-int gps_service_create(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_create(RIG *rig);
 /* Called when the handle is freed. Does nothing without a service. */
-void gps_service_destroy(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_service_destroy(RIG *rig);
 
 /* Called by rig_open(): starts the feed if one is configured and none runs.
  * Always RIG_OK: a GPS never keeps a radio closed. */
-int gps_service_start(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_start(RIG *rig);
 /* Called by rig_close() and a failed rig_open(), without the rig lock. Does
  * nothing when no feed runs. */
-void gps_service_stop(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_service_stop(RIG *rig);
 
 /* The gps_* options, for rig_set_conf() and rig_get_conf2(). */
-int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val);
-int gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val,
-                         int val_len);
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val);
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val, int val_len);
 
 /* A source hands over a fix. rx_mono_ms is rig_monotonic_ms() when the first
  * byte of the sentence that carried it arrived. Thread-safe. */
-void gps_service_publish(struct gps_service *svc,
-                         const struct rig_position *pos, int64_t rx_mono_ms);
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+gps_service_publish(struct gps_service *svc, const struct rig_position *pos,
+                    int64_t rx_mono_ms);
 
 /* The options as they are now. Thread-safe. */
-void gps_service_copy_config(struct gps_service *svc, struct gps_config *out);
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+gps_service_copy_config(struct gps_service *svc, struct gps_config *out);
 
 /* 1 if gps_source allows a source that is there: for "feed" a configured feed,
  * for "rig" a position command of the rig's model, for "auto" either of them;
  * otherwise 0. Does no I/O. */
-extern HAMLIB_EXPORT(int) gps_service_has_source(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_has_source(RIG *rig);
 
 #endif /* HAMLIB_GPS_H */

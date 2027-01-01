@@ -39,7 +39,7 @@ struct gps_gpsd
     int have_sky;               /* RIG_POSITION_VALID_SATELLITES, _HDOP */
 };
 
-extern HAMLIB_EXPORT(void) gps_gpsd_init(struct gps_gpsd *g);
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_gpsd_init(struct gps_gpsd *g);
 
 /* line: one JSON object from gpsd; a CR or LF at its end is ignored. The
  * caller bounds its length. Returns 1 when *out was filled from a TPV, 0 when
@@ -47,7 +47,8 @@ extern HAMLIB_EXPORT(void) gps_gpsd_init(struct gps_gpsd *g);
  * -RIG_EPROTO when it is not a JSON object with a "class" string or is nested
  * more than 8 deep, -RIG_ENOMEM.
  * Sets origin to RIG_POSITION_ORIGIN_EXTERNAL. No I/O, no clock. */
-extern HAMLIB_EXPORT(int) gps_gpsd_feed_line(struct gps_gpsd *g,
-        const char *line, struct rig_position *out);
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_gpsd_feed_line(struct gps_gpsd *g, const char *line,
+                   struct rig_position *out);
 
 #endif /* HAMLIB_GPS_GPSD_H */

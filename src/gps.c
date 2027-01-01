@@ -19,8 +19,13 @@
  */
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
-/* The GPS service: keeps the latest position of a rig and the gps_* options, */
-/* and answers rig_get_position() from them. */
+/**
+ * \file src/gps.c
+ * \brief The position of the GPS that belongs to a radio
+ *
+ * The GPS service keeps the latest position of a rig and the gps_* options,
+ * and answers rig_get_position() from them.
+ */
 
 #include "hamlib/config.h"
 
@@ -630,6 +635,11 @@ static int read_rig_position(RIG *rig, struct gps_service *svc,
 
 
 /**
+ * \addtogroup rig
+ * @{
+ */
+
+/**
  * \brief get the position from the GPS that belongs to the radio
  * \param rig   The rig handle
  * \param pos   The location where to store the position
@@ -638,13 +648,21 @@ static int read_rig_position(RIG *rig, struct gps_service *svc,
  *  the \c gps_pathname option.  The rig does not have to be open.  An open rig
  *  whose model has a position command is asked instead if \c gps_source is
  *  \c rig, or \c auto without a feed.  Its answer, an error too, serves all
- *  calls for one second.  Such a call can block for up to two seconds while
- *  the rig is busy, and then for the time the backend waits for the radio.
+ *  calls for one second.
  *
- *  A source that has no fix is not an error: the call returns RIG_OK with
- *  \c fix set to #RIG_POSITION_FIX_NONE and no coordinates marked in
- *  \c valid.  A position older than the \c gps_stale_ms option keeps its
- *  coordinates and has #RIG_POSITION_FLAG_STALE set in \c flags.
+ *  There are three answers.  Without a source for a position the call returns
+ *  -RIG_ENAVAIL.  A source that has no fix is not an error: the call returns
+ *  RIG_OK with \c fix set to #RIG_POSITION_FIX_NONE and no coordinates.  A
+ *  source with a fix gives RIG_OK and the coordinates.  A position older than
+ *  the \c gps_stale_ms option keeps its coordinates and has
+ *  #RIG_POSITION_FLAG_STALE set in \c flags.
+ *
+ *  Check \c valid before using a value: a field whose bit is not set there
+ *  means nothing, whatever the call returned.
+ *
+ *  The call does not block when the position comes from a feed.  When the
+ *  radio itself is asked it can block for up to the rig's timeout (and its
+ *  retries) plus two seconds, in which it waits for other calls to the rig.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
@@ -677,3 +695,5 @@ int HAMLIB_API rig_get_position(RIG *rig, struct rig_position *pos)
 
     RETURNFUNC(read_feed_position(svc, pos));
 }
+
+/*! @} */
