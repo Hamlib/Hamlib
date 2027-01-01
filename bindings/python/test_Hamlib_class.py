@@ -55,6 +55,7 @@ class TestClass:
 'rig_callbacks',
 'rig_caps',
 'rig_get_debug',
+'rig_position',
 'rig_set_debug',
 'rig_set_debug_time_stamp',
 'rig_spectrum_avg_mode',
