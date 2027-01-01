@@ -75,6 +75,7 @@
 #include "hamlibdatetime.h"
 #include "cache.h"
 #include "stream.h"
+#include "gps.h"
 #include "rig_internal.h"
 #include "iofunc.h"
 
@@ -250,6 +251,7 @@ struct rig_private
     int morse_closing;
     morse_checkpoint_fn morse_checkpoint;
     void *morse_checkpoint_arg;
+    struct gps_service *gps_service;    /* set by rig_init, freed by vaporize */
 };
 
 static int morse_is_closing(const RIG *rig)
@@ -655,6 +657,16 @@ void rig_set_independent_main_sub_vfos(RIG *rig)
 int rig_has_independent_main_sub_vfos(const RIG *rig)
 {
     return rig->private_addr && rig->private_addr->independent_main_sub_vfos;
+}
+
+struct gps_service *rig_gps_service(RIG *rig)
+{
+    return rig->private_addr ? rig->private_addr->gps_service : NULL;
+}
+
+void rig_set_gps_service(RIG *rig, struct gps_service *svc)
+{
+    rig->private_addr->gps_service = svc;
 }
 
 static void no_get_vfo_set(RIG *rig)
@@ -1077,6 +1089,8 @@ static int rig_check_rig_caps()
  */
 static void vaporize(RIG *rig)
 {
+    gps_service_destroy(rig);
+
     if (rig->cache_addr)
     {
         rig_cache_destroy(rig->cache_addr);
@@ -1265,6 +1279,14 @@ RIG *HAMLIB_API rig_init(rig_model_t rig_model)
 
     pthread_mutex_init(&rig->private_addr->morse_fifo_mutex, NULL);
     rig->private_addr->morse_close_drain_ms = MORSE_CLOSE_DRAIN_MS;
+
+    if (gps_service_create(rig) != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: GPS service allocation failed\n", __func__);
+        vaporize(rig);
+        return NULL;
+    }
+
     rs->rig_model = caps->rig_model;
     rs->priv = NULL;
     rs->async_data_enabled = 0;
@@ -1779,6 +1801,7 @@ static void rig_open_unwind(RIG *rig, int status, int retry_save,
             rs->stream_state = NULL;
         }
 
+        gps_service_stop(rig);
         rig_close_ports(rig);
         __atomic_store_n(&rs->comm_state, 0, __ATOMIC_RELEASE);
     }
@@ -2484,6 +2507,8 @@ int rig_open_with_thread_start(RIG *rig, hamlib_thread_start_t thread_start)
         /* Non-fatal — streaming just won't be available */
     }
 
+    gps_service_start(rig);
+
     add_opened_rig(rig);
 
     RETURNFUNC2(RIG_OK);
@@ -2598,6 +2623,8 @@ int HAMLIB_API rig_close(RIG *rig)
         rig_stream_state_cleanup(rs->stream_state);
         rs->stream_state = NULL;
     }
+
+    gps_service_stop(rig);
 
     LOCK(1);
     port_cleanup_async(RIGPORT(rig));

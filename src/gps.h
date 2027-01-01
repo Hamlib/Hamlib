@@ -1,0 +1,79 @@
+/*
+ *  Hamlib GPS position service
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* The GPS service: the latest position of a rig and the gps_* options. */
+/* A source publishes its fixes here; rig_get_position() reads them. */
+
+#ifndef HAMLIB_GPS_H
+#define HAMLIB_GPS_H
+
+#include <stdint.h>
+
+#include "hamlib/rig.h"
+
+enum gps_source
+{
+    GPS_SOURCE_AUTO = 0,    /* whatever is there */
+    GPS_SOURCE_FEED,        /* only the feed at gps_pathname */
+    GPS_SOURCE_RIG,         /* only the radio's own position command */
+    GPS_SOURCE_NONE         /* no position at all */
+};
+
+struct gps_config
+{
+    char pathname[HAMLIB_FILPATHLEN];       /* empty: no feed */
+    int serial_speed;
+    enum serial_control_state_e rts_state;
+    enum serial_control_state_e dtr_state;
+    int source;                             /* enum gps_source */
+    int stale_ms;
+};
+
+struct gps_service;
+
+/* Called by rig_init(): allocates the service with the default options. */
+int gps_service_create(RIG *rig);
+/* Called when the handle is freed. Does nothing without a service. */
+void gps_service_destroy(RIG *rig);
+
+/* Called by rig_open(). Always RIG_OK: a GPS never keeps a radio closed. */
+int gps_service_start(RIG *rig);
+/* Called by rig_close() and a failed rig_open(), without the rig lock. */
+void gps_service_stop(RIG *rig);
+
+/* The gps_* options, for rig_set_conf() and rig_get_conf2(). */
+int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val);
+int gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val,
+                         int val_len);
+
+/* A source hands over a fix. rx_mono_ms is rig_monotonic_ms() when the first
+ * byte of the sentence that carried it arrived. Thread-safe. */
+void gps_service_publish(struct gps_service *svc,
+                         const struct rig_position *pos, int64_t rx_mono_ms);
+
+/* Read-only view of the options. Not locked against gps_service_set_conf(). */
+const struct gps_config *gps_service_config(const struct gps_service *svc);
+
+/* 1 if a feed is configured or the rig's model has a position command, and
+ * gps_source is not "none"; otherwise 0. Does no I/O. */
+extern HAMLIB_EXPORT(int) gps_service_has_source(RIG *rig);
+
+#endif /* HAMLIB_GPS_H */

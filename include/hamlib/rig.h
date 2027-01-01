@@ -2335,6 +2335,56 @@ struct rig_stream_write_status {
 };
 
 
+/* What kind of fix a position comes from */
+enum rig_position_fix {
+    RIG_POSITION_FIX_NONE = 0,   /* a source, but no fix */
+    RIG_POSITION_FIX_2D,
+    RIG_POSITION_FIX_3D,
+    RIG_POSITION_FIX_UNKNOWN     /* a position, the source does not say which kind */
+};
+
+/* Where a position comes from */
+enum rig_position_origin {
+    RIG_POSITION_ORIGIN_UNKNOWN = 0,
+    RIG_POSITION_ORIGIN_RIG,       /* the radio's own receiver, asked over CAT */
+    RIG_POSITION_ORIGIN_EXTERNAL,  /* a GPS feed beside the radio */
+    RIG_POSITION_ORIGIN_MANUAL     /* typed into the radio */
+};
+
+/* rig_position.valid bits */
+#define RIG_POSITION_VALID_LATLON      (1<<0)
+#define RIG_POSITION_VALID_ALTITUDE    (1<<1)
+#define RIG_POSITION_VALID_SPEED       (1<<2)
+#define RIG_POSITION_VALID_COURSE      (1<<3)
+#define RIG_POSITION_VALID_FIX_TIME    (1<<4)
+#define RIG_POSITION_VALID_SATELLITES  (1<<5)
+#define RIG_POSITION_VALID_HDOP        (1<<6)
+#define RIG_POSITION_VALID_TIME_IS_GPS (1<<7)  /* the source says it has a fix, so fix time is GPS time */
+
+/* rig_position.flags bits */
+#define RIG_POSITION_FLAG_STALE        (1<<0)  /* older than the gps_stale_ms option */
+
+/* A position, returned by rig_get_position(). A field means something only
+ * when its bit in valid is set; fix, origin, flags and age_ms always do. */
+struct rig_position {
+    uint32_t valid;             /* RIG_POSITION_VALID_* */
+    uint8_t  fix;               /* enum rig_position_fix */
+    uint8_t  origin;            /* enum rig_position_origin */
+    uint8_t  flags;             /* RIG_POSITION_FLAG_* */
+    double   latitude;          /* degrees, north positive */
+    double   longitude;         /* degrees, east positive */
+    double   altitude;          /* metres above mean sea level */
+    double   speed;             /* metres per second */
+    double   course;            /* degrees true */
+    int32_t  satellites;
+    float    hdop;
+    int64_t  fix_seconds;       /* UTC, Unix epoch */
+    uint32_t fix_millis;
+    uint32_t age_ms;            /* since Hamlib received it */
+    uint64_t _reserved[4];      /* ABI headroom; filler zeroes it */
+};
+
+
 /**
  * Config item for deferred processing
  *  (Funky names to avoid clash with perl keywords. Sheesh.)
@@ -2743,6 +2793,10 @@ struct rig_caps {
      * host CLOCK_REALTIME (RIG_STREAM_TIME_SRC_HOST, millisecond accuracy). */
     int (*stream_hardware_time)(RIG *rig, struct rig_stream *stream,
                                 struct rig_stream_time_anchor *now);
+
+    /* Optional: ask the radio for the position of its GPS. Called only from
+     * inside rig_get_position(). */
+    int (*get_position)(RIG *rig, struct rig_position *pos);
 
 //    int (*bandwidth2rig)(RIG  *rig, enum bandwidth_t bandwidth);
 //    enum bandwidth_t (*rig2bandwidth)(RIG  *rig, int rigbandwidth);
@@ -4194,6 +4248,8 @@ extern HAMLIB_EXPORT(int) rig_get_cache_freq(RIG *rig, vfo_t vfo, freq_t *freq, 
 
 extern HAMLIB_EXPORT(int) rig_set_clock(RIG *rig, int year, int month, int day, int hour, int min, int sec, double msec, int utc_offset);
 extern HAMLIB_EXPORT(int) rig_get_clock(RIG *rig, int *year, int *month, int *day, int *hour, int *min, int *sec, double *msec, int *utc_offset);
+
+extern HAMLIB_EXPORT(int) rig_get_position(RIG *rig, struct rig_position *pos);
 
 typedef unsigned long rig_useconds_t;
 extern HAMLIB_EXPORT(int) hl_usleep(rig_useconds_t msec);

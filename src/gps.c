@@ -1,0 +1,378 @@
+/*
+ *  Hamlib GPS position service
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* The GPS service: keeps the latest position of a rig and the gps_* options, */
+/* and answers rig_get_position() from them. */
+
+#include "hamlib/config.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hamlib/rig.h"
+#include "hamlib/rig_state.h"
+#include "gps.h"
+#include "misc.h"
+#include "rig_internal.h"
+#include "token.h"
+
+#define GPS_DEFAULT_SERIAL_SPEED 9600
+#define GPS_DEFAULT_STALE_MS     10000
+
+struct gps_service
+{
+    pthread_mutex_t mutex;          /* guards everything below */
+    struct gps_config config;
+    int has_record;                 /* something was published */
+    struct rig_position record;
+    int64_t rx_mono_ms;             /* when the record was received */
+};
+
+/* Indexed by enum serial_control_state_e */
+static const char *const line_state_names[] = { "Unset", "ON", "OFF", NULL };
+
+/* Indexed by enum gps_source */
+static const char *const source_names[] =
+{
+    "auto", "feed", "rig", "none", NULL
+};
+
+
+int gps_service_create(RIG *rig)
+{
+    struct gps_service *svc = calloc(1, sizeof(*svc));
+
+    if (svc == NULL)
+    {
+        return -RIG_ENOMEM;
+    }
+
+    pthread_mutex_init(&svc->mutex, NULL);
+    svc->config.serial_speed = GPS_DEFAULT_SERIAL_SPEED;
+    svc->config.rts_state = RIG_SIGNAL_OFF;
+    svc->config.dtr_state = RIG_SIGNAL_OFF;
+    svc->config.source = GPS_SOURCE_AUTO;
+    svc->config.stale_ms = GPS_DEFAULT_STALE_MS;
+    rig_set_gps_service(rig, svc);
+
+    return RIG_OK;
+}
+
+
+void gps_service_destroy(RIG *rig)
+{
+    struct gps_service *svc = rig_gps_service(rig);
+
+    if (svc == NULL)
+    {
+        return;
+    }
+
+    gps_service_stop(rig);
+    rig_set_gps_service(rig, NULL);
+    pthread_mutex_destroy(&svc->mutex);
+    free(svc);
+}
+
+
+int gps_service_start(RIG *rig)
+{
+    (void) rig;     /* no source needs starting yet */
+    return RIG_OK;
+}
+
+
+void gps_service_stop(RIG *rig)
+{
+    (void) rig;     /* no source needs stopping yet */
+}
+
+
+/* The whole of val as a number from min to max, or -RIG_EINVAL. */
+static int parse_number(const char *val, long min, long max, int *number)
+{
+    char *end;
+    long n;
+
+    errno = 0;
+    n = strtol(val, &end, 10);
+
+    if (end == val || *end != '\0' || errno != 0 || n < min || n > max)
+    {
+        return -RIG_EINVAL;
+    }
+
+    *number = (int) n;
+    return RIG_OK;
+}
+
+
+/* The index of val in a NULL-terminated list of names, or -RIG_EINVAL. */
+static int parse_name(const char *val, const char *const names[])
+{
+    for (int i = 0; names[i] != NULL; i++)
+    {
+        if (strcmp(val, names[i]) == 0)
+        {
+            return i;
+        }
+    }
+
+    return -RIG_EINVAL;
+}
+
+
+int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
+{
+    struct gps_service *svc = rig_gps_service(rig);
+    struct gps_config *config = &svc->config;
+    int ret = RIG_OK;
+    int index;
+
+    pthread_mutex_lock(&svc->mutex);
+
+    switch (token)
+    {
+    case TOK_GPS_PATHNAME:
+        if (strlen(val) >= sizeof(config->pathname))
+        {
+            ret = -RIG_EINVAL;
+            break;
+        }
+
+        strcpy(config->pathname, val);
+        break;
+
+    case TOK_GPS_SERIAL_SPEED:
+        ret = parse_number(val, 300, 115200, &config->serial_speed);
+        break;
+
+    case TOK_GPS_STALE_MS:
+        ret = parse_number(val, 100, 3600000, &config->stale_ms);
+        break;
+
+    case TOK_GPS_RTS_STATE:
+    case TOK_GPS_DTR_STATE:
+        index = parse_name(val, line_state_names);
+
+        if (index < 0)
+        {
+            ret = index;
+        }
+        else if (token == TOK_GPS_RTS_STATE)
+        {
+            config->rts_state = (enum serial_control_state_e) index;
+        }
+        else
+        {
+            config->dtr_state = (enum serial_control_state_e) index;
+        }
+
+        break;
+
+    case TOK_GPS_SOURCE:
+        index = parse_name(val, source_names);
+
+        if (index < 0)
+        {
+            ret = index;
+        }
+        else
+        {
+            config->source = index;
+        }
+
+        break;
+
+    default:
+        ret = -RIG_EINVAL;
+        break;
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+    return ret;
+}
+
+
+int gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val,
+                         int val_len)
+{
+    struct gps_service *svc = rig_gps_service(rig);
+    const struct gps_config *config = &svc->config;
+    int ret = RIG_OK;
+
+    pthread_mutex_lock(&svc->mutex);
+
+    switch (token)
+    {
+    case TOK_GPS_PATHNAME:
+        SNPRINTF(val, val_len, "%s", config->pathname);
+        break;
+
+    case TOK_GPS_SERIAL_SPEED:
+        SNPRINTF(val, val_len, "%d", config->serial_speed);
+        break;
+
+    case TOK_GPS_RTS_STATE:
+        SNPRINTF(val, val_len, "%s", line_state_names[config->rts_state]);
+        break;
+
+    case TOK_GPS_DTR_STATE:
+        SNPRINTF(val, val_len, "%s", line_state_names[config->dtr_state]);
+        break;
+
+    case TOK_GPS_SOURCE:
+        SNPRINTF(val, val_len, "%s", source_names[config->source]);
+        break;
+
+    case TOK_GPS_STALE_MS:
+        SNPRINTF(val, val_len, "%d", config->stale_ms);
+        break;
+
+    default:
+        ret = -RIG_EINVAL;
+        break;
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+    return ret;
+}
+
+
+void gps_service_publish(struct gps_service *svc,
+                         const struct rig_position *pos, int64_t rx_mono_ms)
+{
+    pthread_mutex_lock(&svc->mutex);
+    svc->record = *pos;
+    /* The reader works these out, and the tail stays zero */
+    svc->record.flags &= (uint8_t) ~RIG_POSITION_FLAG_STALE;
+    svc->record.age_ms = 0;
+    memset(svc->record._reserved, 0, sizeof(svc->record._reserved));
+    svc->rx_mono_ms = rx_mono_ms;
+    svc->has_record = 1;
+    pthread_mutex_unlock(&svc->mutex);
+}
+
+
+const struct gps_config *gps_service_config(const struct gps_service *svc)
+{
+    return &svc->config;
+}
+
+
+int HAMLIB_API gps_service_has_source(RIG *rig)
+{
+    struct gps_service *svc = rig_gps_service(rig);
+    int has_source;
+
+    pthread_mutex_lock(&svc->mutex);
+    has_source = svc->config.source != GPS_SOURCE_NONE
+                 && (svc->config.pathname[0] != '\0'
+                     || rig->caps->get_position != NULL);
+    pthread_mutex_unlock(&svc->mutex);
+
+    return has_source;
+}
+
+
+/* The latest record of the feed, with its age as of now. */
+static int read_feed_position(struct gps_service *svc,
+                              struct rig_position *pos)
+{
+    int64_t age_ms;
+
+    pthread_mutex_lock(&svc->mutex);
+
+    if (svc->config.pathname[0] == '\0'
+            || svc->config.source == GPS_SOURCE_NONE
+            || svc->config.source == GPS_SOURCE_RIG)
+    {
+        pthread_mutex_unlock(&svc->mutex);
+        return -RIG_ENAVAIL;
+    }
+
+    if (!svc->has_record)
+    {
+        pthread_mutex_unlock(&svc->mutex);
+        memset(pos, 0, sizeof(*pos));
+        pos->origin = RIG_POSITION_ORIGIN_EXTERNAL;
+        return RIG_OK;
+    }
+
+    *pos = svc->record;
+    age_ms = rig_monotonic_ms() - svc->rx_mono_ms;
+
+    if (age_ms < 0)
+    {
+        age_ms = 0;
+    }
+
+    if (age_ms > svc->config.stale_ms)
+    {
+        pos->flags |= RIG_POSITION_FLAG_STALE;
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+    pos->age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t) age_ms;
+
+    return RIG_OK;
+}
+
+
+/**
+ * \brief get the position from the GPS that belongs to the radio
+ * \param rig   The rig handle
+ * \param pos   The location where to store the position
+ *
+ *  Retrieves the latest position received from the GPS feed configured with
+ *  the \c gps_pathname option.  The rig does not have to be open.
+ *
+ *  A source that has no fix is not an error: the call returns RIG_OK with
+ *  \c fix set to #RIG_POSITION_FIX_NONE and no coordinates marked in
+ *  \c valid.  A position older than the \c gps_stale_ms option keeps its
+ *  coordinates and has #RIG_POSITION_FLAG_STALE set in \c flags.
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ * \retval -RIG_EINVAL   \a rig is NULL or inconsistent, or \a pos is NULL.
+ * \retval -RIG_ENAVAIL  there is no source for a position.
+ */
+int HAMLIB_API rig_get_position(RIG *rig, struct rig_position *pos)
+{
+    if (!rig || !rig->caps)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
+        return -RIG_EINVAL;
+    }
+
+    ENTERFUNC;
+
+    if (!pos)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    RETURNFUNC(read_feed_position(rig_gps_service(rig), pos));
+}
