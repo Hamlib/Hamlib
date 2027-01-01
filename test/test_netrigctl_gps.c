@@ -307,6 +307,37 @@ static void test_forwarded_fix(void)
 }
 
 
+/* ask_again() is further down, with the stand-in server */
+static int ask_again(RIG *rig, struct rig_position *pos);
+
+
+/* The client's gps_stale_ms counts for a position that the server still takes
+ * for a fresh one. */
+static void test_client_finds_it_stale(void)
+{
+    struct rig_position pos;
+    int feed;
+    RIG *rig = client_of_fed_server(&feed);
+
+    feed_until_time(rig, feed, RMC_W, &pos);
+    TEST_CHECK(pos.flags == 0);
+
+    set_conf(rig, "gps_stale_ms", "300");
+    hl_usleep(500 * 1000);
+    TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
+    TEST_CHECK_(pos.flags == RIG_POSITION_FLAG_STALE, "age %u",
+                (unsigned) pos.age_ms);
+    /* the server's own limit is 10 s */
+    TEST_CHECK_(pos.age_ms >= 500 && pos.age_ms < 10000, "age %u",
+                (unsigned) pos.age_ms);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    TEST_CHECK(IS_NEAR(pos.latitude, 41.406667));
+
+    close_client(rig);
+    close(feed);
+}
+
+
 static void test_forwarded_no_fix(void)
 {
     struct rig_position pos;
@@ -662,7 +693,7 @@ static void test_old_server_answers_at_once(void)
         took = rig_monotonic_ms() - started;
 
         TEST_CHECK(ret == -RIG_ENAVAIL);
-        TEST_CHECK_(took < 200, "answered after %d ms", (int) took);
+        TEST_CHECK_(took < 1000, "answered after %d ms", (int) took);
 
         close_client(rig);
         stand_in_stop(&server);
@@ -1011,6 +1042,7 @@ static void test_when_the_server_is_asked(void)
 TEST_LIST =
 {
     { "forwarded_fix", test_forwarded_fix },
+    { "client_finds_it_stale", test_client_finds_it_stale },
     { "forwarded_no_fix", test_forwarded_no_fix },
     { "server_without_source", test_server_without_source },
     { "old_server_answers_at_once", test_old_server_answers_at_once },

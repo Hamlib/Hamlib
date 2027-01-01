@@ -53,11 +53,10 @@ struct gps_service
     int64_t rx_mono_ms;             /* when the record was received */
     struct gps_feed *feed;          /* NULL: none runs */
     char feed_pathname[HAMLIB_FILPATHLEN];  /* what it reads, empty: nothing */
-    int has_rig_answer;             /* the four below are set, in this opening */
+    int has_rig_answer;             /* the three below are set, in this opening */
     int rig_ret;                    /* what the radio's command returned */
     struct rig_position rig_record; /* its position, if that was RIG_OK */
-    int64_t rig_asked_ms;           /* before the command: the age counts from it */
-    int64_t rig_answered_ms;        /* after it: the cache time counts from it */
+    int64_t rig_answered_ms;        /* when it came: age and cache count from it */
 };
 
 /* Indexed by enum serial_control_state_e */
@@ -392,12 +391,26 @@ int HAMLIB_API gps_service_has_source(RIG *rig)
 }
 
 
+/* Brings a position up to date that came since_ms ago: adds that to the age it
+ * had then, and marks it if the sum is over stale_ms. */
+static void update_age(struct rig_position *pos, int64_t since_ms, int stale_ms)
+{
+    /* another thread may have stored the position after "now" was read */
+    int64_t age_ms = pos->age_ms + (since_ms > 0 ? since_ms : 0);
+
+    if (age_ms > stale_ms)
+    {
+        pos->flags |= RIG_POSITION_FLAG_STALE;
+    }
+
+    pos->age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t) age_ms;
+}
+
+
 /* The latest record of the feed, with its age as of now. */
 static int read_feed_position(struct gps_service *svc,
                               struct rig_position *pos)
 {
-    int64_t age_ms;
-
     pthread_mutex_lock(&svc->mutex);
 
     if (svc->config.pathname[0] == '\0'
@@ -417,20 +430,8 @@ static int read_feed_position(struct gps_service *svc,
     }
 
     *pos = svc->record;
-    age_ms = rig_monotonic_ms() - svc->rx_mono_ms;
-
-    if (age_ms < 0)
-    {
-        age_ms = 0;
-    }
-
-    if (age_ms > svc->config.stale_ms)
-    {
-        pos->flags |= RIG_POSITION_FLAG_STALE;
-    }
-
+    update_age(pos, rig_monotonic_ms() - svc->rx_mono_ms, svc->config.stale_ms);
     pthread_mutex_unlock(&svc->mutex);
-    pos->age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t) age_ms;
 
     return RIG_OK;
 }
@@ -463,7 +464,6 @@ static int read_rig_cache(struct gps_service *svc, struct rig_position *pos,
                           int *ret)
 {
     int64_t now = rig_monotonic_ms();
-    int64_t since_asked, age_ms;
 
     pthread_mutex_lock(&svc->mutex);
 
@@ -478,22 +478,7 @@ static int read_rig_cache(struct gps_service *svc, struct rig_position *pos,
     if (svc->rig_ret == RIG_OK)
     {
         *pos = svc->rig_record;
-        since_asked = now - svc->rig_asked_ms;
-
-        /* another thread may have stored the answer after "now" */
-        if (since_asked < 0)
-        {
-            since_asked = 0;
-        }
-
-        if (since_asked > svc->config.stale_ms)
-        {
-            pos->flags |= RIG_POSITION_FLAG_STALE;
-        }
-
-        /* the command may have given the position an age of its own */
-        age_ms = pos->age_ms + since_asked;
-        pos->age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t) age_ms;
+        update_age(pos, now - svc->rig_answered_ms, svc->config.stale_ms);
     }
 
     pthread_mutex_unlock(&svc->mutex);
@@ -508,7 +493,6 @@ static int read_rig_cache(struct gps_service *svc, struct rig_position *pos,
 static int ask_rig(RIG *rig, struct gps_service *svc, struct rig_position *pos)
 {
     struct rig_position record;
-    int64_t asked_ms = rig_monotonic_ms();
     int ret;
 
     memset(&record, 0, sizeof(record));
@@ -534,16 +518,16 @@ static int ask_rig(RIG *rig, struct gps_service *svc, struct rig_position *pos)
         svc->has_rig_answer = 1;
         svc->rig_ret = ret;
         svc->rig_record = record;
-        svc->rig_asked_ms = asked_ms;
         svc->rig_answered_ms = rig_monotonic_ms();
     }
-
-    pthread_mutex_unlock(&svc->mutex);
 
     if (ret == RIG_OK)
     {
         *pos = record;
+        update_age(pos, 0, svc->config.stale_ms);
     }
+
+    pthread_mutex_unlock(&svc->mutex);
 
     return ret;
 }

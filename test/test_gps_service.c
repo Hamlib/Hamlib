@@ -414,17 +414,17 @@ static void test_command_is_cached(void)
     TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_RIG);
     TEST_CHECK(pos.age_ms == 0);
 
-    hl_usleep(300 * 1000);
+    hl_usleep(100 * 1000);
     memset(&pos, 0xff, sizeof(pos));
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.latitude == 41.406667);
     TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_RIG);
-    TEST_CHECK_(pos.age_ms >= 300 && pos.age_ms < 1000, "age_ms %u",
+    TEST_CHECK_(pos.age_ms >= 100 && pos.age_ms < 1000, "age_ms %u",
                 (unsigned) pos.age_ms);
     TEST_CHECK(pos.flags == 0);
     TEST_CHECK(asked() == 1);
 
-    hl_usleep(800 * 1000);
+    hl_usleep(1000 * 1000);
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.age_ms == 0);
     TEST_CHECK(asked() == 2);
@@ -432,7 +432,8 @@ static void test_command_is_cached(void)
 }
 
 
-/* The age counts from the question and adds to what the radio says. */
+/* The age that the radio gives grows from its answer on, for the caller that
+ * asked and for those after it. The time the question took does not count. */
 static void test_command_age_and_stale(void)
 {
     struct rig_caps caps;
@@ -440,18 +441,44 @@ static void test_command_age_and_stale(void)
     RIG *rig = open_rig_with_command(&caps);
 
     command.pos.age_ms = 5000;
-    command.delay_ms = 200;
-    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "100") == RIG_OK);
+    command.delay_ms = 700;
+    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "4000") == RIG_OK);
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
-    TEST_CHECK(pos.age_ms == 5000);
-    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
-    TEST_CHECK_(pos.age_ms >= 5200, "age_ms %u", (unsigned) pos.age_ms);
-    TEST_CHECK(pos.flags & RIG_POSITION_FLAG_STALE);
+    TEST_CHECK_(pos.age_ms == 5000, "age_ms %u", (unsigned) pos.age_ms);
+    TEST_CHECK_(pos.flags == RIG_POSITION_FLAG_STALE, "the first caller too");
+    TEST_CHECK(pos.latitude == 41.406667);
 
-    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "10000") == RIG_OK);
+    hl_usleep(100 * 1000);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK_(pos.age_ms >= 5100 && pos.age_ms < 5700, "age_ms %u",
+                (unsigned) pos.age_ms);
+    TEST_CHECK(pos.flags == RIG_POSITION_FLAG_STALE);
+    TEST_CHECK(asked() == 1);
+
+    /* below the limit, from the kept answer or from a new one */
+    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "60000") == RIG_OK);
     TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.flags == 0);
-    TEST_CHECK(asked() == 1);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* A position that the radio or a server calls stale is stale. */
+static void test_command_says_stale(void)
+{
+    struct rig_caps caps;
+    struct rig_position pos;
+    RIG *rig = open_rig_with_command(&caps);
+
+    command.pos.flags = RIG_POSITION_FLAG_STALE;
+
+    for (int i = 0; i < 2; i++)
+    {
+        TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+        TEST_CHECK(pos.flags == RIG_POSITION_FLAG_STALE);
+        TEST_CHECK(pos.latitude == 41.406667);
+    }
+
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
@@ -641,6 +668,7 @@ TEST_LIST =
     { "has_source_none", test_has_source_none },
     { "command_is_cached", test_command_is_cached },
     { "command_age_and_stale", test_command_age_and_stale },
+    { "command_says_stale", test_command_says_stale },
     { "command_error_is_remembered", test_command_error_is_remembered },
     { "command_slow_error", test_command_slow_error },
     { "command_cache_is_cleared", test_command_cache_is_cleared },
