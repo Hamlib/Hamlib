@@ -9,8 +9,12 @@ Please send Hamlib bug reports to hamlib-developer@lists.sourceforge.net
 
 
 Version 5.x -- future
-        * GPS: rig_get_position() and \get_position return the position from a GPS beside the rig (NMEA on a serial port or over TCP, or gpsd; options gps_pathname, gps_serial_speed, gps_rts_state, gps_dtr_state, gps_source, gps_stale_ms).
-        * GPS: on Windows only the host:port and gpsd:// forms of gps_pathname are read for now.
+        * GPS: rig_get_position() and \get_position return the position from a
+          GPS beside the rig (NMEA on a serial port or over TCP, or gpsd;
+          options gps_pathname, gps_serial_speed, gps_rts_state,
+          gps_dtr_state, gps_source, gps_stale_ms).
+        * GPS: on Windows only the host:port and gpsd:// forms of
+          gps_pathname are read for now.
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
           and the Field head now uses 10 W on battery as well (it was 6 W
           on battery), so a stored RFPOWER level asks for more power on

@@ -77,7 +77,7 @@ struct gps_feed
     /* Only the thread uses the rest once it runs. */
     struct gps_feed_address address;
     hamlib_port_t port;
-    char reason[128];           /* why the last open failed */
+    char reason[160];           /* why the last open failed */
     int open_failed;            /* since the last open that succeeded */
     int64_t retry_ms;           /* the next pause before another open */
     struct gps_nmea nmea;
@@ -323,7 +323,8 @@ static int open_serial(struct gps_feed *feed)
     {
         /* A raised line may key a radio: do not keep such a port */
         set_reason(feed, "cannot set RTS and DTR",
-                   "see the error before this");
+                   "if the port has no such lines, set both gps_rts_state and "
+                   "gps_dtr_state to Unset");
         port_close(port, RIG_PORT_SERIAL);
     }
 
