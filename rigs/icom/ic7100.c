@@ -50,6 +50,9 @@
                             RIG_OP_XCHG| \
                             RIG_OP_TUNE)
 
+/* The IC-7100 Full Manual (section 20) lists twin PBT controls. The IF
+ * shift, APF, AFC and scope commands are absent. Keep 1C 01
+ * for stations with an external tuner. */
 #define IC7100_FUNC_ALL     (RIG_FUNC_NB| \
                             RIG_FUNC_NR| \
                             RIG_FUNC_ANF| \
@@ -58,17 +61,14 @@
                             RIG_FUNC_COMP| \
                             RIG_FUNC_VOX| \
                             RIG_FUNC_FBKIN| \
-                            RIG_FUNC_AFC| \
                             RIG_FUNC_VSC| \
                             RIG_FUNC_MN| \
                             RIG_FUNC_LOCK| \
-                            RIG_FUNC_SCOPE| \
                             RIG_FUNC_TUNER)
 
 #define IC7100_LEVEL_ALL    (RIG_LEVEL_AF| \
                             RIG_LEVEL_RF| \
                             RIG_LEVEL_SQL| \
-                            RIG_LEVEL_IF| \
                             RIG_LEVEL_NR| \
                             RIG_LEVEL_CWPITCH| \
                             RIG_LEVEL_RFPOWER| \
@@ -78,7 +78,6 @@
                             RIG_LEVEL_VOXGAIN| \
                             RIG_LEVEL_VOXDELAY| \
                             RIG_LEVEL_ANTIVOX| \
-                            RIG_LEVEL_APF| \
                             RIG_LEVEL_AGC| \
                             RIG_LEVEL_PBT_IN| \
                             RIG_LEVEL_PBT_OUT| \
@@ -98,9 +97,8 @@
                             RIG_LEVEL_NB | \
                             RIG_LEVEL_AGC_TIME)
 
-//#define IC7100_PARM_ALL (RIG_PARM_ANN|RIG_PARM_BACKLIGHT|RIG_PARM_KEYLIGHT|RIG_PARM_BEEP|RIG_PARM_TIME|RIG_PARM_BANDSELECT)
-// BANDSELECT disabled unti we figure out Icom's ability
-#define IC7100_PARM_ALL (RIG_PARM_ANN|RIG_PARM_BACKLIGHT|RIG_PARM_KEYLIGHT|RIG_PARM_BEEP|RIG_PARM_TIME)
+/* BANDSELECT is still disabled pending verification. */
+#define IC7100_PARM_ALL (RIG_PARM_BACKLIGHT|RIG_PARM_KEYLIGHT|RIG_PARM_BEEP|RIG_PARM_TIME)
 
 static
 int ic7100_tokens[] = { TOK_DSTAR_CODE, TOK_DSTAR_DSQL, TOK_DSTAR_CALL_SIGN, TOK_DSTAR_MESSAGE,
