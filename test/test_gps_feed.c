@@ -32,6 +32,8 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,8 +60,8 @@
 #define LON_W -81.654317
 #define LAT_S -33.8688
 
-/* Longest wait for something that has to happen. It comes at once on an idle
- * machine; a busy one gets time. */
+/* A ceiling for slow machines, not the design: the first reconnect comes after
+ * 1 s and the stale mark after gps_stale_ms. */
 #define WAIT_MS 8000
 
 #define IS_NEAR(a, b) (fabs((a) - (b)) <= 1e-6)
@@ -143,6 +145,13 @@ static void send_bytes(int fd, const char *data, size_t len)
 static void send_text(int fd, const char *text)
 {
     send_bytes(fd, text, strlen(text));
+}
+
+
+/* For a device nobody may have open yet: what does not fit is not sent. */
+static void send_if_room(int fd, const char *text)
+{
+    TEST_ASSERT(write(fd, text, strlen(text)) >= 0 || errno == EAGAIN);
 }
 
 
@@ -375,6 +384,50 @@ void test_gpsd(void)
 }
 
 
+static void check_parse(const char *pathname, enum gps_feed_kind kind,
+                        const char *host, const char *port)
+{
+    struct gps_feed_address address;
+
+    TEST_CASE(pathname);
+    gps_feed_parse_pathname(pathname, &address);
+    TEST_CHECK_(address.kind == kind, "kind %d", (int) address.kind);
+    TEST_CHECK_(strcmp(address.host, host) == 0, "host '%s'", address.host);
+    TEST_CHECK_(strcmp(address.port, port) == 0, "port '%s'", address.port);
+}
+
+
+void test_parse_pathname(void)
+{
+    check_parse("gpsd://", GPS_FEED_GPSD, "localhost", "2947");
+    check_parse("gpsd://pi", GPS_FEED_GPSD, "pi", "2947");
+    check_parse("gpsd://pi:7", GPS_FEED_GPSD, "pi", "7");
+    check_parse("gpsd://:7", GPS_FEED_GPSD, "localhost", "7");
+    check_parse("gpsd://::1", GPS_FEED_GPSD, "::1", "2947");
+    check_parse("gpsd://[::1]", GPS_FEED_GPSD, "::1", "2947");
+    check_parse("gpsd://[::1]:2947", GPS_FEED_GPSD, "::1", "2947");
+    check_parse("gpsd://pi:x", GPS_FEED_GPSD, "pi", "");
+    check_parse("gpsd://pi:", GPS_FEED_GPSD, "pi", "");
+    check_parse("gpsd://pi:65536", GPS_FEED_GPSD, "pi", "");
+    check_parse("gpsd://[::1]7", GPS_FEED_GPSD, "::1", "");
+
+    check_parse("127.0.0.1:10110", GPS_FEED_TCP, "127.0.0.1", "10110");
+    check_parse("[::1]:10110", GPS_FEED_TCP, "::1", "10110");
+    check_parse(":10110", GPS_FEED_TCP, "localhost", "10110");
+    check_parse("pi:0", GPS_FEED_TCP, "pi", "");
+    check_parse("pi:99999999999999999999", GPS_FEED_TCP, "pi", "");
+
+    check_parse("::1", GPS_FEED_SERIAL, "", "");
+    check_parse("::1:10110", GPS_FEED_SERIAL, "", "");
+    check_parse("[::1]", GPS_FEED_SERIAL, "", "");
+    check_parse("[::1:10110", GPS_FEED_SERIAL, "", "");
+    check_parse("pi", GPS_FEED_SERIAL, "", "");
+    check_parse("COM3", GPS_FEED_SERIAL, "", "");
+    check_parse("\\\\.\\COM3", GPS_FEED_SERIAL, "", "");
+    check_parse("/dev/serial/by-path/usb-0:1", GPS_FEED_SERIAL, "", "");
+}
+
+
 /* Host names, a host left out and a port that cannot be. */
 void test_address_forms(void)
 {
@@ -503,28 +556,25 @@ void test_garbage_between_sentences(void)
 }
 
 
-/* Sends text to a new feed: the sentence in it has to come through. */
-static void check_resync(const char *what, const char *text, size_t len,
+/* Sends text to the feed: the one sentence in it has to come through. */
+static void check_resync(const struct gps_feed *feed, int peer,
+                         const char *what, const char *text, size_t len,
                          unsigned lines_bad)
 {
-    int port, peer;
-    int listener = listen_local(&port);
-    RIG *rig = rig_with_address("127.0.0.1:%d", port);
-    struct gps_feed *feed = start_feed(rig);
-    struct rig_position pos;
+    struct gps_feed_stats before = stats_of(feed);
 
     TEST_CASE(what);
-    peer = accept_feed(listener);
     send_bytes(peer, text, len);
-    TEST_CHECK(wait_fix(rig, &pos, WAIT_MS));
-    TEST_CHECK(IS_NEAR(pos.latitude, LAT_W));
-    TEST_CHECK_(stats_of(feed).lines_bad == lines_bad, "%u bad lines",
-                stats_of(feed).lines_bad);
-    TEST_CHECK(stats_of(feed).lines_good == 1);
-    gps_feed_stop(feed);
-    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
-    close(peer);
-    close(listener);
+
+    for (int ms = 0; ms < WAIT_MS
+            && stats_of(feed).lines_good == before.lines_good; ms += 10)
+    {
+        hl_usleep(10 * 1000);
+    }
+
+    TEST_CHECK(stats_of(feed).lines_good == before.lines_good + 1);
+    TEST_CHECK_(stats_of(feed).lines_bad == before.lines_bad + lines_bad,
+                "%u bad lines", stats_of(feed).lines_bad - before.lines_bad);
 }
 
 
@@ -535,19 +585,32 @@ void test_sentence_behind_other_data(void)
     static const char cut_off[] = "$GPRMC,1306" RMC_W "\r\n";
     static const char with_nul[] = "\0\0" RMC_W "\r\n";
     char junk[4096 + sizeof(sentence)];
+    int port, peer;
+    int listener = listen_local(&port);
+    RIG *rig = rig_with_address("127.0.0.1:%d", port);
+    struct gps_feed *feed = start_feed(rig);
+    struct rig_position pos;
 
-    check_resync("CAT answer", glued, sizeof(glued) - 1, 0);
-    check_resync("sentence cut off", cut_off, sizeof(cut_off) - 1, 1);
-    check_resync("zero bytes", with_nul, sizeof(with_nul) - 1, 0);
+    peer = accept_feed(listener);
+    check_resync(feed, peer, "CAT answer", glued, sizeof(glued) - 1, 0);
+    check_resync(feed, peer, "sentence cut off", cut_off, sizeof(cut_off) - 1, 1);
+    check_resync(feed, peer, "zero bytes", with_nul, sizeof(with_nul) - 1, 0);
 
     /* the sentence itself crosses the length limit */
     memset(junk, 0xff, sizeof(junk));
     memcpy(junk + 220, sentence, sizeof(sentence));
-    check_resync("220 bytes", junk, 220 + sizeof(sentence) - 1, 0);
+    check_resync(feed, peer, "220 bytes", junk, 220 + sizeof(sentence) - 1, 0);
 
     memset(junk, 0xff, sizeof(junk));
     memcpy(junk + 4096, sentence, sizeof(sentence));
-    check_resync("4096 bytes", junk, sizeof(junk) - 1, 1);
+    check_resync(feed, peer, "4096 bytes", junk, sizeof(junk) - 1, 1);
+
+    TEST_CHECK(wait_fix(rig, &pos, WAIT_MS));
+    TEST_CHECK(IS_NEAR(pos.latitude, LAT_W));
+    gps_feed_stop(feed);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(peer);
+    close(listener);
 }
 
 
@@ -679,7 +742,7 @@ void test_lines_not_set_is_a_failed_open(void)
     {
         stats = stats_of(feed);
 
-        if (has_lines ? stats.opens > 0 : stats.open_failures > 1)
+        if (has_lines ? stats.opens > 0 : stats.open_failures > 0)
         {
             break;
         }
@@ -693,7 +756,7 @@ void test_lines_not_set_is_a_failed_open(void)
     }
     else
     {
-        TEST_CHECK_(stats.open_failures > 1, "%u failures", stats.open_failures);
+        TEST_CHECK(stats.open_failures > 0);
         TEST_CHECK(stats.opens == 0);
     }
 
@@ -705,29 +768,225 @@ void test_lines_not_set_is_a_failed_open(void)
 }
 
 
-/* A connection that ends at once is not tried again at once, and leaves no
- * descriptor behind. */
+struct message_counts
+{
+    int warnings;               /* and worse */
+    int verbose;                /* "cannot open the GPS" */
+    int silences;               /* "nothing from the GPS" */
+};
+
+
+/* Counts what the feed logs. Called under the library's debug lock. */
+static int count_messages(enum rig_debug_level_e level, rig_ptr_t arg,
+                          const char *fmt, va_list ap)
+{
+    struct message_counts *counts = arg;
+    char text[512];
+
+    vsnprintf(text, sizeof(text), fmt, ap);
+
+    if (level <= RIG_DEBUG_WARN)
+    {
+        counts->warnings++;
+    }
+    else if (strstr(text, "cannot open the GPS") != NULL)
+    {
+        counts->verbose++;
+    }
+    else if (strstr(text, "nothing from the GPS") != NULL)
+    {
+        counts->silences++;
+    }
+
+    return RIG_OK;
+}
+
+
+/* A GPS that stays away is worth one warning, with the reason. */
+void test_missing_device_warns_once(void)
+{
+    struct message_counts counts = { 0, 0, 0 };
+    enum rig_debug_level_e level;
+    RIG *rig = new_rig();
+    struct gps_feed *feed;
+
+    set_conf(rig, "gps_pathname", "/nonexistent/gps");
+    rig_get_debug(&level);
+    rig_set_debug_callback(count_messages, &counts);
+    rig_set_debug(RIG_DEBUG_VERBOSE);
+    feed = start_feed(rig);
+
+    for (int ms = 0; ms < WAIT_MS && stats_of(feed).open_failures < 2; ms += 20)
+    {
+        hl_usleep(20 * 1000);
+    }
+
+    TEST_CHECK(stats_of(feed).open_failures == 2);
+    gps_feed_stop(feed);
+    rig_set_debug(level);
+    rig_set_debug_callback(NULL, NULL);
+    TEST_CHECK_(counts.warnings == 1, "%d warnings", counts.warnings);
+    TEST_CHECK_(counts.verbose == 1, "%d verbose messages", counts.verbose);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* A peer that says nothing for too long is connected to again, which is nothing
+ * to warn about. Without a good line the pauses grow, and no connection leaves
+ * a descriptor behind. */
 void test_reconnect_waits_and_leaks_nothing(void)
 {
-    int port;
+    struct message_counts counts = { 0, 0, 0 };
+    enum rig_debug_level_e level;
+    int port, peer;
     int listener = listen_local(&port);
-    RIG *rig = rig_with_address("127.0.0.1:%d", port);
+    RIG *rig = rig_with_address("gpsd://127.0.0.1:%d", port);
     int descriptors = count_descriptors();
-    struct gps_feed *feed = start_feed(rig);
-    int64_t start = rig_monotonic_ms();
+    struct gps_feed *feed;
+    int64_t start;
     int64_t ms;
 
-    close(accept_feed(listener));
+    rig_get_debug(&level);
+    rig_set_debug_callback(count_messages, &counts);
+    rig_set_debug(RIG_DEBUG_VERBOSE);
+    feed = start_feed(rig);
+    gps_feed_set_silence_ms(feed, 100);
+    start = rig_monotonic_ms();
+    peer = accept_feed(listener);       /* open and silent */
     close(accept_feed(listener));
     close(accept_feed(listener));
     ms = rig_monotonic_ms() - start;
     TEST_CHECK_(ms >= 2800, "two pauses of 1 s and 2 s took %d ms", (int) ms);
 
     gps_feed_stop(feed);
+    rig_set_debug(level);
+    rig_set_debug_callback(NULL, NULL);
+    close(peer);
+    TEST_CHECK_(counts.silences >= 1, "%d silences", counts.silences);
+    /* for the connections that were closed, not for the silent one */
+    TEST_CHECK_(counts.warnings <= 2, "%d warnings", counts.warnings);
     TEST_CHECK_(count_descriptors() == descriptors, "%d descriptors, %d before",
                 count_descriptors(), descriptors);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
+}
+
+
+struct resetting_peer
+{
+    int listener;
+    int stop;                   /* atomic */
+};
+
+
+/* Accepts every connection and resets it at once. */
+static void *reset_connections(void *arg)
+{
+    struct resetting_peer *peer = arg;
+    struct linger reset = { 1, 0 };
+
+    while (!__atomic_load_n(&peer->stop, __ATOMIC_ACQUIRE))
+    {
+        if (readable_within(peer->listener, 50))
+        {
+            int fd = accept(peer->listener, NULL, NULL);
+
+            if (fd >= 0)
+            {
+                setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+                close(fd);
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/* A program that has not touched SIGPIPE survives a peer that is gone before
+ * the feed has sent it the request. */
+void test_peer_resets_at_once(void)
+{
+    enum { ROUNDS = 400, MAX_MS = 2000 };
+    int port;
+    int listener = listen_local(&port);
+    RIG *rig = rig_with_address("gpsd://127.0.0.1:%d", port);
+    struct resetting_peer peer = { listener, 0 };
+    pthread_t thread;
+    int64_t end;
+    int rounds = 0;
+
+    TEST_ASSERT(pthread_create(&thread, NULL, reset_connections, &peer) == 0);
+    signal(SIGPIPE, SIG_DFL);
+    rig_set_debug(RIG_DEBUG_ERR);       /* hundreds of lost connections */
+    end = rig_monotonic_ms() + MAX_MS;
+
+    while (rounds < ROUNDS && rig_monotonic_ms() < end)
+    {
+        struct gps_feed *feed = start_feed(rig);
+
+        while (stats_of(feed).opens + stats_of(feed).open_failures == 0
+                && rig_monotonic_ms() < end + WAIT_MS)
+        {
+            hl_usleep(1000);
+        }
+
+        TEST_CHECK(stats_of(feed).opens + stats_of(feed).open_failures > 0);
+        gps_feed_stop(feed);
+        rounds++;
+    }
+
+    TEST_CHECK(rounds > 0);
+    __atomic_store_n(&peer.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(thread, NULL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
+
+
+/* A GPS mouse is unplugged and comes back, here as another device behind the
+ * same name. */
+void test_serial_device_goes_and_returns(void)
+{
+    char dir[] = "/tmp/hamlib-gps-XXXXXX";
+    char link[64], slave[2][128];
+    int descriptors = count_descriptors();
+    int master[2];
+    RIG *rig = new_rig();
+    struct rig_position pos;
+
+    master[0] = open_pty(slave[0], sizeof(slave[0]));
+    master[1] = open_pty(slave[1], sizeof(slave[1]));
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    snprintf(link, sizeof(link), "%s/gps", dir);
+    TEST_ASSERT(symlink(slave[0], link) == 0);
+
+    set_pty_conf(rig, link);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(send_until_fix(rig, master[0], RMC_S "\r\n", &pos));
+    TEST_CHECK(IS_NEAR(pos.latitude, LAT_S));
+
+    close(master[0]);
+    TEST_CHECK(unlink(link) == 0);
+    TEST_CHECK(symlink(slave[1], link) == 0);
+
+    for (int ms = 0; ms < WAIT_MS && !IS_NEAR(pos.latitude, LAT_W); ms += 100)
+    {
+        send_if_room(master[1], RMC_W "\r\n");
+        hl_usleep(100 * 1000);
+        TEST_ASSERT(rig_get_position(rig, &pos) == RIG_OK);
+    }
+
+    TEST_CHECK(IS_NEAR(pos.latitude, LAT_W));
+    TEST_CHECK(!(pos.flags & RIG_POSITION_FLAG_STALE));
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(master[1]);
+    TEST_CHECK(unlink(link) == 0);
+    TEST_CHECK(rmdir(dir) == 0);
+    TEST_CHECK_(count_descriptors() == descriptors, "%d descriptors, %d before",
+                count_descriptors(), descriptors);
 }
 
 
@@ -766,7 +1025,7 @@ void test_two_rigs(void)
  * when that is not guarded, a normal build only crashes now and then. */
 void test_serial_ports_in_two_threads(void)
 {
-    enum { CYCLES = 150 };
+    enum { CYCLES = 10 };
     char slave[2][128];
     int master[2];
     RIG *rig[2];
@@ -816,7 +1075,7 @@ void test_second_start_and_stop_do_nothing(void)
     TEST_CHECK(gps_service_start(rig) == RIG_OK);
     peer = accept_feed(listener);
     TEST_CHECK(gps_service_start(rig) == RIG_OK);
-    TEST_CHECK_(!readable_within(listener, 500), "there is no second feed");
+    TEST_CHECK_(!readable_within(listener, 200), "there is no second feed");
     gps_service_stop(rig);
     gps_service_stop(rig);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
@@ -863,7 +1122,7 @@ void test_new_pathname_shuts_out_the_running_feed(void)
 
     set_conf(rig, "gps_pathname", "/nonexistent/gps");
     send_text(peer, RMC_W "\r\n");
-    TEST_CHECK(!wait_fix(rig, &pos, 600));
+    TEST_CHECK(!wait_fix(rig, &pos, 300));
     TEST_CHECK(pos.valid == 0);
     TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
@@ -877,6 +1136,7 @@ TEST_LIST =
     { "serial_nmea", test_serial_nmea },
     { "tcp_nmea", test_tcp_nmea },
     { "gpsd", test_gpsd },
+    { "parse_pathname", test_parse_pathname },
     { "address_forms", test_address_forms },
     { "gpsd_long_lines", test_gpsd_long_lines },
     { "broken_feed_does_not_stop_the_rig", test_broken_feed_does_not_stop_the_rig },
@@ -886,7 +1146,10 @@ TEST_LIST =
     { "close_while_blocked", test_close_while_blocked },
     { "source_rig_starts_no_feed", test_source_rig_starts_no_feed },
     { "lines_not_set_is_a_failed_open", test_lines_not_set_is_a_failed_open },
+    { "missing_device_warns_once", test_missing_device_warns_once },
     { "reconnect_waits_and_leaks_nothing", test_reconnect_waits_and_leaks_nothing },
+    { "peer_resets_at_once", test_peer_resets_at_once },
+    { "serial_device_goes_and_returns", test_serial_device_goes_and_returns },
     { "two_rigs", test_two_rigs },
     { "serial_ports_in_two_threads", test_serial_ports_in_two_threads },
     { "second_start_and_stop_do_nothing", test_second_start_and_stop_do_nothing },

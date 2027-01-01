@@ -24,12 +24,14 @@
 
 #include "hamlib/config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
@@ -55,16 +57,10 @@
 #define STOP_CHECK_MS      200  /* longest wait without a look at the stop flag */
 #define PORT_TIMEOUT_MS    1000
 #define CONNECT_TIMEOUT_MS 10000        /* for each address of the host */
-#define NETWORK_SILENCE_MS 5000         /* then the peer counts as gone */
+#define NMEA_SILENCE_MS    5000         /* then a network peer counts as gone */
+#define GPSD_SILENCE_MS    60000        /* quiet while it has no receiver */
 #define RETRY_MIN_MS       1000
 #define RETRY_MAX_MS       30000
-
-enum feed_kind
-{
-    FEED_SERIAL,                /* NMEA from a serial device */
-    FEED_TCP,                   /* NMEA from a TCP address */
-    FEED_GPSD                   /* JSON from gpsd */
-};
 
 struct gps_feed
 {
@@ -75,13 +71,14 @@ struct gps_feed
     pthread_cond_t cond;        /* wakes the thread from a pause to stop */
     int use_monotonic;          /* the clock of cond */
     int stop;                   /* atomic */
+    int silence_ms;             /* atomic */
     struct gps_feed_stats stats;        /* atomic, each counter by itself */
 
     /* Only the thread uses the rest once it runs. */
-    enum feed_kind kind;
-    char host[HAMLIB_FILPATHLEN];
-    char service[8];            /* the TCP port; empty: not a valid one */
+    struct gps_feed_address address;
     hamlib_port_t port;
+    char reason[128];           /* why the last open failed */
+    int open_failed;            /* since the last open that succeeded */
     int64_t retry_ms;           /* the next pause before another open */
     struct gps_nmea nmea;
     struct gps_gpsd gpsd;
@@ -170,82 +167,106 @@ static void feed_pause(struct gps_feed *feed, int64_t ms)
 }
 
 
-/* Splits [host][:port] into feed->host and feed->service. */
-static void parse_address(struct gps_feed *feed, const char *address,
-                          const char *service)
+/* text is ":" and digits and nothing else */
+static int is_port_suffix(const char *text)
 {
-    char *host = feed->host;
-    char *bracket, *colon, *end;
+    return text[0] == ':' && isdigit((unsigned char) text[1])
+           && text[1 + strspn(text + 1, "0123456789")] == '\0';
+}
+
+
+void HAMLIB_API gps_feed_parse_pathname(const char *pathname,
+                                        struct gps_feed_address *out)
+{
+    int is_gpsd = strncmp(pathname, GPSD_SCHEME, strlen(GPSD_SCHEME)) == 0;
+    const char *host = is_gpsd ? pathname + strlen(GPSD_SCHEME) : pathname;
+    const char *bracket = host[0] == '[' ? strchr(host, ']') : NULL;
+    const char *rest;           /* what follows the host */
+    size_t host_len;
     long port;
 
-    strcpy(host, address);      /* a part of the pathname, and as much room */
-    colon = strrchr(host, ':');
-    bracket = host[0] == '[' ? strchr(host, ']') : NULL;
-
-    if (bracket != NULL)        /* an IPv6 address has colons of its own */
-    {
-        colon = bracket[1] == ':' ? bracket + 1 : NULL;
-    }
-
-    if (colon != NULL)
-    {
-        service = address + (colon - host) + 1;
-        *colon = '\0';
-    }
+    memset(out, 0, sizeof(*out));
+    out->kind = is_gpsd ? GPS_FEED_GPSD : GPS_FEED_SERIAL;
 
     if (bracket != NULL)
     {
-        *bracket = '\0';
-        memmove(host, host + 1, strlen(host));
-    }
-
-    if (host[0] == '\0')
-    {
-        strcpy(host, "localhost");
-    }
-
-    port = strtol(service, &end, 10);
-
-    if (*end == '\0' && port >= 1 && port <= 65535)
-    {
-        SNPRINTF(feed->service, sizeof(feed->service), "%ld", port);
-    }
-}
-
-
-/* Finds out what the pathname names. */
-static void parse_pathname(struct gps_feed *feed)
-{
-    const char *pathname = feed->config.pathname;
-    const char *colon = strrchr(pathname, ':');
-
-    if (strncmp(pathname, GPSD_SCHEME, strlen(GPSD_SCHEME)) == 0)
-    {
-        feed->kind = FEED_GPSD;
-        parse_address(feed, pathname + strlen(GPSD_SCHEME), GPSD_DEFAULT_PORT);
-    }
-    else if (strpbrk(pathname, "/\\") == NULL && colon != NULL
-             && colon[1] != '\0'
-             && colon[1 + strspn(colon + 1, "0123456789")] == '\0')
-    {
-        feed->kind = FEED_TCP;
-        parse_address(feed, pathname, "");
+        host++;
+        rest = bracket + 1;
+        host_len = bracket - host;
     }
     else
     {
-        feed->kind = FEED_SERIAL;
+        rest = strchr(host, ':');
+
+        /* More than one colon is an IPv6 address, which has no port then */
+        if (rest == NULL || strchr(rest + 1, ':') != NULL)
+        {
+            rest = host + strlen(host);
+        }
+
+        host_len = rest - host;
     }
 
-    feed->line_max = feed->kind == FEED_GPSD ? GPSD_LINE_MAX : NMEA_LINE_MAX;
+    if (!is_gpsd)
+    {
+        if (strpbrk(pathname, "/\\") != NULL || !is_port_suffix(rest))
+        {
+            return;
+        }
+
+        out->kind = GPS_FEED_TCP;
+    }
+
+    if (host_len == 0)
+    {
+        strcpy(out->host, "localhost");
+    }
+    else if (host_len < sizeof(out->host))
+    {
+        memcpy(out->host, host, host_len);      /* the rest is zero */
+    }
+
+    if (rest[0] == '\0')
+    {
+        strcpy(out->port, GPSD_DEFAULT_PORT);
+    }
+    else if (is_port_suffix(rest))
+    {
+        port = strtol(rest + 1, NULL, 10);
+
+        if (port >= 1 && port <= 65535)
+        {
+            SNPRINTF(out->port, sizeof(out->port), "%ld", port);
+        }
+    }
 }
 
+
+/* Notes why an open fails, for the one message about it. */
+static void set_reason(struct gps_feed *feed, const char *what,
+                       const char *detail)
+{
+    snprintf(feed->reason, sizeof(feed->reason), "%s: %s", what, detail);
+}
+
+
+/* No serial port on Windows, see gps_feed_start() */
+#ifndef _WIN32
 
 /* An open serial port at the configured speed, with RTS and DTR as the options
  * say, or an error and nothing left open. */
 static int open_serial(struct gps_feed *feed)
 {
     hamlib_port_t *port = &feed->port;
+    struct stat st;
     int ret;
+
+    /* port_open() tries a missing device twice and logs several errors */
+    if (stat(feed->config.pathname, &st) != 0)
+    {
+        set_reason(feed, "cannot find the device", strerror(errno));
+        return -RIG_EIO;
+    }
 
     port->type.rig = RIG_PORT_SERIAL;
     strcpy(port->pathname, feed->config.pathname);
@@ -267,6 +288,8 @@ static int open_serial(struct gps_feed *feed)
     if (ret != RIG_OK)
     {
         port->fd = -1;
+        set_reason(feed, "cannot open the serial port",
+                   "see the error before this");
         return ret;
     }
 
@@ -288,13 +311,15 @@ static int open_serial(struct gps_feed *feed)
     if (ret != RIG_OK)
     {
         /* A raised line may key a radio: do not keep such a port */
-        rig_debug(RIG_DEBUG_ERR, "%s: cannot set RTS and DTR of %s\n", __func__,
-                  port->pathname);
+        set_reason(feed, "cannot set RTS and DTR",
+                   "see the error before this");
         port_close(port, RIG_PORT_SERIAL);
     }
 
     return ret;
 }
+
+#endif
 
 
 #ifdef _WIN32
@@ -303,19 +328,30 @@ static int open_serial(struct gps_feed *feed)
 static int open_network(struct gps_feed *feed)
 {
     hamlib_port_t *port = &feed->port;
+    char detail[32];
     int len;
+    int ret;
 
     port->type.rig = RIG_PORT_NETWORK;
     len = snprintf(port->pathname, sizeof(port->pathname),
-                   strchr(feed->host, ':') ? "[%s]:%s" : "%s:%s",
-                   feed->host, feed->service);
+                   strchr(feed->address.host, ':') ? "[%s]:%s" : "%s:%s",
+                   feed->address.host, feed->address.port);
 
     if (len < 0 || (size_t) len >= sizeof(port->pathname))
     {
+        set_reason(feed, "cannot connect", "the address is too long");
         return -RIG_ECONF;
     }
 
-    return network_open(port, 0);
+    ret = network_open(port, 0);
+
+    if (ret != RIG_OK)
+    {
+        snprintf(detail, sizeof(detail), "network error %d", WSAGetLastError());
+        set_reason(feed, "cannot connect", detail);
+    }
+
+    return ret;
 }
 
 
@@ -327,7 +363,8 @@ static int send_watch(struct gps_feed *feed)
 
 #else
 
-/* 1 when the non-blocking connect of fd has succeeded, otherwise 0. */
+/* 1 when the non-blocking connect of fd has succeeded, otherwise 0 with the
+ * reason in errno. */
 static int wait_connected(const struct gps_feed *feed, int fd)
 {
     int64_t end_ms = rig_monotonic_ms() + CONNECT_TIMEOUT_MS;
@@ -347,8 +384,13 @@ static int wait_connected(const struct gps_feed *feed, int fd)
             int err = 0;
             socklen_t len = sizeof(err);
 
-            return getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0
-                   && err == 0;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+            {
+                return 0;
+            }
+
+            errno = err;
+            return err == 0;
         }
 
         if (ready < 0 && errno != EINTR)
@@ -357,39 +399,57 @@ static int wait_connected(const struct gps_feed *feed, int fd)
         }
     }
 
+    errno = ETIMEDOUT;
     return 0;
 }
 
 
-/* A connected, non-blocking socket, or -1. */
+/* A connected, non-blocking socket, or -1 with the reason in errno. */
 static int connect_to(const struct gps_feed *feed, const struct addrinfo *ai)
 {
     int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    int flags;
+    int flags, err;
 
     if (fd < 0)
     {
         return -1;
     }
 
+#ifdef SO_NOSIGPIPE
+    /* Before the connect: a connection the peer has reset refuses it */
+    int enabled = 1;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                   sizeof(enabled)) != 0)
+    {
+        err = errno;
+        socket_close(fd);
+        errno = err;
+        return -1;
+    }
+
+#endif
+
+    if (fd >= FD_SETSIZE)       /* too high for select() */
+    {
+        socket_close(fd);
+        errno = EMFILE;
+        return -1;
+    }
+
     flags = fcntl(fd, F_GETFL);
 
-    /* select() takes no descriptor from FD_SETSIZE on */
-    if (fd < FD_SETSIZE && flags != -1
-            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1
+    if (flags != -1 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1
             && (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0
                 || ((errno == EINPROGRESS || errno == EINTR)
                     && wait_connected(feed, fd))))
     {
-#ifdef SO_NOSIGPIPE
-        int enabled = 1;
-
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-#endif
         return fd;
     }
 
+    err = errno;
     socket_close(fd);
+    errno = err;
     return -1;
 }
 
@@ -400,13 +460,17 @@ static int open_network(struct gps_feed *feed)
 {
     struct addrinfo hints = { 0 };
     struct addrinfo *list;
+    int err;
 
     feed->port.type.rig = RIG_PORT_NETWORK;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
-    if (getaddrinfo(feed->host, feed->service, &hints, &list) != 0)
+    err = getaddrinfo(feed->address.host, feed->address.port, &hints, &list);
+
+    if (err != 0)
     {
+        set_reason(feed, "cannot find the host", gai_strerror(err));
         return -RIG_ECONF;
     }
 
@@ -415,6 +479,11 @@ static int open_network(struct gps_feed *feed)
             ai = ai->ai_next)
     {
         feed->port.fd = connect_to(feed, ai);
+
+        if (feed->port.fd == -1)
+        {
+            set_reason(feed, "cannot connect", strerror(errno));
+        }
     }
 
     freeaddrinfo(list);
@@ -427,7 +496,7 @@ static int send_watch(struct gps_feed *feed)
     size_t len = strlen(GPS_GPSD_WATCH);
     int flags = 0;
 
-#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+#ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;      /* no SIGPIPE when the peer is gone */
 #endif
 
@@ -454,30 +523,48 @@ static int open_port(struct gps_feed *feed)
     port->fd = -1;
     port->timeout = PORT_TIMEOUT_MS;
 
-    if (feed->kind == FEED_SERIAL)
+#ifndef _WIN32
+
+    if (feed->address.kind == GPS_FEED_SERIAL)
     {
-        ret = open_serial(feed);
-    }
-    else if (feed->service[0] == '\0')
-    {
-        ret = -RIG_ECONF;       /* not a port number */
-    }
-    else
-    {
-        ret = open_network(feed);
+        return open_serial(feed);
     }
 
-    if (ret == RIG_OK && feed->kind == FEED_GPSD)
+#endif
+
+    if (feed->address.port[0] == '\0')
+    {
+        set_reason(feed, "invalid port number", "must be 1 to 65535");
+        return -RIG_ECONF;
+    }
+
+    ret = open_network(feed);
+
+    if (ret == RIG_OK && feed->address.kind == GPS_FEED_GPSD)
     {
         ret = send_watch(feed);
 
         if (ret != RIG_OK)
         {
+            set_reason(feed, "cannot send to gpsd", "the connection is lost");
             close_port(feed);
         }
     }
 
     return ret;
+}
+
+
+/* After a failed select() or read: whether it was only interrupted or early. */
+static int is_passing_error(void)
+{
+#ifdef _WIN32
+    int err = WSAGetLastError();        /* Winsock leaves errno alone */
+
+    return err == WSAEINTR || err == WSAEWOULDBLOCK;
+#else
+    return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
 }
 
 
@@ -494,15 +581,7 @@ static int read_port(struct gps_feed *feed, unsigned char *buf, size_t size)
     int ready;
     ssize_t n;
 
-#ifdef _WIN32
-
-    /* A serial port has no select() there, and no end either */
-    if (feed->kind == FEED_SERIAL)
-    {
-        return read_block_direct(&feed->port, buf, 1);
-    }
-
-#else
+#ifndef _WIN32
 
     if (fd >= FD_SETSIZE)
     {
@@ -522,10 +601,10 @@ static int read_port(struct gps_feed *feed, unsigned char *buf, size_t size)
 
     if (ready < 0)
     {
-        return errno == EINTR ? -RIG_ETIMEOUT : -RIG_EIO;
+        return is_passing_error() ? -RIG_ETIMEOUT : -RIG_EIO;
     }
 
-    if (feed->kind == FEED_SERIAL)
+    if (feed->address.kind == GPS_FEED_SERIAL)
     {
         n = read(fd, buf, size);
     }
@@ -539,7 +618,7 @@ static int read_port(struct gps_feed *feed, unsigned char *buf, size_t size)
         return (int) n;
     }
 
-    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+    if (n < 0 && is_passing_error())
     {
         return -RIG_ETIMEOUT;
     }
@@ -563,7 +642,7 @@ static void finish_line(struct gps_feed *feed)
     if (feed->line_len > 0 && !feed->line_dropped)
     {
         feed->line[feed->line_len] = '\0';
-        ret = feed->kind == FEED_GPSD
+        ret = feed->address.kind == GPS_FEED_GPSD
               ? gps_gpsd_feed_line(&feed->gpsd, feed->line, &pos)
               : gps_nmea_feed_line(&feed->nmea, feed->line, &pos);
 
@@ -603,7 +682,7 @@ static void take_byte(struct gps_feed *feed, unsigned char byte, int64_t now_ms)
     /* A '$' begins a sentence and occurs nowhere else in one. What is in front
      * of it is other traffic on the port, which may have no line end of its
      * own, or a sentence that was cut off. */
-    if (byte == '$' && feed->kind != FEED_GPSD)
+    if (byte == '$' && feed->address.kind != GPS_FEED_GPSD)
     {
         if (feed->line_len > 0 && feed->line[0] == '$' && !feed->line_dropped)
         {
@@ -659,9 +738,18 @@ static void read_lines(struct gps_feed *feed)
                 take_byte(feed, buf[i], now_ms);
             }
         }
-        else if (n != -RIG_ETIMEOUT
-                 || (feed->kind != FEED_SERIAL
-                     && now_ms - last_ms >= NETWORK_SILENCE_MS))
+        else if (n == -RIG_ETIMEOUT)
+        {
+            if (feed->address.kind != GPS_FEED_SERIAL
+                    && now_ms - last_ms >= __atomic_load_n(&feed->silence_ms,
+                            __ATOMIC_RELAXED))
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: nothing from the GPS at %s\n",
+                          __func__, feed->config.pathname);
+                return;
+            }
+        }
+        else
         {
             rig_debug(RIG_DEBUG_WARN, "%s: lost the GPS at %s\n", __func__,
                       feed->config.pathname);
@@ -683,14 +771,18 @@ static void *feed_thread(void *arg)
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s: reading the GPS at %s\n", __func__,
                       feed->config.pathname);
+            feed->open_failed = 0;
             count(&feed->stats.opens);
             read_lines(feed);
             close_port(feed);
         }
         else if (!feed_stopping(feed))
         {
-            rig_debug(RIG_DEBUG_WARN, "%s: cannot open the GPS at %s\n", __func__,
-                      feed->config.pathname);
+            /* A GPS that stays away is worth one warning, not one every 30 s */
+            rig_debug(feed->open_failed ? RIG_DEBUG_VERBOSE : RIG_DEBUG_WARN,
+                      "%s: cannot open the GPS at %s, %s\n", __func__,
+                      feed->config.pathname, feed->reason);
+            feed->open_failed = 1;
             count(&feed->stats.open_failures);
         }
 
@@ -710,8 +802,24 @@ static void *feed_thread(void *arg)
 struct gps_feed *HAMLIB_API gps_feed_start(struct gps_service *svc,
         const struct gps_config *cfg)
 {
-    struct gps_feed *feed = calloc(1, sizeof(*feed));
+    struct gps_feed *feed;
+    struct gps_feed_address address;
     int err;
+
+    gps_feed_parse_pathname(cfg->pathname, &address);
+
+#ifdef _WIN32
+
+    if (address.kind == GPS_FEED_SERIAL)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: a GPS on a serial port is not supported "
+                  "on Windows yet; use host:port or gpsd://\n", __func__);
+        return NULL;
+    }
+
+#endif
+
+    feed = calloc(1, sizeof(*feed));
 
     if (feed == NULL)
     {
@@ -721,7 +829,11 @@ struct gps_feed *HAMLIB_API gps_feed_start(struct gps_service *svc,
 
     feed->svc = svc;
     feed->config = *cfg;
-    parse_pathname(feed);
+    feed->address = address;
+    feed->line_max = address.kind == GPS_FEED_GPSD ? GPSD_LINE_MAX
+                     : NMEA_LINE_MAX;
+    feed->silence_ms = address.kind == GPS_FEED_GPSD ? GPSD_SILENCE_MS
+                       : NMEA_SILENCE_MS;
     err = pthread_mutex_init(&feed->mutex, NULL);
 
     if (err == 0)
@@ -777,4 +889,10 @@ void HAMLIB_API gps_feed_get_stats(const struct gps_feed *feed,
                                          __ATOMIC_RELAXED);
     out->lines_good = __atomic_load_n(&feed->stats.lines_good, __ATOMIC_RELAXED);
     out->lines_bad = __atomic_load_n(&feed->stats.lines_bad, __ATOMIC_RELAXED);
+}
+
+
+void HAMLIB_API gps_feed_set_silence_ms(struct gps_feed *feed, int ms)
+{
+    __atomic_store_n(&feed->silence_ms, ms, __ATOMIC_RELAXED);
 }

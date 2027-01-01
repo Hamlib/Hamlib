@@ -43,6 +43,8 @@ test_gps_gpsd_SOURCES = test_gps_gpsd.c
 
 check_PROGRAMS += test_gps_feed
 test_gps_feed_SOURCES = test_gps_feed.c
+test_gps_feed_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_gps_feed_LDADD = $(LDADD) $(PTHREAD_LIBS)
 
 check_PROGRAMS += test_asyncio
 test_asyncio_SOURCES = test_asyncio.c

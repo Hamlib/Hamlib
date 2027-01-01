@@ -289,6 +289,8 @@ Where a GPS feed is read from: a serial device that sends NMEA sentences,
 for NMEA sentences over TCP, or
 .I gpsd://host:port
 for a gpsd daemon (default localhost:2947).
+An IPv6 address with a port is written [::1]:2947.
+On Windows only the host:port and gpsd:// forms are read for now.
 Empty (default) for none.
 .br
 .BR gps_rts_state :
