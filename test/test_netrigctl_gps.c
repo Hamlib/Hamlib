@@ -50,6 +50,7 @@ static void stop_server(void);
 #include <time.h>
 #include <unistd.h>
 
+#include "../rigs/dummy/netrigctl_gps.h"
 #include "gps.h"
 #include "misc.h"
 #include "rig_internal.h"
@@ -486,13 +487,14 @@ static const char *const dump_state[] =
 struct stand_in
 {
     pthread_t thread;
-    pthread_mutex_t mutex;      /* guards the eight below */
+    pthread_mutex_t mutex;      /* guards the nine below */
     int has_get_position;       /* -1: the key is not sent */
     const char *reply;          /* to get_position, NULL: none */
     int asked;                  /* lines with get_position received */
     int has_get_time;           /* -1: the key is not sent */
     const char *time_reply;     /* to get_time, NULL: none */
     int time_delay_ms;          /* slept before that reply */
+    int time_rest_delay_ms;     /* slept after its first line */
     int asked_time;             /* lines with get_time received */
     int stop;
     int listener;
@@ -513,6 +515,7 @@ static int answer_line(struct stand_in *s, int fd, const char *line)
     const char *reply = "RPRT -11\n";
     int has, has_time;
     int delay_ms = 0;
+    int rest_delay_ms = 0;
 
     if (strcmp(line, "q") == 0)
     {
@@ -534,6 +537,7 @@ static int answer_line(struct stand_in *s, int fd, const char *line)
         s->asked_time++;
         reply = s->time_reply;
         delay_ms = s->time_delay_ms;
+        rest_delay_ms = s->time_rest_delay_ms;
     }
     else if (line[0] == 'f')
     {
@@ -572,6 +576,17 @@ static int answer_line(struct stand_in *s, int fd, const char *line)
         if (delay_ms > 0)
         {
             hl_usleep(delay_ms * 1000);
+        }
+
+        if (rest_delay_ms > 0)
+        {
+            char first[64];
+            size_t length = strcspn(reply, "\n") + 1;
+
+            snprintf(first, sizeof(first), "%.*s", (int) length, reply);
+            reply_text(fd, first);
+            hl_usleep(rest_delay_ms * 1000);
+            reply += length;
         }
 
         reply_text(fd, reply);
@@ -1138,7 +1153,8 @@ static RIG *client_of_time_server(struct stand_in *server, const char *reply,
 }
 
 
-/* TIME_REPLY, moved by half a round trip that took at least 2 * min_shift ms */
+/* TIME_REPLY, moved by at least min_shift ms for the exchange. The uncertainty
+ * grows by as much, or by 1 ms more when the first wait was an odd number. */
 static void check_time_reply(const struct rig_time *t, int min_shift)
 {
     int64_t shift = t->seconds * 1000
@@ -1199,6 +1215,93 @@ static void test_time_round_trip(void)
     TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
     check_time_reply(&t, 0);
     TEST_CHECK(stand_in_asked_time(&server) == 2);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+/* A server that sends its first line at once and the rest late: all of that
+ * wait counts, because the time cannot be from after the last line. */
+static void test_time_trickles(void)
+{
+    struct stand_in server;
+    struct rig_time t;
+    RIG *rig = client_of_time_server(&server, TIME_REPLY, 0);
+
+    pthread_mutex_lock(&server.mutex);
+    server.time_rest_delay_ms = 400;
+    pthread_mutex_unlock(&server.mutex);
+
+    memset(&t, 0xff, sizeof(t));
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    check_time_reply(&t, 400);
+    TEST_CHECK(stand_in_asked_time(&server) == 1);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+static void test_time_arithmetic(void)
+{
+    static const struct
+    {
+        int64_t first_line_ms, rest_ms;
+        uint32_t uncertainty_ms;
+        int shift;
+        uint32_t expected_uncertainty_ms;
+    } cases[] =
+    {
+        { 0, 0, 500, 0, 500 },
+        { 300, 0, 500, 150, 650 },
+        { 301, 0, 500, 150, 651 },
+        { 100, 400, 500, 450, 950 },
+        { 100, 400, 0, 450, 0 },        /* not known stays so */
+        { 300, 0, UINT32_MAX - 149, 150, UINT32_MAX },
+        { 100, 400, UINT32_MAX, 450, UINT32_MAX },
+        { 1000, 2000, 500, 2500, 3000 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct netrigctl_time answer;
+        struct rig_time t;
+        int64_t shift;
+
+        TEST_CASE_("case %d", (int) i);
+        memset(&answer, 0, sizeof(answer));
+        answer.has_utc = 1;
+        answer.t.seconds = 1798808802;
+        answer.t.picoseconds = UINT64_C(700000000000);
+        answer.t.source = RIG_STREAM_TIME_SRC_GPS;
+        answer.t.uncertainty_ms = cases[i].uncertainty_ms;
+
+        TEST_CHECK(netrigctl_time_finish(&answer, cases[i].first_line_ms,
+                                         cases[i].rest_ms, &t) == RIG_OK);
+        shift = t.seconds * 1000 + (int64_t)(t.picoseconds / 1000000000)
+                - INT64_C(1798808802700);
+        TEST_CHECK_(shift == cases[i].shift, "shift %lld", (long long) shift);
+        TEST_CHECK(t.picoseconds < UINT64_C(1000000000000));
+        TEST_CHECK_(t.uncertainty_ms == cases[i].expected_uncertainty_ms,
+                    "uncertainty %u", (unsigned) t.uncertainty_ms);
+    }
+}
+
+
+/* A time in holdover is never locked, whatever the server says. */
+static void test_time_locked_and_holdover(void)
+{
+    struct stand_in server;
+    struct rig_time t;
+    RIG *rig = client_of_time_server(
+                   &server, TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1", "1",
+                                          "500", "-2310.400", "1180"), 0);
+
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK_(t.flags == RIG_STREAM_TIME_FLAG_HOLDOVER, "flags 0x%x",
+                (unsigned) t.flags);
 
     close_client(rig);
     stand_in_stop(&server);
@@ -1504,6 +1607,13 @@ static void test_time_through_rigctld(void)
     TEST_CHECK_(t.uncertainty_ms >= 500, "uncertainty %u",
                 (unsigned) t.uncertainty_ms);
 
+    /* with RIG_TEST_DEBUG set, the log says how long each exchange took */
+    for (int i = 0; i < 10; i++)
+    {
+        TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+        TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    }
+
     close_client(rig);
     stop_server();
     close(feed);
@@ -1523,6 +1633,9 @@ TEST_LIST =
     { "bad_answers", test_bad_answers },
     { "when_the_server_is_asked", test_when_the_server_is_asked },
     { "time_round_trip", test_time_round_trip },
+    { "time_trickles", test_time_trickles },
+    { "time_arithmetic", test_time_arithmetic },
+    { "time_locked_and_holdover", test_time_locked_and_holdover },
     { "time_empty_values", test_time_empty_values },
     { "time_old_server", test_time_old_server },
     { "time_server_has_no_gps", test_time_server_has_no_gps },

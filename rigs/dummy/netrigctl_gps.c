@@ -345,8 +345,8 @@ void netrigctl_time_line(struct netrigctl_time *p, char *line)
 }
 
 
-int netrigctl_time_finish(const struct netrigctl_time *p, int64_t round_trip_ms,
-                          struct rig_time *t)
+int netrigctl_time_finish(const struct netrigctl_time *p, int64_t first_line_ms,
+                          int64_t rest_ms, struct rig_time *t)
 {
     int64_t millis, uncertainty_ms;
 
@@ -362,16 +362,23 @@ int netrigctl_time_finish(const struct netrigctl_time *p, int64_t round_trip_ms,
 
     *t = p->t;
 
-    /* The answer was under way for half of the round trip, give or take the
-     * same half */
+    /* who tests only LOCKED must not rely on a time in holdover */
+    if (t->flags & RIG_STREAM_TIME_FLAG_HOLDOVER)
+    {
+        t->flags &= (uint8_t) ~RIG_STREAM_TIME_FLAG_LOCKED;
+    }
+
+    /* The server read its clock at some moment before the first line came, or
+     * after it if it sent that line early. Half of the first wait is the
+     * middle; all of the rest has passed since. */
     millis = (int64_t)(t->picoseconds / RIG_STREAM_PS_PER_MS)
-             + round_trip_ms / 2;
+             + first_line_ms / 2 + rest_ms;
     t->seconds += millis / 1000;
     t->picoseconds = (uint64_t)(millis % 1000) * RIG_STREAM_PS_PER_MS;
 
     if (t->uncertainty_ms != 0)
     {
-        uncertainty_ms = t->uncertainty_ms + (round_trip_ms + 1) / 2;
+        uncertainty_ms = t->uncertainty_ms + (first_line_ms + 1) / 2 + rest_ms;
         t->uncertainty_ms = uncertainty_ms > UINT32_MAX ? UINT32_MAX
                             : (uint32_t) uncertainty_ms;
     }

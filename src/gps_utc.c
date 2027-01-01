@@ -239,9 +239,10 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *
  *  An open NET rigctl rig asks its server instead if \c gps_source is \c rig,
  *  or \c auto without a feed.  Every call is then one exchange with the
- *  server, which can block for up to the rig's timeout (and its retries) plus
- *  two seconds, in which it waits for other calls to the rig.  The time is
- *  moved by half the time the exchange took, and \c uncertainty_ms grows by as
+ *  server.  It waits at most two seconds for other calls to the rig; the
+ *  exchange itself is limited only by the rig's timeout (and its retries) for
+ *  each wait for data, of which the answer can need several.  The time is
+ *  corrected for the time the exchange took, and \c uncertainty_ms grows by as
  *  much.  \c host_offset_us is that of the server's clock.  With \c auto the
  *  server's answer counts only if it is GPS time.
  *
@@ -311,6 +312,13 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
         {
             RETURNFUNC(ret == RIG_OK || ret == -RIG_ENIMPL ? -RIG_ENAVAIL
                        : ret);
+        }
+
+        /* -RIG_ENAVAIL is normal: a server without the command */
+        if (ret != RIG_OK && ret != -RIG_ENAVAIL)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: no time from the server (error %d), "
+                      "the computer's clock is used\n", __func__, ret);
         }
     }
 

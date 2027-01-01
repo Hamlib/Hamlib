@@ -3908,6 +3908,82 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
     return (RIG_OK);
 }
 
+/* Sends cmd and hands each line of the answer up to RPRT, without its line
+ * end, to take_line with its context.  *first_line_ms and *rest_ms, if not
+ * NULL, get how long the first line took to come and how long the rest took
+ * after it.  Returns what the RPRT line says, or the error of the exchange;
+ * the two times are set only if that is RIG_OK. */
+static int netrigctl_read_lines(RIG *rig, const char *cmd,
+                                void (*take_line)(void *context, char *line),
+                                void *context, int64_t *first_line_ms,
+                                int64_t *rest_ms)
+{
+    hamlib_port_t *rp = RIGPORT(rig);
+    char cmdbuf[CMD_MAX];
+    char buf[BUF_MAX];
+    int64_t sent_ms, first_line_at_ms;
+    int status = -RIG_EPROTO;       /* no RPRT line within the limit */
+    int lines;
+    int ret;
+
+    /* held up to the RPRT line: no other command may read these lines */
+    rig_lock(rig, 1);
+
+    SNPRINTF(cmdbuf, sizeof(cmdbuf), "%s", cmd);
+    sent_ms = rig_monotonic_ms();
+    ret = netrigctl_transaction(rig, cmdbuf, strlen(cmdbuf), buf);
+    first_line_at_ms = rig_monotonic_ms();
+
+    if (ret <= 0)
+    {
+        rig_lock(rig, 0);
+        return ret < 0 ? ret : -RIG_EPROTO;
+    }
+
+    for (lines = 0; lines < NETRIGCTL_GPS_MAX_LINES; lines++)
+    {
+        buf[strcspn(buf, "\r\n")] = '\0';
+
+        if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
+        {
+            status = parse_rprt_status(buf);
+            break;
+        }
+
+        /* a bad line is remembered and the rest of the answer used up */
+        take_line(context, buf);
+        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+
+        if (ret <= 0)
+        {
+            status = ret < 0 ? ret : -RIG_EPROTO;
+            break;
+        }
+    }
+
+    if (status == RIG_OK && first_line_ms != NULL && rest_ms != NULL)
+    {
+        *first_line_ms = first_line_at_ms - sent_ms;
+        *rest_ms = rig_monotonic_ms() - first_line_at_ms;
+    }
+
+    rig_lock(rig, 0);
+    return status;
+}
+
+
+static void netrigctl_take_position_line(void *context, char *line)
+{
+    netrigctl_position_line(context, line);
+}
+
+
+static void netrigctl_take_time_line(void *context, char *line)
+{
+    netrigctl_time_line(context, line);
+}
+
+
 /* Asks the server's rigctld for its position.  The thirteen lines do not say
  * whether the fix time is GPS time, so RIG_POSITION_VALID_TIME_IS_GPS stays
  * clear: \get_time is the command for that. */
@@ -3915,12 +3991,7 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
 {
     const struct netrigctl_priv_data *priv =
         (struct netrigctl_priv_data *)STATE(rig)->priv;
-    hamlib_port_t *rp = RIGPORT(rig);
     struct netrigctl_position answer;
-    char cmd[CMD_MAX];
-    char buf[BUF_MAX];
-    int status = RIG_OK;
-    int lines;
     int ret;
 
     if (!priv->has_get_position)
@@ -3929,64 +4000,22 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
     }
 
     netrigctl_position_init(&answer);
+    ret = netrigctl_read_lines(rig, "+\\get_position\n",
+                               netrigctl_take_position_line, &answer, NULL,
+                               NULL);
 
-    /* held up to the RPRT line: no other command may read these lines */
-    rig_lock(rig, 1);
-
-    SNPRINTF(cmd, sizeof(cmd), "+\\get_position\n");
-    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
-
-    if (ret <= 0)
-    {
-        rig_lock(rig, 0);
-        return ret < 0 ? ret : -RIG_EPROTO;
-    }
-
-    for (lines = 0; lines < NETRIGCTL_GPS_MAX_LINES; lines++)
-    {
-        buf[strcspn(buf, "\r\n")] = '\0';
-
-        if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
-        {
-            status = parse_rprt_status(buf);
-            break;
-        }
-
-        /* a bad line is remembered and the rest of the answer used up */
-        netrigctl_position_line(&answer, buf);
-        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-        if (ret <= 0)
-        {
-            status = ret < 0 ? ret : -RIG_EPROTO;
-            break;
-        }
-    }
-
-    rig_lock(rig, 0);
-
-    if (lines == NETRIGCTL_GPS_MAX_LINES)
-    {
-        return -RIG_EPROTO;
-    }
-
-    return status != RIG_OK ? status : netrigctl_position_finish(&answer, pos);
+    return ret != RIG_OK ? ret : netrigctl_position_finish(&answer, pos);
 }
 
 
-/* Asks the server's rigctld for the time, and allows for the time its answer
- * was under way. */
+/* Asks the server's rigctld for the time, and allows for the time the exchange
+ * took. */
 static int netrigctl_get_time(RIG *rig, struct rig_time *t)
 {
     const struct netrigctl_priv_data *priv =
         (struct netrigctl_priv_data *)STATE(rig)->priv;
-    hamlib_port_t *rp = RIGPORT(rig);
     struct netrigctl_time answer;
-    char cmd[CMD_MAX];
-    char buf[BUF_MAX];
-    int64_t sent_ms, round_trip_ms;
-    int status = RIG_OK;
-    int lines;
+    int64_t first_line_ms, rest_ms;
     int ret;
 
     if (!priv->has_get_time)
@@ -3995,51 +4024,17 @@ static int netrigctl_get_time(RIG *rig, struct rig_time *t)
     }
 
     netrigctl_time_init(&answer);
+    ret = netrigctl_read_lines(rig, "+\\get_time\n", netrigctl_take_time_line,
+                               &answer, &first_line_ms, &rest_ms);
 
-    /* held up to the RPRT line: no other command may read these lines */
-    rig_lock(rig, 1);
-
-    SNPRINTF(cmd, sizeof(cmd), "+\\get_time\n");
-    sent_ms = rig_monotonic_ms();
-    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
-    round_trip_ms = rig_monotonic_ms() - sent_ms;
-
-    if (ret <= 0)
+    if (ret != RIG_OK)
     {
-        rig_lock(rig, 0);
-        return ret < 0 ? ret : -RIG_EPROTO;
+        return ret;
     }
 
-    for (lines = 0; lines < NETRIGCTL_GPS_MAX_LINES; lines++)
-    {
-        buf[strcspn(buf, "\r\n")] = '\0';
-
-        if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
-        {
-            status = parse_rprt_status(buf);
-            break;
-        }
-
-        /* a bad line is remembered and the rest of the answer used up */
-        netrigctl_time_line(&answer, buf);
-        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
-
-        if (ret <= 0)
-        {
-            status = ret < 0 ? ret : -RIG_EPROTO;
-            break;
-        }
-    }
-
-    rig_lock(rig, 0);
-
-    if (lines == NETRIGCTL_GPS_MAX_LINES)
-    {
-        return -RIG_EPROTO;
-    }
-
-    return status != RIG_OK ? status
-           : netrigctl_time_finish(&answer, round_trip_ms, t);
+    rig_debug(RIG_DEBUG_TRACE, "%s: first line after %d ms, the rest took %d ms\n",
+              __func__, (int) first_line_ms, (int) rest_ms);
+    return netrigctl_time_finish(&answer, first_line_ms, rest_ms, t);
 }
 
 

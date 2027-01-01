@@ -65,10 +65,14 @@ void netrigctl_time_init(struct netrigctl_time *p);
  * that is not known is ignored. */
 void netrigctl_time_line(struct netrigctl_time *p, char *line);
 
-/* After the last line: fills *t, moved by half the round trip, and returns
- * RIG_OK, or returns -RIG_EPROTO and leaves *t alone when a value cannot be
- * right or the time or its source is missing. */
-int netrigctl_time_finish(const struct netrigctl_time *p, int64_t round_trip_ms,
-                          struct rig_time *t);
+/* After the last line: fills *t and returns RIG_OK, or returns -RIG_EPROTO and
+ * leaves *t alone when a value cannot be right or the time or its source is
+ * missing. first_line_ms is from sending the command to the first line of the
+ * answer, rest_ms from there to its end: the time is moved by half of the
+ * first and all of the second. A time that is both locked and in holdover is
+ * given as holdover. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+netrigctl_time_finish(const struct netrigctl_time *p, int64_t first_line_ms,
+                      int64_t rest_ms, struct rig_time *t);
 
 #endif /* HAMLIB_NETRIGCTL_GPS_H */
