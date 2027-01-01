@@ -74,6 +74,7 @@
 
 #include "serial.h"
 #include "misc.h"
+#include "mutex.h"
 
 #ifdef HAVE_SYS_IOCCOM_H
 #  include <sys/ioccom.h>
@@ -99,6 +100,8 @@ typedef struct term_options_backup
 } term_options_backup_t;
 //! @endcond
 static term_options_backup_t *term_options_backup_head = NULL;
+/* Guards the list: ports may be opened and closed in several threads */
+MUTEX(term_options_backup_mutex);
 
 
 /*
@@ -816,8 +819,10 @@ int HAMLIB_API serial_setup(hamlib_port_t *rp)
 #endif
 
     // insert at head of list
+    MUTEX_LOCK(term_options_backup_mutex);
     term_backup->next = term_options_backup_head;
     term_options_backup_head = term_backup;
+    MUTEX_UNLOCK(term_options_backup_mutex);
 
     return (RIG_OK);
 }
@@ -1033,6 +1038,7 @@ int ser_close(hamlib_port_t *p)
     }
 
     // Find backup termios options to restore before closing
+    MUTEX_LOCK(term_options_backup_mutex);
     term_backup = term_options_backup_head;
     term_backup_prev = term_options_backup_head;
 
@@ -1056,6 +1062,8 @@ int ser_close(hamlib_port_t *p)
         term_backup_prev = term_backup;
         term_backup = term_backup->next;
     }
+
+    MUTEX_UNLOCK(term_options_backup_mutex);
 
     // Restore backup termios
     if (term_backup)
