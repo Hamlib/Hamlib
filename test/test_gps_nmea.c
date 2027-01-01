@@ -60,6 +60,22 @@ static const char *sentence(char *buf, size_t size, const char *body)
 }
 
 
+/* Feeds one sentence, given without '$' and checksum, to a new parser. */
+static struct rig_position record_of(const char *body)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char line[300];
+
+    memset(&pos, 0, sizeof(pos));
+    gps_nmea_init(&n);
+    TEST_CHECK(gps_nmea_feed_line(&n, sentence(line, sizeof(line), body),
+                                  &pos) == 1);
+    TEST_MSG("%s", body);
+    return pos;
+}
+
+
 void test_rmc(void)
 {
     struct gps_nmea n;
@@ -174,6 +190,27 @@ void test_no_fix(void)
 }
 
 
+/* Status A without coordinates is no position, above all not 0, 0. */
+void test_empty_coordinates(void)
+{
+    static const char *const bodies[] =
+    {
+        "GPRMC,123519,A,,,,,022.4,084.4,230394,,",
+        "GPRMC,123519,A,4807.038,N,,,022.4,084.4,230394,,",
+        "GPRMC,123519,A,,N,,E,022.4,084.4,230394,,,A",
+    };
+
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++)
+    {
+        struct rig_position pos = record_of(bodies[i]);
+
+        TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+        TEST_CHECK(pos.valid == RIG_POSITION_VALID_FIX_TIME);
+        TEST_MSG("%s: valid 0x%x", bodies[i], (unsigned) pos.valid);
+    }
+}
+
+
 void test_zda_gives_date(void)
 {
     struct gps_nmea n;
@@ -205,6 +242,11 @@ void test_midnight(void)
     TEST_ASSERT(gps_nmea_feed_line(&n, gga, &pos) == 1);
     TEST_CHECK(pos.valid & RIG_POSITION_VALID_FIX_TIME);
     TEST_CHECK(pos.fix_seconds == before + 1);
+    TEST_CHECK(pos.fix_seconds == 1798848000);      /* 2027-01-02T00:00:00Z */
+
+    /* the two are of the same moment, so the speed is taken over */
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_SPEED);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_ALTITUDE);
 
     /* the date moves on once, not with every later sentence */
     TEST_ASSERT(gps_nmea_feed_line(&n, gga, &pos) == 1);
@@ -383,22 +425,6 @@ void test_old_fields_not_taken_over(void)
 }
 
 
-/* Feeds one sentence, given without '$' and checksum, to a new parser. */
-static struct rig_position record_of(const char *body)
-{
-    struct gps_nmea n;
-    struct rig_position pos;
-    char line[300];
-
-    memset(&pos, 0, sizeof(pos));
-    gps_nmea_init(&n);
-    TEST_CHECK(gps_nmea_feed_line(&n, sentence(line, sizeof(line), body),
-                                  &pos) == 1);
-    TEST_MSG("%s", body);
-    return pos;
-}
-
-
 #define RMC_ON(date) \
     "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4," date ",,"
 
@@ -441,8 +467,9 @@ void test_quality_and_mode(void)
 {
     static const char *const quality[] = { "0", "6", "7", "8", "", "1x", "x" };
     static const char *const mode[] = { "E", "M", "S", "N" };
+    struct gps_nmea n;
     struct rig_position pos;
-    char body[120];
+    char body[120], line[140];
     size_t i;
 
     for (i = 0; i < sizeof(quality) / sizeof(quality[0]); i++)
@@ -450,11 +477,14 @@ void test_quality_and_mode(void)
         snprintf(body, sizeof(body),
                  "GPGGA,123519,4807.038,N,01131.000,E,%s,08,0.9,545.4,M,,M,,",
                  quality[i]);
-        pos = record_of(body);
+        /* with a date, or there would be no time to call GPS time */
+        gps_nmea_init(&n);
+        TEST_CHECK(gps_nmea_feed_line(&n, ZDA1, &pos) == 0);
+        TEST_CHECK(gps_nmea_feed_line(&n, sentence(line, sizeof(line), body),
+                                      &pos) == 1);
         TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
-        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_LATLON));
-        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_TIME_IS_GPS));
-        TEST_MSG("quality '%s'", quality[i]);
+        TEST_CHECK(pos.valid == RIG_POSITION_VALID_FIX_TIME);
+        TEST_MSG("quality '%s': valid 0x%x", quality[i], (unsigned) pos.valid);
     }
 
     pos = record_of("GPGGA,123519,4807.038,N,01131.000,E,5,08,0.9,545.4,M,,M,,");
@@ -581,6 +611,7 @@ TEST_LIST =
     { "south_east", test_south_east },
     { "north_west", test_north_west },
     { "no_fix", test_no_fix },
+    { "empty_coordinates", test_empty_coordinates },
     { "zda_gives_date", test_zda_gives_date },
     { "midnight", test_midnight },
     { "leap_second", test_leap_second },

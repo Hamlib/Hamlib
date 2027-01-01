@@ -36,6 +36,9 @@
 
 #define NO_SUCH_GPS "/nonexistent/gps"
 
+/* A ceiling for slow machines, not the design */
+#define WAIT_MS 8000
+
 static const struct rig_position FIX =
 {
     .valid = RIG_POSITION_VALID_LATLON | RIG_POSITION_VALID_ALTITUDE,
@@ -622,11 +625,13 @@ static void test_command_during_close(void)
     caller.rig = rig;
     TEST_ASSERT(pthread_create(&thread, NULL, call_get_position, &caller) == 0);
 
-    while (asked() == 0)
+    for (int64_t end = rig_monotonic_ms() + WAIT_MS;
+            asked() == 0 && rig_monotonic_ms() < end;)
     {
         hl_usleep(1000);
     }
 
+    TEST_CHECK_(asked() == 1, "the thread asks the radio");
     TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_ASSERT(pthread_join(thread, NULL) == 0);
     TEST_CHECK(caller.ret == RIG_OK);

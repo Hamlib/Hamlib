@@ -8396,8 +8396,6 @@ void test_rx_ping_before_subscribe(void)
 }
 
 
-/* --- Test list --- */
-
 /* --- get_position -------------------------------------------------------- */
 
 /* A rig whose GPS feed is a pathname that does not exist: there is a source,
@@ -8414,24 +8412,28 @@ static RIG *position_rig_setup(void)
 }
 
 
+static const struct rig_position test_position =
+{
+    .valid = RIG_POSITION_VALID_LATLON | RIG_POSITION_VALID_ALTITUDE
+    | RIG_POSITION_VALID_SATELLITES | RIG_POSITION_VALID_HDOP
+    | RIG_POSITION_VALID_FIX_TIME,
+    .fix = RIG_POSITION_FIX_3D, .origin = RIG_POSITION_ORIGIN_EXTERNAL,
+    .latitude = 41.406667, .longitude = -81.654317, .altitude = 312.0,
+    .satellites = 9, .hdop = 1.1f, .fix_seconds = 1798808801,
+};
+
+
 static void publish_position(RIG *rig)
 {
-    static const struct rig_position pos =
-    {
-        .valid = RIG_POSITION_VALID_LATLON | RIG_POSITION_VALID_ALTITUDE
-        | RIG_POSITION_VALID_SATELLITES | RIG_POSITION_VALID_HDOP
-        | RIG_POSITION_VALID_FIX_TIME,
-        .fix = RIG_POSITION_FIX_3D, .origin = RIG_POSITION_ORIGIN_EXTERNAL,
-        .latitude = 41.406667, .longitude = -81.654317, .altitude = 312.0,
-        .satellites = 9, .hdop = 1.1f, .fix_seconds = 1798808801,
-    };
-
-    gps_service_publish(rig_gps_service(rig), &pos, rig_monotonic_ms());
+    gps_service_publish(rig_gps_service(rig), &test_position,
+                        rig_monotonic_ms());
 }
 
 
-/* True when output holds exactly this line, whatever the case of its letters */
-static int has_line_nocase(const char *output, const char *line)
+/* True when output holds a line of the same length that compare() takes for
+ * equal */
+static int find_line(const char *output, const char *line,
+                     int (*compare)(const char *, const char *, size_t))
 {
     size_t len = strlen(line);
 
@@ -8440,7 +8442,7 @@ static int has_line_nocase(const char *output, const char *line)
         const char *end = strchr(output, '\n');
         size_t got = end ? (size_t)(end - output) : strlen(output);
 
-        if (got == len && strncasecmp(output, line, len) == 0)
+        if (got == len && compare(output, line, len) == 0)
         {
             return 1;
         }
@@ -8449,6 +8451,37 @@ static int has_line_nocase(const char *output, const char *line)
     }
 
     return 0;
+}
+
+
+/* True when output holds exactly this line */
+static int has_line(const char *output, const char *line)
+{
+    return find_line(output, line, strncmp);
+}
+
+
+/* The same whatever the case of its letters, for the locator */
+static int has_line_nocase(const char *output, const char *line)
+{
+    return find_line(output, line, strncasecmp);
+}
+
+
+/* The number in the Age line, or -1 */
+static long age_in(const char *output)
+{
+    const char *line = strstr(output, "\nAge: ");
+    char *end;
+    long age;
+
+    if (line == NULL || line[6] < '0' || line[6] > '9')
+    {
+        return -1;
+    }
+
+    age = strtol(line + 6, &end, 10);
+    return *end == '\n' ? age : -1;
 }
 
 
@@ -8472,7 +8505,7 @@ static void test_cmd_get_position_fix(void)
     static const char *const lines[] =
     {
         "Latitude: 41.406667", "Longitude: -81.654317", "Altitude: 312.0",
-        "Locator: EN91ej", "Fix: 3D", "Origin: EXTERNAL", "Satellites: 9",
+        "Fix: 3D", "Origin: EXTERNAL", "Satellites: 9",
         "HDOP: 1.1", "Speed: ", "Course: ",
         "FixTime: 2027-01-01T13:06:41.000Z", "Stale: 0", "RPRT 0"
     };
@@ -8486,8 +8519,12 @@ static void test_cmd_get_position_fix(void)
 
     for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
     {
-        TEST_CHECK_(has_line_nocase(output, lines[i]), "line '%s'", lines[i]);
+        TEST_CHECK_(has_line(output, lines[i]), "line '%s'", lines[i]);
     }
+
+    TEST_CHECK(has_line_nocase(output, "Locator: EN91ej"));
+    TEST_CHECK_(age_in(output) >= 0 && age_in(output) < 5000, "age %ld",
+                age_in(output));
 
     /* The thirteen keys, each on its own line, in this order */
     static const char *const keys[] =
@@ -8513,6 +8550,47 @@ static void test_cmd_get_position_fix(void)
 }
 
 
+static void test_cmd_get_position_motion(void)
+{
+    struct rig_position pos = test_position;
+    RIG *rig = position_rig_setup();
+    char output[1024];
+
+    pos.valid |= RIG_POSITION_VALID_SPEED | RIG_POSITION_VALID_COURSE;
+    pos.speed = 0.051;
+    pos.course = 84.4;
+    gps_service_publish(rig_gps_service(rig), &pos, rig_monotonic_ms());
+    TEST_CHECK(run_cmd(rig, "+\\get_position", output,
+                       sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Speed: 0.05"));
+    TEST_CHECK(has_line(output, "Course: 84.4"));
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+/* An old position is marked and keeps its coordinates. */
+static void test_cmd_get_position_stale(void)
+{
+    RIG *rig = position_rig_setup();
+    char output[1024];
+
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "gps_stale_ms"),
+                             "1000") == RIG_OK);
+    gps_service_publish(rig_gps_service(rig), &test_position,
+                        rig_monotonic_ms() - 1500);
+    TEST_CHECK(run_cmd(rig, "+\\get_position", output,
+                       sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Stale: 1"));
+    TEST_CHECK(has_line(output, "Latitude: 41.406667"));
+    TEST_CHECK(has_line(output, "Longitude: -81.654317"));
+    TEST_CHECK(has_line(output, "Fix: 3D"));
+    TEST_CHECK_(age_in(output) >= 1000, "age %ld", age_in(output));
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
 static void test_cmd_get_position_no_fix(void)
 {
     static const char *const lines[] =
@@ -8529,7 +8607,7 @@ static void test_cmd_get_position_no_fix(void)
 
     for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
     {
-        TEST_CHECK_(has_line_nocase(output, lines[i]), "line '%s'", lines[i]);
+        TEST_CHECK_(has_line(output, lines[i]), "line '%s'", lines[i]);
     }
 
     TEST_MSG("output: '%s'", output);
@@ -8580,13 +8658,16 @@ static void test_cmd_get_position_comma_locale(void)
                 && strcmp(localeconv()->decimal_point, ",") == 0;
     }
 
-    /* Without such a locale on this host there is nothing to test */
-    if (found)
+    if (!found)
+    {
+        printf("skipped: no decimal-comma locale on this machine\n");
+    }
+    else
     {
         TEST_CHECK(run_cmd(rig, "+\\get_position", output,
                            sizeof(output)) == RIG_OK);
-        TEST_CHECK(has_line_nocase(output, "Latitude: 41.406667"));
-        TEST_CHECK(has_line_nocase(output, "HDOP: 1.1"));
+        TEST_CHECK(has_line(output, "Latitude: 41.406667"));
+        TEST_CHECK(has_line(output, "HDOP: 1.1"));
         TEST_MSG("output: '%s'", output);
     }
 
@@ -8605,7 +8686,7 @@ static void test_cmd_get_position_powered_off(void)
     HAMLIB_STATE(rig)->powerstat = RIG_POWER_OFF;
     TEST_CHECK(run_cmd(rig, "+\\get_position", output,
                        sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line_nocase(output, "Latitude: 41.406667"));
+    TEST_CHECK(has_line(output, "Latitude: 41.406667"));
     TEST_MSG("output: '%s'", output);
     rig_powerstat = RIG_POWER_ON;
     HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
@@ -8622,12 +8703,12 @@ static void test_dump_state_has_get_position(void)
     /* The key=value part is written only to a client that asked for chk_vfo */
     TEST_CHECK(run_cmd(rig, "\\chk_vfo", output, sizeof(output)) == RIG_OK);
     TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line_nocase(output, "has_get_position=0"));
+    TEST_CHECK(has_line(output, "has_get_position=0"));
     test_rig_teardown(rig);
 
     rig = position_rig_setup();
     TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line_nocase(output, "has_get_position=1"));
+    TEST_CHECK(has_line(output, "has_get_position=1"));
     test_rig_teardown(rig);
 }
 
@@ -8653,10 +8734,14 @@ static void test_gps_text_roundtrip(void)
 }
 
 
+/* --- Test list --- */
+
 TEST_LIST =
 {
     { "cmd_get_position_no_source",    test_cmd_get_position_no_source },
     { "cmd_get_position_fix",          test_cmd_get_position_fix },
+    { "cmd_get_position_motion",       test_cmd_get_position_motion },
+    { "cmd_get_position_stale",        test_cmd_get_position_stale },
     { "cmd_get_position_no_fix",       test_cmd_get_position_no_fix },
     { "cmd_get_position_plain",        test_cmd_get_position_plain },
     { "cmd_get_position_comma_locale", test_cmd_get_position_comma_locale },

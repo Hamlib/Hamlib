@@ -100,12 +100,18 @@ static int readable_within(int fd, int ms)
 static pid_t server_pid = -1;
 
 
+/* A test that has started the server calls this at its end, so that a crash of
+ * the server counts. What comes after a test can only clean up. */
 static void stop_server(void)
 {
+    int status = 0;
+
     if (server_pid > 0)
     {
         kill(server_pid, SIGTERM);
-        waitpid(server_pid, NULL, 0);
+        TEST_CHECK(waitpid(server_pid, &status, 0) == server_pid);
+        TEST_CHECK_(!WIFSIGNALED(status) || WTERMSIG(status) == SIGTERM,
+                    "rigctld died from signal %d", WTERMSIG(status));
         server_pid = -1;
     }
 }
@@ -303,6 +309,7 @@ static void test_forwarded_fix(void)
     TEST_CHECK(pos.age_ms < 5000);
 
     close_client(rig);
+    stop_server();
     close(feed);
 }
 
@@ -334,6 +341,7 @@ static void test_client_finds_it_stale(void)
     TEST_CHECK(IS_NEAR(pos.latitude, 41.406667));
 
     close_client(rig);
+    stop_server();
     close(feed);
 }
 
@@ -352,6 +360,7 @@ static void test_forwarded_no_fix(void)
     TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_EXTERNAL);
 
     close_client(rig);
+    stop_server();
     close(feed);
 }
 
@@ -366,6 +375,7 @@ static void test_server_without_source(void)
     TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
 
     close_client(rig);
+    stop_server();
 }
 
 
@@ -798,6 +808,10 @@ static void test_answer_is_read(void)
         TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
         check_good(&pos);
         setlocale(LC_NUMERIC, "C");
+    }
+    else
+    {
+        printf("skipped: no decimal-comma locale on this machine\n");
     }
 
     TEST_CHECK(stand_in_asked(&server) >= 2);
