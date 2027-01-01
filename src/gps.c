@@ -41,6 +41,8 @@
 #define GPS_DEFAULT_STALE_MS     10000
 /* How long rig_get_position() waits for a rig that is busy with other calls */
 #define GPS_LOCK_WAIT_MS         2000
+/* How long an answer of the radio's position command serves every caller */
+#define GPS_RIG_CACHE_MS         1000
 
 struct gps_service
 {
@@ -51,6 +53,11 @@ struct gps_service
     int64_t rx_mono_ms;             /* when the record was received */
     struct gps_feed *feed;          /* NULL: none runs */
     char feed_pathname[HAMLIB_FILPATHLEN];  /* what it reads, empty: nothing */
+    int has_rig_answer;             /* the four below are set, in this opening */
+    int rig_ret;                    /* what the radio's command returned */
+    struct rig_position rig_record; /* its position, if that was RIG_OK */
+    int64_t rig_asked_ms;           /* before the command: the age counts from it */
+    int64_t rig_answered_ms;        /* after it: the cache time counts from it */
 };
 
 /* Indexed by enum serial_control_state_e */
@@ -148,6 +155,7 @@ void gps_service_stop(RIG *rig)
     pthread_mutex_lock(&svc->mutex);
     feed = svc->feed;
     svc->feed = NULL;
+    svc->has_rig_answer = 0;
     pthread_mutex_unlock(&svc->mutex);
 
     if (feed == NULL)
@@ -219,6 +227,7 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         {
             strcpy(config->pathname, val);
             svc->has_record = 0;    /* it came from the old one */
+            svc->has_rig_answer = 0;
         }
 
         break;
@@ -261,6 +270,7 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         {
             config->source = index;
             svc->has_record = 0;
+            svc->has_rig_answer = 0;
         }
 
         break;
@@ -446,33 +456,129 @@ static int wants_rig_position(RIG *rig, struct gps_service *svc)
 }
 
 
-/* The position from the radio's own command. */
-static int read_rig_position(RIG *rig, struct rig_position *pos)
+/* Gives the radio's last answer if it is fresh enough: 1, with its code in
+ * *ret and, for RIG_OK, the position with its age as of now in *pos.
+ * Otherwise 0. */
+static int read_rig_cache(struct gps_service *svc, struct rig_position *pos,
+                          int *ret)
 {
-    int ret = rig_lock_until(rig, rig_monotonic_ms() + GPS_LOCK_WAIT_MS);
+    int64_t now = rig_monotonic_ms();
+    int64_t since_asked, age_ms;
+
+    pthread_mutex_lock(&svc->mutex);
+
+    if (!svc->has_rig_answer || now - svc->rig_answered_ms >= GPS_RIG_CACHE_MS)
+    {
+        pthread_mutex_unlock(&svc->mutex);
+        return 0;
+    }
+
+    *ret = svc->rig_ret;
+
+    if (svc->rig_ret == RIG_OK)
+    {
+        *pos = svc->rig_record;
+        since_asked = now - svc->rig_asked_ms;
+
+        /* another thread may have stored the answer after "now" */
+        if (since_asked < 0)
+        {
+            since_asked = 0;
+        }
+
+        if (since_asked > svc->config.stale_ms)
+        {
+            pos->flags |= RIG_POSITION_FLAG_STALE;
+        }
+
+        /* the command may have given the position an age of its own */
+        age_ms = pos->age_ms + since_asked;
+        pos->age_ms = age_ms > UINT32_MAX ? UINT32_MAX : (uint32_t) age_ms;
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+    return 1;
+}
+
+
+/* Asks the radio and keeps the answer, an error too: a radio that does not
+ * answer is not to be asked at every poll of every client. Called with the
+ * rig's lock held and without the service's mutex, which the feed and the
+ * options need meanwhile. */
+static int ask_rig(RIG *rig, struct gps_service *svc, struct rig_position *pos)
+{
+    struct rig_position record;
+    int64_t asked_ms = rig_monotonic_ms();
+    int ret;
+
+    memset(&record, 0, sizeof(record));
+    ret = rig->caps->get_position(rig, &record);
+
+    if (ret == -RIG_ENIMPL)
+    {
+        ret = -RIG_ENAVAIL;
+    }
+
+    if (ret == RIG_OK && record.origin != RIG_POSITION_ORIGIN_EXTERNAL
+            && record.origin != RIG_POSITION_ORIGIN_MANUAL)
+    {
+        record.origin = RIG_POSITION_ORIGIN_RIG;
+    }
+
+    pthread_mutex_lock(&svc->mutex);
+
+    /* rig_close() may have cleared the answer already and now waits for the
+     * rig's lock: this one must not live on into the next opening */
+    if (!rig_is_closing(rig))
+    {
+        svc->has_rig_answer = 1;
+        svc->rig_ret = ret;
+        svc->rig_record = record;
+        svc->rig_asked_ms = asked_ms;
+        svc->rig_answered_ms = rig_monotonic_ms();
+    }
+
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (ret == RIG_OK)
+    {
+        *pos = record;
+    }
+
+    return ret;
+}
+
+
+/* The position from the radio's own command, or from its last answer. */
+static int read_rig_position(RIG *rig, struct gps_service *svc,
+                             struct rig_position *pos)
+{
+    int ret;
+
+    if (read_rig_cache(svc, pos, &ret))
+    {
+        return ret;
+    }
+
+    ret = rig_lock_until(rig, rig_monotonic_ms() + GPS_LOCK_WAIT_MS);
 
     if (ret != RIG_OK)
     {
         return ret;
     }
 
-    memset(pos, 0, sizeof(*pos));
-    /* it may have been closed while this waited for the lock */
-    ret = STATE(rig)->comm_state ? rig->caps->get_position(rig, pos)
-          : -RIG_ENAVAIL;
+    /* while this waited for the lock, the rig may have been closed or another
+     * thread may have asked */
+    if (!STATE(rig)->comm_state)
+    {
+        ret = -RIG_ENAVAIL;
+    }
+    else if (!read_rig_cache(svc, pos, &ret))
+    {
+        ret = ask_rig(rig, svc, pos);
+    }
+
     rig_lock(rig, 0);
-
-    if (ret == -RIG_ENIMPL)
-    {
-        return -RIG_ENAVAIL;
-    }
-
-    if (ret == RIG_OK && pos->origin != RIG_POSITION_ORIGIN_EXTERNAL
-            && pos->origin != RIG_POSITION_ORIGIN_MANUAL)
-    {
-        pos->origin = RIG_POSITION_ORIGIN_RIG;
-    }
-
     return ret;
 }
 
@@ -485,7 +591,9 @@ static int read_rig_position(RIG *rig, struct rig_position *pos)
  *  Retrieves the latest position received from the GPS feed configured with
  *  the \c gps_pathname option.  The rig does not have to be open.  An open rig
  *  whose model has a position command is asked instead if \c gps_source is
- *  \c rig, or \c auto without a feed.
+ *  \c rig, or \c auto without a feed.  Its answer, an error too, serves all
+ *  calls for one second.  Such a call can block for up to two seconds while
+ *  the rig is busy, and then for the time the backend waits for the radio.
  *
  *  A source that has no fix is not an error: the call returns RIG_OK with
  *  \c fix set to #RIG_POSITION_FIX_NONE and no coordinates marked in
@@ -518,7 +626,7 @@ int HAMLIB_API rig_get_position(RIG *rig, struct rig_position *pos)
 
     if (wants_rig_position(rig, svc))
     {
-        RETURNFUNC(read_rig_position(rig, pos));
+        RETURNFUNC(read_rig_position(rig, svc, pos));
     }
 
     RETURNFUNC(read_feed_position(svc, pos));

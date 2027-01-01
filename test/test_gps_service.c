@@ -26,6 +26,7 @@
 #include "acutest.h"
 #include "test_debug.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -352,6 +353,263 @@ static void test_has_source_none(void)
 }
 
 
+/* --- The radio's own position command ------------------------------------ */
+
+/* What the fake command answers, and how often it was asked */
+static struct
+{
+    struct rig_position pos;
+    int ret;
+    int delay_ms;
+    int asked;
+} command;
+
+
+static int asked(void)
+{
+    return __atomic_load_n(&command.asked, __ATOMIC_SEQ_CST);
+}
+
+
+static int answer_position(RIG *rig, struct rig_position *pos)
+{
+    (void) rig;
+    __atomic_add_fetch(&command.asked, 1, __ATOMIC_SEQ_CST);
+
+    if (command.delay_ms > 0)
+    {
+        hl_usleep(command.delay_ms * 1000);
+    }
+
+    *pos = command.pos;
+    return command.ret;
+}
+
+
+/* An open dummy rig whose model has the fake command. */
+static RIG *open_rig_with_command(struct rig_caps *caps)
+{
+    RIG *rig = new_rig();
+
+    *caps = *rig->caps;
+    caps->get_position = answer_position;
+    rig->caps = caps;
+    memset(&command, 0, sizeof(command));
+    command.pos = FIX;
+    command.pos.origin = RIG_POSITION_ORIGIN_UNKNOWN;
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    return rig;
+}
+
+
+static void test_command_is_cached(void)
+{
+    struct rig_caps caps;
+    struct rig_position pos;
+    RIG *rig = open_rig_with_command(&caps);
+
+    TEST_CHECK(asked() == 0);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.latitude == 41.406667);
+    TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_RIG);
+    TEST_CHECK(pos.age_ms == 0);
+
+    hl_usleep(300 * 1000);
+    memset(&pos, 0xff, sizeof(pos));
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.latitude == 41.406667);
+    TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_RIG);
+    TEST_CHECK_(pos.age_ms >= 300 && pos.age_ms < 1000, "age_ms %u",
+                (unsigned) pos.age_ms);
+    TEST_CHECK(pos.flags == 0);
+    TEST_CHECK(asked() == 1);
+
+    hl_usleep(800 * 1000);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.age_ms == 0);
+    TEST_CHECK(asked() == 2);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* The age counts from the question and adds to what the radio says. */
+static void test_command_age_and_stale(void)
+{
+    struct rig_caps caps;
+    struct rig_position pos;
+    RIG *rig = open_rig_with_command(&caps);
+
+    command.pos.age_ms = 5000;
+    command.delay_ms = 200;
+    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "100") == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.age_ms == 5000);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK_(pos.age_ms >= 5200, "age_ms %u", (unsigned) pos.age_ms);
+    TEST_CHECK(pos.flags & RIG_POSITION_FLAG_STALE);
+
+    TEST_ASSERT(set_conf(rig, "gps_stale_ms", "10000") == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.flags == 0);
+    TEST_CHECK(asked() == 1);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+static void test_command_error_is_remembered(void)
+{
+    static const int codes[][2] =
+    {
+        { -RIG_ETIMEOUT, -RIG_ETIMEOUT },
+        { -RIG_EPROTO, -RIG_EPROTO },
+        { -RIG_ENIMPL, -RIG_ENAVAIL },
+        { -RIG_ENAVAIL, -RIG_ENAVAIL },
+    };
+
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
+    {
+        struct rig_caps caps;
+        struct rig_position pos;
+        RIG *rig = open_rig_with_command(&caps);
+
+        command.ret = codes[i][0];
+        TEST_CHECK(rig_get_position(rig, &pos) == codes[i][1]);
+        TEST_CHECK(rig_get_position(rig, &pos) == codes[i][1]);
+        TEST_CHECK_(asked() == 1, "%s: asked %d times",
+                    rigerror2(codes[i][0]), asked());
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
+}
+
+
+/* A radio that takes longer than the second to fail is not asked at once
+ * again: the second counts from its answer. */
+static void test_command_slow_error(void)
+{
+    struct rig_caps caps;
+    struct rig_position pos;
+    RIG *rig = open_rig_with_command(&caps);
+
+    command.ret = -RIG_ETIMEOUT;
+    command.delay_ms = 1200;
+    TEST_CHECK(rig_get_position(rig, &pos) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_get_position(rig, &pos) == -RIG_ETIMEOUT);
+    TEST_CHECK(asked() == 1);
+
+    /* and after it, a radio that is back is read */
+    hl_usleep(1100 * 1000);
+    command.ret = RIG_OK;
+    command.delay_ms = 0;
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 2);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+static void test_command_cache_is_cleared(void)
+{
+    struct rig_caps caps;
+    struct rig_position pos;
+    RIG *rig = open_rig_with_command(&caps);
+
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == -RIG_ENAVAIL);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 2);
+
+    TEST_CHECK(set_conf(rig, "gps_source", "rig") == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 3);
+
+    TEST_CHECK(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 4);
+
+    /* other options and the same value again change nothing */
+    TEST_CHECK(set_conf(rig, "gps_source", "rig") == RIG_OK);
+    TEST_CHECK(set_conf(rig, "gps_stale_ms", "5000") == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 4);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+struct caller
+{
+    RIG *rig;
+    struct rig_position pos;
+    int ret;
+};
+
+
+static void *call_get_position(void *arg)
+{
+    struct caller *c = arg;
+
+    c->ret = rig_get_position(c->rig, &c->pos);
+    return NULL;
+}
+
+
+static void test_command_two_threads(void)
+{
+    struct rig_caps caps;
+    struct caller callers[2];
+    pthread_t threads[2];
+    RIG *rig = open_rig_with_command(&caps);
+
+    command.delay_ms = 300;
+
+    for (int i = 0; i < 2; i++)
+    {
+        callers[i].rig = rig;
+        TEST_ASSERT(pthread_create(&threads[i], NULL, call_get_position,
+                                   &callers[i]) == 0);
+    }
+
+    for (int i = 0; i < 2; i++)
+    {
+        TEST_ASSERT(pthread_join(threads[i], NULL) == 0);
+        TEST_CHECK(callers[i].ret == RIG_OK);
+        TEST_CHECK(callers[i].pos.latitude == 41.406667);
+    }
+
+    TEST_CHECK_(asked() == 1, "asked %d times", asked());
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* rig_close() waits for the answer under way, and the answer does not live on
+ * into the next opening. */
+static void test_command_during_close(void)
+{
+    struct rig_caps caps;
+    struct caller caller;
+    struct rig_position pos;
+    pthread_t thread;
+    RIG *rig = open_rig_with_command(&caps);
+
+    command.delay_ms = 300;
+    caller.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, call_get_position, &caller) == 0);
+
+    while (asked() == 0)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(pthread_join(thread, NULL) == 0);
+    TEST_CHECK(caller.ret == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(asked() == 2);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
 static void test_close_and_reopen(void)
 {
     RIG *rig = new_rig();
@@ -381,6 +639,13 @@ TEST_LIST =
     { "has_source_feed", test_has_source_feed },
     { "has_source_rig", test_has_source_rig },
     { "has_source_none", test_has_source_none },
+    { "command_is_cached", test_command_is_cached },
+    { "command_age_and_stale", test_command_age_and_stale },
+    { "command_error_is_remembered", test_command_error_is_remembered },
+    { "command_slow_error", test_command_slow_error },
+    { "command_cache_is_cleared", test_command_cache_is_cleared },
+    { "command_two_threads", test_command_two_threads },
+    { "command_during_close", test_command_during_close },
     { "close_and_reopen", test_close_and_reopen },
     { NULL, NULL }
 };

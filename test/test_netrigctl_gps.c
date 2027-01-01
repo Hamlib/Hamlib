@@ -611,6 +611,16 @@ static void stand_in_set(struct stand_in *s, int has_get_position,
 }
 
 
+/* rig_get_position() that asks the server: another gps_source makes the
+ * service forget the answer that it keeps for a second. */
+static int ask_again(RIG *rig, struct rig_position *pos)
+{
+    set_conf(rig, "gps_source", "rig");
+    set_conf(rig, "gps_source", "auto");
+    return rig_get_position(rig, pos);
+}
+
+
 static int stand_in_asked(struct stand_in *s)
 {
     int asked;
@@ -730,13 +740,13 @@ static void test_answer_is_read(void)
     rig = open_client(server.port);
 
     memset(&pos, 0xff, sizeof(pos));
-    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
     check_good(&pos);
 
     /* empty values leave their bits clear */
     stand_in_set(&server, 1, empty_reply);
     memset(&pos, 0xff, sizeof(pos));
-    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
     TEST_CHECK(pos.valid == 0);
     TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
     TEST_CHECK(pos.origin == RIG_POSITION_ORIGIN_EXTERNAL);
@@ -747,7 +757,7 @@ static void test_answer_is_read(void)
     if (setlocale(LC_NUMERIC, "de_DE.UTF-8") != NULL)
     {
         stand_in_set(&server, 1, GOOD_REPLY);
-        TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+        TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
         check_good(&pos);
         setlocale(LC_NUMERIC, "C");
     }
@@ -788,7 +798,7 @@ static void test_origin_words(void)
         stand_in_set(&server, 1, cases[i].reply);
         TEST_CHECK(rig->caps->get_position(rig, &pos) == RIG_OK);
         TEST_CHECK(pos.origin == cases[i].from_entry);
-        TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+        TEST_CHECK(ask_again(rig, &pos) == RIG_OK);
         TEST_CHECK(pos.origin == cases[i].from_service);
     }
 
@@ -822,7 +832,7 @@ static void test_bad_fix_time(void)
         snprintf(reply, sizeof(reply), "Fix: 3D\nFixTime: %s\nRPRT 0\n",
                  times[i]);
         stand_in_set(&server, 1, reply);
-        TEST_CHECK_(rig_get_position(rig, &pos) == RIG_OK, "%s", times[i]);
+        TEST_CHECK_(ask_again(rig, &pos) == RIG_OK, "%s", times[i]);
         TEST_CHECK_(pos.valid == 0 && pos.fix_seconds == 0, "%s", times[i]);
         stand_in_set(&server, 1, empty_reply);
     }
@@ -907,14 +917,14 @@ static void test_bad_answers(void)
         int ret;
 
         stand_in_set(&server, 1, cases[i].reply);
-        ret = rig_get_position(rig, &pos);
+        ret = ask_again(rig, &pos);
         TEST_CHECK_(ret == cases[i].expected, "%s: %s", cases[i].name,
                     rigerror2(ret));
         check_lock_is_free(rig);
 
         /* nothing of it is left over for the next answer */
         stand_in_set(&server, 1, GOOD_REPLY);
-        TEST_CHECK_(rig_get_position(rig, &pos) == RIG_OK, "after %s",
+        TEST_CHECK_(ask_again(rig, &pos) == RIG_OK, "after %s",
                     cases[i].name);
         TEST_CHECK_(pos.age_ms == 12345, "after %s", cases[i].name);
     }

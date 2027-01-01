@@ -34,6 +34,11 @@ test_conf_SOURCES = test_conf.c
 
 check_PROGRAMS += test_gps_service
 test_gps_service_SOURCES = test_gps_service.c
+test_gps_service_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_gps_service_LDADD = $(LDADD) $(PTHREAD_LIBS)
+
+check_PROGRAMS += test_gps_time
+test_gps_time_SOURCES = test_gps_time.c
 
 check_PROGRAMS += test_gps_nmea
 test_gps_nmea_SOURCES = test_gps_nmea.c
