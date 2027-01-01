@@ -24,7 +24,8 @@
  * \brief UTC from the GPS that belongs to a radio
  *
  * Answers rig_get_time() from the time marks that the GPS service collects,
- * or from the computer's clock.
+ * from a model that forwards the time of a server, or from the computer's
+ * clock.
  */
 
 #include "hamlib/config.h"
@@ -185,6 +186,23 @@ int gps_service_read_clock(struct gps_service *svc,
 }
 
 
+/* Asks the model's own entry, which is one exchange with a server. */
+static int ask_server(RIG *rig, struct rig_time *t)
+{
+    int ret = rig_lock_until(rig, rig_monotonic_ms() + GPS_LOCK_WAIT_MS);
+
+    if (ret != RIG_OK)
+    {
+        return ret;
+    }
+
+    /* the rig may have been closed while this waited for the lock */
+    ret = STATE(rig)->comm_state ? rig->caps->get_time(rig, t) : -RIG_ENAVAIL;
+    rig_lock(rig, 0);
+    return ret;
+}
+
+
 /**
  * \addtogroup rig
  * @{
@@ -219,6 +237,14 @@ int gps_service_read_clock(struct gps_service *svc,
  *  The call never waits for the GPS or the radio: it answers at once from what
  *  has been received.
  *
+ *  An open NET rigctl rig asks its server instead if \c gps_source is \c rig,
+ *  or \c auto without a feed.  Every call is then one exchange with the
+ *  server, which can block for up to the rig's timeout (and its retries) plus
+ *  two seconds, in which it waits for other calls to the rig.  The time is
+ *  moved by half the time the exchange took, and \c uncertainty_ms grows by as
+ *  much.  \c host_offset_us is that of the server's clock.  With \c auto the
+ *  server's answer counts only if it is GPS time.
+ *
  *  rig_get_clock() reads the clock the radio shows: local time or UTC as the
  *  radio is set, on some radios to the minute only, and nothing says whether
  *  it is right.  rig_get_time() gives UTC now with where it comes from and how
@@ -230,6 +256,9 @@ int gps_service_read_clock(struct gps_service *svc,
  *
  * \retval -RIG_EINVAL   \a rig is NULL or inconsistent, or \a t is NULL.
  * \retval -RIG_ENAVAIL  \c time_source is \c gps and there is no GPS time.
+ *
+ * With \c time_source \c gps an error of the exchange with a server is
+ * returned as it is.
  */
 int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
 {
@@ -239,6 +268,7 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
     uint64_t wall_picoseconds;
     int has_gps_time;
     int time_source;
+    int wants_server;
 
     if (!rig || !rig->caps)
     {
@@ -258,8 +288,36 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
 
     pthread_mutex_lock(&svc->mutex);
     time_source = svc->config.time_source;
+    wants_server = rig->caps->get_time != NULL && STATE(rig)->comm_state
+                   && time_source != GPS_TIME_SOURCE_HOST
+                   && gps_config_picks_rig(&svc->config);
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (wants_server)
+    {
+        struct rig_time answer;
+        int ret;
+
+        memset(&answer, 0, sizeof(answer));
+        ret = ask_server(rig, &answer);
+
+        if (ret == RIG_OK && answer.source == RIG_STREAM_TIME_SRC_GPS)
+        {
+            *t = answer;
+            RETURNFUNC(RIG_OK);
+        }
+
+        if (time_source == GPS_TIME_SOURCE_GPS)
+        {
+            RETURNFUNC(ret == RIG_OK || ret == -RIG_ENIMPL ? -RIG_ENAVAIL
+                       : ret);
+        }
+    }
+
+    /* read after the exchange, which took its time */
+    pthread_mutex_lock(&svc->mutex);
     read_wall(svc, &wall_seconds, &wall_picoseconds);
-    has_gps_time = read_clock(svc, &reading);
+    has_gps_time = !wants_server && read_clock(svc, &reading);
     pthread_mutex_unlock(&svc->mutex);
 
     if (!has_gps_time && time_source == GPS_TIME_SOURCE_GPS)

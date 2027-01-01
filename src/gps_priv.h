@@ -29,6 +29,9 @@
 
 #include "gps.h"
 
+/* How long a call waits for a rig that is busy with other calls */
+#define GPS_LOCK_WAIT_MS 2000
+
 struct gps_service
 {
     pthread_mutex_t mutex;          /* guards everything below */
@@ -53,6 +56,14 @@ gps_parse_number(const char *val, long min, long max, int *number);
 /* The index of val in a NULL-terminated list of names, or -RIG_EINVAL. */
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_parse_name(const char *val, const char *const names[]);
+
+/* 1 if gps_source picks the radio's own command (for "auto": no feed is
+ * configured). */
+static inline int gps_config_picks_rig(const struct gps_config *config)
+{
+    return config->source == GPS_SOURCE_RIG
+           || (config->source == GPS_SOURCE_AUTO && config->pathname[0] == '\0');
+}
 
 /* 1 if the position is to be asked from the radio. Takes the mutex. */
 HL_PRIVATE extern HAMLIB_EXPORT(int)

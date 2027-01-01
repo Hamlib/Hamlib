@@ -1,5 +1,5 @@
 /*
- *  Hamlib NET rigctl, the answer of \get_position
+ *  Hamlib NET rigctl, the answers of \get_position and \get_time
  *  Copyright (c) 2027 by Sardar Azari AC8L
  *
  *   This library is free software; you can redistribute it and/or
@@ -19,11 +19,13 @@
  */
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
-/* Reads the text that a rigctld answers to \get_position. No I/O: the caller */
-/* reads the lines. */
+/* Reads the text that a rigctld answers to \get_position and \get_time. No */
+/* I/O: the caller reads the lines. */
 
 #ifndef HAMLIB_NETRIGCTL_GPS_H
 #define HAMLIB_NETRIGCTL_GPS_H
+
+#include <stdint.h>
 
 #include "hamlib/rig.h"
 
@@ -48,5 +50,25 @@ void netrigctl_position_line(struct netrigctl_position *p, char *line);
  * the kind of fix contradict each other. */
 int netrigctl_position_finish(const struct netrigctl_position *p,
                               struct rig_position *pos);
+
+/* The same for the time. */
+struct netrigctl_time
+{
+    struct rig_time t;
+    int has_utc;
+    int status;                 /* -RIG_EPROTO after a line that is wrong */
+};
+
+void netrigctl_time_init(struct netrigctl_time *p);
+
+/* Takes one "Key: value" line without its line end; line is changed. A key
+ * that is not known is ignored. */
+void netrigctl_time_line(struct netrigctl_time *p, char *line);
+
+/* After the last line: fills *t, moved by half the round trip, and returns
+ * RIG_OK, or returns -RIG_EPROTO and leaves *t alone when a value cannot be
+ * right or the time or its source is missing. */
+int netrigctl_time_finish(const struct netrigctl_time *p, int64_t round_trip_ms,
+                          struct rig_time *t);
 
 #endif /* HAMLIB_NETRIGCTL_GPS_H */

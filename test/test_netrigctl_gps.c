@@ -1,5 +1,5 @@
 /*
- *  Hamlib NET rigctl GPS position tests
+ *  Hamlib NET rigctl GPS position and time tests
  *  Copyright (c) 2027 by Sardar Azari AC8L
  *
  *   This library is free software; you can redistribute it and/or
@@ -19,9 +19,9 @@
  */
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
-/* Tests of rig_get_position() through NET rigctl. The servers are a rigctld */
-/* child with the dummy rig and a stand-in in this program, both on */
-/* 127.0.0.1; no device is opened. */
+/* Tests of rig_get_position() and rig_get_time() through NET rigctl. The */
+/* servers are a rigctld child with the dummy rig and a stand-in in this */
+/* program, both on 127.0.0.1; no device is opened. */
 
 #ifndef _WIN32
 static void stop_server(void);
@@ -47,8 +47,10 @@ static void stop_server(void);
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "gps.h"
 #include "misc.h"
 #include "rig_internal.h"
 #include "rigctld_loopback.h"
@@ -382,7 +384,7 @@ static void test_server_without_source(void)
 /* --- A stand-in server --------------------------------------------------- */
 
 /* What \dump_state of a rigctld with the dummy rig answers, up to "done",
- * without has_get_position */
+ * without has_get_position and has_get_time */
 static const char *const dump_state[] =
 {
     "1\n"
@@ -484,10 +486,14 @@ static const char *const dump_state[] =
 struct stand_in
 {
     pthread_t thread;
-    pthread_mutex_t mutex;      /* guards the four below */
+    pthread_mutex_t mutex;      /* guards the eight below */
     int has_get_position;       /* -1: the key is not sent */
     const char *reply;          /* to get_position, NULL: none */
     int asked;                  /* lines with get_position received */
+    int has_get_time;           /* -1: the key is not sent */
+    const char *time_reply;     /* to get_time, NULL: none */
+    int time_delay_ms;          /* slept before that reply */
+    int asked_time;             /* lines with get_time received */
     int stop;
     int listener;
     int port;
@@ -505,7 +511,8 @@ static void reply_text(int fd, const char *text)
 static int answer_line(struct stand_in *s, int fd, const char *line)
 {
     const char *reply = "RPRT -11\n";
-    int has;
+    int has, has_time;
+    int delay_ms = 0;
 
     if (strcmp(line, "q") == 0)
     {
@@ -515,11 +522,22 @@ static int answer_line(struct stand_in *s, int fd, const char *line)
 
     pthread_mutex_lock(&s->mutex);
     has = s->has_get_position;
+    has_time = s->has_get_time;
 
     if (strstr(line, "get_position") != NULL)
     {
         s->asked++;
         reply = s->reply;
+    }
+    else if (strstr(line, "get_time") != NULL)
+    {
+        s->asked_time++;
+        reply = s->time_reply;
+        delay_ms = s->time_delay_ms;
+    }
+    else if (line[0] == 'f')
+    {
+        reply = "14074000\n";
     }
 
     pthread_mutex_unlock(&s->mutex);
@@ -541,10 +559,21 @@ static int answer_line(struct stand_in *s, int fd, const char *line)
                        : "has_get_position=0\n");
         }
 
+        if (has_time >= 0)
+        {
+            reply_text(fd, has_time ? "has_get_time=1\n"
+                       : "has_get_time=0\n");
+        }
+
         reply_text(fd, "done\n");
     }
     else if (reply != NULL)
     {
+        if (delay_ms > 0)
+        {
+            hl_usleep(delay_ms * 1000);
+        }
+
         reply_text(fd, reply);
     }
 
@@ -635,6 +664,7 @@ static void stand_in_start(struct stand_in *s, int has_get_position,
     memset(s, 0, sizeof(*s));
     s->has_get_position = has_get_position;
     s->reply = reply;
+    s->has_get_time = -1;
     signal(SIGPIPE, SIG_IGN);
     s->listener = listen_local(&s->port);
     TEST_ASSERT(pthread_mutex_init(&s->mutex, NULL) == 0);
@@ -648,6 +678,17 @@ static void stand_in_set(struct stand_in *s, int has_get_position,
     pthread_mutex_lock(&s->mutex);
     s->has_get_position = has_get_position;
     s->reply = reply;
+    pthread_mutex_unlock(&s->mutex);
+}
+
+
+static void stand_in_set_time(struct stand_in *s, int has_get_time,
+                              const char *reply, int delay_ms)
+{
+    pthread_mutex_lock(&s->mutex);
+    s->has_get_time = has_get_time;
+    s->time_reply = reply;
+    s->time_delay_ms = delay_ms;
     pthread_mutex_unlock(&s->mutex);
 }
 
@@ -668,6 +709,17 @@ static int stand_in_asked(struct stand_in *s)
 
     pthread_mutex_lock(&s->mutex);
     asked = s->asked;
+    pthread_mutex_unlock(&s->mutex);
+    return asked;
+}
+
+
+static int stand_in_asked_time(struct stand_in *s)
+{
+    int asked;
+
+    pthread_mutex_lock(&s->mutex);
+    asked = s->asked_time;
     pthread_mutex_unlock(&s->mutex);
     return asked;
 }
@@ -1053,6 +1105,411 @@ static void test_when_the_server_is_asked(void)
 }
 
 
+/* --- The time ------------------------------------------------------------ */
+
+#define TIME_REPLY_OF(utc, source, accuracy, locked, holdover, uncertainty, \
+                      host_offset, age) \
+    "get_time:\n" \
+    "UTC: " utc "\n" \
+    "Source: " source "\n" \
+    "Accuracy: " accuracy "\n" \
+    "Locked: " locked "\n" \
+    "Holdover: " holdover "\n" \
+    "Uncertainty: " uncertainty "\n" \
+    "HostOffset: " host_offset "\n" \
+    "Age: " age "\n" \
+    "RPRT 0\n"
+
+#define REPLY_UTC "2027-01-01T13:06:42.180Z"
+#define TIME_REPLY TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1", "0", "500", \
+                                 "-2310.400", "1180")
+
+/* REPLY_UTC in milliseconds */
+#define TIME_MS INT64_C(1798808802180)
+
+
+/* The stand-in with has_get_time=1 and a client that has opened it. */
+static RIG *client_of_time_server(struct stand_in *server, const char *reply,
+                                  int delay_ms)
+{
+    stand_in_start(server, 1, GOOD_REPLY);
+    stand_in_set_time(server, 1, reply, delay_ms);
+    return open_client(server->port);
+}
+
+
+/* TIME_REPLY, moved by half a round trip that took at least 2 * min_shift ms */
+static void check_time_reply(const struct rig_time *t, int min_shift)
+{
+    int64_t shift = t->seconds * 1000
+                    + (int64_t)(t->picoseconds / 1000000000) - TIME_MS;
+    int64_t grown = (int64_t) t->uncertainty_ms - 500;
+
+    TEST_CHECK(t->source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t->accuracy == RIG_STREAM_TIME_ACC_COARSE);
+    TEST_CHECK(t->flags == RIG_STREAM_TIME_FLAG_LOCKED);
+    TEST_CHECK(t->valid == (RIG_TIME_VALID_HOST_OFFSET | RIG_TIME_VALID_AGE));
+    TEST_CHECK_(t->host_offset_us == -2310400, "offset %lld",
+                (long long) t->host_offset_us);
+    TEST_CHECK(t->age_ms == 1180);
+    TEST_CHECK_(shift >= min_shift && shift <= 4000, "shift %lld",
+                (long long) shift);
+    TEST_CHECK_(grown == shift || grown == shift + 1,
+                "uncertainty grew by %lld, shift %lld", (long long) grown,
+                (long long) shift);
+
+    for (int i = 0; i < 4; i++)
+    {
+        TEST_CHECK(t->_reserved[i] == 0);
+    }
+}
+
+
+/* This computer's own clock, with nothing of a server's answer in it */
+static void check_host_time(RIG *rig)
+{
+    struct rig_time t;
+    int ret;
+
+    memset(&t, 0xff, sizeof(t));
+    ret = rig_get_time(rig, &t);
+    TEST_CHECK_(ret == RIG_OK, "rig_get_time: %s", rigerror2(ret));
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_UNKNOWN);
+    TEST_CHECK(t.flags == 0 && t.valid == 0 && t.uncertainty_ms == 0);
+    TEST_CHECK(t.age_ms == 0 && t.host_offset_us == 0);
+    TEST_CHECK_(llabs((long long) t.seconds - (long long) time(NULL)) <= 8,
+                "seconds %lld", (long long) t.seconds);
+}
+
+
+static void test_time_round_trip(void)
+{
+    struct stand_in server;
+    struct rig_time t;
+    RIG *rig = client_of_time_server(&server, TIME_REPLY, 400);
+
+    memset(&t, 0xff, sizeof(t));
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    check_time_reply(&t, 200);
+    TEST_CHECK(stand_in_asked_time(&server) == 1);
+
+    /* nothing is kept: the next call asks again */
+    stand_in_set_time(&server, 1, TIME_REPLY, 0);
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    check_time_reply(&t, 0);
+    TEST_CHECK(stand_in_asked_time(&server) == 2);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+/* Half the round trip carries into the seconds; an uncertainty that is not
+ * known stays so, and empty values leave their bits clear. */
+static void test_time_empty_values(void)
+{
+    struct stand_in server;
+    struct rig_time t;
+    int64_t shift;
+    RIG *rig = client_of_time_server(
+                   &server, TIME_REPLY_OF("2027-01-01T13:06:42.999Z", "GPS", "",
+                                          "0", "1", "", "", ""), 20);
+
+    memset(&t, 0xff, sizeof(t));
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    shift = t.seconds * 1000 + (int64_t)(t.picoseconds / 1000000000)
+            - INT64_C(1798808802999);
+    TEST_CHECK_(shift >= 10 && shift <= 4000, "shift %lld", (long long) shift);
+    TEST_CHECK(t.seconds > 1798808802);
+    TEST_CHECK(t.picoseconds < UINT64_C(1000000000000));
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_UNKNOWN);
+    TEST_CHECK(t.flags == RIG_STREAM_TIME_FLAG_HOLDOVER);
+    TEST_CHECK(t.valid == 0);
+    TEST_CHECK(t.uncertainty_ms == 0);
+    TEST_CHECK(t.age_ms == 0 && t.host_offset_us == 0);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+static void test_time_old_server(void)
+{
+    /* an old rigctld says nothing about the key, a newer one may say 0 */
+    for (int has = -1; has <= 0; has++)
+    {
+        struct stand_in server;
+        struct rig_time t;
+        int64_t started, took;
+        RIG *rig;
+
+        stand_in_start(&server, 1, GOOD_REPLY);
+        stand_in_set_time(&server, has, NULL, 0);
+        rig = open_client(server.port);
+
+        started = rig_monotonic_ms();
+        check_host_time(rig);
+        took = rig_monotonic_ms() - started;
+        TEST_CHECK_(took < 1000, "answered after %d ms", (int) took);
+
+        set_conf(rig, "time_source", "gps");
+        TEST_CHECK(rig_get_time(rig, &t) == -RIG_ENAVAIL);
+
+        close_client(rig);
+        stand_in_stop(&server);
+        TEST_CHECK(stand_in_asked_time(&server) == 0);
+    }
+}
+
+
+static void test_time_server_has_no_gps(void)
+{
+    static const char *const replies[] =
+    {
+        TIME_REPLY_OF("2031-07-04T00:00:00.000Z", "HOST", "UNKNOWN", "0", "0",
+                      "", "", ""),
+        /* not a GPS either */
+        TIME_REPLY_OF("2031-07-04T00:00:00.000Z", "NTP", "MS", "1", "0", "5",
+                      "1.000", "10"),
+        "get_time:\nRPRT -11\n",
+        "get_time:\nRPRT -4\n"
+    };
+    struct stand_in server;
+    RIG *rig = client_of_time_server(&server, NULL, 0);
+
+    for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); i++)
+    {
+        struct rig_time t;
+        int ret;
+
+        TEST_CASE_("reply %d", (int) i);
+        stand_in_set_time(&server, 1, replies[i], 0);
+        set_conf(rig, "time_source", "auto");
+        check_host_time(rig);
+        set_conf(rig, "time_source", "gps");
+        ret = rig_get_time(rig, &t);
+        TEST_CHECK_(ret == -RIG_ENAVAIL, "%s", rigerror2(ret));
+    }
+
+    TEST_CHECK(stand_in_asked_time(&server) == 8);
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+static void test_time_bad_answers(void)
+{
+    static char endless[2048];
+    static const struct
+    {
+        const char *name, *reply;
+        int expected;
+    } cases[] =
+    {
+        {
+            "UTC: yesterday", TIME_REPLY_OF("yesterday", "GPS", "COARSE", "1",
+                                            "0", "500", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            /* a time, but not in the form that the server prints */
+            "UTC without a fraction",
+            TIME_REPLY_OF("2027-01-01T13:06:42Z", "GPS", "COARSE", "1", "0",
+                          "500", "-2310.400", "1180"), -RIG_EPROTO
+        },
+        {
+            "no UTC line", "get_time:\nSource: GPS\nAccuracy: COARSE\n"
+            "Locked: 1\nHoldover: 0\nUncertainty: 500\nHostOffset: -2310.400\n"
+            "Age: 1180\nRPRT 0\n", -RIG_EPROTO
+        },
+        {
+            "Source: MOON", TIME_REPLY_OF(REPLY_UTC, "MOON", "COARSE", "1", "0",
+                                          "500", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "Source: NONE", TIME_REPLY_OF(REPLY_UTC, "NONE", "COARSE", "1", "0",
+                                          "500", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "Accuracy: FINE", TIME_REPLY_OF(REPLY_UTC, "GPS", "FINE", "1", "0",
+                                            "500", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "Uncertainty: -1", TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1",
+                                             "0", "-1", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "Uncertainty: 0.5", TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1",
+                                              "0", "0.5", "-2310.400", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "HostOffset: 1,5", TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1",
+                                             "0", "500", "1,5", "1180"),
+            -RIG_EPROTO
+        },
+        {
+            "Age: 4294967296", TIME_REPLY_OF(REPLY_UTC, "GPS", "COARSE", "1",
+                                             "0", "500", "-2310.400",
+                                             "4294967296"), -RIG_EPROTO
+        },
+        { "70 lines", endless, -RIG_EPROTO },
+        /* what the server says */
+        { "time out", "get_time:\nRPRT -5\n", -RIG_ETIMEOUT }
+    };
+    struct stand_in server;
+    RIG *rig;
+
+    for (int i = 0; i < 70; i++)
+    {
+        strcat(endless, "Newer: 1\n");
+    }
+
+    strcat(endless, "RPRT 0\n");
+    rig = client_of_time_server(&server, TIME_REPLY, 0);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct rig_time t;
+        int ret;
+
+        TEST_CASE(cases[i].name);
+        stand_in_set_time(&server, 1, cases[i].reply, 0);
+        set_conf(rig, "time_source", "gps");
+        ret = rig_get_time(rig, &t);
+        TEST_CHECK_(ret == cases[i].expected, "%s", rigerror2(ret));
+        check_lock_is_free(rig);
+
+        set_conf(rig, "time_source", "auto");
+        check_host_time(rig);
+        check_lock_is_free(rig);
+
+        /* nothing of it is left over for the next answer */
+        stand_in_set_time(&server, 1, TIME_REPLY, 0);
+        memset(&t, 0xff, sizeof(t));
+        TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+        check_time_reply(&t, 0);
+    }
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+static void test_time_host_asks_nobody(void)
+{
+    struct stand_in server;
+    RIG *rig;
+
+    stand_in_start(&server, 1, GOOD_REPLY);
+    stand_in_set_time(&server, 1, TIME_REPLY, 0);
+    rig = new_client(server.port);
+    check_host_time(rig);           /* the rig is not open */
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    set_conf(rig, "time_source", "host");
+    check_host_time(rig);
+
+    set_conf(rig, "time_source", "auto");
+    set_conf(rig, "gps_source", "feed");
+    check_host_time(rig);
+    set_conf(rig, "gps_source", "none");
+    check_host_time(rig);
+    TEST_CHECK(stand_in_asked_time(&server) == 0);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+/* A feed of the client's own is used instead of the server's. */
+static void test_time_local_feed_wins(void)
+{
+    struct stand_in server;
+    struct rig_time t;
+    RIG *rig = client_of_time_server(&server, TIME_REPLY, 0);
+
+    set_conf(rig, "gps_pathname", "/nonexistent/gps");
+    check_host_time(rig);           /* this feed has sent nothing yet */
+    /* 2027-01-02T00:00:00Z */
+    gps_service_mark(rig_gps_service(rig), INT64_C(1798848000000),
+                     rig_monotonic_ms(), RIG_STREAM_TIME_SRC_GPS,
+                     GPS_MARK_UNCERTAINTY_FEED_MS);
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK_(t.seconds >= 1798848000 && t.seconds <= 1798848008,
+                "seconds %lld", (long long) t.seconds);
+    TEST_CHECK(stand_in_asked_time(&server) == 0);
+
+    /* unless the client is told to ask the server */
+    set_conf(rig, "gps_source", "rig");
+    TEST_CHECK(rig_get_time(rig, &t) == RIG_OK);
+    check_time_reply(&t, 0);
+    TEST_CHECK(stand_in_asked_time(&server) == 1);
+
+    close_client(rig);
+    stand_in_stop(&server);
+}
+
+
+static void test_nobody_asks_no_traffic(void)
+{
+    struct stand_in server;
+    RIG *rig = client_of_time_server(&server, TIME_REPLY, 0);
+
+    for (int i = 0; i < 10; i++)
+    {
+        freq_t freq = 0;
+
+        TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+        hl_usleep(250 * 1000);
+    }
+
+    close_client(rig);
+    stand_in_stop(&server);
+    TEST_CHECK(stand_in_asked(&server) == 0);
+    TEST_CHECK(stand_in_asked_time(&server) == 0);
+}
+
+
+static void test_time_through_rigctld(void)
+{
+    struct rig_time t;
+    int feed;
+    RIG *rig = client_of_fed_server(&feed);
+    int64_t end = rig_monotonic_ms() + WAIT_MS;
+
+    do
+    {
+        int ret;
+
+        TEST_ASSERT(write(feed, RMC_W, strlen(RMC_W))
+                    == (ssize_t) strlen(RMC_W));
+        hl_usleep(100 * 1000);
+        ret = rig_get_time(rig, &t);
+        TEST_ASSERT_(ret == RIG_OK, "rig_get_time: %s", rigerror2(ret));
+    }
+    while (t.source != RIG_STREAM_TIME_SRC_GPS && rig_monotonic_ms() < end);
+
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t.flags & RIG_STREAM_TIME_FLAG_LOCKED);
+    TEST_CHECK_(t.seconds >= 1798808801 && t.seconds <= 1798808809,
+                "seconds %lld", (long long) t.seconds);
+    TEST_CHECK_(t.uncertainty_ms >= 500, "uncertainty %u",
+                (unsigned) t.uncertainty_ms);
+
+    close_client(rig);
+    stop_server();
+    close(feed);
+}
+
+
 TEST_LIST =
 {
     { "forwarded_fix", test_forwarded_fix },
@@ -1065,6 +1522,15 @@ TEST_LIST =
     { "bad_fix_time", test_bad_fix_time },
     { "bad_answers", test_bad_answers },
     { "when_the_server_is_asked", test_when_the_server_is_asked },
+    { "time_round_trip", test_time_round_trip },
+    { "time_empty_values", test_time_empty_values },
+    { "time_old_server", test_time_old_server },
+    { "time_server_has_no_gps", test_time_server_has_no_gps },
+    { "time_bad_answers", test_time_bad_answers },
+    { "time_host_asks_nobody", test_time_host_asks_nobody },
+    { "time_local_feed_wins", test_time_local_feed_wins },
+    { "nobody_asks_no_traffic", test_nobody_asks_no_traffic },
+    { "time_through_rigctld", test_time_through_rigctld },
     { NULL, NULL }
 };
 

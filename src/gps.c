@@ -49,8 +49,6 @@
 #define GPS_DEFAULT_STALE_MS     10000
 #define GPS_DEFAULT_HOLDOVER_MS  5000
 #define GPS_DEFAULT_WITHDRAW_MS  600000
-/* How long rig_get_position() waits for a rig that is busy with other calls */
-#define GPS_LOCK_WAIT_MS         2000
 /* How long an answer of the radio's position command serves every caller */
 #define GPS_RIG_CACHE_MS         1000
 /* A record with both has GPS time; without a fix it may be anything */
@@ -562,9 +560,7 @@ int gps_wants_rig(RIG *rig, struct gps_service *svc)
     }
 
     pthread_mutex_lock(&svc->mutex);
-    wanted = svc->config.source == GPS_SOURCE_RIG
-             || (svc->config.source == GPS_SOURCE_AUTO
-                 && svc->config.pathname[0] == '\0');
+    wanted = gps_config_picks_rig(&svc->config);
     pthread_mutex_unlock(&svc->mutex);
     return wanted;
 }

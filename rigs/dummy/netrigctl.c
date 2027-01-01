@@ -52,8 +52,9 @@
 #define NETRIGCTL_DRAIN_RECLAIM_LATE_MS 250
 #define NETRIGCTL_DRAIN_RESYNC_MAX_LINES 64
 #define NETRIGCTL_DRAIN_CLOSE_POLL_MS 10
-/* The \get_position answer has fewer lines; a newer server may add some */
-#define NETRIGCTL_POSITION_MAX_LINES 64
+/* The \get_position and \get_time answers have fewer lines; a newer server
+ * may add some */
+#define NETRIGCTL_GPS_MAX_LINES 64
 
 #define CHKSCN1ARG(a) if ((a) != 1) return -RIG_EPROTO; else do {} while(0)
 
@@ -103,6 +104,8 @@ struct netrigctl_priv_data
     /* The server said has_get_position=1.  An older one says nothing, and
      * gives no reply at all to \get_position. */
     int has_get_position;
+    /* The same for has_get_time and \get_time. */
+    int has_get_time;
 };
 
 static void netrigctl_reset_pending_drain(struct netrigctl_priv_data *priv)
@@ -1013,6 +1016,7 @@ static int netrigctl_open(RIG *rig)
     priv->tx_vfo = RIG_VFO_B;
     netrigctl_reset_drain_state(priv);
     priv->has_get_position = 0;
+    priv->has_get_time = 0;
     /* Start from the model's caps: dump_state below takes out what the
      * server lacks, and a reopen must not keep what an earlier server
      * took out. */
@@ -1421,6 +1425,10 @@ static int netrigctl_open(RIG *rig)
             else if (strcmp(setting, "has_get_position") == 0)
             {
                 priv->has_get_position = strtol(value, NULL, 0) != 0;
+            }
+            else if (strcmp(setting, "has_get_time") == 0)
+            {
+                priv->has_get_time = strtol(value, NULL, 0) != 0;
             }
             else if (strcmp(setting, "has_get_ant") == 0)
             {
@@ -3902,7 +3910,7 @@ int netrigctl_get_lock_mode(RIG *rig, int *lock)
 
 /* Asks the server's rigctld for its position.  The thirteen lines do not say
  * whether the fix time is GPS time, so RIG_POSITION_VALID_TIME_IS_GPS stays
- * clear: the time part of this work adds its own command for that. */
+ * clear: \get_time is the command for that. */
 static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
 {
     const struct netrigctl_priv_data *priv =
@@ -3934,7 +3942,7 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
         return ret < 0 ? ret : -RIG_EPROTO;
     }
 
-    for (lines = 0; lines < NETRIGCTL_POSITION_MAX_LINES; lines++)
+    for (lines = 0; lines < NETRIGCTL_GPS_MAX_LINES; lines++)
     {
         buf[strcspn(buf, "\r\n")] = '\0';
 
@@ -3957,12 +3965,81 @@ static int netrigctl_get_position(RIG *rig, struct rig_position *pos)
 
     rig_lock(rig, 0);
 
-    if (lines == NETRIGCTL_POSITION_MAX_LINES)
+    if (lines == NETRIGCTL_GPS_MAX_LINES)
     {
         return -RIG_EPROTO;
     }
 
     return status != RIG_OK ? status : netrigctl_position_finish(&answer, pos);
+}
+
+
+/* Asks the server's rigctld for the time, and allows for the time its answer
+ * was under way. */
+static int netrigctl_get_time(RIG *rig, struct rig_time *t)
+{
+    const struct netrigctl_priv_data *priv =
+        (struct netrigctl_priv_data *)STATE(rig)->priv;
+    hamlib_port_t *rp = RIGPORT(rig);
+    struct netrigctl_time answer;
+    char cmd[CMD_MAX];
+    char buf[BUF_MAX];
+    int64_t sent_ms, round_trip_ms;
+    int status = RIG_OK;
+    int lines;
+    int ret;
+
+    if (!priv->has_get_time)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    netrigctl_time_init(&answer);
+
+    /* held up to the RPRT line: no other command may read these lines */
+    rig_lock(rig, 1);
+
+    SNPRINTF(cmd, sizeof(cmd), "+\\get_time\n");
+    sent_ms = rig_monotonic_ms();
+    ret = netrigctl_transaction(rig, cmd, strlen(cmd), buf);
+    round_trip_ms = rig_monotonic_ms() - sent_ms;
+
+    if (ret <= 0)
+    {
+        rig_lock(rig, 0);
+        return ret < 0 ? ret : -RIG_EPROTO;
+    }
+
+    for (lines = 0; lines < NETRIGCTL_GPS_MAX_LINES; lines++)
+    {
+        buf[strcspn(buf, "\r\n")] = '\0';
+
+        if (strncmp(buf, NETRIGCTL_RET, strlen(NETRIGCTL_RET)) == 0)
+        {
+            status = parse_rprt_status(buf);
+            break;
+        }
+
+        /* a bad line is remembered and the rest of the answer used up */
+        netrigctl_time_line(&answer, buf);
+        ret = read_string(rp, (unsigned char *) buf, BUF_MAX, "\n", 1, 0, 1);
+
+        if (ret <= 0)
+        {
+            status = ret < 0 ? ret : -RIG_EPROTO;
+            break;
+        }
+    }
+
+    rig_lock(rig, 0);
+
+    if (lines == NETRIGCTL_GPS_MAX_LINES)
+    {
+        return -RIG_EPROTO;
+    }
+
+    return status != RIG_OK ? status
+           : netrigctl_time_finish(&answer, round_trip_ms, t);
 }
 
 
@@ -4682,7 +4759,7 @@ struct rig_caps netrigctl_caps =
     RIG_MODEL(RIG_MODEL_NETRIGCTL),
     .model_name =     "NET rigctl",
     .mfg_name =       "Hamlib",
-    .version =        "20270101.0",
+    .version =        "20270101.1",
     .copyright =      "LGPL",
     .status =         RIG_STATUS_STABLE,
     .rig_type =       RIG_TYPE_OTHER,
@@ -4791,6 +4868,7 @@ struct rig_caps netrigctl_caps =
     .set_lock_mode = netrigctl_set_lock_mode,
     .get_lock_mode = netrigctl_get_lock_mode,
     .get_position = netrigctl_get_position,
+    .get_time =     netrigctl_get_time,
 
     .stream_open =   netrigctl_stream_open,
     .stream_close =  netrigctl_stream_close,

@@ -1827,6 +1827,9 @@ itself: note your own steady clock when you send the command (t0) and when the
 answer has arrived (t1): the time at t1 is UTC plus (t1 \- t0)/2, and
 (t1 \- t0)/2 is added to Uncertainty.
 .IP
+Through NET rigctl (model 2) every call is one exchange with the server;
+HostOffset is that of the server's clock.
+.IP
 The date is corrected for a receiver that reports it 1024 weeks back, while
 FixTime of
 .B get_position
