@@ -11,3 +11,6 @@ DLLs and EXEs for use with MS VC++.
 
 build-VB.NET.sh for building Win32 DLLs and EXEs for use with MS VB.NET
 2002 Framework 1.1
+
+build-macos.sh for building macOS programs and a static library for both
+Apple silicon and Intel.

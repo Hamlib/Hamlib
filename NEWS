@@ -84,6 +84,9 @@ Version 5.x -- future
           (TNX David Christle)
         * Make the CM108 driver accept the AOIC (All-In-One-Cable by Simon
           Küppers)  (suggested by Craig Lamparter KM6LYW) Issue #2174
+        * New script scripts/build-macos.sh builds a binary package for
+          macOS that runs on both Apple silicon and Intel.  GitHub PR
+          #2448.
 
 Version 4.7.2
         * 2026-06-21
