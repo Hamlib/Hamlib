@@ -1,0 +1,299 @@
+/*
+ *  GPS time
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/**
+ * \file src/gps_utc.c
+ * \brief UTC from the GPS that belongs to a radio
+ *
+ * Answers rig_get_time() from the time marks that the GPS service collects,
+ * or from the computer's clock.
+ */
+
+#include "hamlib/config.h"
+
+#include <pthread.h>
+#include <string.h>
+
+#include "hamlib/rig.h"
+#include "gps.h"
+#include "gps_priv.h"
+#include "misc.h"
+#include "rig_internal.h"
+#include "stream_time.h"
+#include "token.h"
+
+#define PS_PER_US 1000000ULL
+#define US_PER_SEC 1000000LL
+
+/* Indexed by enum gps_time_source */
+static const char *const time_source_names[] = { "auto", "gps", "host", NULL };
+
+
+int gps_utc_set_conf(struct gps_config *config, hamlib_token_t token,
+                     const char *val)
+{
+    int index;
+
+    switch (token)
+    {
+    case TOK_GPS_TIME_OFFSET_MS:
+        return gps_parse_number(val, -5000, 5000, &config->time_offset_ms);
+
+    case TOK_TIME_SOURCE:
+        index = gps_parse_name(val, time_source_names);
+
+        if (index < 0)
+        {
+            return index;
+        }
+
+        config->time_source = index;
+        return RIG_OK;
+
+    case TOK_GPS_HOLDOVER_MS:
+        return gps_parse_number(val, 1000, 3600000, &config->holdover_ms);
+
+    case TOK_GPS_WITHDRAW_MS:
+        return gps_parse_number(val, 1000, 86400000, &config->withdraw_ms);
+
+    default:
+        return -RIG_EINVAL;
+    }
+}
+
+
+int gps_utc_get_conf(const struct gps_config *config, hamlib_token_t token,
+                     char *val, int val_len)
+{
+    switch (token)
+    {
+    case TOK_GPS_TIME_OFFSET_MS:
+        SNPRINTF(val, val_len, "%d", config->time_offset_ms);
+        return RIG_OK;
+
+    case TOK_TIME_SOURCE:
+        SNPRINTF(val, val_len, "%s", time_source_names[config->time_source]);
+        return RIG_OK;
+
+    case TOK_GPS_HOLDOVER_MS:
+        SNPRINTF(val, val_len, "%d", config->holdover_ms);
+        return RIG_OK;
+
+    case TOK_GPS_WITHDRAW_MS:
+        SNPRINTF(val, val_len, "%d", config->withdraw_ms);
+        return RIG_OK;
+
+    default:
+        return -RIG_EINVAL;
+    }
+}
+
+
+void gps_service_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
+                      uint8_t label, uint32_t uncertainty_ms)
+{
+    pthread_mutex_lock(&svc->mutex);
+    gps_clock_mark(&svc->clock, utc_ms, mono_ms, label, uncertainty_ms);
+    pthread_mutex_unlock(&svc->mutex);
+}
+
+
+void gps_service_set_clocks(struct gps_service *svc,
+                            const struct gps_clocks *clocks)
+{
+    static const struct gps_clocks real_clocks;
+
+    pthread_mutex_lock(&svc->mutex);
+    svc->clocks = clocks != NULL ? *clocks : real_clocks;
+    pthread_mutex_unlock(&svc->mutex);
+}
+
+
+/* The computer's clock. Called with the mutex held. */
+static void read_wall(const struct gps_service *svc, int64_t *seconds,
+                      uint64_t *picoseconds)
+{
+    if (svc->clocks.wall != NULL)
+    {
+        svc->clocks.wall(seconds, picoseconds);
+    }
+    else
+    {
+        stream_time_now(seconds, picoseconds);
+    }
+}
+
+
+/* GPS time now, as gps_clock_read(). Called with the mutex held. */
+static int read_clock(const struct gps_service *svc,
+                      struct gps_clock_reading *out)
+{
+    const struct gps_clock_params params =
+    {
+        svc->config.time_offset_ms, svc->config.holdover_ms,
+        svc->config.withdraw_ms
+    };
+    int64_t now = svc->clocks.mono_ms != NULL ? svc->clocks.mono_ms()
+                  : rig_monotonic_ms();
+
+    return gps_clock_read(&svc->clock, now, &params, out);
+}
+
+
+static int64_t to_us(int64_t seconds, uint64_t picoseconds)
+{
+    return seconds * US_PER_SEC + (int64_t)(picoseconds / PS_PER_US);
+}
+
+
+int gps_service_read_clock(struct gps_service *svc,
+                           struct gps_clock_reading *out, int64_t *wall_us)
+{
+    int64_t seconds;
+    uint64_t picoseconds;
+    int has_time;
+
+    pthread_mutex_lock(&svc->mutex);
+    read_wall(svc, &seconds, &picoseconds);
+    has_time = read_clock(svc, out);
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (has_time && wall_us != NULL)
+    {
+        *wall_us = to_us(seconds, picoseconds);
+    }
+
+    return has_time;
+}
+
+
+/**
+ * \addtogroup rig
+ * @{
+ */
+
+/**
+ * \brief get UTC now from the GPS that belongs to the radio
+ * \param rig   The rig handle
+ * \param t     The location where to store the time
+ *
+ *  Retrieves the time of this moment, where it comes from and how good it is.
+ *  GPS time comes from the feed configured with the \c gps_pathname option and
+ *  runs on between its sentences with the computer's steady clock, which
+ *  nobody sets.  The rig does not have to be open.
+ *
+ *  The \c time_source option says which time is given.  \c auto, the default,
+ *  gives GPS time if there is any and otherwise the computer's clock.  \c gps
+ *  gives GPS time or -RIG_ENAVAIL.  \c host gives the computer's clock, for a
+ *  computer whose clock is already set from GPS.
+ *
+ *  Every answer carries its label: check \c source and \c flags before relying
+ *  on the time.  \c source is #RIG_STREAM_TIME_SRC_GPS for GPS time and
+ *  #RIG_STREAM_TIME_SRC_HOST for the computer's clock, of which Hamlib does not
+ *  know whether it is right.  GPS time has #RIG_STREAM_TIME_FLAG_LOCKED set in
+ *  \c flags while the GPS sends it, and #RIG_STREAM_TIME_FLAG_HOLDOVER instead
+ *  when the last time mark is older than the \c gps_holdover_ms option or new
+ *  ones disagree.  After the \c gps_withdraw_ms option it is no longer given.
+ *
+ *  Check \c valid before using \c host_offset_us and \c age_ms.  Both are also
+ *  given with the computer's clock as long as there is GPS time to compare.
+ *
+ *  The call never waits for the GPS or the radio: it answers at once from what
+ *  has been received.
+ *
+ *  rig_get_clock() reads the clock the radio shows: local time or UTC as the
+ *  radio is set, on some radios to the minute only, and nothing says whether
+ *  it is right.  rig_get_time() gives UTC now with where it comes from and how
+ *  good it is.  Use rig_get_time() to time transmissions.
+ *
+ * \return RIG_OK if the operation has been successful, otherwise
+ * a negative value if an error occurred (in which case, cause is
+ * set appropriately).
+ *
+ * \retval -RIG_EINVAL   \a rig is NULL or inconsistent, or \a t is NULL.
+ * \retval -RIG_ENAVAIL  \c time_source is \c gps and there is no GPS time.
+ */
+int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
+{
+    struct gps_service *svc;
+    struct gps_clock_reading reading;
+    int64_t wall_seconds;
+    uint64_t wall_picoseconds;
+    int has_gps_time;
+    int time_source;
+
+    if (!rig || !rig->caps)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: rig or rig->caps is null\n", __func__);
+        return -RIG_EINVAL;
+    }
+
+    ENTERFUNC;
+
+    if (!t)
+    {
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
+    memset(t, 0, sizeof(*t));
+    svc = rig_gps_service(rig);
+
+    pthread_mutex_lock(&svc->mutex);
+    time_source = svc->config.time_source;
+    read_wall(svc, &wall_seconds, &wall_picoseconds);
+    has_gps_time = read_clock(svc, &reading);
+    pthread_mutex_unlock(&svc->mutex);
+
+    if (!has_gps_time && time_source == GPS_TIME_SOURCE_GPS)
+    {
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+
+    if (has_gps_time)
+    {
+        t->age_ms = reading.age_ms;
+        t->host_offset_us = reading.utc_ms * 1000
+                            - to_us(wall_seconds, wall_picoseconds);
+        t->valid = RIG_TIME_VALID_HOST_OFFSET | RIG_TIME_VALID_AGE;
+    }
+
+    if (has_gps_time && time_source != GPS_TIME_SOURCE_HOST)
+    {
+        t->seconds = reading.utc_ms / 1000;
+        t->picoseconds = (uint64_t)(reading.utc_ms % 1000)
+                         * RIG_STREAM_PS_PER_MS;
+        t->source = reading.label;
+        t->accuracy = RIG_STREAM_TIME_ACC_COARSE;
+        t->flags = reading.flags;
+        t->uncertainty_ms = reading.uncertainty_ms;
+    }
+    else
+    {
+        t->seconds = wall_seconds;
+        t->picoseconds = wall_picoseconds;
+        t->source = RIG_STREAM_TIME_SRC_HOST;
+        t->accuracy = RIG_STREAM_TIME_ACC_UNKNOWN;
+    }
+
+    RETURNFUNC(RIG_OK);
+}
+
+/*! @} */

@@ -286,6 +286,10 @@ A device without these lines (a pseudo-terminal, some Bluetooth and virtual
 ports) is refused unless gps_rts_state and gps_dtr_state are both
 .IR Unset .
 .br
+.BR gps_holdover_ms :
+Age in ms of the last GPS time mark after which GPS time is marked as holdover
+instead of locked, default 5000.
+.br
 .BR gps_pathname :
 Where a GPS feed is read from: a serial device that sends NMEA sentences,
 .I host:port
@@ -326,6 +330,24 @@ model has one; default) or
 .br
 .BR gps_stale_ms :
 Age in ms after which a position is marked as stale, default 10000.
+.br
+.BR gps_time_offset_ms :
+Time in ms added to GPS time, \-5000 to 5000; positive for a receiver whose
+sentences arrive late.
+Default 0.
+.br
+.BR gps_withdraw_ms :
+Age in ms of the last GPS time mark after which GPS time is no longer given,
+default 600000.
+.br
+.BR time_source :
+Which time is given as UTC:
+.I gps
+(GPS time only),
+.I host
+(the computer's clock, for a computer whose clock is already set from GPS) or
+.I auto
+(GPS time if there is any, otherwise the computer's clock; default).
 .br
 .BR lo_freq :
 Frequency to add to the VFO frequency for use with a transverter.

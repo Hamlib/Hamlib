@@ -19,8 +19,9 @@
  */
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
-/* The GPS service: the latest position of a rig and the gps_* options. */
-/* A source publishes its fixes here; rig_get_position() reads them. */
+/* The GPS service: the latest position of a rig, GPS time and the options for */
+/* both. A source publishes its fixes here; rig_get_position() and */
+/* rig_get_time() read them. */
 
 #ifndef HAMLIB_GPS_H
 #define HAMLIB_GPS_H
@@ -28,6 +29,7 @@
 #include <stdint.h>
 
 #include "hamlib/rig.h"
+#include "gps_clock.h"
 
 enum gps_source
 {
@@ -37,6 +39,16 @@ enum gps_source
     GPS_SOURCE_NONE         /* no position at all */
 };
 
+enum gps_time_source
+{
+    GPS_TIME_SOURCE_AUTO = 0,   /* GPS time if there is any, else the host's */
+    GPS_TIME_SOURCE_GPS,        /* only GPS time */
+    GPS_TIME_SOURCE_HOST        /* only the computer's clock */
+};
+
+/* Sentences without a pulse arrive up to some hundred ms late */
+#define GPS_MARK_UNCERTAINTY_FEED_MS 500
+
 struct gps_config
 {
     char pathname[HAMLIB_FILPATHLEN];       /* empty: no feed */
@@ -45,6 +57,10 @@ struct gps_config
     enum serial_control_state_e dtr_state;
     int source;                             /* enum gps_source */
     int stale_ms;
+    int time_offset_ms;                     /* added to GPS time */
+    int time_source;                        /* enum gps_time_source */
+    int holdover_ms;
+    int withdraw_ms;
 };
 
 struct gps_service;
@@ -61,17 +77,42 @@ HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_start(RIG *rig);
  * nothing when no feed runs. */
 HL_PRIVATE extern HAMLIB_EXPORT(void) gps_service_stop(RIG *rig);
 
-/* The gps_* options, for rig_set_conf() and rig_get_conf2(). */
+/* The gps_* options and time_source, for rig_set_conf() and rig_get_conf2(). */
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val, int val_len);
 
 /* A source hands over a fix. rx_mono_ms is rig_monotonic_ms() when the first
- * byte of the sentence that carried it arrived. Thread-safe. */
+ * byte of the sentence that carried it arrived. A fix with GPS time is a time
+ * mark too. Thread-safe. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 gps_service_publish(struct gps_service *svc, const struct rig_position *pos,
                     int64_t rx_mono_ms);
+
+/* A source hands over a time mark: utc_ms was true no later than steady time
+ * mono_ms. Thread-safe. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+gps_service_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
+                 uint8_t label, uint32_t uncertainty_ms);
+
+/* GPS time now by the service's clocks: 1 and *out filled (and *wall_us, the
+ * computer's clock at the same moment in microseconds, when not NULL), or 0
+ * without usable GPS time. Thread-safe. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_service_read_clock(struct gps_service *svc, struct gps_clock_reading *out,
+                       int64_t *wall_us);
+
+/* For tests: the clocks the time code reads. NULL, or a NULL member, means the
+ * real one. They are called with the service's lock held. */
+struct gps_clocks
+{
+    int64_t (*mono_ms)(void);
+    void (*wall)(int64_t *seconds, uint64_t *picoseconds);
+};
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+gps_service_set_clocks(struct gps_service *svc,
+                       const struct gps_clocks *clocks);
 
 /* The options as they are now. Thread-safe. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)

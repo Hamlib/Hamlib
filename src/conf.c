@@ -333,6 +333,28 @@ static const struct confparams frontend_cfg_params[] =
         "Age after which a position is marked as stale",
         "10000", RIG_CONF_NUMERIC, { .n = { 100, 3600000, 1 } }
     },
+    {
+        TOK_GPS_TIME_OFFSET_MS, "gps_time_offset_ms", "GPS time offset in ms",
+        "Added to GPS time; positive for a receiver whose sentences arrive late",
+        "0", RIG_CONF_NUMERIC, { .n = { -5000, 5000, 1 } }
+    },
+    {
+        TOK_TIME_SOURCE, "time_source", "Time source",
+        "Which time rig_get_time gives: gps (GPS time only), host (the "
+        "computer's clock) or auto (GPS time if there is any, otherwise the "
+        "computer's clock)",
+        "auto", RIG_CONF_COMBO, { .c = {{ "auto", "gps", "host", NULL }} }
+    },
+    {
+        TOK_GPS_HOLDOVER_MS, "gps_holdover_ms", "GPS holdover time in ms",
+        "Age of the last GPS time mark after which GPS time is no longer locked",
+        "5000", RIG_CONF_NUMERIC, { .n = { 1000, 3600000, 1 } }
+    },
+    {
+        TOK_GPS_WITHDRAW_MS, "gps_withdraw_ms", "GPS withdraw time in ms",
+        "Age of the last GPS time mark after which GPS time is no longer given",
+        "600000", RIG_CONF_NUMERIC, { .n = { 1000, 86400000, 1 } }
+    },
 
     { RIG_CONF_END, NULL, }
 };
@@ -1061,6 +1083,10 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
     case TOK_GPS_DTR_STATE:
     case TOK_GPS_SOURCE:
     case TOK_GPS_STALE_MS:
+    case TOK_GPS_TIME_OFFSET_MS:
+    case TOK_TIME_SOURCE:
+    case TOK_GPS_HOLDOVER_MS:
+    case TOK_GPS_WITHDRAW_MS:
         return gps_service_set_conf(rig, token, val);
 
     default:
@@ -1544,6 +1570,10 @@ static int frontend_get_conf2(RIG *rig, hamlib_token_t token, char *val,
     case TOK_GPS_DTR_STATE:
     case TOK_GPS_SOURCE:
     case TOK_GPS_STALE_MS:
+    case TOK_GPS_TIME_OFFSET_MS:
+    case TOK_TIME_SOURCE:
+    case TOK_GPS_HOLDOVER_MS:
+    case TOK_GPS_WITHDRAW_MS:
         return gps_service_get_conf(rig, token, val, val_len);
 
     default:

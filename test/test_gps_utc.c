@@ -1,0 +1,514 @@
+/*
+ *  GPS time tests
+ *  Copyright (c) 2027 by Sardar Azari AC8L
+ *
+ *   This library is free software; you can redistribute it and/or
+ *   modify it under the terms of the GNU Lesser General Public
+ *   License as published by the Free Software Foundation; either
+ *   version 2.1 of the License, or (at your option) any later version.
+ *
+ *   This library is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ *   Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public
+ *   License along with this library; if not, write to the Free Software
+ *   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ *
+ */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* Unit tests for rig_get_time(), its options and the GPS time marks. */
+/* No device is opened: the tests publish the records themselves, set the */
+/* clocks, and the pathnames they use do not exist. */
+
+#include "acutest.h"
+#include "test_debug.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+#include "gps.h"
+#include "misc.h"
+#include "rig_internal.h"
+
+#define NO_SUCH_GPS "/nonexistent/gps"
+
+#define FIX_SECONDS  1798808801             /* 2027-01-01T13:06:41Z */
+#define WALL_SECONDS 1798808804
+#define WALL_PS      490400000000ULL
+
+#define LOOPS 2000
+
+static const struct rig_position FIXT =
+{
+    .valid = RIG_POSITION_VALID_LATLON | RIG_POSITION_VALID_ALTITUDE
+             | RIG_POSITION_VALID_FIX_TIME | RIG_POSITION_VALID_TIME_IS_GPS,
+    .fix = RIG_POSITION_FIX_3D, .origin = RIG_POSITION_ORIGIN_EXTERNAL,
+    .latitude = 41.406667, .longitude = -81.654317, .altitude = 312.0,
+    .fix_seconds = FIX_SECONDS,
+};
+
+static int64_t fake_mono_ms;
+static int64_t fake_wall_seconds;
+
+
+static int64_t read_fake_mono(void)
+{
+    return fake_mono_ms;
+}
+
+
+static void read_fake_wall(int64_t *seconds, uint64_t *picoseconds)
+{
+    *seconds = fake_wall_seconds;
+    *picoseconds = WALL_PS;
+}
+
+
+static const struct gps_clocks FAKE = { read_fake_mono, read_fake_wall };
+
+
+static RIG *new_rig(void)
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+
+    TEST_ASSERT(rig != NULL);
+    return rig;
+}
+
+
+static int set_conf(RIG *rig, const char *name, const char *val)
+{
+    hamlib_token_t token = rig_token_lookup(rig, name);
+
+    TEST_ASSERT_(token != RIG_CONF_END, "%s is a known option", name);
+    return rig_set_conf(rig, token, val);
+}
+
+
+static void check_conf(RIG *rig, const char *name, const char *expected)
+{
+    char actual[HAMLIB_FILPATHLEN] = "not written";
+    hamlib_token_t token = rig_token_lookup(rig, name);
+
+    TEST_ASSERT_(token != RIG_CONF_END, "%s is a known option", name);
+    TEST_CHECK(rig_get_conf2(rig, token, actual, sizeof(actual)) == RIG_OK);
+    TEST_CHECK_(strcmp(actual, expected) == 0, "%s: expected '%s', got '%s'",
+                name, expected, actual);
+}
+
+
+/* A rig with the test's clocks: steady 1000 ms and the wall clock above. */
+static RIG *new_rig_with_clocks(void)
+{
+    RIG *rig = new_rig();
+
+    fake_mono_ms = 1000;
+    fake_wall_seconds = WALL_SECONDS;
+    gps_service_set_clocks(rig_gps_service(rig), &FAKE);
+    return rig;
+}
+
+
+/* A fix received at steady time 1000; it is read at 2180. */
+static void publish_fix(RIG *rig)
+{
+    fake_mono_ms = 1000;
+    gps_service_publish(rig_gps_service(rig), &FIXT, 1000);
+    fake_mono_ms = 2180;
+}
+
+
+static RIG *new_marked_rig(void)
+{
+    RIG *rig = new_rig_with_clocks();
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    publish_fix(rig);
+    return rig;
+}
+
+
+/* What rig_get_time() gives; the structure is dirty before the call. */
+static struct rig_time get_time(RIG *rig)
+{
+    static const uint64_t zeros[4];
+    struct rig_time t;
+
+    memset(&t, 0xff, sizeof(t));
+    TEST_ASSERT(rig_get_time(rig, &t) == RIG_OK);
+    TEST_CHECK(memcmp(t._reserved, zeros, sizeof(zeros)) == 0);
+    return t;
+}
+
+
+static void check_offset_and_age(const struct rig_time *t)
+{
+    TEST_CHECK(t->valid == (RIG_TIME_VALID_HOST_OFFSET | RIG_TIME_VALID_AGE));
+    TEST_CHECK_(t->host_offset_us == -2310400, "host_offset_us %lld",
+                (long long) t->host_offset_us);
+    TEST_CHECK_(t->age_ms == 1180, "age_ms %u", (unsigned) t->age_ms);
+}
+
+
+/* The answer for a rig that is marked as above. */
+static void check_gps_answer(RIG *rig)
+{
+    struct rig_time t = get_time(rig);
+
+    TEST_CHECK_(t.seconds == 1798808802, "seconds %lld", (long long) t.seconds);
+    TEST_CHECK_(t.picoseconds == 180000000000ULL, "picoseconds %llu",
+                (unsigned long long) t.picoseconds);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_COARSE);
+    TEST_CHECK(t.flags == RIG_STREAM_TIME_FLAG_LOCKED);
+    TEST_CHECK(t.uncertainty_ms == 500);
+    check_offset_and_age(&t);
+}
+
+
+/* The computer's clock and nothing else, all that there is without GPS time. */
+static void check_host_answer(RIG *rig)
+{
+    struct rig_time t = get_time(rig);
+
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_UNKNOWN);
+    TEST_CHECK(t.flags == 0);
+    TEST_CHECK(t.seconds == WALL_SECONDS);
+    TEST_CHECK(t.picoseconds == WALL_PS);
+    TEST_CHECK(t.uncertainty_ms == 0);
+    TEST_CHECK(t.valid == 0);
+    TEST_CHECK(t.age_ms == 0);
+    TEST_CHECK(t.host_offset_us == 0);
+}
+
+
+/* No GPS time: "auto" gives the host's and "gps" none. */
+static void check_no_gps_time(RIG *rig)
+{
+    struct rig_time t;
+
+    TEST_ASSERT(set_conf(rig, "time_source", "auto") == RIG_OK);
+    check_host_answer(rig);
+    TEST_ASSERT(set_conf(rig, "time_source", "gps") == RIG_OK);
+    TEST_CHECK(rig_get_time(rig, &t) == -RIG_ENAVAIL);
+}
+
+
+void test_time_null_args(void)
+{
+    RIG *rig = new_rig();
+    struct rig_time t;
+
+    TEST_CHECK(rig_get_time(NULL, &t) == -RIG_EINVAL);
+    TEST_CHECK(rig_get_time(rig, NULL) == -RIG_EINVAL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_host_by_default(void)
+{
+    RIG *rig = new_rig_with_clocks();
+
+    check_host_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_real_clocks(void)
+{
+    RIG *rig = new_rig();
+    struct rig_time t = get_time(rig);
+    int64_t off = t.seconds - (int64_t) time(NULL);
+
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    TEST_CHECK_(off >= -8 && off <= 8, "%lld s off", (long long) off);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_from_mark(void)
+{
+    RIG *rig = new_marked_rig();
+
+    check_gps_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* A radio's own time keeps its label and is never locked. */
+void test_time_from_radio_mark(void)
+{
+    RIG *rig = new_rig_with_clocks();
+    struct rig_time t;
+
+    gps_service_mark(rig_gps_service(rig), FIX_SECONDS * 1000LL, 1000,
+                     RIG_STREAM_TIME_SRC_RADIO, 1000);
+    fake_mono_ms = 2180;
+    t = get_time(rig);
+    TEST_CHECK(t.seconds == 1798808802);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_RADIO);
+    TEST_CHECK(t.flags == 0);
+    TEST_CHECK(t.uncertainty_ms == 1000);
+    check_offset_and_age(&t);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_read_clock(void)
+{
+    RIG *rig = new_rig_with_clocks();
+    struct gps_service *svc = rig_gps_service(rig);
+    struct gps_clock_reading r = { 0 };
+    int64_t wall_us = 0;
+
+    TEST_CHECK(gps_service_read_clock(svc, &r, &wall_us) == 0);
+    publish_fix(rig);
+    TEST_CHECK(gps_service_read_clock(svc, &r, &wall_us) == 1);
+    TEST_CHECK(r.utc_ms == 1798808802180LL);
+    TEST_CHECK(wall_us == 1798808804490400LL);
+    TEST_CHECK(gps_service_read_clock(svc, &r, NULL) == 1);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_gps_only(void)
+{
+    RIG *rig = new_rig_with_clocks();
+    struct rig_time t;
+
+    TEST_ASSERT(set_conf(rig, "time_source", "gps") == RIG_OK);
+    TEST_CHECK(rig_get_time(rig, &t) == -RIG_ENAVAIL);
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    publish_fix(rig);
+    check_gps_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_host_only(void)
+{
+    RIG *rig = new_marked_rig();
+    struct rig_time t;
+
+    TEST_ASSERT(set_conf(rig, "time_source", "host") == RIG_OK);
+    t = get_time(rig);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    TEST_CHECK(t.seconds == WALL_SECONDS);
+    TEST_CHECK(t.picoseconds == WALL_PS);
+    TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_UNKNOWN);
+    TEST_CHECK(t.flags == 0);
+    TEST_CHECK(t.uncertainty_ms == 0);
+    check_offset_and_age(&t);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_no_mark_without_fix(void)
+{
+    static const uint32_t missing[] =
+    {
+        RIG_POSITION_VALID_TIME_IS_GPS, RIG_POSITION_VALID_FIX_TIME
+    };
+
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++)
+    {
+        RIG *rig = new_rig_with_clocks();
+        struct rig_position pos = FIXT;
+
+        pos.valid &= ~missing[i];
+        TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+        gps_service_publish(rig_gps_service(rig), &pos, 1000);
+        check_no_gps_time(rig);
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
+}
+
+
+void test_time_holdover_withdraw(void)
+{
+    RIG *rig = new_marked_rig();
+    struct rig_time t;
+
+    fake_mono_ms = 6000;
+    t = get_time(rig);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t.flags == RIG_STREAM_TIME_FLAG_HOLDOVER);
+
+    fake_mono_ms = 601000;
+    check_no_gps_time(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_offset_option(void)
+{
+    RIG *rig = new_marked_rig();
+    struct rig_time t;
+
+    TEST_ASSERT(set_conf(rig, "gps_time_offset_ms", "250") == RIG_OK);
+    t = get_time(rig);
+    TEST_CHECK(t.seconds == 1798808802);
+    TEST_CHECK(t.picoseconds == 430000000000ULL);
+    TEST_CHECK(t.host_offset_us == -2060400);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_wall_clock_step(void)
+{
+    RIG *rig = new_marked_rig();
+    struct rig_time t;
+
+    fake_wall_seconds += 3600;
+    t = get_time(rig);
+    TEST_CHECK(t.seconds == 1798808802);
+    TEST_CHECK(t.host_offset_us == -3602310400LL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_new_source_clears(void)
+{
+    RIG *rig = new_marked_rig();
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", "/nonexistent/other") == RIG_OK);
+    check_host_answer(rig);
+
+    publish_fix(rig);
+    check_gps_answer(rig);
+    TEST_ASSERT(set_conf(rig, "gps_source", "none") == RIG_OK);
+    check_host_answer(rig);
+
+    /* and what a feed still sends gives no time */
+    publish_fix(rig);
+    check_host_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_survives_close(void)
+{
+    RIG *rig = new_rig_with_clocks();
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    publish_fix(rig);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    check_gps_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+
+    /* never opened at all */
+    rig = new_marked_rig();
+    check_gps_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+void test_time_options(void)
+{
+    static const struct
+    {
+        const char *name, *initial, *good, *bad[2];
+    } options[] =
+    {
+        { "gps_time_offset_ms", "0", "-120", { "abc", "5001" } },
+        { "time_source", "auto", "host", { "ntp", NULL } },
+        { "gps_holdover_ms", "5000", "1000", { "999", NULL } },
+        { "gps_withdraw_ms", "600000", "86400000", { "0", NULL } },
+    };
+    RIG *rig = new_rig();
+
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+    {
+        check_conf(rig, options[i].name, options[i].initial);
+        TEST_CHECK_(set_conf(rig, options[i].name, options[i].good) == RIG_OK,
+                    "%s=%s", options[i].name, options[i].good);
+        check_conf(rig, options[i].name, options[i].good);
+
+        for (int k = 0; k < 2 && options[i].bad[k] != NULL; k++)
+        {
+            TEST_CHECK_(set_conf(rig, options[i].name, options[i].bad[k])
+                        == -RIG_EINVAL, "%s=%s is refused", options[i].name,
+                        options[i].bad[k]);
+            check_conf(rig, options[i].name, options[i].good);
+        }
+    }
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+static void *publish_often(void *arg)
+{
+    struct gps_service *svc = rig_gps_service((RIG *) arg);
+
+    for (int i = 0; i < LOOPS; i++)
+    {
+        gps_service_publish(svc, &FIXT, rig_monotonic_ms());
+    }
+
+    return NULL;
+}
+
+
+/* Returns how many answers were not as they have to be. */
+static void *read_often(void *arg)
+{
+    intptr_t wrong = 0;
+
+    for (int i = 0; i < LOOPS; i++)
+    {
+        struct rig_time t;
+
+        wrong += rig_get_time((RIG *) arg, &t) != RIG_OK
+                 || (t.source != RIG_STREAM_TIME_SRC_HOST
+                     && t.source != RIG_STREAM_TIME_SRC_GPS);
+    }
+
+    return (void *) wrong;
+}
+
+
+void test_time_two_threads(void)
+{
+    RIG *rig = new_rig();
+    pthread_t publisher, reader;
+    void *wrong;
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    TEST_ASSERT(pthread_create(&publisher, NULL, publish_often, rig) == 0);
+    TEST_ASSERT(pthread_create(&reader, NULL, read_often, rig) == 0);
+    TEST_ASSERT(pthread_join(publisher, NULL) == 0);
+    TEST_ASSERT(pthread_join(reader, &wrong) == 0);
+    TEST_CHECK_(wrong == NULL, "%d wrong answers", (int)(intptr_t) wrong);
+    TEST_CHECK(get_time(rig).source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+TEST_LIST =
+{
+    { "time_null_args", test_time_null_args },
+    { "time_host_by_default", test_time_host_by_default },
+    { "time_real_clocks", test_time_real_clocks },
+    { "time_from_mark", test_time_from_mark },
+    { "time_from_radio_mark", test_time_from_radio_mark },
+    { "time_read_clock", test_time_read_clock },
+    { "time_gps_only", test_time_gps_only },
+    { "time_host_only", test_time_host_only },
+    { "time_no_mark_without_fix", test_time_no_mark_without_fix },
+    { "time_holdover_withdraw", test_time_holdover_withdraw },
+    { "time_offset_option", test_time_offset_option },
+    { "time_wall_clock_step", test_time_wall_clock_step },
+    { "time_new_source_clears", test_time_new_source_clears },
+    { "time_survives_close", test_time_survives_close },
+    { "time_options", test_time_options },
+    { "time_two_threads", test_time_two_threads },
+    { NULL, NULL }
+};

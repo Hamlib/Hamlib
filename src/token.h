@@ -178,6 +178,14 @@
 #define TOK_GPS_SOURCE  TOKEN_FRONTEND(154)
 /** \brief rig: Age in ms after which a position is marked stale, default 10000 */
 #define TOK_GPS_STALE_MS  TOKEN_FRONTEND(155)
+/** \brief rig: Time in ms added to GPS time, positive for a receiver whose sentences arrive late, default 0 */
+#define TOK_GPS_TIME_OFFSET_MS  TOKEN_FRONTEND(156)
+/** \brief rig: Which time rig_get_time() gives: auto (default), gps or host */
+#define TOK_TIME_SOURCE  TOKEN_FRONTEND(157)
+/** \brief rig: Age in ms of the last time mark after which GPS time is in holdover, default 5000 */
+#define TOK_GPS_HOLDOVER_MS  TOKEN_FRONTEND(158)
+/** \brief rig: Age in ms of the last time mark after which there is no GPS time, default 600000 */
+#define TOK_GPS_WITHDRAW_MS  TOKEN_FRONTEND(159)
 
 /*
  * rotator specific tokens

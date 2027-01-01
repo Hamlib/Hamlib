@@ -63,6 +63,7 @@ static void remove_link(void);
 
 #define RMC_S "$GNRMC,130641.00,A,3352.128,S,15112.558,E,0.05,,010127,,,A*40"
 #define RMC_W "$GPRMC,130641.00,A,4124.400,N,08139.259,W,0.00,,010127,,,A*5C"
+#define RMC_V "$GPRMC,130642.00,V,,,,,,,010127,,,N*7A"
 #define GGA "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"
 #define TPV3 "{\"class\":\"TPV\",\"device\":\"/dev/ttyGPS0\",\"mode\":3,\"time\":\"2027-01-01T13:06:41.000Z\"," \
              "\"lat\":41.406667,\"lon\":-81.654317,\"altMSL\":312.0,\"alt\":278.1,\"speed\":0.051,\"track\":84.4}"
@@ -1252,6 +1253,155 @@ void test_new_pathname_shuts_out_the_running_feed(void)
 }
 
 
+/* 1 as soon as rig_get_time() answers from source with flag set, 0 after ms. */
+static int wait_time(RIG *rig, struct rig_time *t, int source, int flag, int ms)
+{
+    int64_t end = rig_monotonic_ms() + ms;
+
+    do
+    {
+        TEST_ASSERT(rig_get_time(rig, t) == RIG_OK);
+
+        if (t->source == source && (t->flags & flag))
+        {
+            return 1;
+        }
+
+        hl_usleep(20 * 1000);
+    }
+    while (rig_monotonic_ms() < end);
+
+    return 0;
+}
+
+
+/* The time of RMC_W and TPV3, 13:06:41, and up to WAIT_MS more */
+static void check_gps_time(const struct rig_time *t)
+{
+    TEST_CHECK(t->source == RIG_STREAM_TIME_SRC_GPS);
+    TEST_CHECK(t->flags & RIG_STREAM_TIME_FLAG_LOCKED);
+    TEST_CHECK_(t->seconds >= 1798808801 && t->seconds <= 1798808809,
+                "seconds %lld", (long long) t->seconds);
+    TEST_CHECK(t->uncertainty_ms >= 500);
+}
+
+
+void test_time_from_serial_nmea(void)
+{
+    char slave[128];
+    int master = open_pty(slave, sizeof(slave));
+    RIG *rig = new_rig();
+    struct rig_time t = { 0 };
+    int found = 0;
+
+    set_pty_conf(rig, slave);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    for (int ms = 0; ms < WAIT_MS && !found; ms += 200)
+    {
+        send_text(master, RMC_W "\r\n");
+        found = wait_time(rig, &t, RIG_STREAM_TIME_SRC_GPS,
+                          RIG_STREAM_TIME_FLAG_LOCKED, 200);
+    }
+
+    TEST_ASSERT(found);
+    check_gps_time(&t);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(master);
+}
+
+
+void test_time_from_gpsd(void)
+{
+    int port, peer;
+    int listener = listen_local(&port);
+    RIG *rig = rig_with_address("gpsd://127.0.0.1:%d", port);
+    struct rig_time t;
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    peer = accept_feed(listener);
+    send_text(peer, GPSD_VERSION "\n" TPV3 "\n");
+    TEST_ASSERT(wait_time(rig, &t, RIG_STREAM_TIME_SRC_GPS,
+                          RIG_STREAM_TIME_FLAG_LOCKED, WAIT_MS));
+    check_gps_time(&t);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(peer);
+    close(listener);
+}
+
+
+/* A receiver without a fix may tell the time of its own clock. */
+void test_time_not_without_fix(void)
+{
+    int port, peer;
+    int listener = listen_local(&port);
+    RIG *rig = rig_with_address("127.0.0.1:%d", port);
+    struct rig_position pos;
+    struct rig_time t;
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    peer = accept_feed(listener);
+
+    for (int i = 0; i < 10; i++)
+    {
+        send_text(peer, RMC_V "\r\n");
+        hl_usleep(50 * 1000);
+    }
+
+    TEST_ASSERT(rig_get_position(rig, &pos) == RIG_OK);
+
+    for (int ms = 0; ms < WAIT_MS && !(pos.valid & RIG_POSITION_VALID_FIX_TIME);
+            ms += 20)
+    {
+        hl_usleep(20 * 1000);
+        TEST_ASSERT(rig_get_position(rig, &pos) == RIG_OK);
+    }
+
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_FIX_TIME);
+    TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+    TEST_ASSERT(rig_get_time(rig, &t) == RIG_OK);
+    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    TEST_CHECK(t.valid == 0);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(peer);
+    close(listener);
+}
+
+
+void test_time_holdover_when_feed_stops(void)
+{
+    int port, peer;
+    int listener = listen_local(&port);
+    RIG *rig = rig_with_address("127.0.0.1:%d", port);
+    struct rig_time t;
+    int found = 0;
+
+    set_conf(rig, "gps_holdover_ms", "1000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    peer = accept_feed(listener);
+
+    /* again and again: on a busy machine one mark may be 1 s old when read */
+    for (int ms = 0; ms < WAIT_MS && !found; ms += 200)
+    {
+        send_text(peer, RMC_W "\r\n");
+        found = wait_time(rig, &t, RIG_STREAM_TIME_SRC_GPS,
+                          RIG_STREAM_TIME_FLAG_LOCKED, 200);
+    }
+
+    TEST_ASSERT(found);
+    close(peer);
+    TEST_ASSERT(wait_time(rig, &t, RIG_STREAM_TIME_SRC_GPS,
+                          RIG_STREAM_TIME_FLAG_HOLDOVER, WAIT_MS));
+    TEST_CHECK(!(t.flags & RIG_STREAM_TIME_FLAG_LOCKED));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(listener);
+}
+
+
 TEST_LIST =
 {
     { "serial_nmea", test_serial_nmea },
@@ -1277,6 +1427,10 @@ TEST_LIST =
     { "second_start_and_stop_do_nothing", test_second_start_and_stop_do_nothing },
     { "feed_runs_with_skip_init", test_feed_runs_with_skip_init },
     { "new_pathname_shuts_out_the_running_feed", test_new_pathname_shuts_out_the_running_feed },
+    { "time_from_serial_nmea", test_time_from_serial_nmea },
+    { "time_from_gpsd", test_time_from_gpsd },
+    { "time_not_without_fix", test_time_not_without_fix },
+    { "time_holdover_when_feed_stops", test_time_holdover_when_feed_stops },
     { NULL, NULL }
 };
 

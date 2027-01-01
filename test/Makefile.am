@@ -43,6 +43,11 @@ test_gps_time_SOURCES = test_gps_time.c
 check_PROGRAMS += test_gps_clock
 test_gps_clock_SOURCES = test_gps_clock.c
 
+check_PROGRAMS += test_gps_utc
+test_gps_utc_SOURCES = test_gps_utc.c
+test_gps_utc_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_gps_utc_LDADD = $(LDADD) $(PTHREAD_LIBS)
+
 check_PROGRAMS += test_gps_nmea
 test_gps_nmea_SOURCES = test_gps_nmea.c
 

@@ -2394,6 +2394,30 @@ struct rig_position {
     uint64_t _reserved[4];      /*!< ABI headroom; filler zeroes it */
 };
 
+/* rig_time.valid bits */
+#define RIG_TIME_VALID_HOST_OFFSET (1<<0)   /*!< host_offset_us */
+#define RIG_TIME_VALID_AGE         (1<<1)   /*!< age_ms */
+
+/**
+ * \brief UTC now, returned by rig_get_time()
+ *
+ * \c source and \c flags say where the time comes from and whether the GPS is
+ * locked. \c host_offset_us and \c age_ms mean something only when their bit
+ * in \c valid is set; the other fields always do.
+ */
+struct rig_time {
+    uint32_t valid;            /*!< RIG_TIME_VALID_* */
+    uint8_t  source;           /*!< enum rig_stream_time_source */
+    uint8_t  accuracy;         /*!< enum rig_stream_time_accuracy */
+    uint8_t  flags;            /*!< RIG_STREAM_TIME_FLAG_LOCKED, RIG_STREAM_TIME_FLAG_HOLDOVER */
+    int64_t  seconds;          /*!< UTC now, Unix epoch */
+    uint64_t picoseconds;      /*!< 0..999,999,999,999 */
+    uint32_t uncertainty_ms;   /*!< Hamlib's own estimate; 0: not known */
+    uint32_t age_ms;           /*!< since the last GPS time mark */
+    int64_t  host_offset_us;   /*!< GPS time minus the clock of the computer that has the GPS */
+    uint64_t _reserved[4];     /*!< ABI headroom; filler zeroes it */
+};
+
 
 /**
  * Config item for deferred processing
@@ -2807,6 +2831,10 @@ struct rig_caps {
     /* Optional: ask the radio for the position of its GPS. Called only from
      * inside rig_get_position(). */
     int (*get_position)(RIG *rig, struct rig_position *pos);
+
+    /* Optional: ask a server for UTC now. Called only from inside
+     * rig_get_time(). */
+    int (*get_time)(RIG *rig, struct rig_time *t);
 
 //    int (*bandwidth2rig)(RIG  *rig, enum bandwidth_t bandwidth);
 //    enum bandwidth_t (*rig2bandwidth)(RIG  *rig, int rigbandwidth);
@@ -4260,6 +4288,7 @@ extern HAMLIB_EXPORT(int) rig_set_clock(RIG *rig, int year, int month, int day, 
 extern HAMLIB_EXPORT(int) rig_get_clock(RIG *rig, int *year, int *month, int *day, int *hour, int *min, int *sec, double *msec, int *utc_offset);
 
 extern HAMLIB_EXPORT(int) rig_get_position(RIG *rig, struct rig_position *pos);
+extern HAMLIB_EXPORT(int) rig_get_time(RIG *rig, struct rig_time *t);
 
 typedef unsigned long rig_useconds_t;
 extern HAMLIB_EXPORT(int) hl_usleep(rig_useconds_t msec);
