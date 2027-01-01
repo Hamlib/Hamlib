@@ -761,6 +761,51 @@ void test_two_rigs(void)
 }
 
 
+/* Two threads that open and close serial ports at the same time. The library
+ * keeps the settings of all open ports in one list; ThreadSanitizer reports it
+ * when that is not guarded, a normal build only crashes now and then. */
+void test_serial_ports_in_two_threads(void)
+{
+    enum { CYCLES = 150 };
+    char slave[2][128];
+    int master[2];
+    RIG *rig[2];
+    struct gps_feed *feed[2];
+    int descriptors;
+
+    for (int i = 0; i < 2; i++)
+    {
+        master[i] = open_pty(slave[i], sizeof(slave[i]));
+        rig[i] = new_rig();
+        set_pty_conf(rig[i], slave[i]);
+    }
+
+    descriptors = count_descriptors();
+
+    for (int cycle = 0; cycle < CYCLES; cycle++)
+    {
+        feed[0] = start_feed(rig[0]);
+        feed[1] = start_feed(rig[1]);
+        hl_usleep(20 * 1000);   /* they are opening: it takes 50 ms */
+        gps_feed_stop(feed[0]);
+        gps_feed_stop(feed[1]);
+    }
+
+    TEST_CHECK_(count_descriptors() == descriptors, "%d descriptors, %d before",
+                count_descriptors(), descriptors);
+
+    /* and both ports can still be opened */
+    for (int i = 0; i < 2; i++)
+    {
+        feed[i] = start_feed(rig[i]);
+        wait_opens(feed[i], 1);
+        gps_feed_stop(feed[i]);
+        TEST_CHECK(rig_cleanup(rig[i]) == RIG_OK);
+        close(master[i]);
+    }
+}
+
+
 void test_second_start_and_stop_do_nothing(void)
 {
     int port, peer;
@@ -843,6 +888,7 @@ TEST_LIST =
     { "lines_not_set_is_a_failed_open", test_lines_not_set_is_a_failed_open },
     { "reconnect_waits_and_leaks_nothing", test_reconnect_waits_and_leaks_nothing },
     { "two_rigs", test_two_rigs },
+    { "serial_ports_in_two_threads", test_serial_ports_in_two_threads },
     { "second_start_and_stop_do_nothing", test_second_start_and_stop_do_nothing },
     { "feed_runs_with_skip_init", test_feed_runs_with_skip_init },
     { "new_pathname_shuts_out_the_running_feed", test_new_pathname_shuts_out_the_running_feed },
