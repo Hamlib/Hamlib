@@ -655,6 +655,36 @@ static void test_close_and_reopen(void)
 }
 
 
+/* Names only: none of these devices exists, and none is looked for. */
+static void test_cu_tty_pair(void)
+{
+    static const struct
+    {
+        const char *a, *b;
+        int expected;
+    } cases[] =
+    {
+        { "/dev/cu.usbserial-TEST1", "/dev/tty.usbserial-TEST1", 1 },
+        { "/dev/cu.usbserial-TEST1", "/dev/tty.usbserial-TEST2", 0 },
+        { "/dev/cu.usbserial-TEST1", "/dev/tty.usbserial-TEST", 0 },
+        { "/dev/cu.usbserial-TEST1", "/dev/cu.usbserial-TEST2", 0 },
+        { "/dev/cu.", "/dev/tty.", 0 },
+        { "/dev/cuTEST1", "/dev/ttyTEST1", 0 },
+        { "cu.usbserial-TEST1", "tty.usbserial-TEST1", 0 },
+        { "", "", 0 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        TEST_CASE_("%s, %s", cases[i].a, cases[i].b);
+        TEST_CHECK(gps_is_cu_tty_pair(cases[i].a, cases[i].b)
+                   == cases[i].expected);
+        TEST_CHECK(gps_is_cu_tty_pair(cases[i].b, cases[i].a)
+                   == cases[i].expected);
+    }
+}
+
+
 TEST_LIST =
 {
     { "null_args", test_null_args },
@@ -680,5 +710,6 @@ TEST_LIST =
     { "command_two_threads", test_command_two_threads },
     { "command_during_close", test_command_during_close },
     { "close_and_reopen", test_close_and_reopen },
+    { "cu_tty_pair", test_cu_tty_pair },
     { NULL, NULL }
 };

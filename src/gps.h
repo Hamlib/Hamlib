@@ -82,4 +82,10 @@ gps_service_copy_config(struct gps_service *svc, struct gps_config *out);
  * otherwise 0. Does no I/O. */
 HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_has_source(RIG *rig);
 
+/* 1 if one name is /dev/cu.X and the other /dev/tty.X with the same X: macOS
+ * gives each serial port these two nodes, with different device numbers.
+ * Compares the names only. */
+HL_PRIVATE extern HAMLIB_EXPORT(int)
+gps_is_cu_tty_pair(const char *a, const char *b);
+
 #endif /* HAMLIB_GPS_H */

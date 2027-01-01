@@ -113,6 +113,29 @@ void gps_service_destroy(RIG *rig)
 }
 
 
+/* What follows prefix in name, or NULL. */
+static const char *after_prefix(const char *name, const char *prefix)
+{
+    size_t length = strlen(prefix);
+
+    return strncmp(name, prefix, length) == 0 ? name + length : NULL;
+}
+
+
+int HAMLIB_API gps_is_cu_tty_pair(const char *a, const char *b)
+{
+    const char *cu = after_prefix(a, "/dev/cu.");
+    const char *tty = after_prefix(cu != NULL ? b : a, "/dev/tty.");
+
+    if (cu == NULL)
+    {
+        cu = after_prefix(b, "/dev/cu.");
+    }
+
+    return cu != NULL && tty != NULL && cu[0] != '\0' && strcmp(cu, tty) == 0;
+}
+
+
 /* 1 if both names are of the same device. Opens nothing. */
 static int is_same_device(const char *a, const char *b)
 {
@@ -120,8 +143,23 @@ static int is_same_device(const char *a, const char *b)
     return strcasecmp(a, b) == 0;
 #else
     struct stat st_a, st_b;
+    char *real_a, *real_b;
+    int is_pair;
 
     if (strcmp(a, b) == 0)
+    {
+        return 1;
+    }
+
+    /* NULL for a name that does not exist: that one is taken as it is */
+    real_a = realpath(a, NULL);
+    real_b = realpath(b, NULL);
+    is_pair = gps_is_cu_tty_pair(real_a != NULL ? real_a : a,
+                                 real_b != NULL ? real_b : b);
+    free(real_a);
+    free(real_b);
+
+    if (is_pair)
     {
         return 1;
     }
