@@ -287,7 +287,15 @@ void test_line_end_is_ignored(void)
         gps_nmea_init(&n);
         TEST_CHECK(gps_nmea_feed_line(&n, line[i], &pos) == 1);
         TEST_MSG("line end %d", (int) i);
-        TEST_CHECK(memcmp(&pos, &plain, sizeof(pos)) == 0);
+        TEST_CHECK(pos.valid == plain.valid);
+        TEST_CHECK(pos.fix == plain.fix);
+        TEST_CHECK(pos.origin == plain.origin);
+        TEST_CHECK(pos.latitude == plain.latitude);
+        TEST_CHECK(pos.longitude == plain.longitude);
+        TEST_CHECK(pos.speed == plain.speed);
+        TEST_CHECK(pos.course == plain.course);
+        TEST_CHECK(pos.fix_seconds == plain.fix_seconds);
+        TEST_CHECK(pos.fix_millis == plain.fix_millis);
     }
 }
 
@@ -297,9 +305,23 @@ void test_other_sentences(void)
     struct gps_nmea n;
     struct rig_position pos;
 
+    char pgrmc[100];
+
+    sentence(pgrmc, sizeof(pgrmc),
+             "PGRMC,A,218.8,100,6378137.000,298.257223563,0.0,0.0,0.0,A,3,1,1,4,30");
+
     gps_nmea_init(&n);
     TEST_CHECK(gps_nmea_feed_line(&n, "$GPGSV,1,1,00*79", &pos) == 0);
     TEST_CHECK(gps_nmea_feed_line(&n, "$PMTK001,0,3*30", &pos) == 0);
+
+    /* Garmin's PGRMC is not an RMC */
+    TEST_ASSERT(gps_nmea_feed_line(&n, RMC1, &pos) == 1);
+    TEST_CHECK(gps_nmea_feed_line(&n, pgrmc, &pos) == 0);
+    TEST_ASSERT(gps_nmea_feed_line(&n, GGA1, &pos) == 1);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_SPEED);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_COURSE);
+    NEAR(pos.speed, 11.5235, 1e-3);
+    NEAR(pos.course, 84.4, 1e-9);
 }
 
 
@@ -337,6 +359,195 @@ void test_old_fields_not_taken_over(void)
 }
 
 
+/* Feeds one sentence, given without '$' and checksum, to a new parser. */
+static struct rig_position record_of(const char *body)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char line[300];
+
+    memset(&pos, 0, sizeof(pos));
+    gps_nmea_init(&n);
+    TEST_CHECK(gps_nmea_feed_line(&n, sentence(line, sizeof(line), body),
+                                  &pos) == 1);
+    TEST_MSG("%s", body);
+    return pos;
+}
+
+
+#define RMC_ON(date) \
+    "GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4," date ",,"
+
+void test_impossible_date(void)
+{
+    struct rig_position pos;
+
+    pos = record_of(RMC_ON("310227"));
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_FIX_TIME));
+
+    pos = record_of(RMC_ON("290227"));      /* 2027 is no leap year */
+    TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_FIX_TIME));
+
+    pos = record_of(RMC_ON("290228"));
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_FIX_TIME);
+    TEST_CHECK(pos.fix_seconds == 1835395200 + 45319);
+}
+
+
+void test_zda_date_checked(void)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char zda[100];
+
+    gps_nmea_init(&n);
+    sentence(zda, sizeof(zda), "GNZDA,123519,29,02,2028,00,00");
+    TEST_CHECK(gps_nmea_feed_line(&n, zda, &pos) == 0);
+    sentence(zda, sizeof(zda), "GNZDA,123519,31,04,2028,00,00");
+    TEST_CHECK(gps_nmea_feed_line(&n, zda, &pos) == 0);
+
+    /* the impossible day is ignored: the parser keeps the date it had */
+    TEST_ASSERT(gps_nmea_feed_line(&n, GGA1, &pos) == 1);
+    TEST_CHECK(pos.fix_seconds == 1835395200 + 45319);
+}
+
+
+void test_quality_and_mode(void)
+{
+    static const char *const quality[] = { "0", "6", "7", "8", "", "1x", "x" };
+    static const char *const mode[] = { "E", "M", "S", "N" };
+    struct rig_position pos;
+    char body[120];
+    size_t i;
+
+    for (i = 0; i < sizeof(quality) / sizeof(quality[0]); i++)
+    {
+        snprintf(body, sizeof(body),
+                 "GPGGA,123519,4807.038,N,01131.000,E,%s,08,0.9,545.4,M,,M,,",
+                 quality[i]);
+        pos = record_of(body);
+        TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_LATLON));
+        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_TIME_IS_GPS));
+        TEST_MSG("quality '%s'", quality[i]);
+    }
+
+    pos = record_of("GPGGA,123519,4807.038,N,01131.000,E,5,08,0.9,545.4,M,,M,,");
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+
+    for (i = 0; i < sizeof(mode) / sizeof(mode[0]); i++)
+    {
+        snprintf(body, sizeof(body), RMC_ON("230394") ",%s", mode[i]);
+        pos = record_of(body);
+        TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_LATLON));
+        TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_TIME_IS_GPS));
+        TEST_MSG("mode %s", mode[i]);
+    }
+
+    pos = record_of(RMC_ON("230394") ",D");
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    pos = record_of(RMC_ON("230394") ",");  /* empty mode: status decides */
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    pos = record_of(RMC_ON("230394"));      /* no mode field */
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+}
+
+
+static struct rig_position gga_altitude(const char *altitude)
+{
+    char body[120];
+
+    snprintf(body, sizeof(body),
+             "GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,%s,M,,M,,", altitude);
+    return record_of(body);
+}
+
+
+static struct rig_position rmc_motion(const char *knots, const char *course)
+{
+    char body[120];
+
+    snprintf(body, sizeof(body),
+             "GPRMC,123519,A,4807.038,N,01131.000,E,%s,%s,230394,,",
+             knots, course);
+    return record_of(body);
+}
+
+
+void test_value_ranges(void)
+{
+    struct rig_position pos;
+
+    TEST_CHECK(gga_altitude("-1000").valid & RIG_POSITION_VALID_ALTITUDE);
+    TEST_CHECK(gga_altitude("100000").valid & RIG_POSITION_VALID_ALTITUDE);
+    TEST_CHECK(!(gga_altitude("-1000.1").valid & RIG_POSITION_VALID_ALTITUDE));
+    pos = gga_altitude("100000.1");
+    TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_ALTITUDE));
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_SATELLITES);
+
+    pos = rmc_motion("1000", "084.4");
+    TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_SPEED));
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_COURSE);
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_LATLON);
+    TEST_CHECK(!(rmc_motion("-0.1", "084.4").valid
+                 & RIG_POSITION_VALID_SPEED));
+
+    pos = rmc_motion("022.4", "360.1");
+    TEST_CHECK(!(pos.valid & RIG_POSITION_VALID_COURSE));
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_SPEED);
+    TEST_CHECK(!(rmc_motion("022.4", "-1").valid & RIG_POSITION_VALID_COURSE));
+    pos = rmc_motion("022.4", "360");
+    TEST_CHECK(pos.valid & RIG_POSITION_VALID_COURSE);
+    TEST_CHECK(pos.course == 360);
+
+    /* a number of more than 15 characters reads as an empty field */
+    TEST_CHECK(gga_altitude("545.40000000000").valid
+               & RIG_POSITION_VALID_ALTITUDE);
+    TEST_CHECK(!(gga_altitude("545.400000000000").valid
+                 & RIG_POSITION_VALID_ALTITUDE));
+}
+
+
+void test_length_limit(void)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char body[260], line[270];
+
+    gps_nmea_init(&n);
+    memset(body, '0', sizeof(body));
+    memcpy(body, "GPXXX,", 6);
+
+    body[251] = '\0';
+    sentence(line, sizeof(line), body);
+    TEST_CHECK(strlen(line) == 255);
+    TEST_CHECK(gps_nmea_feed_line(&n, line, &pos) == 0);
+
+    body[251] = '0';
+    body[252] = '\0';
+    sentence(line, sizeof(line), body);
+    TEST_CHECK(strlen(line) == 256);
+    TEST_CHECK(gps_nmea_feed_line(&n, line, &pos) == -RIG_EPROTO);
+}
+
+
+void test_gsa_sets_2d(void)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char gsa[100];
+
+    sentence(gsa, sizeof(gsa), "GPGSA,A,2,04,05,,,,,,,,,,,2.5,1.3,2.1");
+    gps_nmea_init(&n);
+    TEST_CHECK(gps_nmea_feed_line(&n, gsa, &pos) == 0);
+    TEST_ASSERT(gps_nmea_feed_line(&n, RMC1, &pos) == 1);
+    TEST_CHECK(pos.fix == RIG_POSITION_FIX_2D);
+}
+
+
 TEST_LIST =
 {
     { "rmc", test_rmc },
@@ -354,5 +565,11 @@ TEST_LIST =
     { "other_sentences", test_other_sentences },
     { "lowercase_hex_checksum", test_lowercase_hex_checksum },
     { "old_fields_not_taken_over", test_old_fields_not_taken_over },
+    { "impossible_date", test_impossible_date },
+    { "zda_date_checked", test_zda_date_checked },
+    { "quality_and_mode", test_quality_and_mode },
+    { "value_ranges", test_value_ranges },
+    { "length_limit", test_length_limit },
+    { "gsa_sets_2d", test_gsa_sets_2d },
     { NULL, NULL }
 };

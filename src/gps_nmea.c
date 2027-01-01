@@ -31,6 +31,7 @@
 
 #define NMEA_MAX_LINE    255        /* more than the standard's 82 */
 #define NMEA_MAX_FIELDS  24
+#define NMEA_MAX_NUMBER  15         /* a longer number reads as empty */
 #define NMEA_KNOT_MPS    0.514444
 #define NMEA_PAIR_MS     2000       /* RMC and GGA this close belong together */
 #define MS_PER_DAY       86400000
@@ -90,6 +91,11 @@ static int parse_number(const char *s, double *value)
     int negative = (*s == '-');
     int digits = 0, point = 0;
 
+    if (strlen(s) > NMEA_MAX_NUMBER)
+    {
+        return 0;
+    }
+
     for (s += negative; *s; s++)
     {
         if (*s == '.' && !point)
@@ -123,7 +129,7 @@ static int parse_time(const char *s)
 {
     int hour, minute, second, millis = 0, scale = 100;
 
-    if (strlen(s) < 6)
+    if (strlen(s) < 6 || strlen(s) > NMEA_MAX_NUMBER)
     {
         return -1;
     }
@@ -170,9 +176,20 @@ static int64_t days_from_civil(int year, int month, int day)
 }
 
 
+static int month_length(int year, int month)
+{
+    static const int length[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+
+    return length[month - 1] + (month == 2 && leap);
+}
+
+
+/* An impossible date is ignored: the date known before is kept. */
 static void set_date(struct gps_nmea *n, int year, int month, int day)
 {
-    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31)
+    if (year < 1970 || month < 1 || month > 12 || day < 1
+            || day > month_length(year, month))
     {
         return;
     }
@@ -329,20 +346,22 @@ static void parse_rmc(struct gps_nmea *n, char *const *field,
     n->rmc.tod_ms = tod_ms;
     n->rmc.valid = 0;
 
-    if (field[2][0] == 'A')
+    /* mode (NMEA 2.3): estimated, manual, simulator and not valid are no fix */
+    if (field[2][0] == 'A' && !(strlen(field[12]) == 1
+                                && strchr("EMSN", field[12][0]) != NULL))
     {
         set_latlon(n, &field[3], pos);
     }
 
     if (pos->fix != RIG_POSITION_FIX_NONE)
     {
-        if (parse_number(field[7], &value))
+        if (parse_number(field[7], &value) && value >= 0 && value < 1000)
         {
             n->rmc.speed = value * NMEA_KNOT_MPS;
             n->rmc.valid |= RIG_POSITION_VALID_SPEED;
         }
 
-        if (parse_number(field[8], &value))
+        if (parse_number(field[8], &value) && value >= 0 && value <= 360)
         {
             n->rmc.course = value;
             n->rmc.valid |= RIG_POSITION_VALID_COURSE;
@@ -372,7 +391,8 @@ static void parse_gga(struct gps_nmea *n, char *const *field,
     n->gga.tod_ms = tod_ms;
     n->gga.valid = 0;
 
-    if (field[6][0] >= '1' && field[6][0] <= '9')
+    /* quality 1 to 5; 6 to 8 are dead reckoning, manual and simulator */
+    if (strlen(field[6]) == 1 && field[6][0] >= '1' && field[6][0] <= '5')
     {
         set_latlon(n, &field[2], pos);
     }
@@ -391,7 +411,7 @@ static void parse_gga(struct gps_nmea *n, char *const *field,
             n->gga.valid |= RIG_POSITION_VALID_HDOP;
         }
 
-        if (parse_number(field[9], &value))
+        if (parse_number(field[9], &value) && value >= -1000 && value <= 100000)
         {
             n->gga.altitude = value;
             n->gga.valid |= RIG_POSITION_VALID_ALTITUDE;
@@ -510,8 +530,9 @@ int gps_nmea_feed_line(struct gps_nmea *n, const char *line,
         field[i] = empty;
     }
 
-    /* two letters of talker, three of sentence type */
-    if (strlen(field[0]) != 5)
+    /* two letters of talker, three of sentence type; 'P' starts a maker's own
+     * sentence, such as Garmin's PGRMC */
+    if (strlen(field[0]) != 5 || field[0][0] == 'P')
     {
         return 0;
     }
