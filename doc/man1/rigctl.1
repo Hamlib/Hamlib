@@ -1612,6 +1612,9 @@ Get
 .IP
 Gets rig clock -- note that some rigs do not handle seconds or milliseconds.
 Format is ISO8601 YYYY-MM-DDTHH:MM:SS.sss+ZZ where +ZZ is either -/+ UTC offset
+.IP
+This is the clock the radio shows; for UTC with its source and quality use
+.BR get_time .
 .
 .TP
 .BR get_position
@@ -1641,6 +1644,48 @@ Without a source for a position the command fails with the error
 \(lqFeature not available\(rq.
 A source without a fix answers with Fix NONE and no coordinates.
 A source with a fix answers with the coordinates.
+.
+.TP
+.BR get_time
+Get
+.RI \(aq UTC \(aq,
+.RI \(aq Source \(aq,
+.RI \(aq Accuracy \(aq
+and five more values.
+.IP
+Gets the time of this moment from the GPS that belongs to the rig, as eight
+lines in this order: UTC (ISO8601 YYYY-MM-DDTHH:MM:SS.sssZ), Source (NONE,
+HOST, GPS, NTP, PTP or RADIO; HOST is the computer's clock), Accuracy
+(UNKNOWN, COARSE, MS, US or 100NS; COARSE is worse than a millisecond),
+Locked (1 or 0), Holdover (1 or 0), Uncertainty (milliseconds, Hamlib's own
+estimate), HostOffset (milliseconds, GPS time minus the clock of the computer
+that has the GPS) and Age (milliseconds since the last GPS time mark).
+An empty value means that it is not known.
+.IP
+Locked 1 means a GPS time mark came within the last
+.BR gps_holdover_ms ;
+Holdover 1 means the time runs on from an older mark.
+.IP
+There are three answers, chosen with the
+.B time_source
+option.
+With auto, the default, the command gives GPS time if there is any and
+otherwise the computer's clock.
+With gps it gives GPS time only, and without any it fails with the error
+\(lqFeature not available\(rq.
+With host it gives the computer's clock.
+.IP
+For a program that speaks to
+.B rigctld
+itself: note your own steady clock when you send the command (t0) and when the
+answer has arrived (t1): the time at t1 is UTC plus (t1 \- t0)/2, and
+(t1 \- t0)/2 is added to Uncertainty.
+.IP
+The date is corrected for a receiver that reports it 1024 weeks back, while
+FixTime of
+.B get_position
+is the receiver's own.
+A leap second is not shown.
 .
 .TP
 .BR chk_vfo

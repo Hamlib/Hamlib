@@ -15,6 +15,10 @@ Version 5.x -- future
           gps_dtr_state, gps_source, gps_stale_ms).
         * GPS: on Windows only the host:port and gpsd:// forms of
           gps_pathname are read for now.
+        * GPS: rig_get_time() and \get_time return UTC with its source,
+          accuracy and lock state, from the GPS beside the rig, without
+          setting the computer's clock (options time_source,
+          gps_time_offset_ms, gps_holdover_ms, gps_withdraw_ms).
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
           and the Field head now uses 10 W on battery as well (it was 6 W
           on battery), so a stored RFPOWER level asks for more power on

@@ -91,6 +91,7 @@ extern int read_history();
 #include "stream.h"
 #include "gps.h"
 #include "gps_text.h"
+#include "gps_time.h"
 #include "kvparse.h"
 
 /* Hash table implementation See:  http://uthash.sourceforge.net/ */
@@ -340,6 +341,7 @@ declare_proto_rig(password);
 declare_proto_rig(set_clock);
 declare_proto_rig(get_clock);
 declare_proto_rig(get_position);
+declare_proto_rig(get_time);
 declare_proto_rig(set_separator);
 declare_proto_rig(get_separator);
 declare_proto_rig(set_lock_mode);
@@ -464,6 +466,7 @@ static struct test_table test_list[] =
     { 0xf9, "get_clock",        ACTION(get_clock),      ARG_NOVFO },
     { 0xf8, "set_clock",        ACTION(set_clock),      ARG_IN | ARG_NOVFO, "local or utc or YYYY-MM-DDTHH:MM:SS.sss+ZZ or YYYY-MM-DDTHH:MM+ZZ" },
     { 0xfa, "get_position",     ACTION(get_position),   ARG_OUT | ARG_NOVFO, "Latitude", "Longitude", "Altitude" },
+    { 0xfb, "get_time",         ACTION(get_time),       ARG_OUT | ARG_NOVFO, "UTC", "Source", "Accuracy" },
     { 0xf1, "halt",             ACTION(halt),           ARG_NOVFO },   /* rigctld only--halt the daemon */
     { 0x8c, "pause",            ACTION(pause),          ARG_IN | ARG_NOVFO | CMD_NO_RIG_LOCK, "Seconds" },
     { 0x98, "password",         ACTION(password),       ARG_IN | ARG_NOVFO | CMD_PREAUTH | CMD_SENSITIVE, "Password" },
@@ -1196,6 +1199,7 @@ static int rigctl_dispatch_ready(RIG *rig, const struct test_table *cmd_entry,
             && cmd_entry->cmd != 0xa5
             && cmd_entry->cmd != 0xf2
             && cmd_entry->cmd != 0xfa
+            && cmd_entry->cmd != 0xfb
             && rig->caps->rig_model != RIG_MODEL_POWERSDR)
     {
         rig_debug(RIG_DEBUG_WARN,
@@ -5590,6 +5594,7 @@ declare_proto_rig(dump_state)
         fprintf(fout, "has_set_conf=%d\n", rig->caps->set_conf != NULL);
         fprintf(fout, "has_get_conf=%d\n", rig->caps->get_conf != NULL);
         fprintf(fout, "has_get_position=%d\n", gps_service_has_source(rig));
+        fprintf(fout, "has_get_time=%d\n", gps_service_has_source(rig));
 #if 0
         fprintf(fout, "has_set_parm=%d\n", rig->caps->set_parm != NULL);
         fprintf(fout, "has_get_parm=%d\n", rig->caps->get_parm != NULL);
@@ -7017,6 +7022,62 @@ declare_proto_rig(get_position)
     print_position_line(fout, labelled, "Stale",
                         pos.flags & RIG_POSITION_FLAG_STALE ? "1" : "0",
                         resp_sep);
+
+    RETURNFUNC2(RIG_OK);
+}
+
+/* '0xfb' */
+declare_proto_rig(get_time)
+{
+    struct rig_time t;
+    char utc[32];
+    char uncertainty[16] = "";
+    char age[16] = "";
+    int labelled = (interactive && prompt)
+                   || (interactive && !prompt && ext_resp);
+    int retval;
+
+    ENTERFUNC2;
+
+    memset(&t, 0, sizeof(t));
+    retval = rig_get_time(rig, &t);
+
+    if (retval != RIG_OK)
+    {
+        RETURNFUNC2(retval);
+    }
+
+    /* leaves utc empty for a time it cannot write */
+    gps_time_format(t.seconds, (uint32_t)(t.picoseconds / 1000000000), utc,
+                    sizeof(utc));
+
+    if (t.uncertainty_ms != 0)
+    {
+        snprintf(uncertainty, sizeof(uncertainty), "%u",
+                 (unsigned) t.uncertainty_ms);
+    }
+
+    if (t.valid & RIG_TIME_VALID_AGE)
+    {
+        snprintf(age, sizeof(age), "%u", (unsigned) t.age_ms);
+    }
+
+    print_position_line(fout, labelled, "UTC", utc, resp_sep);
+    print_position_line(fout, labelled, "Source",
+                        gps_time_source_str(t.source), resp_sep);
+    print_position_line(fout, labelled, "Accuracy",
+                        gps_time_accuracy_str(t.accuracy), resp_sep);
+    print_position_line(fout, labelled, "Locked",
+                        t.flags & RIG_STREAM_TIME_FLAG_LOCKED ? "1" : "0",
+                        resp_sep);
+    print_position_line(fout, labelled, "Holdover",
+                        t.flags & RIG_STREAM_TIME_FLAG_HOLDOVER ? "1" : "0",
+                        resp_sep);
+    print_position_line(fout, labelled, "Uncertainty", uncertainty, resp_sep);
+    print_position_number(fout, labelled, "HostOffset",
+                          t.valid & RIG_TIME_VALID_HOST_OFFSET, "%.3f",
+                          t.host_offset_us / 1000.0, resp_sep);
+    print_position_line(fout, labelled, "Age", age, resp_sep);
 
     RETURNFUNC2(RIG_OK);
 }

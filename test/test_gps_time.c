@@ -24,6 +24,7 @@
 #include "acutest.h"
 
 #include <stdint.h>
+#include <string.h>
 
 #include "gps_time.h"
 
@@ -139,11 +140,70 @@ static void test_bad_text(void)
 }
 
 
+static void test_format(void)
+{
+    static const struct
+    {
+        int64_t seconds;
+        uint32_t millis;
+        const char *expected;
+    } cases[] =
+    {
+        { 1798808802, 180, "2027-01-01T13:06:42.180Z" },
+        { 0, 0, "1970-01-01T00:00:00.000Z" },
+        { 951782399, 999, "2000-02-28T23:59:59.999Z" },
+        { 951782400, 0, "2000-02-29T00:00:00.000Z" },
+        { 253402300799, 0, "9999-12-31T23:59:59.000Z" },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        char text[25] = "not written";
+        int64_t seconds = -1;
+        uint32_t millis = 5000;
+
+        TEST_CHECK(gps_time_format(cases[i].seconds, cases[i].millis, text,
+                                   sizeof(text)) == 1);
+        TEST_CHECK_(strcmp(text, cases[i].expected) == 0,
+                    "expected '%s', got '%s'", cases[i].expected, text);
+        TEST_CHECK(gps_time_parse(text, &seconds, &millis));
+        TEST_CHECK_(seconds == cases[i].seconds && millis == cases[i].millis,
+                    "%s: %lld.%03u", text, (long long) seconds,
+                    (unsigned) millis);
+    }
+}
+
+
+static void test_format_refuses(void)
+{
+    static const struct
+    {
+        int64_t seconds;
+        uint32_t millis;
+        size_t size;
+    } cases[] =
+    {
+        { -1, 0, 25 }, { 253402300800, 0, 25 }, { 0, 1000, 25 }, { 0, 0, 24 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        char text[25] = "not written";
+
+        TEST_CHECK_(gps_time_format(cases[i].seconds, cases[i].millis, text,
+                                    cases[i].size) == 0, "case %d", (int) i);
+        TEST_CHECK(text[0] == '\0');
+    }
+}
+
+
 TEST_LIST =
 {
     { "date_to_seconds", test_date_to_seconds },
     { "impossible_dates", test_impossible_dates },
     { "text", test_text },
     { "bad_text", test_bad_text },
+    { "format", test_format },
+    { "format_refuses", test_format_refuses },
     { NULL, NULL }
 };

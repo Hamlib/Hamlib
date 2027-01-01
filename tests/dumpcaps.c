@@ -1234,6 +1234,8 @@ int dumpcaps(RIG *rig, FILE *fout)
     fprintf(fout, "Can get Info:\t%c\n", caps->get_info != NULL ? 'Y' : 'N');
     fprintf(fout, "Can get Position:\t%c\n",
             caps->get_position != NULL ? 'Y' : 'N');
+    fprintf(fout, "Can get Time:\t%c\n",
+            caps->get_time != NULL || caps->get_position != NULL ? 'Y' : 'N');
     fprintf(fout, "Can get power2mW:\t%c\n", caps->power2mW != NULL ? 'Y' : 'N');
     fprintf(fout, "Can get mW2power:\t%c\n", caps->mW2power != NULL ? 'Y' : 'N');
 

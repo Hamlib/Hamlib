@@ -27,6 +27,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* Seconds since 1970 of a UTC date and time of the years 1970 to 9999. A leap
  * second (60) counts as 59. Returns 1, or 0 for a date or time that does not
@@ -142,6 +143,46 @@ static inline int gps_time_parse(const char *s, int64_t *seconds,
     }
 
     *millis = fraction;
+    return 1;
+}
+
+
+/* Writes YYYY-MM-DDTHH:MM:SS.mmmZ (24 characters) for seconds since 1970.
+ * Returns 1, or 0 and an empty text for a time outside the years 1970 to 9999,
+ * more than 999 milliseconds or a size below 25. */
+static inline int gps_time_format(int64_t seconds, uint32_t millis, char *text,
+                                  size_t size)
+{
+    int days, era_day, era_year, year, month, day, second_of_day;
+
+    if (size > 0)
+    {
+        text[0] = '\0';
+    }
+
+    if (seconds < 0 || seconds > INT64_C(253402300799) || millis > 999
+            || size < 25)
+    {
+        return 0;
+    }
+
+    second_of_day = (int)(seconds % 86400);
+
+    /* Years that begin on 1 March have their leap day at the end. 719468 days
+     * from 0000-03-01 to 1970-01-01, 146097 days in 400 years. */
+    days = (int)(seconds / 86400) + 719468;
+    era_day = days % 146097;
+    era_year = (era_day - era_day / 1460 + era_day / 36524 - era_day / 146096)
+               / 365;
+    day = era_day - (era_year * 365 + era_year / 4 - era_year / 100);
+    month = (5 * day + 2) / 153;                /* 0 is March */
+    day = day - (153 * month + 2) / 5 + 1;
+    year = days / 146097 * 400 + era_year + (month >= 10);
+    month = month < 10 ? month + 3 : month - 9;
+
+    snprintf(text, size, "%04d-%02d-%02dT%02d:%02d:%02d.%03uZ", year, month,
+             day, second_of_day / 3600, second_of_day / 60 % 60,
+             second_of_day % 60, (unsigned) millis);
     return 1;
 }
 

@@ -8734,6 +8734,279 @@ static void test_gps_text_roundtrip(void)
 }
 
 
+/* --- get_time ------------------------------------------------------------ */
+
+static int64_t time_test_mono_ms;
+
+
+static int64_t time_test_mono(void)
+{
+    return time_test_mono_ms;
+}
+
+
+/* 2027-01-01T13:06:44.4904Z */
+static void time_test_wall(int64_t *seconds, uint64_t *picoseconds)
+{
+    *seconds = 1798808804;
+    *picoseconds = 490400000000ULL;
+}
+
+
+static void set_test_clocks(RIG *rig)
+{
+    static const struct gps_clocks clocks = { time_test_mono, time_test_wall };
+
+    time_test_mono_ms = 1000;
+    gps_service_set_clocks(rig_gps_service(rig), &clocks);
+}
+
+
+/* A rig with the test's clocks and no GPS */
+static RIG *time_rig_setup(void)
+{
+    RIG *rig = test_rig_setup();
+
+    TEST_ASSERT(rig != NULL);
+    set_test_clocks(rig);
+    return rig;
+}
+
+
+/* A rig with a GPS fix of 13:06:41 received at steady time 1000, now 2180 */
+static RIG *marked_rig_setup(void)
+{
+    struct rig_position pos = test_position;
+    RIG *rig = position_rig_setup();
+
+    set_test_clocks(rig);
+    pos.valid |= RIG_POSITION_VALID_TIME_IS_GPS;
+    gps_service_publish(rig_gps_service(rig), &pos, 1000);
+    time_test_mono_ms = 2180;
+    return rig;
+}
+
+
+static void test_cmd_get_time_host(void)
+{
+    static const char expected[] =
+        "\nUTC: 2027-01-01T13:06:44.490Z\nSource: HOST\nAccuracy: UNKNOWN\n"
+        "Locked: 0\nHoldover: 0\nUncertainty: \nHostOffset: \nAge: \nRPRT 0\n";
+    RIG *rig = time_rig_setup();
+    char output[1024];
+
+    TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(strstr(output, expected) != NULL);
+    /* header, eight values, RPRT */
+    TEST_CHECK(count_substr(output, "\n") == 10);
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_gps(void)
+{
+    static const char expected[] =
+        "\nUTC: 2027-01-01T13:06:42.180Z\nSource: GPS\nAccuracy: COARSE\n"
+        "Locked: 1\nHoldover: 0\nUncertainty: 500\nHostOffset: -2310.400\n"
+        "Age: 1180\nRPRT 0\n";
+    RIG *rig = marked_rig_setup();
+    char output[1024];
+
+    TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(strstr(output, expected) != NULL);
+    TEST_CHECK(count_substr(output, "\n") == 10);
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_holdover(void)
+{
+    RIG *rig = marked_rig_setup();
+    char output[1024];
+
+    time_test_mono_ms = 6000;
+    TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Locked: 0"));
+    TEST_CHECK(has_line(output, "Holdover: 1"));
+    TEST_CHECK(has_line(output, "Source: GPS"));
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_gps_only(void)
+{
+    RIG *rig = time_rig_setup();
+    char output[1024];
+
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "time_source"),
+                             "gps") == RIG_OK);
+    TEST_CHECK(run_cmd(rig, "+\\get_time", output,
+                       sizeof(output)) == -RIG_ENAVAIL);
+    TEST_CHECK(has_line(output, "RPRT -11"));
+    TEST_CHECK(strstr(output, "UTC") == NULL);
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_plain(void)
+{
+    RIG *rig = marked_rig_setup();
+    char output[1024];
+
+    TEST_CHECK(run_cmd(rig, "\\get_time", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(strcmp(output, "2027-01-01T13:06:42.180Z\nGPS\nCOARSE\n1\n0\n"
+                      "500\n-2310.400\n1180\n") == 0);
+    TEST_MSG("output: '%s'", output);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_comma_locale(void)
+{
+    static const char *const comma_locales[] =
+    {
+        "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+        "German_Germany.1252", "French_France.1252"
+    };
+    RIG *rig = marked_rig_setup();
+    const char *current = setlocale(LC_NUMERIC, NULL);
+    char saved[128];
+    char output[1024];
+    int found = 0;
+
+    snprintf(saved, sizeof(saved), "%s", current ? current : "C");
+
+    for (size_t i = 0;
+            !found && i < sizeof(comma_locales) / sizeof(comma_locales[0]); i++)
+    {
+        found = setlocale(LC_NUMERIC, comma_locales[i]) != NULL
+                && strcmp(localeconv()->decimal_point, ",") == 0;
+    }
+
+    if (!found)
+    {
+        printf("skipped: no decimal-comma locale on this machine\n");
+    }
+    else
+    {
+        TEST_CHECK(run_cmd(rig, "+\\get_time", output,
+                           sizeof(output)) == RIG_OK);
+        TEST_CHECK(has_line(output, "HostOffset: -2310.400"));
+        TEST_MSG("output: '%s'", output);
+    }
+
+    setlocale(LC_NUMERIC, saved);
+    test_rig_teardown(rig);
+}
+
+
+static void test_cmd_get_time_powered_off(void)
+{
+    RIG *rig = marked_rig_setup();
+    char output[1024];
+
+    rig_powerstat = RIG_POWER_OFF;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_OFF;
+    TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "UTC: 2027-01-01T13:06:42.180Z"));
+    TEST_MSG("output: '%s'", output);
+    rig_powerstat = RIG_POWER_ON;
+    HAMLIB_STATE(rig)->powerstat = RIG_POWER_ON;
+    test_rig_teardown(rig);
+}
+
+
+static void test_dump_state_has_get_time(void)
+{
+    static char output[65536];
+    RIG *rig = test_rig_setup();
+
+    TEST_ASSERT(rig != NULL);
+    /* The key=value part is written only to a client that asked for chk_vfo */
+    TEST_CHECK(run_cmd(rig, "\\chk_vfo", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(strstr(output,
+                      "\nhas_get_position=0\nhas_get_time=0\n") != NULL);
+    test_rig_teardown(rig);
+
+    rig = position_rig_setup();
+    TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(strstr(output,
+                      "\nhas_get_position=1\nhas_get_time=1\n") != NULL);
+    test_rig_teardown(rig);
+}
+
+
+/* Commands of a model; the tests only look whether they are there. */
+static int no_position(RIG *rig, struct rig_position *pos)
+{
+    (void) rig;
+    (void) pos;
+    return -RIG_ENAVAIL;
+}
+
+
+static int no_time(RIG *rig, struct rig_time *t)
+{
+    (void) rig;
+    (void) t;
+    return -RIG_ENAVAIL;
+}
+
+
+static void test_cmd_dump_caps_can_get_time(void)
+{
+    static char output[65536];
+    RIG *rig = test_rig_setup();
+    struct rig_caps caps;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Can get Time:\tN"));
+
+    caps = *rig->caps;
+    caps.get_position = no_position;
+    rig->caps = &caps;
+    TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Can get Time:\tY"));
+
+    caps.get_position = NULL;
+    caps.get_time = no_time;
+    TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(has_line(output, "Can get Time:\tY"));
+    test_rig_teardown(rig);
+}
+
+
+static void test_gps_time_text_roundtrip(void)
+{
+    for (int source = RIG_STREAM_TIME_SRC_NONE;
+            source <= RIG_STREAM_TIME_SRC_RADIO; source++)
+    {
+        TEST_CHECK(gps_time_source_parse(gps_time_source_str(source))
+                   == source);
+    }
+
+    for (int accuracy = RIG_STREAM_TIME_ACC_UNKNOWN;
+            accuracy <= RIG_STREAM_TIME_ACC_100NS; accuracy++)
+    {
+        TEST_CHECK(gps_time_accuracy_parse(gps_time_accuracy_str(accuracy))
+                   == accuracy);
+    }
+
+    TEST_CHECK(strcmp(gps_time_source_str(99), "NONE") == 0);
+    TEST_CHECK(strcmp(gps_time_accuracy_str(99), "UNKNOWN") == 0);
+    TEST_CHECK(gps_time_source_parse("") == -1);
+    TEST_CHECK(gps_time_source_parse("gps") == -1);
+    TEST_CHECK(gps_time_accuracy_parse("") == -1);
+    TEST_CHECK(gps_time_accuracy_parse("gps") == -1);
+}
+
+
 /* --- Test list --- */
 
 TEST_LIST =
@@ -8748,6 +9021,16 @@ TEST_LIST =
     { "cmd_get_position_powered_off",  test_cmd_get_position_powered_off },
     { "dump_state_has_get_position",   test_dump_state_has_get_position },
     { "gps_text_roundtrip",            test_gps_text_roundtrip },
+    { "cmd_get_time_host",             test_cmd_get_time_host },
+    { "cmd_get_time_gps",              test_cmd_get_time_gps },
+    { "cmd_get_time_holdover",         test_cmd_get_time_holdover },
+    { "cmd_get_time_gps_only",         test_cmd_get_time_gps_only },
+    { "cmd_get_time_plain",            test_cmd_get_time_plain },
+    { "cmd_get_time_comma_locale",     test_cmd_get_time_comma_locale },
+    { "cmd_get_time_powered_off",      test_cmd_get_time_powered_off },
+    { "dump_state_has_get_time",       test_dump_state_has_get_time },
+    { "cmd_dump_caps_can_get_time",    test_cmd_dump_caps_can_get_time },
+    { "gps_time_text_roundtrip",       test_gps_time_text_roundtrip },
     { "cmd_dump_caps_streaming",  test_cmd_dump_caps_streaming },
     /* stream_caps — exact output verification */
     { "cmd_stream_caps_line_count",         test_cmd_stream_caps_line_count },
