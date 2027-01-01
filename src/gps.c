@@ -28,8 +28,10 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "hamlib/rig.h"
+#include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "gps.h"
 #include "gps_feed.h"
@@ -106,6 +108,58 @@ void gps_service_destroy(RIG *rig)
 }
 
 
+/* 1 if both names are of the same device. Opens nothing. */
+static int is_same_device(const char *a, const char *b)
+{
+#ifdef _WIN32
+    return strcasecmp(a, b) == 0;
+#else
+    struct stat st_a, st_b;
+
+    if (strcmp(a, b) == 0)
+    {
+        return 1;
+    }
+
+    /* a symbolic link or another node of the device */
+    return stat(a, &st_a) == 0 && stat(b, &st_b) == 0
+           && S_ISCHR(st_a.st_mode) && S_ISCHR(st_b.st_mode)
+           && st_a.st_rdev == st_b.st_rdev;
+#endif
+}
+
+
+/* 1 if a GPS at pathname would be read from a port that the radio is
+ * controlled or keyed through: opening that raises RTS and DTR, which may key
+ * the radio, and the feed would take the radio's answers. */
+static int is_radio_port(RIG *rig, const char *pathname)
+{
+    const hamlib_port_t *const ports[] =
+    {
+        RIGPORT(rig), PTTPORT(rig), DCDPORT(rig)
+    };
+    struct gps_feed_address address;
+
+    gps_feed_parse_pathname(pathname, &address);
+
+    if (address.kind != GPS_FEED_SERIAL)
+    {
+        return 0;
+    }
+
+    for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++)
+    {
+        if (ports[i]->pathname[0] != '\0'
+                && is_same_device(pathname, ports[i]->pathname))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 int gps_service_start(RIG *rig)
 {
     struct gps_service *svc = rig_gps_service(rig);
@@ -119,17 +173,25 @@ int gps_service_start(RIG *rig)
              && (config.source == GPS_SOURCE_AUTO
                  || config.source == GPS_SOURCE_FEED);
 
-    if (wanted)
-    {
-        strcpy(svc->feed_pathname, config.pathname);
-    }
-
     pthread_mutex_unlock(&svc->mutex);
 
     if (!wanted)
     {
         return RIG_OK;
     }
+
+    if (is_radio_port(rig, config.pathname))
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: the GPS at %s is not read: the radio is "
+                  "controlled or keyed through this port\n", __func__,
+                  config.pathname);
+        return RIG_OK;
+    }
+
+    pthread_mutex_lock(&svc->mutex);
+    SNPRINTF(svc->feed_pathname, sizeof(svc->feed_pathname), "%s",
+             config.pathname);
+    pthread_mutex_unlock(&svc->mutex);
 
     feed = gps_feed_start(svc, &config);
 

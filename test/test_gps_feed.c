@@ -22,6 +22,12 @@
 /* Tests of the thread that reads a GPS feed. The only devices opened are */
 /* pseudo-terminals made here and sockets on 127.0.0.1 with a free port. */
 
+#ifndef _WIN32
+static void remove_link(void);
+/* After every test, also one that a failed assertion ends. */
+#define TEST_FINI remove_link();
+#endif
+
 #include "acutest.h"
 #include "test_debug.h"
 
@@ -40,6 +46,7 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "gps.h"
@@ -79,6 +86,36 @@ static int open_pty(char *slave_path, size_t size)
     TEST_ASSERT(fcntl(master, F_SETFL, O_NONBLOCK) == 0);
     snprintf(slave_path, size, "%s", ptsname(master));
     return master;
+}
+
+
+/* A symbolic link in a directory of its own, in $TMPDIR or /tmp. */
+static char link_dir[256];
+static char link_path[300];
+
+
+static void make_link(const char *target)
+{
+    const char *tmp = getenv("TMPDIR");
+    char dir[sizeof(link_dir)];
+
+    snprintf(dir, sizeof(dir), "%s/hamlib-gps-XXXXXX",
+             tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
+    TEST_ASSERT_(mkdtemp(dir) != NULL, "%s: %s", dir, strerror(errno));
+    strcpy(link_dir, dir);
+    snprintf(link_path, sizeof(link_path), "%s/gps", dir);
+    TEST_ASSERT(symlink(target, link_path) == 0);
+}
+
+
+static void remove_link(void)
+{
+    if (link_dir[0] != '\0')
+    {
+        unlink(link_path);
+        rmdir(link_dir);
+        link_dir[0] = '\0';
+    }
 }
 
 
@@ -912,12 +949,14 @@ void test_peer_resets_at_once(void)
     int listener = listen_local(&port);
     RIG *rig = rig_with_address("gpsd://127.0.0.1:%d", port);
     struct resetting_peer peer = { listener, 0 };
+    enum rig_debug_level_e level;
     pthread_t thread;
     int64_t end;
     int rounds = 0;
 
     TEST_ASSERT(pthread_create(&thread, NULL, reset_connections, &peer) == 0);
     signal(SIGPIPE, SIG_DFL);
+    rig_get_debug(&level);
     rig_set_debug(RIG_DEBUG_ERR);       /* hundreds of lost connections */
     end = rig_monotonic_ms() + MAX_MS;
 
@@ -939,8 +978,72 @@ void test_peer_resets_at_once(void)
     TEST_CHECK(rounds > 0);
     __atomic_store_n(&peer.stop, 1, __ATOMIC_RELEASE);
     pthread_join(thread, NULL);
+    rig_set_debug(level);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(listener);
+}
+
+
+/* The GPS may not be read from a port that the radio is controlled or keyed
+ * through, whatever name it is given: opening it raises RTS and DTR, and the
+ * feed would take the radio's answers. */
+static void check_radio_port_refused(const char *option, const char *port,
+                                     const char *gps, int master,
+                                     const char *slave)
+{
+    struct message_counts counts = { 0, 0, 0 };
+    enum rig_debug_level_e level;
+    struct rig_position pos;
+    RIG *rig = new_rig();
+    int fd = open(slave, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+
+    TEST_CASE_("%s, %s", option, strcmp(port, gps) == 0 ? "same name"
+               : "symbolic link");
+    TEST_ASSERT(fd >= 0);
+    tcflush(fd, TCIFLUSH);              /* what the case before this left */
+    set_conf(rig, option, port);        /* the dummy rig opens no port */
+    set_pty_conf(rig, gps);
+
+    rig_get_debug(&level);
+    rig_set_debug_callback(count_messages, &counts);
+    rig_set_debug(RIG_DEBUG_WARN);
+    TEST_CHECK(rig_open(rig) == RIG_OK);
+    send_if_room(master, RMC_W "\r\n");
+    hl_usleep(400 * 1000);
+
+    TEST_CHECK(rig_get_position(rig, &pos) == RIG_OK);
+    TEST_CHECK(pos.fix == RIG_POSITION_FIX_NONE);
+    TEST_CHECK(pos.valid == 0);
+    /* nobody has read the sentence */
+    TEST_CHECK(readable_within(fd, WAIT_MS));
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    rig_set_debug(level);
+    rig_set_debug_callback(NULL, NULL);
+    TEST_CHECK_(counts.warnings == 1, "%d warnings", counts.warnings);
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    close(fd);
+}
+
+
+void test_radio_port_is_refused(void)
+{
+    static const char *const options[] =
+    {
+        "rig_pathname", "ptt_pathname", "dcd_pathname"
+    };
+    char slave[128];
+    int master = open_pty(slave, sizeof(slave));
+
+    make_link(slave);
+
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+    {
+        check_radio_port_refused(options[i], slave, slave, master, slave);
+        check_radio_port_refused(options[i], slave, link_path, master, slave);
+    }
+
+    close(master);
 }
 
 
@@ -948,8 +1051,7 @@ void test_peer_resets_at_once(void)
  * same name. */
 void test_serial_device_goes_and_returns(void)
 {
-    char dir[] = "/tmp/hamlib-gps-XXXXXX";
-    char link[64], slave[2][128];
+    char slave[2][128];
     int descriptors = count_descriptors();
     int master[2];
     RIG *rig = new_rig();
@@ -957,18 +1059,16 @@ void test_serial_device_goes_and_returns(void)
 
     master[0] = open_pty(slave[0], sizeof(slave[0]));
     master[1] = open_pty(slave[1], sizeof(slave[1]));
-    TEST_ASSERT(mkdtemp(dir) != NULL);
-    snprintf(link, sizeof(link), "%s/gps", dir);
-    TEST_ASSERT(symlink(slave[0], link) == 0);
+    make_link(slave[0]);
 
-    set_pty_conf(rig, link);
+    set_pty_conf(rig, link_path);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
     TEST_CHECK(send_until_fix(rig, master[0], RMC_S "\r\n", &pos));
     TEST_CHECK(IS_NEAR(pos.latitude, LAT_S));
 
     close(master[0]);
-    TEST_CHECK(unlink(link) == 0);
-    TEST_CHECK(symlink(slave[1], link) == 0);
+    TEST_CHECK(unlink(link_path) == 0);
+    TEST_CHECK(symlink(slave[1], link_path) == 0);
 
     for (int ms = 0; ms < WAIT_MS && !IS_NEAR(pos.latitude, LAT_W); ms += 100)
     {
@@ -983,8 +1083,6 @@ void test_serial_device_goes_and_returns(void)
     TEST_CHECK(rig_close(rig) == RIG_OK);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
     close(master[1]);
-    TEST_CHECK(unlink(link) == 0);
-    TEST_CHECK(rmdir(dir) == 0);
     TEST_CHECK_(count_descriptors() == descriptors, "%d descriptors, %d before",
                 count_descriptors(), descriptors);
 }
@@ -1150,6 +1248,7 @@ TEST_LIST =
     { "reconnect_waits_and_leaks_nothing", test_reconnect_waits_and_leaks_nothing },
     { "peer_resets_at_once", test_peer_resets_at_once },
     { "serial_device_goes_and_returns", test_serial_device_goes_and_returns },
+    { "radio_port_is_refused", test_radio_port_is_refused },
     { "two_rigs", test_two_rigs },
     { "serial_ports_in_two_threads", test_serial_ports_in_two_threads },
     { "second_start_and_stop_do_nothing", test_second_start_and_stop_do_nothing },
