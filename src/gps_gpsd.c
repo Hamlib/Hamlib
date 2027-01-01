@@ -25,6 +25,7 @@
 #include "hamlib/config.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hamlib/rig.h"
@@ -36,6 +37,7 @@
 #define GPSD_LINE_SIZE       16384  /* a SKY line can run to many kilobytes */
 #define GPSD_MAX_FRACTION    18     /* more digits than a double holds */
 #define GPSD_MAX_EXP_DIGITS  4
+#define GPSD_MAX_DEPTH       8      /* cJSON calls itself for each level */
 
 
 /* The number called name, if it is a number from min to max. */
@@ -295,11 +297,12 @@ static int append_number(char *out, size_t size, size_t *used, const char *s,
 
 /* cJSON reads numbers with strtod, which under some locales wants a comma for
  * the decimal point. Copies line to out with no decimal point left in any
- * number; strings are left alone. Returns 0 when it does not fit. */
-static int remove_decimal_points(const char *line, char *out, size_t size)
+ * number; strings are left alone. Returns 0 when it does not fit or objects
+ * and arrays are nested too deep. */
+static int prepare_line(const char *line, char *out, size_t size)
 {
     size_t used = 0, length;
-    int in_string = 0;
+    int in_string = 0, depth = 0;
 
     for (; *line; line += length)
     {
@@ -336,6 +339,17 @@ static int remove_decimal_points(const char *line, char *out, size_t size)
             /* ".5" is not a number: it stays, for cJSON to refuse */
             length = strspn(line, "0123456789+-.eE");
         }
+        else if (*line == '{' || *line == '[')
+        {
+            if (++depth > GPSD_MAX_DEPTH)
+            {
+                return 0;
+            }
+        }
+        else if (*line == '}' || *line == ']')
+        {
+            depth--;
+        }
 
         if (!append(out, size, &used, line, length))
         {
@@ -357,18 +371,25 @@ void gps_gpsd_init(struct gps_gpsd *g)
 int gps_gpsd_feed_line(struct gps_gpsd *g, const char *line,
                        struct rig_position *out)
 {
-    char text[GPSD_LINE_SIZE];
+    char *text = malloc(GPSD_LINE_SIZE);    /* much for a thread's stack */
     cJSON *root;
     const cJSON *class;
     int result = 0;
 
-    if (!remove_decimal_points(line, text, sizeof(text)))
+    if (text == NULL)
     {
+        return -RIG_ENOMEM;
+    }
+
+    if (!prepare_line(line, text, GPSD_LINE_SIZE))
+    {
+        free(text);
         return -RIG_EPROTO;
     }
 
     /* the last argument refuses anything but blanks after the object */
     root = cJSON_ParseWithOpts(text, NULL, 1);
+    free(text);
     class = cJSON_GetObjectItemCaseSensitive(root, "class");
 
     if (!cJSON_IsObject(root) || !cJSON_IsString(class))

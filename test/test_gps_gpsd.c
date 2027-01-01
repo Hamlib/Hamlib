@@ -434,6 +434,22 @@ void test_numbers_refused(void)
 }
 
 
+/* gpsd nests three deep; the JSON parser calls itself for each level. */
+void test_nesting_limit(void)
+{
+    struct rig_position pos;
+
+    TEST_CHECK(parse_one("{\"class\":\"SKY\",\"x\":[[[{\"y\":[[[1]]]}]]]}",
+                         &pos) == 0);
+    TEST_CHECK(parse_one("{\"class\":\"SKY\",\"x\":[[[{\"y\":[[[[1]]]]}]]]}",
+                         &pos) == -RIG_EPROTO);
+
+    /* neighbours and brackets in strings do not add up */
+    TEST_CHECK(parse_one("{\"class\":\"SKY\",\"x\":[[],[],[],[],[],[],[],[],[]],"
+                         "\"y\":\"[[[[{{{{[[[[\"}", &pos) == 0);
+}
+
+
 void test_many_fractions(void)
 {
     char line[256];
@@ -471,6 +487,7 @@ TEST_LIST =
     { "number_forms", test_number_forms },
     { "strings_untouched", test_strings_untouched },
     { "numbers_refused", test_numbers_refused },
+    { "nesting_limit", test_nesting_limit },
     { "many_fractions", test_many_fractions },
     { NULL, NULL }
 };

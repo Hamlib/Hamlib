@@ -448,6 +448,14 @@ void test_parse_pathname(void)
     check_parse("gpsd://pi:65536", GPS_FEED_GPSD, "pi", "");
     check_parse("gpsd://[::1]7", GPS_FEED_GPSD, "::1", "");
 
+    /* one slash at the end, as in a URL */
+    check_parse("gpsd://pi/", GPS_FEED_GPSD, "pi", "2947");
+    check_parse("gpsd://pi:7/", GPS_FEED_GPSD, "pi", "7");
+    check_parse("gpsd://[::1]:7/", GPS_FEED_GPSD, "::1", "7");
+    check_parse("gpsd:///", GPS_FEED_GPSD, "localhost", "2947");
+    check_parse("gpsd://pi//", GPS_FEED_GPSD, "pi/", "2947");
+    check_parse("pi:10110/", GPS_FEED_SERIAL, "", "");
+
     check_parse("127.0.0.1:10110", GPS_FEED_TCP, "127.0.0.1", "10110");
     check_parse("[::1]:10110", GPS_FEED_TCP, "::1", "10110");
     check_parse(":10110", GPS_FEED_TCP, "localhost", "10110");

@@ -179,12 +179,23 @@ void HAMLIB_API gps_feed_parse_pathname(const char *pathname,
                                         struct gps_feed_address *out)
 {
     int is_gpsd = strncmp(pathname, GPSD_SCHEME, strlen(GPSD_SCHEME)) == 0;
-    const char *host = is_gpsd ? pathname + strlen(GPSD_SCHEME) : pathname;
-    const char *bracket = host[0] == '[' ? strchr(host, ']') : NULL;
+    char text[HAMLIB_FILPATHLEN];       /* without the scheme */
+    const char *host = text;
+    const char *bracket;
     const char *rest;           /* what follows the host */
     size_t host_len;
     long port;
 
+    SNPRINTF(text, sizeof(text), "%s",
+             is_gpsd ? pathname + strlen(GPSD_SCHEME) : pathname);
+    host_len = strlen(text);
+
+    if (is_gpsd && host_len > 0 && text[host_len - 1] == '/')
+    {
+        text[host_len - 1] = '\0';      /* gpsd://host/ is a usual way to write it */
+    }
+
+    bracket = host[0] == '[' ? strchr(host, ']') : NULL;
     memset(out, 0, sizeof(*out));
     out->kind = is_gpsd ? GPS_FEED_GPSD : GPS_FEED_SERIAL;
 

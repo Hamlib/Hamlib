@@ -46,7 +46,8 @@ struct gps_feed_address
 };
 
 /* Takes the three forms apart:
- *   gpsd://[host[:port]]   a gpsd daemon, by default localhost:2947
+ *   gpsd://[host[:port]]   a gpsd daemon, by default localhost:2947; one slash
+ *                          at the end is ignored
  *   host:port              NMEA sentences over TCP
  *   anything else          a serial device that sends NMEA sentences
  * An IPv6 address with a port goes in brackets. Does no I/O. */
