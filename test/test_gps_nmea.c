@@ -218,19 +218,19 @@ void test_bad_lines(void)
     struct rig_position pos;
     char wrong_sum[] = RMC1;
     char cut[] = RMC1;
-    char body[200], longline[210], noise[65];
+    char body[300], longline[310], noise[65];
     const char *bad[6];
     size_t i;
 
     wrong_sum[strlen(wrong_sum) - 1] = 'B';
     *strchr(cut, '*') = '\0';
 
-    /* 200 characters with a right checksum: only the length is wrong */
-    memset(body, '0', 196);
+    /* 300 characters with a right checksum: only the length is wrong */
+    memset(body, '0', 296);
     memcpy(body, "GPXXX,", 6);
-    body[196] = '\0';
+    body[296] = '\0';
     sentence(longline, sizeof(longline), body);
-    TEST_CHECK(strlen(longline) == 200);
+    TEST_CHECK(strlen(longline) == 300);
 
     memset(noise, 0xff, 64);
     noise[64] = '\0';
@@ -249,6 +249,45 @@ void test_bad_lines(void)
         TEST_CHECK(gps_nmea_feed_line(&n, bad[i], &pos) == -RIG_EPROTO);
         TEST_MSG("bad line %d", (int) i);
         TEST_CHECK(gps_nmea_feed_line(&n, RMC1, &pos) == 1);
+    }
+}
+
+
+/* High-precision receivers send more than the standard's 82 characters. */
+void test_long_sentence(void)
+{
+    struct gps_nmea n;
+    struct rig_position pos;
+    char gga[120];
+
+    sentence(gga, sizeof(gga),
+             "GNGGA,130641.000,3352.12800000,S,15112.55800000,E,1,09,1.10,"
+             "58.2000000000,M,22.1000000000,M,,");
+    TEST_ASSERT(strlen(gga) >= 90);
+
+    gps_nmea_init(&n);
+    TEST_ASSERT(gps_nmea_feed_line(&n, gga, &pos) == 1);
+    NEAR(pos.latitude, -33.8688, 1e-6);
+    NEAR(pos.longitude, 151.2093, 1e-6);
+}
+
+
+void test_line_end_is_ignored(void)
+{
+    static const char *const line[] = { RMC1 "\r", RMC1 "\n", RMC1 "\r\n" };
+    struct gps_nmea n;
+    struct rig_position plain, pos;
+    size_t i;
+
+    gps_nmea_init(&n);
+    TEST_ASSERT(gps_nmea_feed_line(&n, RMC1, &plain) == 1);
+
+    for (i = 0; i < sizeof(line) / sizeof(line[0]); i++)
+    {
+        gps_nmea_init(&n);
+        TEST_CHECK(gps_nmea_feed_line(&n, line[i], &pos) == 1);
+        TEST_MSG("line end %d", (int) i);
+        TEST_CHECK(memcmp(&pos, &plain, sizeof(pos)) == 0);
     }
 }
 
@@ -310,6 +349,8 @@ TEST_LIST =
     { "zda_gives_date", test_zda_gives_date },
     { "midnight", test_midnight },
     { "bad_lines", test_bad_lines },
+    { "long_sentence", test_long_sentence },
+    { "line_end_is_ignored", test_line_end_is_ignored },
     { "other_sentences", test_other_sentences },
     { "lowercase_hex_checksum", test_lowercase_hex_checksum },
     { "old_fields_not_taken_over", test_old_fields_not_taken_over },

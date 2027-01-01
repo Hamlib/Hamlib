@@ -29,7 +29,7 @@
 #include "hamlib/rig.h"
 #include "gps_nmea.h"
 
-#define NMEA_MAX_LINE    82
+#define NMEA_MAX_LINE    255        /* more than the standard's 82 */
 #define NMEA_MAX_FIELDS  24
 #define NMEA_KNOT_MPS    0.514444
 #define NMEA_PAIR_MS     2000       /* RMC and GGA this close belong together */
@@ -431,9 +431,15 @@ static int check_line(const char *line, char *body)
 {
     const char *star, *p;
     unsigned char sum = 0;
+    size_t length = strlen(line);
     int high, low;
 
-    if (line[0] != '$' || strlen(line) > NMEA_MAX_LINE)
+    while (length > 0 && (line[length - 1] == '\r' || line[length - 1] == '\n'))
+    {
+        length--;
+    }
+
+    if (line[0] != '$' || length > NMEA_MAX_LINE)
     {
         return -RIG_EPROTO;
     }
@@ -441,7 +447,7 @@ static int check_line(const char *line, char *body)
     star = strchr(line, '*');
 
     if (star == NULL || (high = hex_value(star[1])) < 0
-            || (low = hex_value(star[2])) < 0 || star[3] != '\0')
+            || (low = hex_value(star[2])) < 0 || star + 3 != line + length)
     {
         return -RIG_EPROTO;
     }
