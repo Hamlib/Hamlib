@@ -24,6 +24,7 @@
 
 #include "hamlib/config.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "hamlib/rig.h"
@@ -31,6 +32,9 @@
 #include "gps_gpsd.h"
 
 #define GPSD_MAX_SATELLITES  255
+#define GPSD_LINE_SIZE       16384  /* a SKY line can run to many kilobytes */
+#define GPSD_MAX_FRACTION    18     /* more digits than a double holds */
+#define GPSD_MAX_EXP_DIGITS  4
 
 
 /* The number called name, if it is a number from min to max. */
@@ -262,6 +266,182 @@ static void parse_tpv(const struct gps_gpsd *g, const cJSON *tpv,
 }
 
 
+static size_t count_digits(const char *s)
+{
+    size_t n = 0;
+
+    while (s[n] >= '0' && s[n] <= '9')
+    {
+        n++;
+    }
+
+    return n;
+}
+
+
+/* Adds length bytes to out, which has size bytes. Returns 1 if they fitted. */
+static int append(char *out, size_t size, size_t *used, const char *s,
+                  size_t length)
+{
+    if (length >= size - *used)
+    {
+        return 0;
+    }
+
+    memcpy(out + *used, s, length);
+    *used += length;
+    return 1;
+}
+
+
+/* One number, the length bytes at s. A number with a fraction is written as a
+ * whole mantissa and an exponent; any other, and a malformed one, as it is.
+ * Returns 0 when it does not fit or its exponent is too long. */
+static int append_number(char *out, size_t size, size_t *used, const char *s,
+                         size_t length)
+{
+    const char *end = s + length, *p = s, *whole, *fraction, *exp_digits;
+    size_t whole_count, fraction_count, exp_count = 0, kept;
+    int exponent = 0, exp_sign = 1;
+    char tail[16];
+
+    p += (*p == '-');
+    whole = p;
+    whole_count = count_digits(p);
+    p += whole_count;
+
+    if (whole_count == 0 || *p != '.')
+    {
+        return append(out, size, used, s, length);
+    }
+
+    fraction = ++p;
+    fraction_count = count_digits(p);
+    p += fraction_count;
+    exp_digits = p;
+
+    if (*p == 'e' || *p == 'E')
+    {
+        p++;
+
+        if (*p == '+' || *p == '-')
+        {
+            exp_sign = *p++ == '-' ? -1 : 1;
+        }
+
+        exp_digits = p;
+        exp_count = count_digits(p);
+        p += exp_count;
+
+        if (exp_count == 0)
+        {
+            fraction_count = 0;     /* malformed */
+        }
+    }
+
+    if (fraction_count == 0 || p != end)
+    {
+        return append(out, size, used, s, length);
+    }
+
+    if (exp_count > GPSD_MAX_EXP_DIGITS)
+    {
+        return 0;
+    }
+
+    while (exp_count-- > 0)
+    {
+        exponent = exponent * 10 + (*exp_digits++ - '0');
+    }
+
+    kept = fraction_count > GPSD_MAX_FRACTION ? GPSD_MAX_FRACTION
+           : fraction_count;
+    exponent = exp_sign * exponent - (int) kept;
+
+    if (*s == '-' && !append(out, size, used, "-", 1))
+    {
+        return 0;
+    }
+
+    /* JSON allows no leading zeros: drop them, but keep one digit */
+    while (whole_count > 0 && *whole == '0')
+    {
+        whole++;
+        whole_count--;
+    }
+
+    if (whole_count == 0)
+    {
+        while (kept > 1 && *fraction == '0')
+        {
+            fraction++;
+            kept--;
+        }
+    }
+
+    snprintf(tail, sizeof(tail), "e%d", exponent);
+
+    return append(out, size, used, whole, whole_count)
+           && append(out, size, used, fraction, kept)
+           && append(out, size, used, tail, strlen(tail));
+}
+
+
+/* cJSON reads numbers with strtod, which under some locales wants a comma for
+ * the decimal point. Copies line to out with no decimal point left in any
+ * number; strings are left alone. Returns 0 when it does not fit. */
+static int remove_decimal_points(const char *line, char *out, size_t size)
+{
+    size_t used = 0, length;
+    int in_string = 0;
+
+    for (; *line; line += length)
+    {
+        length = 1;
+
+        if (in_string)
+        {
+            if (*line == '\\' && line[1] != '\0')
+            {
+                length = 2;
+            }
+            else if (*line == '"')
+            {
+                in_string = 0;
+            }
+        }
+        else if (*line == '"')
+        {
+            in_string = 1;
+        }
+        else if (*line == '-' || (*line >= '0' && *line <= '9'))
+        {
+            length = strspn(line, "0123456789+-.eE");
+
+            if (!append_number(out, size, &used, line, length))
+            {
+                return 0;
+            }
+
+            continue;
+        }
+        else if (*line == '.')
+        {
+            /* ".5" is not a number: it stays, for cJSON to refuse */
+            length = strspn(line, "0123456789+-.eE");
+        }
+
+        if (!append(out, size, &used, line, length))
+        {
+            return 0;
+        }
+    }
+
+    out[used] = '\0';
+    return 1;
+}
+
+
 void gps_gpsd_init(struct gps_gpsd *g)
 {
     memset(g, 0, sizeof(*g));
@@ -271,10 +451,19 @@ void gps_gpsd_init(struct gps_gpsd *g)
 int gps_gpsd_feed_line(struct gps_gpsd *g, const char *line,
                        struct rig_position *out)
 {
-    /* the last argument refuses anything but blanks after the object */
-    cJSON *root = cJSON_ParseWithOpts(line, NULL, 1);
-    const cJSON *class = cJSON_GetObjectItemCaseSensitive(root, "class");
+    char text[GPSD_LINE_SIZE];
+    cJSON *root;
+    const cJSON *class;
     int result = 0;
+
+    if (!remove_decimal_points(line, text, sizeof(text)))
+    {
+        return -RIG_EPROTO;
+    }
+
+    /* the last argument refuses anything but blanks after the object */
+    root = cJSON_ParseWithOpts(text, NULL, 1);
+    class = cJSON_GetObjectItemCaseSensitive(root, "class");
 
     if (!cJSON_IsObject(root) || !cJSON_IsString(class))
     {

@@ -26,7 +26,9 @@
 #include "acutest.h"
 #include "test_debug.h"
 
+#include <locale.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "gps_gpsd.h"
@@ -319,6 +321,133 @@ void test_bad_time(void)
 }
 
 
+void test_comma_locale(void)
+{
+    static const char *const names[] = { "de_DE.UTF-8", "de_DE", "fr_FR.UTF-8" };
+    struct rig_position c, comma;
+    char saved[200];
+    const char *name = NULL;
+    size_t i;
+
+    snprintf(saved, sizeof(saved), "%s", setlocale(LC_NUMERIC, NULL));
+    setlocale(LC_NUMERIC, "C");
+    TEST_CHECK(parse_one(TPV3, &c) == 1);
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]) && name == NULL; i++)
+    {
+        if (setlocale(LC_NUMERIC, names[i]) != NULL
+                && strcmp(localeconv()->decimal_point, ",") == 0)
+        {
+            name = names[i];
+        }
+    }
+
+    if (name == NULL)
+    {
+        printf("skipped: no decimal-comma locale on this machine\n");
+    }
+    else
+    {
+        memset(&comma, 0, sizeof(comma));
+        TEST_CHECK(parse_one(TPV3, &comma) == 1);
+        TEST_CHECK(comma.valid == c.valid);
+        TEST_CHECK(comma.latitude == c.latitude);
+        TEST_CHECK(comma.longitude == c.longitude);
+        TEST_CHECK(comma.altitude == c.altitude);
+        TEST_CHECK(comma.speed == c.speed);
+        TEST_CHECK(comma.course == c.course);
+    }
+
+    setlocale(LC_NUMERIC, saved);
+}
+
+
+void test_number_forms(void)
+{
+    struct rig_position pos;
+
+    TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":4.1406667e1,"
+                          "\"lon\":-816.54317E-1}", &pos) == 1);
+    NEAR(pos.latitude, 41.406667, 1e-9);
+    NEAR(pos.longitude, -81.654317, 1e-9);
+
+    TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":0.000,"
+                          "\"lon\":-0.5,\"alt\":1.5e3,\"speed\":2.5E-3,"
+                          "\"track\":0.051e+1}", &pos) == 1);
+    TEST_CHECK(pos.latitude == 0);
+    NEAR(pos.longitude, -0.5, 1e-12);
+    NEAR(pos.altitude, 1500, 1e-9);
+    NEAR(pos.speed, 0.0025, 1e-12);
+    NEAR(pos.course, 0.51, 1e-12);
+
+    TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"mode\":3,\"lat\":41.40666712345678,"
+                          "\"lon\":1.1234567890123456789012345678901234567890}",
+                          &pos) == 1);
+    NEAR(pos.latitude, 41.40666712345678, 1e-12);
+    NEAR(pos.longitude, 1.1234567890123457, 1e-12);
+}
+
+
+void test_strings_untouched(void)
+{
+    struct rig_position pos;
+
+    TEST_ASSERT(parse_one("{\"class\":\"TPV\",\"device\":\"/dev/tty\\\"1.5\\\\\","
+                          "\"mode\":3,\"lat\":1.5,\"lon\":2.25,"
+                          "\"time\":\"2027-01-01T13:06:41.250Z\"}", &pos) == 1);
+    NEAR(pos.latitude, 1.5, 1e-12);
+    NEAR(pos.longitude, 2.25, 1e-12);
+    TEST_CHECK(pos.fix_millis == 250);
+}
+
+
+void test_numbers_refused(void)
+{
+    static const char *const lines[] =
+    {
+        "{\"class\":\"TPV\",\"lat\":.5}", "{\"class\":\"TPV\",\"lat\":--1.0}",
+        "{\"class\":\"TPV\",\"lat\":1.5.5}", "{\"class\":\"TPV\",\"lat\":1.5e}",
+        "{\"class\":\"TPV\",\"lat\":1.5e00001}",
+        "{\"class\":\"TPV\",\"device\":\"1.5",
+        "{\"class\":\"TPV\",\"device\":\"1.5\\",
+    };
+    static char longline[20000];
+    struct rig_position pos;
+    size_t i;
+
+    for (i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
+    {
+        TEST_CASE(lines[i]);
+        TEST_CHECK(parse_one(lines[i], &pos) == -RIG_EPROTO);
+    }
+
+    TEST_CASE("longer than the buffer");
+    memset(longline, ' ', sizeof(longline) - 1);
+    memcpy(longline, "{\"class\":\"SKY\"}", 15);
+    TEST_CHECK(parse_one(longline, &pos) == -RIG_EPROTO);
+}
+
+
+void test_many_fractions(void)
+{
+    char line[256];
+    struct rig_position pos;
+    size_t n;
+    int result;
+
+    n = snprintf(line, sizeof(line), "{\"class\":\"SKY\",\"x\":[0.1");
+
+    while (n + 4 + 2 < sizeof(line))
+    {
+        n += snprintf(line + n, sizeof(line) - n, ",0.1");
+    }
+
+    snprintf(line + n, sizeof(line) - n, "]}");
+    result = parse_one(line, &pos);
+    TEST_CHECK(result == 0);
+}
+
+
 TEST_LIST =
 {
     { "tpv_3d", test_tpv_3d },
@@ -332,5 +461,10 @@ TEST_LIST =
     { "bad", test_bad },
     { "fraction", test_fraction },
     { "bad_time", test_bad_time },
+    { "comma_locale", test_comma_locale },
+    { "number_forms", test_number_forms },
+    { "strings_untouched", test_strings_untouched },
+    { "numbers_refused", test_numbers_refused },
+    { "many_fractions", test_many_fractions },
     { NULL, NULL }
 };
