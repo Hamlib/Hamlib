@@ -25,7 +25,10 @@ RIGSRC = hamlibdatetime.h rig.c serial.c serial.h misc.c misc.h register.c regis
 	stream_proto.c stream_proto.h stream_time.c stream_time.h \
 	stream_net.c stream_net.h \
 	stream_reorder.c stream_reorder.h stream_tx_lead.h \
-	rigctl_protocol.c rigctl_protocol.h
+	rigctl_protocol.c rigctl_protocol.h \
+	gps.c gps.h gps_nmea.c gps_nmea.h gps_gpsd.c gps_gpsd.h \
+	gps_feed.c gps_feed.h gps_text.h gps_time.h gps_clock.c gps_clock.h \
+	gps_utc.c gps_priv.h
 
 if VERSIONDLL
 RIGSRC +=	\

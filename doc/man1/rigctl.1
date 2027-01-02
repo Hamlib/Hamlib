@@ -212,6 +212,16 @@ Set configuration parameter(s). Some common ones are:
 .BR   disable_yaesu_bandselect: "True disables the automatic band select on band change for Yaesu rigs"
 .BR   dtr_state:  "ON turns on DTR, OFF turns it off, Unset disables it"
 .BR   freq_skip: "!=0 skips setting freq on TX_VFO when in RX and on RX_VFO when in TX -- for use with gpredict and rigs that do not have TARGETABLE_VFO
+.BR   gps_dtr_state: "Set the state of DTR on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from. A device without these lines (a pseudo-terminal, some Bluetooth and virtual ports) is refused unless gps_rts_state and gps_dtr_state are both Unset."
+.BR   gps_holdover_ms: "Age in ms of the last GPS time mark after which GPS time is marked as holdover instead of locked, default 5000"
+.BR   gps_pathname: "Where a GPS feed is read from: a serial device that sends NMEA sentences, host:port for NMEA sentences over TCP, or gpsd://host:port for a gpsd daemon (default localhost:2947). An IPv6 address with a port is written [::1]:2947. The GPS port must not be the port the radio is controlled or keyed through; Hamlib refuses it. A connection over TCP that sends nothing for 5 s is opened again, one to gpsd after 60 s. On Windows only the host:port and gpsd:// forms are read for now. Empty (default) for none"
+.BR   gps_rts_state: "Set the state of RTS on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from. A device without these lines (a pseudo-terminal, some Bluetooth and virtual ports) is refused unless gps_rts_state and gps_dtr_state are both Unset."
+.BR   gps_serial_speed: "Serial speed of the GPS port, default 9600"
+.BR   gps_source: "Where the position comes from: feed (the GPS at gps_pathname), rig (the radio itself), auto (the feed when gps_pathname is set, otherwise the radio's own command if the model has one; default) or none"
+.BR   gps_stale_ms: "Age in ms after which a position is marked as stale, default 10000"
+.BR   gps_time_offset_ms: "Time in ms added to GPS time, -5000 to 5000; positive for a receiver whose sentences arrive late. Default 0"
+.BR   gps_withdraw_ms: "Age in ms of the last GPS time mark after which GPS time is no longer given, default 600000"
+.BR   time_source: "Which time is given as UTC: gps (GPS time only), host (the computer's clock, for a computer whose clock is already set from GPS) or auto (GPS time if there is any, otherwise the computer's clock; default)"
 .BR   lo_freq: "Frequency to add to the VFO frequency for use with a transverter"
 .BR   post_write_delay: "Delay in ms between each command sent out"
 .BR   ptt_share: "True enables ptt port to be shared with other apps"
@@ -1602,6 +1612,115 @@ Get
 .IP
 Gets rig clock -- note that some rigs do not handle seconds or milliseconds.
 Format is ISO8601 YYYY-MM-DDTHH:MM:SS.sss+ZZ where +ZZ is either -/+ UTC offset
+.IP
+This is the clock the radio shows; for UTC with its source and quality use
+.BR get_time .
+.
+.TP
+.BR get_position
+Get
+.RI \(aq Latitude \(aq,
+.RI \(aq Longitude \(aq,
+.RI \(aq Altitude \(aq
+and ten more values.
+.IP
+Gets the position from the GPS that belongs to the rig, as thirteen lines in
+this order: Latitude and Longitude (degrees, north and east positive),
+Altitude (metres above mean sea level), Locator (six characters), Fix
+(NONE, 2D, 3D or UNKNOWN), Origin (UNKNOWN, RIG, EXTERNAL or MANUAL),
+Satellites, HDOP, Speed (metres per second), Course (degrees true), FixTime
+(UTC, ISO8601 YYYY-MM-DDTHH:MM:SS.sssZ), Age (milliseconds since Hamlib
+received the position) and Stale (1 if it is older than the
+.B gps_stale_ms
+option, else 0).
+An empty value means that it is not known.
+While nothing has been received Fix is NONE, and Age, Stale and Origin carry
+no meaning.
+When the radio itself is the source the command can take as long as a CAT
+command.
+.IP
+There are three answers.
+Without a source for a position the command fails with the error
+\(lqFeature not available\(rq.
+A source without a fix answers with Fix NONE and no coordinates.
+A source with a fix answers with the coordinates.
+.
+.TP
+.BR get_time
+Get
+.RI \(aq UTC \(aq,
+.RI \(aq Source \(aq,
+.RI \(aq Accuracy \(aq
+and five more values.
+.IP
+Gets the time of this moment from the GPS that belongs to the rig, as eight
+lines in this order: UTC (ISO8601 YYYY-MM-DDTHH:MM:SS.sssZ), Source (NONE,
+HOST, GPS, NTP, PTP or RADIO; HOST is the computer's clock), Accuracy
+(UNKNOWN, COARSE, MS, US or 100NS; COARSE is worse than a millisecond),
+Locked (1 or 0), Holdover (1 or 0), Uncertainty (milliseconds, Hamlib's own
+estimate), HostOffset (milliseconds, GPS time minus the clock of the computer
+that has the GPS) and Age (milliseconds since the last GPS time mark).
+An empty value means that it is not known.
+.IP
+Uncertainty is an estimate, not a bound.
+GPS time taken from sentences is late by the time the sentence took to arrive;
+.B gps_time_offset_ms
+corrects it.
+.IP
+Locked 1 means a GPS time mark came within the last
+.BR gps_holdover_ms ;
+Holdover 1 means the time runs on from an older mark.
+Holdover is also 1, with a small Age, when a mark is ahead of the time told so
+far by more than half a second, or when marks come and none has agreed with it
+for a second and a half, as after a step of GPS time; Locked is then 0.
+A sentence that is only late changes nothing while one on time came within the
+last second and a half.
+With one sentence a second, one that is held up by more than half a second still
+shows as Holdover until the next one.
+When the computer's clock jumps against its steady clock, because the computer
+slept or its clock was set, GPS time is withdrawn.
+It comes back after three sentences in a row, each about a second after the one
+before, agree.
+.IP
+There are three answers, chosen with the
+.B time_source
+option.
+With auto, the default, the command gives GPS time if there is any and
+otherwise the computer's clock.
+With gps it gives GPS time only, and without any it fails with the error
+\(lqFeature not available\(rq.
+With host it gives the computer's clock; HostOffset and Age are still given
+while there is GPS time.
+.IP
+For a program that speaks to
+.B rigctld
+itself: note your own steady clock when you send the command (t0) and when the
+answer has arrived (t1): the time at t1 is UTC plus (t1 \- t0)/2, and
+(t1 \- t0)/2 is added to Uncertainty.
+The key has_get_time is in the answer of
+.B \(rsdump_state
+(once
+.B \(rschk_vfo
+was sent) from this version on: its presence says that the command exists, its
+value whether the server has a source for the time.
+An older
+.B rigctld
+gives no answer to the command.
+.IP
+Through NET rigctl (model 2) every call is one exchange with the server;
+HostOffset is that of the server's clock.
+Locked is passed on as the server said it, however long the exchange took;
+Uncertainty carries the exchange.
+A server whose
+.B time_source
+is host gives such a client no GPS time, and the client answers from its own
+clock: use auto on a server whose clients come through NET rigctl.
+.IP
+The date is corrected for a receiver that reports it 1024 weeks back, while
+FixTime of
+.B get_position
+is the receiver's own.
+A leap second is not shown.
 .
 .TP
 .BR chk_vfo
@@ -1922,6 +2041,22 @@ TCP port, setting frequency and mode:
 .in +4n
 .EX
 .RB $ " rigctl -m 2 -r localhost:4532 F 7253500 M LSB 0"
+.EE
+.in
+.
+.PP
+Start
+.B rigctl
+with the dummy rig and read the position from a
+.B gpsd
+daemon on the local host; then enter
+.B \(rsget_position
+at the prompt:
+.
+.PP
+.in +4n
+.EX
+.RB $ " rigctl -m 1 -C gps_pathname=gpsd://localhost"
 .EE
 .in
 .

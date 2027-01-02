@@ -150,4 +150,11 @@ rig_set_independent_main_sub_vfos(RIG *rig);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 rig_has_independent_main_sub_vfos(const RIG *rig);
 
+/* The rig's GPS service (gps.h); NULL before rig_init() has created it. */
+struct gps_service;
+HL_PRIVATE extern HAMLIB_EXPORT(struct gps_service *)
+rig_gps_service(RIG *rig);
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+rig_set_gps_service(RIG *rig, struct gps_service *svc);
+
 #endif /* HAMLIB_RIG_INTERNAL_H */

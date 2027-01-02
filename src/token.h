@@ -165,6 +165,27 @@
 #define TOK_STREAM_KEEPALIVE_INTERVAL  TOKEN_FRONTEND(146)
 /** \brief rig: Stream resampler quality: best, medium (default) or fast */
 #define TOK_STREAM_RESAMPLE_QUALITY  TOKEN_FRONTEND(147)
+/* 148 and 149 are left free for the sound card stream options */
+/** \brief rig: GPS feed: serial device or network address, empty (default) for none */
+#define TOK_GPS_PATHNAME  TOKEN_FRONTEND(150)
+/** \brief rig: Serial speed of the GPS port, default 9600 */
+#define TOK_GPS_SERIAL_SPEED  TOKEN_FRONTEND(151)
+/** \brief rig: RTS state of the GPS port: Unset, ON or OFF (default) */
+#define TOK_GPS_RTS_STATE  TOKEN_FRONTEND(152)
+/** \brief rig: DTR state of the GPS port: Unset, ON or OFF (default) */
+#define TOK_GPS_DTR_STATE  TOKEN_FRONTEND(153)
+/** \brief rig: Where the position comes from: auto (default), feed, rig or none */
+#define TOK_GPS_SOURCE  TOKEN_FRONTEND(154)
+/** \brief rig: Age in ms after which a position is marked stale, default 10000 */
+#define TOK_GPS_STALE_MS  TOKEN_FRONTEND(155)
+/** \brief rig: Time in ms added to GPS time, positive for a receiver whose sentences arrive late, default 0 */
+#define TOK_GPS_TIME_OFFSET_MS  TOKEN_FRONTEND(156)
+/** \brief rig: Which time rig_get_time() gives: auto (default), gps or host */
+#define TOK_TIME_SOURCE  TOKEN_FRONTEND(157)
+/** \brief rig: Age in ms of the last time mark after which GPS time is in holdover, default 5000 */
+#define TOK_GPS_HOLDOVER_MS  TOKEN_FRONTEND(158)
+/** \brief rig: Age in ms of the last time mark after which there is no GPS time, default 600000 */
+#define TOK_GPS_WITHDRAW_MS  TOKEN_FRONTEND(159)
 
 /*
  * rotator specific tokens

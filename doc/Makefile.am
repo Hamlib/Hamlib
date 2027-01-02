@@ -29,6 +29,8 @@ SRCDOCLST = \
 	../src/debug.c \
 	../src/event.c \
 	../src/ext.c \
+	../src/gps.c \
+	../src/gps_utc.c \
 	../src/amp_ext.c \
 	../src/locator.c \
 	../src/mem.c \
