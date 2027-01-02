@@ -326,6 +326,7 @@ struct icom_priv_data
     int  net_rx_latency;     /*!< RX reorder window in ms (0 = in-order, no retransmits) */
     int  net_tx_latency;     /*!< TX audio jitter-buffer length in ms (0 = default) */
     int  net_tx_enable;      /*!< Open a TX audio session (0 = RX only) */
+    int  net_tx_lead_ms;     /*!< Opt-in sender lead, latched at TX stream open */
     int  net_tx_frame_ms;    /*!< TX audio wire-frame duration in ms */
     int  net_radio_index;    /*!< Radio to select from the advertised list,
                                   -1 = select by name instead */

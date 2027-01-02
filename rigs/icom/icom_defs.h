@@ -601,6 +601,7 @@
 #define TOK_NET_RADIO_NAME   TOKEN_BACKEND(1012)
 #define TOK_NET_LIVENESS_TIMEOUT TOKEN_BACKEND(1013)
 #define TOK_NET_AUTO_RECONNECT   TOKEN_BACKEND(1014)
+#define TOK_NET_TX_LEAD_MS       TOKEN_BACKEND(1015)
 
 /*
  * icom_ext_parm table subcommand modifiers

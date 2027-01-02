@@ -44,6 +44,8 @@
 #include "hamlib/riglist.h"
 #include "rig_internal.h"
 #include "stream.h"
+#include "stream_convert.h"
+#include "stream_tx_lead.h"
 #include "network_proto.h"
 #include "icom.h"
 #include "icom_defs.h"
@@ -286,20 +288,18 @@ static void wait_for_tx_frame(struct mock_server *mock)
     }
 }
 
-static void test_drain_waits_for_partial_tx_frame(void)
+static void check_drain_waits_for_partial_tx_frame(const void *samples,
+        size_t bytes, int rate, rig_stream_format_t format,
+        const uint8_t expected[1920])
 {
     struct mock_server mock;
     struct tx_frame_gate gate = { PTHREAD_MUTEX_INITIALIZER, 0 };
     enum rig_debug_level_e saved_level;
     rig_stream_t *tx = NULL;
     RIG *rig;
-    int16_t samples[701] = { 0x5151 };
-    uint8_t expected[1920] = { 0 };  /* 20 ms at 48 kHz, 16-bit mono */
     size_t written = 0;
     size_t first = sizeof(mock.tx_audio[0]);
 
-    samples[700] = 0x2727;  /* nonzero tail in the second datagram */
-    memcpy(expected, samples, sizeof(samples));
     rig_get_debug(&saved_level);
     rig_set_debug(RIG_DEBUG_WARN);
     rig_set_debug_callback(gate_partial_frame, &gate);
@@ -310,14 +310,20 @@ static void test_drain_waits_for_partial_tx_frame(void)
     if (!rig) { goto done; }
 
     TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
-                           RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+                           format, rate, 1, &tx) == RIG_OK);
 
     if (!tx) { goto done; }
 
     pthread_mutex_lock(&gate.release);
-    TEST_CHECK(rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+    TEST_CHECK(rig_stream_write(rig, tx, samples, bytes, &written,
                                 0, NULL) == RIG_OK);
-    TEST_CHECK(written == sizeof(samples));
+    TEST_CHECK(written == bytes);
+
+    if (rate != 48000)
+    {
+        /* Finishing conversion supplies the short frame to the worker. */
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    }
 
     if (wait_for_partial_frame(&gate))
     {
@@ -332,14 +338,14 @@ static void test_drain_waits_for_partial_tx_frame(void)
     wait_for_tx_frame(&mock);
 
     TEST_CHECK(mock.tx_audio_length[0] == first);
-    TEST_CHECK(mock.tx_audio_length[1] == sizeof(expected) - first);
+    TEST_CHECK(mock.tx_audio_length[1] == 1920 - first);
 
     if (mock.tx_audio_length[0] == first
-            && mock.tx_audio_length[1] == sizeof(expected) - first)
+            && mock.tx_audio_length[1] == 1920 - first)
     {
         TEST_CHECK(memcmp(mock.tx_audio[0], expected, first) == 0);
         TEST_CHECK(memcmp(mock.tx_audio[1], expected + first,
-                          sizeof(expected) - first) == 0);
+                          1920 - first) == 0);
     }
 
 done:
@@ -355,6 +361,40 @@ done:
     rig_set_debug(saved_level);
     pthread_mutex_destroy(&gate.release);
 }
+
+static void test_drain_waits_for_partial_tx_frame(void)
+{
+    int16_t samples[701] = { 0x5151 };
+    uint8_t expected[1920] = { 0 };  /* one 20 ms native frame */
+
+    samples[700] = 0x2727;  /* nonzero tail in the second datagram */
+    memcpy(expected, samples, sizeof(samples));
+    check_drain_waits_for_partial_tx_frame(samples, sizeof(samples), 48000,
+                                           RIG_STREAM_FORMAT_PCM_S16, expected);
+}
+
+#ifdef HAVE_SAMPLERATE
+static void test_drain_converted_tx_frame(void)
+{
+    float input[32], resampled[128];
+    int16_t expected[960] = { 0 };
+    size_t count = 128;
+
+    for (size_t i = 0; i < 32; i++)
+    {
+        input[i] = i & 1 ? 0.125f : 0.375f;
+    }
+
+    TEST_ASSERT(rig_stream_resample(input, 12000, resampled, 48000, 32,
+                                    &count, 1, RIG_RESAMPLE_MEDIUM) == 0);
+    TEST_ASSERT(count == 128);
+    TEST_ASSERT(rig_stream_convert(resampled, RIG_STREAM_FORMAT_PCM_F32, expected,
+                                   RIG_STREAM_FORMAT_PCM_S16, count, 1) == 0);
+    check_drain_waits_for_partial_tx_frame(input, sizeof(input), 12000,
+                                           RIG_STREAM_FORMAT_PCM_F32,
+                                           (const uint8_t *)expected);
+}
+#endif
 
 static void assert_replay_answers_idle(struct mock_server *mock,
                                        uint16_t sequence);
@@ -2253,7 +2293,7 @@ static void hold_tx_retry(void *ctx)
 enum retry_outcome
 {
     RETRY_RECOVER, RETRY_EXPIRE, RETRY_CLOSE, RETRY_FAIL, RETRY_REPLACE,
-    RETRY_AFTER_LOSS
+    RETRY_AFTER_LOSS, RETRY_LEAD_EXPIRE
 };
 
 static void check_tx_retry(enum retry_outcome outcome)
@@ -2280,7 +2320,8 @@ static void check_tx_retry(enum retry_outcome outcome)
 
     frame[sizeof(frame) - 1] = 0x27;
     mock_start(&mock);
-    RIG *rig = open_against_mock(&mock, NULL);
+    RIG *rig = open_against_mock(&mock, outcome == RETRY_LEAD_EXPIRE
+                                 ? "net_tx_lead_ms=100" : NULL);
     TEST_ASSERT(rig != NULL);
     struct rig_stream_state *state = STATE(rig)->stream_state;
     struct icom_network_session *session =
@@ -2305,6 +2346,9 @@ static void check_tx_retry(enum retry_outcome outcome)
         goto finish;
     }
 
+    /* Fragment two starts 682 samples into 48 kHz PCM. Hold it beyond its
+     * 14 ms playout deadline while the injected socket clock advances 1 ms. */
+    int64_t release_after = icom_network_now_ms() + 15;
     int pending = gate.fail_first ? -RIG_EIO : -RIG_ETIMEOUT;
     TEST_CHECK(rig_stream_drain(rig, tx, 0) == pending);
     TEST_CHECK(rig_stream_drain(rig, tx, 20) == pending);
@@ -2347,6 +2391,11 @@ static void check_tx_retry(enum retry_outcome outcome)
                 first + sizeof(frame)));
     }
 
+    if (outcome == RETRY_LEAD_EXPIRE)
+    {
+        while (icom_network_now_ms() < release_after) { hl_usleep(1000); }
+    }
+
     gate.release = 1;
 
     if (gate.fail_first)
@@ -2354,7 +2403,8 @@ static void check_tx_retry(enum retry_outcome outcome)
         TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, sizeof(frame) - first));
         TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
     }
-    else if (outcome == RETRY_RECOVER || outcome == RETRY_EXPIRE)
+    else if (outcome == RETRY_RECOVER || outcome == RETRY_EXPIRE
+             || outcome == RETRY_LEAD_EXPIRE)
     {
         int expected = outcome == RETRY_RECOVER ? RIG_OK : -RIG_EIO;
         TEST_CHECK(rig_stream_drain(rig, tx, 2000) == expected);
@@ -2451,6 +2501,8 @@ static void test_tx_retry_drain(void)
     check_tx_retry(RETRY_RECOVER);
     TEST_CASE("expire at deadline");
     check_tx_retry(RETRY_EXPIRE);
+    TEST_CASE("sender lead expires during socket retry");
+    check_tx_retry(RETRY_LEAD_EXPIRE);
     TEST_CASE("prior fragment failed");
     check_tx_retry(RETRY_AFTER_LOSS);
 }
@@ -3304,8 +3356,286 @@ static void test_tx_drain_succeeds_despite_audio_socket_receive_error(void)
     mock_stop(&mock);
 }
 
+static void test_tx_lead_fragment_deadline(void)
+{
+    /* A 1364-byte first datagram leaves sample 682 as the first sample
+     * still needed by the radio, even though the frame ends at 20 ms. */
+    struct stream_tx_lead fragment = { .lead_ms = 100 };
+    TEST_CHECK(stream_tx_lead_wait(&fragment, 2000, 48000, 960) == 0);
+    stream_tx_lead_admitted(&fragment, 2000);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2013, 48000, 682, 960) == 0);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2014, 48000, 682, 960) == -1);
+    TEST_CHECK(fragment.frames == 0);
+}
+
+static void test_tx_lead_segment_boundaries(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    const struct rig_stream_write_info end = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    int16_t pcm[480] = {0};
+
+    /* End the first segment locally, the second by EOB. A passive drain
+     * alone leaves the third open, so its late continuation must fail. */
+    for (int i = 0; i < 4; ++i)
+    {
+        size_t written = 0;
+        pcm[0] = (int16_t)(i + 1);
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 1000,
+                                     i == 1 ? &end : NULL) == RIG_OK);
+        TEST_ASSERT(written == sizeof(pcm));
+        if (i == 3)
+        {
+            TEST_CHECK(rig_stream_drain(rig, tx, 2000) == -RIG_EIO);
+            break;
+        }
+
+        int rc = i == 0 ? rig_stream_drain(rig, tx, 2000)
+                 : stream_drain_passive(rig, tx, 2000);
+        TEST_ASSERT(rc == RIG_OK);
+        TEST_ASSERT(wait_for_tx_packets_and_bytes(&mock, i + 1,
+                    (i + 1) * (int)sizeof(pcm)));
+        TEST_ASSERT(mock.tx_audio_length[i] == sizeof(pcm));
+        TEST_CHECK(memcmp(mock.tx_audio[i], pcm, sizeof(pcm)) == 0);
+
+        /* The 10 ms of audio has already reached the mock. Advance past
+         * its playout window even if the worker was slow to start. */
+        int64_t after = icom_network_now_ms() + 20;
+        while (icom_network_now_ms() < after) { hl_usleep(1000); }
+    }
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_lead_partial_tail(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    /* Changing the next stream's configuration cannot change this generation. */
+    TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "0") == RIG_OK);
+    int16_t pcm[4801];
+    for (int i = 0; i < 4801; ++i) { pcm[i] = (int16_t)i; }
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 100, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, sizeof(pcm)));
+    TEST_CHECK(mock.audio_tx_bytes == (int)sizeof(pcm));
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+struct tx_lead_stall_ctx
+{
+    int64_t now;
+    int stall_calls;
+    int calls;
+};
+
+static int64_t tx_lead_stall_now(void *ctx)
+{
+    return ((struct tx_lead_stall_ctx *)ctx)->now;
+}
+
+static int tx_lead_stall_error(void *ctx, const uint8_t *packet, size_t length)
+{
+    struct tx_lead_stall_ctx *s = ctx;
+    (void)packet;
+    (void)length;
+    s->calls++;
+    /* Return EAGAIN across two 10 ms retry windows on frame 8 (after 140 ms
+     * of pre-admitted audio so the real lead deadline has ample CI margin),
+     * then succeed. */
+    if (s->calls >= 15 && s->stall_calls < 3)
+    {
+        s->stall_calls++;
+        return TEST_WOULD_BLOCK;
+    }
+    return 0;
+}
+
+static void tx_lead_stall_wait(void *ctx)
+{
+    struct tx_lead_stall_ctx *s = ctx;
+    /* Advance the injected socket retry clock by 10 ms to force -RIG_ETIMEOUT
+     * out of icom_network_audio_tx_send() while real lead deadline has margin. */
+    s->now += 10;
+}
+
+static void test_tx_lead_retries_transient_stall_within_deadline(void)
+{
+    struct mock_server mock;
+    struct tx_lead_stall_ctx stall = { 0 };
+    struct icom_network_tx_test_io io =
+    {
+        .ctx = &stall,
+        .now = tx_lead_stall_now,
+        .error = tx_lead_stall_error,
+        .wait = tx_lead_stall_wait
+    };
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=200");
+    TEST_ASSERT(rig != NULL);
+    struct icom_network_session *session =
+        ((struct icom_priv_data *)STATE(rig)->priv)->netsession;
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    icom_network_session_test_tx_io(session, &io);
+
+    int16_t pcm[8 * 960];
+    memset(pcm, 0x33, sizeof(pcm));
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 500, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(stall.stall_calls == 3);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 16, sizeof(pcm)));
+    TEST_CHECK(mock.audio_tx_bytes == (int)sizeof(pcm));
+
+    icom_network_session_test_tx_io(session, NULL);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_lead_unaligned_writes_no_spurious_underruns(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=200");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+
+    /* Prefill 160 ms (8 full 960-sample wire frames) under a 200 ms lead, then
+     * write 10 non-960-aligned blocks of 1024 samples (21.33 ms each). Short
+     * inter-write pauses (5 ms, ~15.6 ms on Windows's default timer tick)
+     * exercise partial-frame waits while staying ahead of real time on loaded
+     * CI runners. */
+    int16_t prefill[8 * 960];
+    int16_t block[1024];
+    memset(prefill, 0x11, sizeof(prefill));
+    memset(block, 0x22, sizeof(block));
+    size_t written = 0;
+    size_t total_bytes = sizeof(prefill);
+    TEST_ASSERT(rig_stream_write(rig, tx, prefill, sizeof(prefill), &written, 500, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(prefill));
+
+    for (int i = 0; i < 10; ++i)
+    {
+        if (i > 0) { hl_usleep(5000); }
+        TEST_ASSERT(rig_stream_write(rig, tx, block, sizeof(block), &written, 500, NULL) == RIG_OK);
+        TEST_ASSERT(written == sizeof(block));
+        total_bytes += sizeof(block);
+    }
+
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    struct rig_stream_stats stats;
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.underruns == 0);
+    TEST_MSG("expected 0 underruns, got %u", stats.underruns);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, total_bytes));
+    TEST_CHECK(mock.audio_tx_bytes == (int)total_bytes);
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_lead_mute_unmute_restarts_segment(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+
+    int16_t burst[960];
+    memset(burst, 0x44, sizeof(burst));
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, burst, sizeof(burst), &written, 500, NULL) == RIG_OK);
+    TEST_ASSERT(wait_for_tx_packets_and_bytes(&mock, 2, sizeof(burst)));
+
+    TEST_ASSERT(rig_stream_mute(rig, tx) == RIG_OK);
+    /* Exceed both the 20 ms burst playout and the worker's 100 ms idle poll
+     * timeout with generous margin so muted state is observed before unmute. */
+    hl_usleep(250000);
+    TEST_ASSERT(rig_stream_unmute(rig, tx) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_write(rig, tx, burst, sizeof(burst), &written, 500, NULL) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 4, 2 * sizeof(burst)));
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
+static void test_tx_lead_replenishment_pacing(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=200");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+
+    /* 220 ms (11 x 20 ms frames) with 200 ms lead: first 10 frames burst at
+     * t=0, 11th frame must wait ~20 ms before emission while keeping 180 ms
+     * of deadline headroom. */
+    int16_t pcm[11 * 960];
+    memset(pcm, 0x55, sizeof(pcm));
+    size_t written = 0;
+    int64_t t0 = icom_network_now_ms();
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 500, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    int64_t elapsed = icom_network_now_ms() - t0;
+    TEST_CHECK(elapsed >= 15);
+    TEST_MSG("expected replenishment wait >= 15 ms, got %lld ms", (long long)elapsed);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 22, sizeof(pcm)));
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
+    { "tx_lead_fragment_deadline", test_tx_lead_fragment_deadline },
+#ifdef HAVE_SAMPLERATE
+    { "drain_converted_tx_frame", test_drain_converted_tx_frame },
+#endif
+    { "tx_lead_partial_tail", test_tx_lead_partial_tail },
+    { "tx_lead_segment_boundaries", test_tx_lead_segment_boundaries },
+    { "tx_lead_retries_transient_stall_within_deadline", test_tx_lead_retries_transient_stall_within_deadline },
+    { "tx_lead_unaligned_writes_no_spurious_underruns", test_tx_lead_unaligned_writes_no_spurious_underruns },
+    { "tx_lead_mute_unmute_restarts_segment", test_tx_lead_mute_unmute_restarts_segment },
+    { "tx_lead_replenishment_pacing", test_tx_lead_replenishment_pacing },
     { "rig_open_close",            test_stream_rig_open_close },
     { "async_conf_is_harmless",    test_stream_async_conf_is_harmless },
     { "async_conf_survives_failed_open", test_stream_async_conf_survives_failed_open },
