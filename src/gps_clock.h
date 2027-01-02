@@ -34,6 +34,7 @@
 #define GPS_CLOCK_STEP_COUNT 3                  /* so many in a row that agree with each other: a step */
 #define GPS_CLOCK_FLOOR_MS   1798761600000LL    /* 2027-01-01T00:00:00Z: no true mark is older */
 #define GPS_CLOCK_ERA_MS     619315200000LL     /* 1024 weeks */
+#define GPS_CLOCK_MAX_MS     253402300799999LL  /* 9999-12-31T23:59:59.999Z: no receiver sends a later one */
 
 /* The seconds of steady time that a window can touch */
 #define GPS_CLOCK_SLOTS      (GPS_CLOCK_WINDOW_MS / 1000 + 1)
@@ -80,7 +81,8 @@ struct gps_clock_reading
 
 enum
 {
-    GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark, or below 0 */
+    GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark, or below 0,
+                                 * or not a time of the years 1970 to 9999 */
     GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first of
                                  * its label */
     GPS_CLOCK_MARK_ASIDE,       /* disagrees: changes nothing yet */

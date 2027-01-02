@@ -367,6 +367,35 @@ void test_time_no_mark_without_fix(void)
 }
 
 
+/* A fix of a year before 1970 or after 9999 gives no time. */
+void test_time_limits(void)
+{
+    static const struct
+    {
+        int64_t fix_seconds;
+        int has_time;
+    } rows[] =
+    {
+        { INT64_MIN, 0 }, { -1, 0 }, { 0, 1 }, { 253402300799LL, 1 },
+        { 253402300800LL, 0 }, { INT64_MAX, 0 },
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+    {
+        RIG *rig = new_rig_with_clocks();
+        struct rig_position pos = FIXT;
+        struct gps_clock_reading r;
+
+        TEST_CASE_("%lld", (long long) rows[i].fix_seconds);
+        pos.fix_seconds = rows[i].fix_seconds;
+        gps_service_publish(rig_gps_service(rig), &pos, 1000);
+        TEST_CHECK(gps_service_read_clock(rig_gps_service(rig), &r, NULL)
+                   == rows[i].has_time);
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
+}
+
+
 void test_time_holdover_withdraw(void)
 {
     RIG *rig = new_marked_rig();
@@ -615,6 +644,7 @@ TEST_LIST =
     { "time_gps_only", test_time_gps_only },
     { "time_host_only", test_time_host_only },
     { "time_no_mark_without_fix", test_time_no_mark_without_fix },
+    { "time_limits", test_time_limits },
     { "time_holdover_withdraw", test_time_holdover_withdraw },
     { "time_offset_option", test_time_offset_option },
     { "time_sleep", test_time_sleep },

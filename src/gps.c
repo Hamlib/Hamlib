@@ -455,6 +455,8 @@ void gps_service_publish(struct gps_service *svc,
 
     /* in the same hold of the lock: a new gps_pathname empties the clock */
     if ((pos->valid & GPS_TIME_BITS) == GPS_TIME_BITS
+            && pos->fix_seconds >= 0
+            && pos->fix_seconds <= GPS_CLOCK_MAX_MS / 1000
             && (svc->config.source == GPS_SOURCE_AUTO
                 || svc->config.source == GPS_SOURCE_FEED))
     {

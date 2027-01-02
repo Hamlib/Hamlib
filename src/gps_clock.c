@@ -147,6 +147,11 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
 {
     struct gps_clock_mark m = { 0 };
 
+    if (utc_ms < 0 || utc_ms > GPS_CLOCK_MAX_MS)
+    {
+        return GPS_CLOCK_MARK_IGNORED;
+    }
+
     /* a receiver that lost count of the GPS weeks is 1024 of them back */
     while (utc_ms < GPS_CLOCK_FLOOR_MS)
     {

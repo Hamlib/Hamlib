@@ -346,6 +346,37 @@ static void test_rollover(void)
 }
 
 
+/* Only times of the years 1970 to 9999 are marks. */
+static void test_time_limits(void)
+{
+    static const struct
+    {
+        int64_t utc_ms;
+        int expected;
+    } rows[] =
+    {
+        { INT64_MIN, GPS_CLOCK_MARK_IGNORED },
+        { -1, GPS_CLOCK_MARK_IGNORED },
+        { 0, GPS_CLOCK_MARK_TAKEN },
+        { 253402300799999LL, GPS_CLOCK_MARK_TAKEN },
+        { 253402300800000LL, GPS_CLOCK_MARK_IGNORED },
+        { INT64_MAX, GPS_CLOCK_MARK_IGNORED },
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+    {
+        struct gps_clock c;
+        struct gps_clock_reading r;
+
+        gps_clock_init(&c);
+        TEST_CASE_("%lld", (long long) rows[i].utc_ms);
+        mark(&c, rows[i].utc_ms, 1000, rows[i].expected);
+        TEST_CHECK(gps_clock_read(&c, 1000, &P, &r)
+                   == (rows[i].expected == GPS_CLOCK_MARK_TAKEN));
+    }
+}
+
+
 static void test_radio_label(void)
 {
     struct gps_clock c;
@@ -619,6 +650,7 @@ TEST_LIST =
     { "out_of_order", test_out_of_order },
     { "taken_ends_row", test_taken_ends_row },
     { "rollover", test_rollover },
+    { "time_limits", test_time_limits },
     { "radio_label", test_radio_label },
     { "early_boundary", test_early_boundary },
     { "step_spread", test_step_spread },
