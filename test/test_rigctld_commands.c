@@ -8958,27 +8958,35 @@ static int no_time(RIG *rig, struct rig_time *t)
 }
 
 
-static void test_cmd_dump_caps_can_get_time(void)
+/* Runs dump_caps on a model with the given commands. They are set before the
+ * rig is opened, because a thread of an open rig reads its caps. */
+static void check_can_get_time(int (*get_position)(RIG *, struct rig_position *),
+                               int (*get_time)(RIG *, struct rig_time *),
+                               const char *expected)
 {
     static char output[65536];
-    RIG *rig = test_rig_setup();
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
     struct rig_caps caps;
 
     TEST_ASSERT(rig != NULL);
-    TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line(output, "Can get Time:\tN"));
-
     caps = *rig->caps;
-    caps.get_position = no_position;
+    caps.get_position = get_position;
+    caps.get_time = get_time;
     rig->caps = &caps;
-    TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line(output, "Can get Time:\tY"));
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    is_rigctld = 1;
 
-    caps.get_position = NULL;
-    caps.get_time = no_time;
     TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(has_line(output, "Can get Time:\tY"));
+    TEST_CHECK_(has_line(output, expected), "expected '%s'", expected);
     test_rig_teardown(rig);
+}
+
+
+static void test_cmd_dump_caps_can_get_time(void)
+{
+    check_can_get_time(NULL, NULL, "Can get Time:\tN");
+    check_can_get_time(no_position, NULL, "Can get Time:\tY");
+    check_can_get_time(NULL, no_time, "Can get Time:\tY");
 }
 
 
