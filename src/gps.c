@@ -699,8 +699,10 @@ static int read_rig_position(RIG *rig, struct gps_service *svc,
  *  means nothing, whatever the call returned.
  *
  *  The call does not block when the position comes from a feed.  When the
- *  radio itself is asked it can block for up to the rig's timeout (and its
- *  retries) plus two seconds, in which it waits for other calls to the rig.
+ *  radio itself is asked, it waits at most two seconds for other calls to the
+ *  rig; the exchange itself is limited only by the rig's timeout (and its
+ *  retries) for each wait for data, of which the answer can need several, as
+ *  through NET rigctl.
  *
  * \return RIG_OK if the operation has been successful, otherwise
  * a negative value if an error occurred (in which case, cause is
