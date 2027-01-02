@@ -394,12 +394,132 @@ static void test_distrust_disagree(void)
 
     distrust(&c);
     mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 1250, 4000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 1749, 5000, GPS_CLOCK_MARK_ASIDE);     /* 501: a new row */
-    mark(&c, U + 2749, 6000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 750, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2251, 5000, GPS_CLOCK_MARK_ASIDE);     /* 501: a new row */
+    mark(&c, U + 3251, 6000, GPS_CLOCK_MARK_ASIDE);
     check_no_time(&c, 6000);
-    mark(&c, U + 4249, 7000, GPS_CLOCK_MARK_STEP);      /* 500 */
-    read_utc(&c, 7000, U + 4249);
+    mark(&c, U + 3751, 7000, GPS_CLOCK_MARK_STEP);      /* 500 */
+    read_utc(&c, 7000, U + 4251);
+}
+
+
+/* Two sentences of each second from steady time 3000 on, the second of them
+ * apart_ms late. The first mark given is the late one if late_first. The time
+ * is proven by the early one of second proving_s. */
+static void check_two_a_second(int apart_ms, int late_first, int proving_s)
+{
+    struct gps_clock c;
+
+    TEST_CASE_("%d ms apart, %s first", apart_ms, late_first ? "late" : "early");
+    distrust(&c);
+
+    for (int i = 0; i < 5; i++)
+    {
+        int64_t ms = 1000 * i;
+
+        if (i > 0 || !late_first)
+        {
+            mark(&c, U + ms, 3000 + ms,
+                 i + 1 < proving_s ? GPS_CLOCK_MARK_ASIDE
+                 : i + 1 == proving_s ? GPS_CLOCK_MARK_STEP
+                 : GPS_CLOCK_MARK_TAKEN);
+        }
+
+        mark(&c, U + ms, 3000 + ms + apart_ms, GPS_CLOCK_MARK_ASIDE);
+
+        if (i + 1 < proving_s)
+        {
+            check_no_time(&c, 3000 + ms + apart_ms);
+        }
+        else
+        {
+            read_utc(&c, 3000 + ms + apart_ms, U + ms + apart_ms);
+        }
+    }
+}
+
+
+static void test_distrust_two_a_second(void)
+{
+    static const int apart_ms[] = { 501, 660, 860 };
+
+    for (size_t i = 0; i < sizeof(apart_ms) / sizeof(apart_ms[0]); i++)
+    {
+        check_two_a_second(apart_ms[i], 0, 3);
+        check_two_a_second(apart_ms[i], 1, 4);
+    }
+}
+
+
+/* What waited during a sleep of 300 s is later than what comes live. */
+static void test_distrust_old_burst(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+
+    for (int i = 0; i < 5; i++)
+    {
+        mark(&c, U + 1000 * i, 2100 + i, GPS_CLOCK_MARK_ASIDE);
+    }
+
+    mark(&c, U + 300000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 301000, 4000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 4000);
+    mark(&c, U + 302000, 5000, GPS_CLOCK_MARK_STEP);
+    read_utc(&c, 5000, U + 302000);
+}
+
+
+/* A row that began 2000 ms early holds the true marks up for 3000 ms only. */
+static void test_distrust_early_row(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U + 2000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2999, 5999, GPS_CLOCK_MARK_ASIDE);     /* passed over */
+    mark(&c, U + 3000, 6000, GPS_CLOCK_MARK_ASIDE);     /* a new row */
+    mark(&c, U + 4000, 7000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 7000);
+    mark(&c, U + 5000, 8000, GPS_CLOCK_MARK_STEP);
+    read_utc(&c, 8000, U + 5000);
+}
+
+
+static void test_distrust_passed_over(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 700, 4300, GPS_CLOCK_MARK_ASIDE);      /* 600 ms later */
+    check_no_time(&c, 4300);
+    mark(&c, U + 1500, 4500, GPS_CLOCK_MARK_STEP);
+    read_utc(&c, 4500, U + 1500);
+}
+
+
+/* To drop every mark is no reason to trust a single one again. */
+static void test_distrust_clear(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 4000, GPS_CLOCK_MARK_ASIDE);
+    gps_clock_clear(&c);
+    mark(&c, U - 1000, 2000, GPS_CLOCK_MARK_IGNORED);
+    mark(&c, U + 2000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 3000, 6000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 4000, 7000, GPS_CLOCK_MARK_STEP);
+
+    gps_clock_clear(&c);
+    check_no_time(&c, 7000);
+    mark(&c, U, 8000, GPS_CLOCK_MARK_TAKEN);
 }
 
 
@@ -740,6 +860,11 @@ TEST_LIST =
     { "rollover", test_rollover },
     { "distrust", test_distrust },
     { "distrust_disagree", test_distrust_disagree },
+    { "distrust_two_a_second", test_distrust_two_a_second },
+    { "distrust_old_burst", test_distrust_old_burst },
+    { "distrust_early_row", test_distrust_early_row },
+    { "distrust_passed_over", test_distrust_passed_over },
+    { "distrust_clear", test_distrust_clear },
     { "distrust_again", test_distrust_again },
     { "distrust_label", test_distrust_label },
     { "time_limits", test_time_limits },

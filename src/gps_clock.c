@@ -143,8 +143,19 @@ static int prove(struct gps_clock *c, const struct gps_clock_mark *m)
     {
         const struct gps_clock_mark *last = &c->aside[c->aside_count - 1];
 
-        if (m->label != last->label || !is_row(c, m))
+        if (m->label != last->label)
         {
+            c->aside_count = 0;
+        }
+        else if (!is_row(c, m))
+        {
+            /* the second sentence of one second can come this late */
+            if (m->diff_ms < last->diff_ms
+                    && m->mono_ms - last->mono_ms < GPS_CLOCK_ROW_MS)
+            {
+                return GPS_CLOCK_MARK_ASIDE;
+            }
+
             c->aside_count = 0;
         }
         else if (m->mono_ms - last->mono_ms < GPS_CLOCK_APART_MS)
@@ -174,6 +185,19 @@ void gps_clock_distrust(struct gps_clock *c, int64_t mono_ms)
     gps_clock_init(c);
     c->is_unproven = 1;
     c->distrust_mono_ms = mono_ms;
+}
+
+
+void gps_clock_clear(struct gps_clock *c)
+{
+    if (c->is_unproven)
+    {
+        gps_clock_distrust(c, c->distrust_mono_ms);
+    }
+    else
+    {
+        gps_clock_init(c);
+    }
 }
 
 

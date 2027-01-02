@@ -325,7 +325,7 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             strcpy(config->pathname, val);
             svc->has_record = 0;    /* it came from the old one */
             svc->has_rig_answer = 0;
-            gps_clock_init(&svc->clock);
+            gps_clock_clear(&svc->clock);
         }
 
         break;
@@ -369,7 +369,7 @@ int gps_service_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             config->source = index;
             svc->has_record = 0;
             svc->has_rig_answer = 0;
-            gps_clock_init(&svc->clock);
+            gps_clock_clear(&svc->clock);
         }
 
         break;

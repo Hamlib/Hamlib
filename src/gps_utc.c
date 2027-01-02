@@ -159,8 +159,14 @@ static int64_t read_mono(const struct gps_service *svc)
  * or its clock was set. Which of them cannot be told, so that the pairing may
  * be wrong by as much, and so may a sentence from before the sleep that is read
  * only now: the pairing is emptied until new marks prove the time, and 1 is
- * returned. Otherwise 0. A pause that stops both clocks together, as of a
- * virtual machine, cannot be seen here. Called with the mutex held. */
+ * returned. Otherwise 0.
+ *
+ * Not seen here: a pause that stops both clocks together, as of a virtual
+ * machine, and a jump before the very first mark. Sentences from before a sleep
+ * that arrive slowly after it, at least 500 ms apart and in step with real time,
+ * cannot be told from live ones and would prove an old time.
+ *
+ * Called with the mutex held. */
 static int drop_after_jump(struct gps_service *svc, int64_t wall_us,
                            int64_t mono_ms)
 {

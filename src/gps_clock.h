@@ -33,6 +33,7 @@
 #define GPS_CLOCK_STEP_MS    500                /* a mark further off than this disagrees */
 #define GPS_CLOCK_STEP_COUNT 3                  /* so many in a row that agree with each other: a step */
 #define GPS_CLOCK_APART_MS   500                /* marks that come faster than this prove nothing more */
+#define GPS_CLOCK_ROW_MS     3000               /* so long a row passes later marks over */
 #define GPS_CLOCK_FLOOR_MS   1798761600000LL    /* 2027-01-01T00:00:00Z: no true mark is older */
 #define GPS_CLOCK_ERA_MS     619315200000LL     /* 1024 weeks */
 #define GPS_CLOCK_MAX_MS     253402300799999LL  /* 9999-12-31T23:59:59.999Z: no receiver sends a later one */
@@ -101,10 +102,16 @@ HL_PRIVATE extern HAMLIB_EXPORT(void) gps_clock_init(struct gps_clock *c);
 
 /* Empties the clock and trusts no single mark after that: there is a time again
  * once GPS_CLOCK_STEP_COUNT marks agree, each later than steady time mono_ms
- * and GPS_CLOCK_APART_MS after the one before it. gps_clock_init() ends that
- * too. */
+ * and GPS_CLOCK_APART_MS after the one before it. A mark that is later than the
+ * others, as the second sentence of one second can be, is passed over, but not
+ * once the last of them is GPS_CLOCK_ROW_MS old. gps_clock_init() ends all
+ * that. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 gps_clock_distrust(struct gps_clock *c, int64_t mono_ms);
+
+/* Drops every mark, as gps_clock_init() does, but a clock that trusts no single
+ * mark goes on so. */
+HL_PRIVATE extern HAMLIB_EXPORT(void) gps_clock_clear(struct gps_clock *c);
 
 /* utc_ms was true no later than steady time mono_ms, which is not negative.
  * Returns one of GPS_CLOCK_MARK_*. Marks count in the order of the calls. A

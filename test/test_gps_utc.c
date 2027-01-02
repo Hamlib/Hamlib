@@ -545,6 +545,39 @@ void test_time_sleep_burst(void)
 }
 
 
+/* A slow receiver's second sentence of each second comes 660 ms after the
+ * first. */
+void test_time_sleep_two_a_second(void)
+{
+    RIG *rig = new_slept_rig();
+
+    for (int i = 0; i < 8; i++)
+    {
+        int64_t first_ms = 3000 + 1000 * (i / 2);
+
+        fake_mono_ms = first_ms + 660 * (i % 2);
+        publish_since(rig, fake_mono_ms, first_ms - 1000 + HOUR_MS);
+
+        if (i < 4)
+        {
+            check_unproven(rig);
+        }
+        else
+        {
+            struct rig_time t = get_time(rig);
+
+            TEST_CHECK_(t.source == RIG_STREAM_TIME_SRC_GPS, "source %d",
+                        (int) t.source);
+            TEST_CHECK(t.seconds * 1000
+                       + (int64_t)(t.picoseconds / RIG_STREAM_PS_PER_MS)
+                       == FIX_SECONDS * 1000LL + fake_mono_ms - 1000 + HOUR_MS);
+        }
+    }
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
 /* A sentence that began before the sleep has a steady time from before it. */
 void test_time_sleep_half_read_sentence(void)
 {
@@ -682,15 +715,24 @@ void test_time_mark_after_jump(void)
 }
 
 
-/* Another source has nothing to do with the jump. */
+/* What waited in a connection can still come after a change of its options. */
 void test_time_new_source_after_jump(void)
 {
-    RIG *rig = new_slept_rig();
+    static const char *const options[][2] =
+    {
+        { "gps_source", "feed" },
+        { "gps_pathname", "/nonexistent/other" }
+    };
 
-    TEST_ASSERT(set_conf(rig, "gps_pathname", "/nonexistent/other") == RIG_OK);
-    publish_at(rig, 3000, HOUR_MS);
-    check_gps_time(rig, FIX_SECONDS * 1000LL + 2000 + HOUR_MS, -2310400);
-    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+    {
+        RIG *rig = new_slept_rig();
+
+        TEST_CASE(options[i][0]);
+        TEST_ASSERT(set_conf(rig, options[i][0], options[i][1]) == RIG_OK);
+        check_third_proves(rig, 3000, HOUR_MS, -2310400);
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
 }
 
 
@@ -831,6 +873,7 @@ TEST_LIST =
     { "time_sleep", test_time_sleep },
     { "time_sleep_old_sentence", test_time_sleep_old_sentence },
     { "time_sleep_burst", test_time_sleep_burst },
+    { "time_sleep_two_a_second", test_time_sleep_two_a_second },
     { "time_sleep_half_read_sentence", test_time_sleep_half_read_sentence },
     { "time_second_jump", test_time_second_jump },
     { "time_jump_is_found_once", test_time_jump_is_found_once },
