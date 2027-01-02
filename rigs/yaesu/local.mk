@@ -15,7 +15,7 @@ rigs_yaesu_sources = \
 	rigs/yaesu/ft767gx.c rigs/yaesu/ft767gx.h rigs/yaesu/ft840.c \
 	rigs/yaesu/ft840.h rigs/yaesu/ft980.c rigs/yaesu/ft980.h \
 	rigs/yaesu/vx1700.c rigs/yaesu/vx1700.h rigs/yaesu/ftdx10.h \
-	rigs/yaesu/ft710.c
+	rigs/yaesu/ft710.c rigs/yaesu/ft2200.c rigs/yaesu/ft2200.h
 
 ## Yaesu radios that use the new Kenwood style CAT commands
 rigs_yaesu_newcat_sources = \
