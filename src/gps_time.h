@@ -180,9 +180,13 @@ static inline int gps_time_format(int64_t seconds, uint32_t millis, char *text,
     year = days / 146097 * 400 + era_year + (month >= 10);
     month = month < 10 ? month + 3 : month - 9;
 
-    snprintf(text, size, "%04d-%02d-%02dT%02d:%02d:%02d.%03uZ", year, month,
-             day, second_of_day / 3600, second_of_day / 60 % 60,
-             second_of_day % 60, (unsigned) millis);
+    /* The remainders change nothing; they show the compiler that 24 characters
+     * are enough. */
+    snprintf(text, size, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
+             (unsigned) year % 10000, (unsigned) month % 100,
+             (unsigned) day % 100, (unsigned) second_of_day / 3600 % 24,
+             (unsigned) second_of_day / 60 % 60, (unsigned) second_of_day % 60,
+             (unsigned) millis % 1000);
     return 1;
 }
 
