@@ -263,6 +263,10 @@ struct rig_state {
                                                     RIG_RESAMPLE_* + 1, so 0 =
                                                     built-in default (medium) */
     rig_comm_reason_t comm_reason;          /*!< Why comm_status last changed */
+    char stream_sndcard_capture[128];       /*!< Sound device that gives receive audio to a
+                                                    rig without streams ("" = none) */
+    char stream_sndcard_playback[128];      /*!< Sound device that takes its transmit audio
+                                                    ("" = none) */
 // New rig_state items go before this line ============================================
 };
 

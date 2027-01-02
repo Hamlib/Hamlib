@@ -643,6 +643,104 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
+dnl Check for ALSA, used for the sound card stream source. It is looked for
+dnl by default on Linux only: no other system was tried. Elsewhere --with-alsa
+dnl asks for it. In a cross build pkg-config may answer for the build machine,
+dnl so what it names is linked once before it is used. macOS has CoreAudio
+dnl instead, below: a build has one backend.
+AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
+AC_ARG_WITH([alsa],
+    [AS_HELP_STRING([--with-alsa],
+        [use ALSA for the sound card stream source @<:@default=yes on Linux, no elsewhere@:>@])],
+        [AS_IF([test x"$with_alsa" = "xno"], [cf_with_alsa=no], [cf_with_alsa=yes])],
+        [AS_CASE(["$host_os"],
+            [linux-android*], [cf_with_alsa=no],
+            [linux*], [cf_with_alsa=yes],
+            [cf_with_alsa=no])]
+    )
+
+AS_CASE(["$host_os"], [darwin*], [cf_with_alsa=no])
+
+AC_MSG_RESULT([$cf_with_alsa])
+
+HAMLIB_PC_ALSA=""
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    PKG_CHECK_MODULES([ALSA],
+                      [alsa],
+                      [],
+                      [AC_MSG_WARN([ALSA not found, the sound card stream source will be disabled])
+                      cf_with_alsa=no
+                      ])
+    ])
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    cf_save_CFLAGS="$CFLAGS"
+    cf_save_LIBS="$LIBS"
+    CFLAGS="$CFLAGS $ALSA_CFLAGS"
+    LIBS="$ALSA_LIBS $LIBS"
+    AC_MSG_CHECKING([whether a program links with ALSA])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <alsa/asoundlib.h>]],
+                                    [[snd_pcm_t *pcm = NULL;
+                                      return snd_pcm_close(pcm);]])],
+                   [AC_MSG_RESULT([yes])],
+                   [AC_MSG_RESULT([no])
+                   AC_MSG_WARN([ALSA was found but does not link for this host, the sound card stream source will be disabled])
+                   cf_with_alsa=no
+                   ALSA_CFLAGS=""
+                   ALSA_LIBS=""
+                   ])
+    CFLAGS="$cf_save_CFLAGS"
+    LIBS="$cf_save_LIBS"
+    ])
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    AC_DEFINE([HAVE_ALSA],
+        [1],
+        [Define if ALSA (alsa-lib) is available])
+    HAMLIB_PC_ALSA="alsa"
+    ])
+
+AC_SUBST([HAMLIB_PC_ALSA])
+
+dnl Check for CoreAudio's audio queues, used for the same on macOS.
+AC_MSG_CHECKING([whether to use CoreAudio for the sound card stream source])
+AC_ARG_WITH([coreaudio],
+    [AS_HELP_STRING([--without-coreaudio],
+        [disable the CoreAudio sound card stream source @<:@default=yes@:>@])],
+        [cf_with_coreaudio=$with_coreaudio],
+        [cf_with_coreaudio=yes]
+    )
+
+AS_CASE(["$host_os"], [darwin*], [], [cf_with_coreaudio=no])
+
+AC_MSG_RESULT([$cf_with_coreaudio])
+
+COREAUDIO_LIBS=""
+
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [
+    AC_CHECK_HEADER([AudioToolbox/AudioQueue.h],
+                    [AC_DEFINE([HAVE_COREAUDIO],
+                        [1],
+                        [Define if CoreAudio (AudioToolbox) is available])
+                    COREAUDIO_LIBS="-framework AudioToolbox -framework CoreAudio -framework CoreFoundation"],
+                    [AC_MSG_WARN([AudioToolbox not found, the sound card stream source will be disabled])
+                    cf_with_coreaudio=no
+                    ])
+    ])
+
+AC_SUBST([COREAUDIO_LIBS])
+
+cf_sndcard_backend=no
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [cf_sndcard_backend=ALSA])
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [cf_sndcard_backend=CoreAudio])
+AM_CONDITIONAL([HAVE_COREAUDIO], [test x"${cf_sndcard_backend}" = "xCoreAudio"])
+AS_IF([test x"${cf_sndcard_backend}" != "xno"], [
+    AC_DEFINE([HAVE_STREAM_SNDCARD],
+        [1],
+        [Define if a sound card stream source is built])
+    ])
+
 
 dnl libxml2 required for rigmem XML support; make it build time optional.
 AC_MSG_CHECKING([whether to build rigmem XML support])
@@ -1084,6 +1182,7 @@ echo \
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
     With libsamplerate support      ${cf_with_samplerate}
+    With sound card streams         ${cf_sndcard_backend}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}

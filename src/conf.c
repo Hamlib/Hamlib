@@ -210,6 +210,24 @@ static const struct confparams frontend_cfg_params[] =
         "built-in default",
         "0", RIG_CONF_NUMERIC, { .n = {0, 3600, 1}}
     },
+#ifdef HAVE_STREAM_SNDCARD
+    {
+        TOK_STREAM_SNDCARD_CAPTURE, "stream_sndcard_capture",
+        "Sound card capture device for the audio_rx stream",
+        "Name of the sound device as the system's sound interface knows it; "
+        "%XX stands for one character (%20 a space, %2C a comma); "
+        "read at rig_open; used only for a rig whose driver has no streams",
+        "", RIG_CONF_STRING,
+    },
+    {
+        TOK_STREAM_SNDCARD_PLAYBACK, "stream_sndcard_playback",
+        "Sound card playback device for the audio_tx stream",
+        "Name of the sound device as the system's sound interface knows it; "
+        "%XX stands for one character (%20 a space, %2C a comma); "
+        "read at rig_open; used only for a rig whose driver has no streams",
+        "", RIG_CONF_STRING,
+    },
+#endif
     {
         TOK_AUTO_POWER_ON, "auto_power_on", "Auto power on",
         "True enables compatible rigs to be powered up on open",
@@ -734,6 +752,29 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         SNPRINTF(rs->device_id, sizeof(rs->device_id), "%s", val);
         break;
 
+#ifdef HAVE_STREAM_SNDCARD
+
+    case TOK_STREAM_SNDCARD_CAPTURE:
+        if (strlen(val) >= sizeof(rs->stream_sndcard_capture))
+        {
+            return -RIG_EINVAL;     /* Part of a name is another device's */
+        }
+
+        SNPRINTF(rs->stream_sndcard_capture,
+                 sizeof(rs->stream_sndcard_capture), "%s", val);
+        break;
+
+    case TOK_STREAM_SNDCARD_PLAYBACK:
+        if (strlen(val) >= sizeof(rs->stream_sndcard_playback))
+        {
+            return -RIG_EINVAL;
+        }
+
+        SNPRINTF(rs->stream_sndcard_playback,
+                 sizeof(rs->stream_sndcard_playback), "%s", val);
+        break;
+#endif
+
 
     case TOK_VFO_COMP:
         rs->vfo_comp = atof(val);
@@ -1250,6 +1291,17 @@ static int frontend_get_conf2(RIG *rig, hamlib_token_t token, char *val,
     case TOK_DEVICE_ID:
         SNPRINTF(val, val_len, "%s", rs->device_id);
         break;
+
+#ifdef HAVE_STREAM_SNDCARD
+
+    case TOK_STREAM_SNDCARD_CAPTURE:
+        SNPRINTF(val, val_len, "%s", rs->stream_sndcard_capture);
+        break;
+
+    case TOK_STREAM_SNDCARD_PLAYBACK:
+        SNPRINTF(val, val_len, "%s", rs->stream_sndcard_playback);
+        break;
+#endif
 
     case TOK_VFO_COMP:
         SNPRINTF(val, val_len, "%f", rs->vfo_comp);
