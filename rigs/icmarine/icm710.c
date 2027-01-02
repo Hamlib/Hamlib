@@ -644,7 +644,18 @@ int icm710_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
         break;
 
     case RIG_LEVEL_RFPOWER:
-        value = (unsigned)(val.f * 2);
+        /* TXP takes 1 (low) to 3 (high) */
+        value = (unsigned)(val.f * 3.0 + 0.5);
+
+        if (value < 1)
+        {
+            value = 1;
+        }
+        else if (value > 3)
+        {
+            value = 3;
+        }
+
         SNPRINTF(lvlbuf, sizeof(lvlbuf), "%u", value);
         retval = icmarine_transaction(rig, CMD_RFPWR, lvlbuf, NULL);
 
