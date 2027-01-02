@@ -764,6 +764,42 @@ static int icom_get_usb_echo_off(RIG *rig)
     RETURNFUNC(priv->serial_USB_echo_off);
 }
 
+/*
+ * In satellite mode the IC-9700 refuses commands 0x25 and 0x26. Reading
+ * SATMODE makes the backend use the commands that work in that mode, see
+ * icom_satmode_fix(), so it has to come before the first frequency read.
+ */
+static int icom_read_satmode(RIG *rig)
+{
+    int satmode = 0;
+
+    if (!(rig->caps->has_get_func & RIG_FUNC_SATMODE))
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    return rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
+}
+
+/*
+ * A rejected 0x25/0x26 command can mean that satellite mode was switched on
+ * at the rig.  Read SATMODE, and if that turned the commands off, return
+ * -RIG_ENAVAIL so the caller uses the commands that work in that mode.
+ */
+static int icom_check_x25x26_reject(RIG *rig, int retval)
+{
+    if (retval != -RIG_ERJCTED
+            || !(STATE(rig)->targetable_vfo & RIG_TARGETABLE_FREQ)
+            || icom_read_satmode(rig) != RIG_OK
+            || (STATE(rig)->targetable_vfo & RIG_TARGETABLE_FREQ))
+    {
+        return retval;
+    }
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: rig is in satellite mode now\n", __func__);
+    return -RIG_ENAVAIL;
+}
+
 static int icom_check_ack(int ack_len, unsigned char *ackbuf)
 {
     if ((ack_len >= 1 && ackbuf[0] != ACK) && (ack_len >= 2 && ackbuf[1] != NAK))
@@ -1064,7 +1100,6 @@ static void icom_satmode_fix(RIG *rig, int satmode)
 int icom_rig_open(RIG *rig)
 {
     int retval, retval_echo, value;
-    int satmode = 0;
     struct rig_state *rs = STATE(rig);
     hamlib_port_t *rp = RIGPORT(rig);
     struct icom_priv_data *priv = (struct icom_priv_data *) rs->priv;
@@ -1128,6 +1163,7 @@ retry_open:
         rig_debug(RIG_DEBUG_TRACE, "%s: echo status known, getting frequency\n",
                   __func__);
         rp->retry = 0;
+        icom_read_satmode(rig);
 //        rs->current_vfo = icom_current_vfo(rig);
         // some rigs like the IC7100 still echo when in standby
         // so asking for freq now should timeout if such a rig
@@ -1198,11 +1234,8 @@ retry_open:
 
     if (priv->poweron)
     {
-        if (rig->caps->has_get_func & RIG_FUNC_SATMODE)
-        {
-            // Getting satmode state updates RX/TX VFOs internally
-            rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_SATMODE, &satmode);
-        }
+        // Getting satmode state updates RX/TX VFOs internally
+        icom_read_satmode(rig);
 
         //rs->current_vfo = icom_current_vfo(rig);
     }
@@ -1394,6 +1427,8 @@ static int icom_set_freq_x25(RIG *rig, vfo_t vfo, freq_t freq, int freq_len,
         priv->x25cmdfails = (retval == RIG_OK) ? 0 : 1;
     }
 
+    retval = icom_check_x25x26_reject(rig, retval);
+
     if ((retval = icom_check_ack(ack_len, ackbuf)) != RIG_OK)
     {
         return retval;
@@ -1434,6 +1469,8 @@ static int icom_get_freq_x25(RIG *rig, vfo_t vfo, int *ack_len,
     {
         priv->x25cmdfails = (retval == RIG_OK) ? 0 : 1;
     }
+
+    retval = icom_check_x25x26_reject(rig, retval);
 
     return retval;
 }
@@ -2277,6 +2314,8 @@ static int icom_get_mode_x26(RIG *rig, vfo_t vfo, int *mode_len,
         priv->x26cmdfails = (retval == RIG_OK) ? 0 : 1;
     }
 
+    retval = icom_check_x25x26_reject(rig, retval);
+
     if (retval != RIG_OK)
     {
         return retval;
@@ -2436,6 +2475,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RIG_IS_IC7200  ? 0x04 : S_MEM_DATA_MODE;
     int force_vfo_swap = 0;
     vfo_t vfo_save = rig_get_current_vfo_state(rig);
+    int targetable = rs->targetable_vfo & RIG_TARGETABLE_MODE;
 
     ENTERFUNC;
 
@@ -2487,6 +2527,12 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         rig_debug(RIG_DEBUG_ERR, "%s: get_mode failed: %s\n", __func__,
                   rigerror(retval));
         RETURNFUNC(retval);
+    }
+
+    // Reading the mode can find the rig in satellite mode, see icom_get_mode()
+    if (targetable && !(rs->targetable_vfo & RIG_TARGETABLE_MODE))
+    {
+        RETURNFUNC(icom_set_mode(rig, vfo, mode, width));
     }
 
     switch (mode)
@@ -2714,6 +2760,12 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
             mode_len = 2;
         }
         else if (retval == -RIG_ENAVAIL
+                 && !(rs->targetable_vfo & RIG_TARGETABLE_MODE))
+        {
+            // Satellite mode was switched on, icom_get_mode() starts over
+            RETURNFUNC2(retval);
+        }
+        else if (retval == -RIG_ENAVAIL
                  || (probing_x26 && retval == -RIG_ERJCTED))
         {
             retval = icom_transaction(rig, C_RD_MODE, -1, NULL, 0, modebuf, &mode_len);
@@ -2857,6 +2909,7 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     unsigned char dm_sub_cmd = RIG_IS_IC7200 ? 0x04 : S_MEM_DATA_MODE;
     int force_vfo_swap = 0;
     vfo_t vfo_save = rig_get_current_vfo_state(rig);
+    int targetable = rs->targetable_vfo & RIG_TARGETABLE_MODE;
 
     ENTERFUNC2;
 
@@ -2883,6 +2936,12 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     }
 
     retval = icom_get_mode_without_data(rig, vfo, mode, width, force_vfo_swap);
+
+    if (retval == -RIG_ENAVAIL && targetable
+            && !(rs->targetable_vfo & RIG_TARGETABLE_MODE))
+    {
+        RETURNFUNC2(icom_get_mode(rig, vfo, mode, width));
+    }
 
     if (retval != RIG_OK)
     {
@@ -8632,6 +8691,7 @@ int icom_get_powerstat(RIG *rig, powerstat_t *status)
     if (priv_caps != NULL && priv_caps->power_status_read_not_supported)
     {
         freq_t freq;
+        const struct icom_priv_data *priv = STATE(rig)->priv;
         hamlib_port_t *rp = RIGPORT(rig);
         short retry_save = rp->retry;
         short timeout_retry_save = rp->timeout_retry;
@@ -8640,11 +8700,23 @@ int icom_get_powerstat(RIG *rig, powerstat_t *status)
         rp->retry = 0;
         rp->timeout_retry = 0;
 
-        retval = rig_get_freq(rig, RIG_VFO_A, &freq);
+        if (priv->serial_USB_echo_off == -1)
+        {
+            icom_get_usb_echo_off(rig);
+        }
+
+        // An answer to SATMODE is proof enough that the rig is on, and a rig
+        // that does not answer at all is not asked again
+        retval = icom_read_satmode(rig);
+
+        if (retval != RIG_OK && retval != -RIG_ETIMEOUT)
+        {
+            retval = rig_get_freq(rig, RIG_VFO_A, &freq);
+        }
 
         if (retval != RIG_OK)
         {
-            rig_debug(RIG_DEBUG_WARN, "%s: get freq failed, assuming power is off\n",
+            rig_debug(RIG_DEBUG_WARN, "%s: no valid answer, assuming power is off\n",
                       __func__);
         }
 
@@ -8653,7 +8725,7 @@ int icom_get_powerstat(RIG *rig, powerstat_t *status)
         rp->retry = retry_save;
         rp->timeout_retry = timeout_retry_save;
 
-        // Assume power is OFF if get_freq fails
+        // Assume power is OFF if the read fails
         *status = retval == RIG_OK ? RIG_POWER_ON : RIG_POWER_OFF;
 
         // Modify rig_state powerstat directly to reflect power ON/OFF status, but return the result of rig_get_freq,
