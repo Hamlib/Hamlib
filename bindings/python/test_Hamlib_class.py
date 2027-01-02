@@ -109,6 +109,7 @@ class TestClass:
 'rig_strstatus',
 'rig_strvfo',
 'rig_strvfop',
+'rig_time',
 'rigerror',
 'rigerror2',
 'rot_caps',
