@@ -29,10 +29,12 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
 #include "gps.h"
+#include "gps_nmea.h"
 #include "misc.h"
 #include "rig_internal.h"
 #include "stream_time.h"
@@ -514,6 +516,100 @@ void test_time_two_a_second(void)
 }
 
 
+/* The first mark is the late sentence of a second, and the time begins late by
+ * as much. The early ones that follow put it right. */
+void test_time_late_sentence_first(void)
+{
+    RIG *rig = new_rig_with_clocks();
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+
+    for (int i = 1; i < 16; i++)
+    {
+        int64_t first_ms = 1000 + 1000 * (i / 2);
+
+        fake_mono_ms = first_ms + 660 * (i % 2);
+        publish_since(rig, fake_mono_ms, first_ms - 1000);
+
+        /* the third early sentence came */
+        if (i >= 6)
+        {
+            check_gps_time(rig, FIX_SECONDS * 1000LL + fake_mono_ms - 1000,
+                           -2310400);
+        }
+    }
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* Hands over what a sentence received now tells, if it is a record. */
+static void feed_sentence(RIG *rig, struct gps_nmea *nmea, const char *body)
+{
+    struct rig_position pos;
+    char line[128];
+    unsigned sum = 0;
+    int ret;
+
+    for (const char *p = body; *p != '\0'; p++)
+    {
+        sum ^= (unsigned char) *p;
+    }
+
+    snprintf(line, sizeof(line), "$%s*%02X", body, sum);
+    ret = gps_nmea_feed_line(nmea, line, &pos);
+    TEST_ASSERT_(ret >= 0, "%s: %d", line, ret);
+
+    if (ret == 1)
+    {
+        gps_service_publish(rig_gps_service(rig), &pos, fake_mono_ms);
+    }
+}
+
+
+/* GGA has no date, so that the first mark is the RMC that comes 660 ms later. */
+void test_time_nmea_gga_first(void)
+{
+    RIG *rig = new_rig_with_clocks();
+    struct gps_nmea nmea;
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    gps_nmea_init(&nmea);
+
+    for (int i = 0; i < 8; i++)
+    {
+        char body[100];
+
+        fake_mono_ms = 1000 + 1000 * i;
+        snprintf(body, sizeof(body), "GPGGA,1306%02d.00,4124.400,N,08139.259,W,"
+                 "1,08,0.9,312.0,M,,M,,", 41 + i);
+        feed_sentence(rig, &nmea, body);
+
+        if (i == 0)
+        {
+            TEST_CHECK(get_time(rig).source == RIG_STREAM_TIME_SRC_HOST);
+        }
+        else if (i >= 3)
+        {
+            check_gps_time(rig, FIX_SECONDS * 1000LL + 1000 * i, -2310400);
+        }
+
+        fake_mono_ms += 660;
+        snprintf(body, sizeof(body), "GPRMC,1306%02d.00,A,4124.400,N,08139.259,"
+                 "W,0.00,,010127,,,A", 41 + i);
+        feed_sentence(rig, &nmea, body);
+
+        if (i >= 3)
+        {
+            check_gps_time(rig, FIX_SECONDS * 1000LL + 1000 * i + 660,
+                           -2310400);
+        }
+    }
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
 /* The computer slept for an hour, which a read finds at steady time 2050. */
 static RIG *new_slept_rig(void)
 {
@@ -886,6 +982,8 @@ TEST_LIST =
     { "time_holdover_withdraw", test_time_holdover_withdraw },
     { "time_offset_option", test_time_offset_option },
     { "time_two_a_second", test_time_two_a_second },
+    { "time_late_sentence_first", test_time_late_sentence_first },
+    { "time_nmea_gga_first", test_time_nmea_gga_first },
     { "time_sleep", test_time_sleep },
     { "time_sleep_old_sentence", test_time_sleep_old_sentence },
     { "time_sleep_burst", test_time_sleep_burst },

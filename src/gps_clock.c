@@ -80,7 +80,6 @@ static void take(struct gps_clock *c, const struct gps_clock_mark *m)
     }
 
     c->has_mark = 1;
-    c->aside_count = 0;
 }
 
 
@@ -191,8 +190,9 @@ static int prove(struct gps_clock *c, const struct gps_clock_mark *m)
 static int disagree(struct gps_clock *c, const struct gps_clock_mark *m,
                     int64_t off_ms)
 {
-    /* a sentence can be late: that speaks against the pairing only when no mark
-     * has agreed with it for a while */
+    /* A sentence can be late: that speaks against the pairing only when no mark
+     * has agreed with it for a while. So a single mark of a step back with
+     * silence after it leaves the time locked until holdover_ms. */
     if (off_ms < 0 && m->mono_ms - c->newest_mono_ms < GPS_CLOCK_PASS_MS)
     {
         return GPS_CLOCK_MARK_IGNORED;
@@ -288,6 +288,13 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
         {
             return disagree(c, &m, off_ms);
         }
+    }
+
+    /* A pairing can have begun with a late sentence, whose like agree with it:
+     * they say nothing against a row of marks that are less late */
+    if (c->aside_count > 0 && !is_later_than_row(c, &m))
+    {
+        c->aside_count = 0;
     }
 
     take(c, &m);

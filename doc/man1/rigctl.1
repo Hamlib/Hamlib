@@ -1670,10 +1670,13 @@ corrects it.
 Locked 1 means a GPS time mark came within the last
 .BR gps_holdover_ms ;
 Holdover 1 means the time runs on from an older mark.
-A sentence that is only late is passed over and changes neither.
 Holdover is also 1, with a small Age, when a mark is ahead of the time told so
 far by more than half a second, or when marks come and none has agreed with it
 for a second and a half, as after a step of GPS time; Locked is then 0.
+A sentence that is only late changes nothing while one on time came within the
+last second and a half.
+With one sentence a second, one that is held up by more than half a second still
+shows as Holdover until the next one.
 When the computer's clock jumps against its steady clock, because the computer
 slept or its clock was set, GPS time is withdrawn.
 It comes back after three sentences in a row, each about a second after the one

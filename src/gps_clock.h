@@ -55,13 +55,17 @@ struct gps_clock_mark
  * mark gets too old for the window, the other marks of its second are gone
  * with it, up to a second early. The time told can then be a little behind
  * what the least late mark of the last minute gives, never ahead of it.
- * All marks kept here have the same label. */
+ * All marks kept here have the same label.
+ * The row of marks set aside agree with each other and not with the pairing. A
+ * mark that is taken ends the row, unless it is later than the row and the last
+ * of the row is less than GPS_CLOCK_ROW_MS old. Of two clocks in one feed that
+ * are more than GPS_CLOCK_STEP_MS apart, the later one is passed over for
+ * good. */
 struct gps_clock
 {
     struct gps_clock_mark slots[GPS_CLOCK_SLOTS];
     struct gps_clock_mark aside[GPS_CLOCK_STEP_COUNT - 1];  /* oldest first */
-    int aside_count;            /* the row of marks set aside that agree, since
-                                 * the last one taken or gps_clock_distrust() */
+    int aside_count;            /* the length of that row */
     int is_unproven;            /* there is no time until that row is full */
     int64_t distrust_mono_ms;   /* a mark no later than this is not in the row */
     int has_mark;
