@@ -47,6 +47,7 @@ enum ft2200_native_cmd_e
     FT2200_NATIVE_CAT_SET_ENC_ON,
     FT2200_NATIVE_CAT_SET_ENC_DEC_ON,
     FT2200_NATIVE_CAT_SET_ENC_OFF,
+    FT2200_NATIVE_CAT_SET_CTCSS_TONE,
     FT2200_NATIVE_SIZE     /* end marker */
 };
 
@@ -58,6 +59,7 @@ static int ft2200_set_freq(RIG *rig, vfo_t vfo, freq_t freq);
 static int ft2200_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt);
 static int ft2200_set_func(RIG *rig, vfo_t vfo, setting_t func, int status);
 static int ft2200_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val);
+static int ft2200_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone);
 
 static int ft2200_send_cmd(RIG *rig, int cmd_index);
 static int ft2200_send_icmd(RIG *rig, int index, const unsigned char *data);
@@ -68,6 +70,7 @@ struct ft2200_priv_data
     ptt_t ptt;
     float rfpower;
     setting_t funcs;
+    tone_t ctcss_tone;
 };
 
 /*
@@ -90,6 +93,22 @@ static const yaesu_cmd_set_t ncmd[] =
     { 1, { 0x00, 0x00, 0x00, 0x00, 0x4A } }, /* CMD_SET_ENC_ON */
     { 1, { 0x00, 0x00, 0x00, 0x00, 0x0A } }, /* CMD_SET_ENC_DEC_ON */
     { 1, { 0x00, 0x00, 0x00, 0x00, 0x8A } }, /* CMD_SET_ENC_OFF */
+    { 0, { 0x00, 0x00, 0x00, 0x00, 0xFA } }, /* CMD_SET_CTCSS_TONE */
+};
+
+static tone_t ft2200_ctcss_list[] =
+{
+    670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000,
+    1035, 1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567,
+    1622, 1679, 1738, 1799, 1862, 1928, 2035, 2107, 2181, 2257, 2336, 2418, 2503,
+    0,
+};
+
+static const unsigned char ft2200_ctcss_codes[] =
+{
+    0x3F, 0x39, 0x1F, 0x3E, 0x0F, 0x3D, 0x1E, 0x3C, 0x0E, 0x3B, 0x1D, 0x3A, 0x0D,
+    0x1C, 0x0C, 0x1B, 0x0B, 0x1A, 0x0A, 0x19, 0x09, 0x18, 0x08, 0x17, 0x07, 0x16,
+    0x06, 0x15, 0x05, 0x14, 0x04, 0x13, 0x03, 0x12, 0x02, 0x11, 0x01, 0x10, 0x00,
 };
 
 #define FT2200_RX_MODES (RIG_MODE_FM)
@@ -135,7 +154,7 @@ struct rig_caps ft2200_caps =
         [LVL_RFPOWER] = { .min = { .f = 0.0f }, .max = { .f = 1.0f }, .step = { .f = 0.0f } },
     },
     .parm_gran          = {},
-    .ctcss_list         = NULL,
+    .ctcss_list         = ft2200_ctcss_list,
     .dcs_list           = NULL,
     .preamp             = { RIG_DBLST_END, },
     .attenuator         = { RIG_DBLST_END, },
@@ -187,6 +206,7 @@ struct rig_caps ft2200_caps =
     .set_ptt            = ft2200_set_ptt,
     .set_level          = ft2200_set_level,
     .set_func           = ft2200_set_func,
+    .set_ctcss_tone     = ft2200_set_ctcss_tone,
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
 
@@ -440,6 +460,40 @@ static int ft2200_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     }
 
     return ret;
+}
+
+static int ft2200_set_ctcss_tone(RIG *rig, vfo_t vfo, tone_t tone)
+{
+    unsigned char data[YAESU_CMD_LENGTH - 1] = { 0x00, 0x00, 0x00, 0x00 };
+    int i;
+    int ret;
+
+    if (!rig)
+    {
+        return -RIG_EINVAL;
+    }
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: tone = %u.%u Hz, vfo = %s\n",
+              __func__, tone / 10, tone % 10, rig_strvfo(vfo));
+
+    for (i = 0; ft2200_ctcss_list[i] != 0; i++)
+    {
+        if (ft2200_ctcss_list[i] == tone)
+        {
+            data[0] = ft2200_ctcss_codes[i];
+            ret = ft2200_send_icmd(rig, FT2200_NATIVE_CAT_SET_CTCSS_TONE, data);
+
+            if (ret == RIG_OK && STATE(rig)->priv)
+            {
+                struct ft2200_priv_data *priv = (struct ft2200_priv_data *) STATE(rig)->priv;
+                priv->ctcss_tone = tone;
+            }
+
+            return ret;
+        }
+    }
+
+    return -RIG_EINVAL;
 }
 
 /* Send complete 5-byte command sequences */
