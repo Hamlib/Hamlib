@@ -34,12 +34,15 @@
 #include "gps.h"
 #include "misc.h"
 #include "rig_internal.h"
+#include "stream_time.h"
 
 #define NO_SUCH_GPS "/nonexistent/gps"
 
 #define FIX_SECONDS  1798808801             /* 2027-01-01T13:06:41Z */
-#define WALL_SECONDS 1798808804
+#define WALL_SECONDS 1798808804             /* the computer's clock at 2180 */
 #define WALL_PS      490400000000ULL
+
+#define HOUR_MS 3600000
 
 #define LOOPS 2000
 
@@ -53,7 +56,7 @@ static const struct rig_position FIXT =
 };
 
 static int64_t fake_mono_ms;
-static int64_t fake_wall_seconds;
+static int64_t fake_wall_step_ms;      /* how far the computer's clock has jumped */
 
 
 static int64_t read_fake_mono(void)
@@ -62,10 +65,12 @@ static int64_t read_fake_mono(void)
 }
 
 
+/* In step with the steady clock but for the jumps. */
 static void read_fake_wall(int64_t *seconds, uint64_t *picoseconds)
 {
-    *seconds = fake_wall_seconds;
-    *picoseconds = WALL_PS;
+    stream_time_from_ns(WALL_SECONDS * 1000000000LL + (int64_t)(WALL_PS / 1000)
+                        + (fake_mono_ms - 2180 + fake_wall_step_ms) * 1000000,
+                        seconds, picoseconds);
 }
 
 
@@ -102,13 +107,13 @@ static void check_conf(RIG *rig, const char *name, const char *expected)
 }
 
 
-/* A rig with the test's clocks: steady 1000 ms and the wall clock above. */
+/* A rig with the test's clocks at steady time 1000. */
 static RIG *new_rig_with_clocks(void)
 {
     RIG *rig = new_rig();
 
     fake_mono_ms = 1000;
-    fake_wall_seconds = WALL_SECONDS;
+    fake_wall_step_ms = 0;
     gps_service_set_clocks(rig_gps_service(rig), &FAKE);
     return rig;
 }
@@ -120,6 +125,20 @@ static void publish_fix(RIG *rig)
     fake_mono_ms = 1000;
     gps_service_publish(rig_gps_service(rig), &FIXT, 1000);
     fake_mono_ms = 2180;
+}
+
+
+/* A fix received at steady time mono_ms, with the GPS time that has come since
+ * the one above, and ahead_ms more. */
+static void publish_at(RIG *rig, int64_t mono_ms, int64_t ahead_ms)
+{
+    struct rig_position pos = FIXT;
+    int64_t since_ms = mono_ms - 1000 + ahead_ms;
+
+    pos.fix_seconds += since_ms / 1000;
+    pos.fix_millis = (uint32_t)(since_ms % 1000);
+    fake_mono_ms = mono_ms;
+    gps_service_publish(rig_gps_service(rig), &pos, mono_ms);
 }
 
 
@@ -171,16 +190,34 @@ static void check_gps_answer(RIG *rig)
 }
 
 
+/* Locked GPS time, the whole of it. */
+static void check_gps_time(RIG *rig, int64_t utc_ms, int64_t host_offset_us)
+{
+    struct rig_time t = get_time(rig);
+    int64_t ms = t.seconds * 1000
+                 + (int64_t)(t.picoseconds / RIG_STREAM_PS_PER_MS);
+
+    TEST_CHECK_(t.source == RIG_STREAM_TIME_SRC_GPS, "source %d", t.source);
+    TEST_CHECK_(t.flags == RIG_STREAM_TIME_FLAG_LOCKED, "flags %d", t.flags);
+    TEST_CHECK_(ms == utc_ms, "%lld ms off", (long long)(ms - utc_ms));
+    TEST_CHECK_(t.host_offset_us == host_offset_us, "host_offset_us %lld",
+                (long long) t.host_offset_us);
+}
+
+
 /* The computer's clock and nothing else, all that there is without GPS time. */
 static void check_host_answer(RIG *rig)
 {
     struct rig_time t = get_time(rig);
+    int64_t seconds;
+    uint64_t picoseconds;
 
-    TEST_CHECK(t.source == RIG_STREAM_TIME_SRC_HOST);
+    read_fake_wall(&seconds, &picoseconds);
+    TEST_CHECK_(t.source == RIG_STREAM_TIME_SRC_HOST, "source %d", t.source);
     TEST_CHECK(t.accuracy == RIG_STREAM_TIME_ACC_UNKNOWN);
     TEST_CHECK(t.flags == 0);
-    TEST_CHECK(t.seconds == WALL_SECONDS);
-    TEST_CHECK(t.picoseconds == WALL_PS);
+    TEST_CHECK(t.seconds == seconds);
+    TEST_CHECK(t.picoseconds == picoseconds);
     TEST_CHECK(t.uncertainty_ms == 0);
     TEST_CHECK(t.valid == 0);
     TEST_CHECK(t.age_ms == 0);
@@ -360,15 +397,90 @@ void test_time_offset_option(void)
 }
 
 
+/* A rig that received a fix at steady time 1000 and the next one at 2000. */
+static RIG *new_twice_marked_rig(void)
+{
+    RIG *rig = new_rig_with_clocks();
+
+    TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+    publish_at(rig, 1000, 0);
+    publish_at(rig, 2000, 0);
+    return rig;
+}
+
+
+/* The computer slept: its clock ran on and the steady clock did not. */
+void test_time_sleep(void)
+{
+    RIG *rig = new_twice_marked_rig();
+
+    fake_wall_step_ms = HOUR_MS;
+    fake_mono_ms = 2100;
+    check_no_gps_time(rig);
+
+    /* it woke: the first sentence tells the time again */
+    TEST_ASSERT(set_conf(rig, "time_source", "auto") == RIG_OK);
+    publish_at(rig, 3000, HOUR_MS);
+    check_gps_time(rig, FIX_SECONDS * 1000LL + 2000 + HOUR_MS, -2310400);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* A reader of the clock without rig_get_time() gets no time either. */
+void test_time_sleep_read_clock(void)
+{
+    RIG *rig = new_twice_marked_rig();
+    struct gps_clock_reading r;
+
+    fake_wall_step_ms = HOUR_MS;
+    fake_mono_ms = 2100;
+    TEST_CHECK(gps_service_read_clock(rig_gps_service(rig), &r, NULL) == 0);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* Somebody set the computer's clock: that looks the same, and the next
+ * sentence gives the GPS time that the step did not change. */
 void test_time_wall_clock_step(void)
 {
-    RIG *rig = new_marked_rig();
-    struct rig_time t;
+    RIG *rig = new_twice_marked_rig();
 
-    fake_wall_seconds += 3600;
-    t = get_time(rig);
-    TEST_CHECK(t.seconds == 1798808802);
-    TEST_CHECK(t.host_offset_us == -3602310400LL);
+    fake_wall_step_ms = -HOUR_MS;
+    fake_mono_ms = 2500;
+    check_host_answer(rig);
+
+    publish_at(rig, 3000, 0);
+    check_gps_time(rig, FIX_SECONDS * 1000LL + 2000,
+                   -2310400 + HOUR_MS * 1000LL);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* A computer's clock that is being corrected slowly has not jumped. */
+void test_time_wall_clock_slew(void)
+{
+    RIG *rig = new_twice_marked_rig();
+
+    fake_wall_step_ms = 400;
+    fake_mono_ms = 6000;
+    check_gps_time(rig, FIX_SECONDS * 1000LL + 5000, -2310400 - 400 * 1000);
+
+    fake_wall_step_ms = -500;
+    check_gps_time(rig, FIX_SECONDS * 1000LL + 5000, -2310400 + 500 * 1000);
+    fake_wall_step_ms = -501;
+    check_host_answer(rig);
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+/* Nobody read the time between the jump and the next sentence. */
+void test_time_mark_after_jump(void)
+{
+    RIG *rig = new_twice_marked_rig();
+
+    fake_wall_step_ms = HOUR_MS;
+    publish_at(rig, 3000, HOUR_MS);
+    check_gps_time(rig, FIX_SECONDS * 1000LL + 2000 + HOUR_MS, -2310400);
     TEST_CHECK(rig_cleanup(rig) == RIG_OK);
 }
 
@@ -505,7 +617,11 @@ TEST_LIST =
     { "time_no_mark_without_fix", test_time_no_mark_without_fix },
     { "time_holdover_withdraw", test_time_holdover_withdraw },
     { "time_offset_option", test_time_offset_option },
+    { "time_sleep", test_time_sleep },
+    { "time_sleep_read_clock", test_time_sleep_read_clock },
     { "time_wall_clock_step", test_time_wall_clock_step },
+    { "time_wall_clock_slew", test_time_wall_clock_slew },
+    { "time_mark_after_jump", test_time_mark_after_jump },
     { "time_new_source_clears", test_time_new_source_clears },
     { "time_survives_close", test_time_survives_close },
     { "time_options", test_time_options },

@@ -1665,6 +1665,9 @@ An empty value means that it is not known.
 Locked 1 means a GPS time mark came within the last
 .BR gps_holdover_ms ;
 Holdover 1 means the time runs on from an older mark.
+When the computer's clock jumps against its steady clock, because the computer
+slept or its clock was set, GPS time is withdrawn until the receiver's next
+sentence.
 .IP
 There are three answers, chosen with the
 .B time_source

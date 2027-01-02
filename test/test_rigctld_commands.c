@@ -8745,11 +8745,13 @@ static int64_t time_test_mono(void)
 }
 
 
-/* 2027-01-01T13:06:44.4904Z */
+/* 2027-01-01T13:06:44.4904Z at steady time 2180, and in step with it */
 static void time_test_wall(int64_t *seconds, uint64_t *picoseconds)
 {
-    *seconds = 1798808804;
-    *picoseconds = 490400000000ULL;
+    int64_t ms = 1798808804490LL + time_test_mono_ms - 2180;
+
+    *seconds = ms / 1000;
+    *picoseconds = (uint64_t)(ms % 1000) * 1000000000ULL + 400000000ULL;
 }
 
 
@@ -8757,7 +8759,7 @@ static void set_test_clocks(RIG *rig)
 {
     static const struct gps_clocks clocks = { time_test_mono, time_test_wall };
 
-    time_test_mono_ms = 1000;
+    time_test_mono_ms = 2180;
     gps_service_set_clocks(rig_gps_service(rig), &clocks);
 }
 
@@ -8781,6 +8783,7 @@ static RIG *marked_rig_setup(void)
 
     set_test_clocks(rig);
     pos.valid |= RIG_POSITION_VALID_TIME_IS_GPS;
+    time_test_mono_ms = 1000;
     gps_service_publish(rig_gps_service(rig), &pos, 1000);
     time_test_mono_ms = 2180;
     return rig;

@@ -432,6 +432,8 @@ int gps_service_get_conf(RIG *rig, hamlib_token_t token, char *val,
 void gps_service_publish(struct gps_service *svc,
                          const struct rig_position *pos, int64_t rx_mono_ms)
 {
+    int has_jumped = 0;
+
     pthread_mutex_lock(&svc->mutex);
 
     /* The pathname was changed while the feed runs: it goes on reading the old
@@ -456,12 +458,14 @@ void gps_service_publish(struct gps_service *svc,
             && (svc->config.source == GPS_SOURCE_AUTO
                 || svc->config.source == GPS_SOURCE_FEED))
     {
-        gps_clock_mark(&svc->clock, pos->fix_seconds * 1000 + pos->fix_millis,
-                       rx_mono_ms, RIG_STREAM_TIME_SRC_GPS,
-                       GPS_MARK_UNCERTAINTY_FEED_MS);
+        has_jumped = gps_take_mark(svc, pos->fix_seconds * 1000
+                                   + pos->fix_millis, rx_mono_ms,
+                                   RIG_STREAM_TIME_SRC_GPS,
+                                   GPS_MARK_UNCERTAINTY_FEED_MS);
     }
 
     pthread_mutex_unlock(&svc->mutex);
+    gps_log_jump(has_jumped);
 }
 
 

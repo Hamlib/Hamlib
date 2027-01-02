@@ -111,9 +111,12 @@ int gps_utc_get_conf(const struct gps_config *config, hamlib_token_t token,
 void gps_service_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
                       uint8_t label, uint32_t uncertainty_ms)
 {
+    int has_jumped;
+
     pthread_mutex_lock(&svc->mutex);
-    gps_clock_mark(&svc->clock, utc_ms, mono_ms, label, uncertainty_ms);
+    has_jumped = gps_take_mark(svc, utc_ms, mono_ms, label, uncertainty_ms);
     pthread_mutex_unlock(&svc->mutex);
+    gps_log_jump(has_jumped);
 }
 
 
@@ -143,18 +146,47 @@ static void read_wall(const struct gps_service *svc, int64_t *seconds,
 }
 
 
-/* GPS time now, as gps_clock_read(). Called with the mutex held. */
-static int read_clock(const struct gps_service *svc,
-                      struct gps_clock_reading *out)
+/* The steady clock. Called with the mutex held. */
+static int64_t read_mono(const struct gps_service *svc)
+{
+    return svc->clocks.mono_ms != NULL ? svc->clocks.mono_ms()
+           : rig_monotonic_ms();
+}
+
+
+/* When the computer's clock has moved against the steady clock since the last
+ * time mark, the computer slept, which stops the steady clock on some systems,
+ * or its clock was set. Which of them cannot be told, so that the pairing may
+ * be wrong by as much: it is emptied, and 1 is returned. Otherwise 0. Called
+ * with the mutex held. */
+static int drop_after_jump(struct gps_service *svc, int64_t wall_ahead_ms)
+{
+    int64_t moved_ms = wall_ahead_ms - svc->wall_ahead_ms;
+
+    if (!svc->clock.has_mark
+            || (moved_ms <= GPS_CLOCK_STEP_MS && moved_ms >= -GPS_CLOCK_STEP_MS))
+    {
+        return 0;
+    }
+
+    gps_clock_init(&svc->clock);
+    return 1;
+}
+
+
+/* GPS time now, as gps_clock_read(). wall_us is the computer's clock now;
+ * *has_jumped is set as by gps_take_mark(). Called with the mutex held. */
+static int read_clock(struct gps_service *svc, int64_t wall_us,
+                      struct gps_clock_reading *out, int *has_jumped)
 {
     const struct gps_clock_params params =
     {
         svc->config.time_offset_ms, svc->config.holdover_ms,
         svc->config.withdraw_ms
     };
-    int64_t now = svc->clocks.mono_ms != NULL ? svc->clocks.mono_ms()
-                  : rig_monotonic_ms();
+    int64_t now = read_mono(svc);
 
+    *has_jumped = drop_after_jump(svc, wall_us / 1000 - now);
     return gps_clock_read(&svc->clock, now, &params, out);
 }
 
@@ -165,21 +197,50 @@ static int64_t to_us(int64_t seconds, uint64_t picoseconds)
 }
 
 
+int gps_take_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
+                  uint8_t label, uint32_t uncertainty_ms)
+{
+    int64_t seconds, wall_ahead_ms;
+    uint64_t picoseconds;
+    int has_jumped;
+
+    read_wall(svc, &seconds, &picoseconds);
+    wall_ahead_ms = to_us(seconds, picoseconds) / 1000 - read_mono(svc);
+    has_jumped = drop_after_jump(svc, wall_ahead_ms);
+    svc->wall_ahead_ms = wall_ahead_ms;
+    gps_clock_mark(&svc->clock, utc_ms, mono_ms, label, uncertainty_ms);
+    return has_jumped;
+}
+
+
+void gps_log_jump(int has_jumped)
+{
+    if (has_jumped)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: the computer slept or its clock was "
+                  "set: GPS time starts again with the next time mark\n",
+                  __func__);
+    }
+}
+
+
 int gps_service_read_clock(struct gps_service *svc,
                            struct gps_clock_reading *out, int64_t *wall_us)
 {
-    int64_t seconds;
+    int64_t seconds, now_us;
     uint64_t picoseconds;
-    int has_time;
+    int has_time, has_jumped;
 
     pthread_mutex_lock(&svc->mutex);
     read_wall(svc, &seconds, &picoseconds);
-    has_time = read_clock(svc, out);
+    now_us = to_us(seconds, picoseconds);
+    has_time = read_clock(svc, now_us, out, &has_jumped);
     pthread_mutex_unlock(&svc->mutex);
+    gps_log_jump(has_jumped);
 
     if (has_time && wall_us != NULL)
     {
-        *wall_us = to_us(seconds, picoseconds);
+        *wall_us = now_us;
     }
 
     return has_time;
@@ -231,6 +292,10 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *  when the last time mark is older than the \c gps_holdover_ms option or new
  *  ones disagree.  After the \c gps_withdraw_ms option it is no longer given.
  *
+ *  GPS time is also withdrawn, until the receiver's next sentence, when the
+ *  computer's clock jumps against the steady clock: the computer slept, or its
+ *  clock was set.
+ *
  *  Check \c valid before using \c host_offset_us and \c age_ms.  Both are also
  *  given with the computer's clock as long as there is GPS time to compare.
  *
@@ -267,7 +332,9 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
     struct gps_clock_reading reading;
     int64_t wall_seconds;
     uint64_t wall_picoseconds;
+    int64_t wall_us;
     int has_gps_time;
+    int has_jumped = 0;
     int time_source;
     int wants_server;
 
@@ -325,8 +392,11 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
     /* read after the exchange, which took its time */
     pthread_mutex_lock(&svc->mutex);
     read_wall(svc, &wall_seconds, &wall_picoseconds);
-    has_gps_time = !wants_server && read_clock(svc, &reading);
+    wall_us = to_us(wall_seconds, wall_picoseconds);
+    has_gps_time = !wants_server
+                   && read_clock(svc, wall_us, &reading, &has_jumped);
     pthread_mutex_unlock(&svc->mutex);
+    gps_log_jump(has_jumped);
 
     if (!has_gps_time && time_source == GPS_TIME_SOURCE_GPS)
     {
@@ -336,8 +406,7 @@ int HAMLIB_API rig_get_time(RIG *rig, struct rig_time *t)
     if (has_gps_time)
     {
         t->age_ms = reading.age_ms;
-        t->host_offset_us = reading.utc_ms * 1000
-                            - to_us(wall_seconds, wall_picoseconds);
+        t->host_offset_us = reading.utc_ms * 1000 - wall_us;
         t->valid = RIG_TIME_VALID_HOST_OFFSET | RIG_TIME_VALID_AGE;
     }
 
