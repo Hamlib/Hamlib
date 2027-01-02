@@ -5594,7 +5594,7 @@ declare_proto_rig(dump_state)
         fprintf(fout, "has_set_conf=%d\n", rig->caps->set_conf != NULL);
         fprintf(fout, "has_get_conf=%d\n", rig->caps->get_conf != NULL);
         fprintf(fout, "has_get_position=%d\n", gps_service_has_source(rig));
-        fprintf(fout, "has_get_time=%d\n", gps_service_has_source(rig));
+        fprintf(fout, "has_get_time=%d\n", gps_service_has_time_source(rig));
 #if 0
         fprintf(fout, "has_set_parm=%d\n", rig->caps->set_parm != NULL);
         fprintf(fout, "has_get_parm=%d\n", rig->caps->get_parm != NULL);

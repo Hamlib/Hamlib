@@ -473,10 +473,11 @@ void gps_service_copy_config(struct gps_service *svc, struct gps_config *out)
 }
 
 
-int HAMLIB_API gps_service_has_source(RIG *rig)
+/* 1 if gps_source allows a source that is there: the configured feed, or the
+ * model's own entry if it has one (has_entry). */
+static int has_source(RIG *rig, int has_entry)
 {
     struct gps_service *svc = rig_gps_service(rig);
-    int has_command = rig->caps->get_position != NULL;
     int has_feed;
     int source;
 
@@ -488,17 +489,29 @@ int HAMLIB_API gps_service_has_source(RIG *rig)
     switch (source)
     {
     case GPS_SOURCE_AUTO:
-        return has_feed || has_command;
+        return has_feed || has_entry;
 
     case GPS_SOURCE_FEED:
         return has_feed;
 
     case GPS_SOURCE_RIG:
-        return has_command;
+        return has_entry;
 
     default:
         return 0;
     }
+}
+
+
+int HAMLIB_API gps_service_has_source(RIG *rig)
+{
+    return has_source(rig, rig->caps->get_position != NULL);
+}
+
+
+int HAMLIB_API gps_service_has_time_source(RIG *rig)
+{
+    return has_source(rig, rig->caps->get_time != NULL);
 }
 
 

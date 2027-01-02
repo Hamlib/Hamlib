@@ -356,6 +356,49 @@ static void test_has_source_none(void)
 }
 
 
+static int fake_get_time(RIG *rig, struct rig_time *t)
+{
+    (void) rig;
+    (void) t;
+    return -RIG_ENAVAIL;
+}
+
+
+/* The model always has a position command, which is no source of time. */
+static void check_has_time_source(const char *source, const char *pathname,
+                                  int has_entry, int expected)
+{
+    RIG *rig = new_rig();
+    struct rig_caps *caps = rig->caps;
+    struct rig_caps caps_with_commands = *caps;
+
+    caps_with_commands.get_position = fake_get_position;
+    caps_with_commands.get_time = has_entry ? fake_get_time : NULL;
+    rig->caps = &caps_with_commands;
+
+    TEST_ASSERT(set_conf(rig, "gps_source", source) == RIG_OK);
+    TEST_ASSERT(set_conf(rig, "gps_pathname", pathname) == RIG_OK);
+    TEST_CHECK_(gps_service_has_time_source(rig) == expected,
+                "gps_source %s, gps_pathname '%s', %s get_time entry: %d",
+                source, pathname, has_entry ? "a" : "no", expected);
+    rig->caps = caps;
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
+static void test_has_time_source(void)
+{
+    check_has_time_source("auto", "", 0, 0);
+    check_has_time_source("auto", NO_SUCH_GPS, 0, 1);
+    check_has_time_source("auto", "", 1, 1);
+    check_has_time_source("feed", "", 1, 0);
+    check_has_time_source("feed", NO_SUCH_GPS, 0, 1);
+    check_has_time_source("rig", NO_SUCH_GPS, 0, 0);
+    check_has_time_source("rig", "", 1, 1);
+    check_has_time_source("none", NO_SUCH_GPS, 1, 0);
+}
+
+
 /* --- The radio's own position command ------------------------------------ */
 
 /* What the fake command answers, and how often it was asked */
@@ -701,6 +744,7 @@ TEST_LIST =
     { "has_source_feed", test_has_source_feed },
     { "has_source_rig", test_has_source_rig },
     { "has_source_none", test_has_source_none },
+    { "has_time_source", test_has_time_source },
     { "command_is_cached", test_command_is_cached },
     { "command_age_and_stale", test_command_age_and_stale },
     { "command_says_stale", test_command_says_stale },

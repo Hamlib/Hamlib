@@ -8920,27 +8920,6 @@ static void test_cmd_get_time_powered_off(void)
 }
 
 
-static void test_dump_state_has_get_time(void)
-{
-    static char output[65536];
-    RIG *rig = test_rig_setup();
-
-    TEST_ASSERT(rig != NULL);
-    /* The key=value part is written only to a client that asked for chk_vfo */
-    TEST_CHECK(run_cmd(rig, "\\chk_vfo", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(strstr(output,
-                      "\nhas_get_position=0\nhas_get_time=0\n") != NULL);
-    test_rig_teardown(rig);
-
-    rig = position_rig_setup();
-    TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
-    TEST_CHECK(strstr(output,
-                      "\nhas_get_position=1\nhas_get_time=1\n") != NULL);
-    test_rig_teardown(rig);
-}
-
-
 /* Commands of a model; the tests only look whether they are there. */
 static int no_position(RIG *rig, struct rig_position *pos)
 {
@@ -8958,23 +8937,61 @@ static int no_time(RIG *rig, struct rig_time *t)
 }
 
 
-/* Runs dump_caps on a model with the given commands. They are set before the
- * rig is opened, because a thread of an open rig reads its caps. */
+/* An open rig of a model with the given commands. They are set before the rig
+ * is opened, because a thread of an open rig reads its caps. */
+static RIG *commands_rig_setup(struct rig_caps *caps,
+                               int (*get_position)(RIG *, struct rig_position *),
+                               int (*get_time)(RIG *, struct rig_time *))
+{
+    RIG *rig = rig_init(RIG_MODEL_DUMMY);
+
+    TEST_ASSERT(rig != NULL);
+    *caps = *rig->caps;
+    caps->get_position = get_position;
+    caps->get_time = get_time;
+    rig->caps = caps;
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    is_rigctld = 1;
+    return rig;
+}
+
+
+/* Closes the rig. */
+static void check_dump_state(RIG *rig, const char *expected)
+{
+    static char output[65536];
+
+    /* The key=value part is written only to a client that asked for chk_vfo */
+    TEST_CHECK(run_cmd(rig, "\\chk_vfo", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK(run_cmd(rig, "\\dump_state", output, sizeof(output)) == RIG_OK);
+    TEST_CHECK_(strstr(output, expected) != NULL, "expected '%s'", expected);
+    test_rig_teardown(rig);
+}
+
+
+static void test_dump_state_has_get_time(void)
+{
+    struct rig_caps caps;
+
+    check_dump_state(commands_rig_setup(&caps, NULL, NULL),
+                     "\nhas_get_position=0\nhas_get_time=0\n");
+    check_dump_state(position_rig_setup(),
+                     "\nhas_get_position=1\nhas_get_time=1\n");
+    /* a radio's position command gives no time */
+    check_dump_state(commands_rig_setup(&caps, no_position, NULL),
+                     "\nhas_get_position=1\nhas_get_time=0\n");
+    check_dump_state(commands_rig_setup(&caps, NULL, no_time),
+                     "\nhas_get_position=0\nhas_get_time=1\n");
+}
+
+
 static void check_can_get_time(int (*get_position)(RIG *, struct rig_position *),
                                int (*get_time)(RIG *, struct rig_time *),
                                const char *expected)
 {
     static char output[65536];
-    RIG *rig = rig_init(RIG_MODEL_DUMMY);
     struct rig_caps caps;
-
-    TEST_ASSERT(rig != NULL);
-    caps = *rig->caps;
-    caps.get_position = get_position;
-    caps.get_time = get_time;
-    rig->caps = &caps;
-    TEST_ASSERT(rig_open(rig) == RIG_OK);
-    is_rigctld = 1;
+    RIG *rig = commands_rig_setup(&caps, get_position, get_time);
 
     TEST_CHECK(run_cmd(rig, "\\dump_caps", output, sizeof(output)) == RIG_OK);
     TEST_CHECK_(has_line(output, expected), "expected '%s'", expected);
@@ -8985,7 +9002,7 @@ static void check_can_get_time(int (*get_position)(RIG *, struct rig_position *)
 static void test_cmd_dump_caps_can_get_time(void)
 {
     check_can_get_time(NULL, NULL, "Can get Time:\tN");
-    check_can_get_time(no_position, NULL, "Can get Time:\tY");
+    check_can_get_time(no_position, NULL, "Can get Time:\tN");
     check_can_get_time(NULL, no_time, "Can get Time:\tY");
 }
 

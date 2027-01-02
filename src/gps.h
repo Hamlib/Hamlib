@@ -122,6 +122,9 @@ gps_service_copy_config(struct gps_service *svc, struct gps_config *out);
  * for "rig" a position command of the rig's model, for "auto" either of them;
  * otherwise 0. Does no I/O. */
 HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_has_source(RIG *rig);
+/* The same for GPS time: a configured feed, or the model's get_time entry. A
+ * position command is no source of time. */
+HL_PRIVATE extern HAMLIB_EXPORT(int) gps_service_has_time_source(RIG *rig);
 
 /* 1 if one name is /dev/cu.X and the other /dev/tty.X with the same X: macOS
  * gives each serial port these two nodes, with different device numbers.
