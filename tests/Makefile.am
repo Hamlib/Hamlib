@@ -52,21 +52,31 @@ check_PROGRAMS = \
 noinst_PROGRAMS = rigstreamtest
 
 DAEMONCLIENTSRC = daemon_client.c daemon_client.h
+DNSSDSRC = dnssd_announce.c dnssd_announce.h
+if DNSSD_DNS_SD
+DNSSDSRC += dnssd_announce_dns_sd.c
+endif
+if DNSSD_AVAHI
+DNSSDSRC += dnssd_announce_avahi.c
+endif
+if DNSSD_WINDNS
+DNSSDSRC += dnssd_announce_windns.c
+endif
 RIGCOMMONSRC = rigctl_parse.c rigctl_parse.h rigctld_stream.c rigctld_stream.h rigctld_client.c rigctld_client.h $(DAEMONCLIENTSRC) dumpcaps.c dumpstate.c uthash.h rig_tests.c rig_tests.h dumpcaps.h
 DMSSRC = dms_display.c dms_display.h
 ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_rot.h $(DMSSRC)
 AMPCOMMONSRC = ampctl_parse.c ampctl_parse.h dumpcaps_amp.c uthash.h 
 
 rigctl_SOURCES = rigctl.c $(RIGCOMMONSRC)
-rigctld_SOURCES = rigctld.c $(RIGCOMMONSRC)
+rigctld_SOURCES = rigctld.c $(RIGCOMMONSRC) $(DNSSDSRC)
 rigctlcom_SOURCES = rigctlcom.c $(RIGCOMMONSRC)
 rigctltcp_SOURCES = rigctltcp.c $(RIGCOMMONSRC)
 rigctlsync_SOURCES = rigctlsync.c $(RIGCOMMONSRC)
 rotctl_SOURCES = rotctl.c $(ROTCOMMONSRC)
-rotctld_SOURCES = rotctld.c $(ROTCOMMONSRC) $(DAEMONCLIENTSRC)
+rotctld_SOURCES = rotctld.c $(ROTCOMMONSRC) $(DAEMONCLIENTSRC) $(DNSSDSRC)
 testloc_SOURCES = testloc.c $(DMSSRC)
 ampctl_SOURCES = ampctl.c $(AMPCOMMONSRC)
-ampctld_SOURCES = ampctld.c $(AMPCOMMONSRC) $(DAEMONCLIENTSRC)
+ampctld_SOURCES = ampctld.c $(AMPCOMMONSRC) $(DAEMONCLIENTSRC) $(DNSSDSRC)
 rigmem_SOURCES = rigmem.c memsave.c memload.c memcsv.c
 rigstreamtest_SOURCES = rigstreamtest.c rigstreamtest_util.c rigstreamtest_util.h
 if TESTS_HAVE_LIBUSB
@@ -84,11 +94,11 @@ LDADD += $(ANDROID_LIBS)
 endif
 
 rigmem_CFLAGS = $(AM_CFLAGS) $(LIBXML2_CFLAGS) -I$(top_builddir)/src
-rigctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_srcdir)/src -I$(top_builddir)/src -I$(top_builddir)/security
+rigctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(DNSSD_CFLAGS) -I$(top_srcdir)/src -I$(top_builddir)/src -I$(top_builddir)/security
 rotctl_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_builddir)/src
-rotctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_builddir)/src
+rotctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(DNSSD_CFLAGS) -I$(top_builddir)/src
 ampctl_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_builddir)/src
-ampctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_builddir)/src
+ampctld_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) $(DNSSD_CFLAGS) -I$(top_builddir)/src
 rigctlcom_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_srcdir)/src -I$(top_builddir)/security
 rigctltcp_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_srcdir)/src -I$(top_builddir)/security
 rigctlsync_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_srcdir)/src -I$(top_builddir)/security
@@ -100,11 +110,11 @@ endif
 ### testsecurity_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS) -I$(top_srcdir)/security
 
 rigctl_LDADD = $(PTHREAD_LIBS) $(READLINE_LIBS) $(LDADD)
-rigctld_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
+rigctld_LDADD = $(DNSSD_LIBS) $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
 rotctl_LDADD = $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
-rotctld_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
+rotctld_LDADD = $(DNSSD_LIBS) $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
 ampctl_LDADD = $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
-ampctld_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
+ampctld_LDADD = $(DNSSD_LIBS) $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
 rigmem_LDADD = $(LIBXML2_LIBS) $(LDADD)
 rigctlcom_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
 rigctltcp_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) $(LDADD) $(READLINE_LIBS)
@@ -166,6 +176,7 @@ EXTRA_DIST = \
 	rigstreamtest-dummy.sh \
 	rigstreamtest-hw.sh \
 	rigstreamtest-hw-loss.sh \
+	testannounce.sh \
 	testcaps.sh \
 	testctlbounds.sh \
 	testctld.pl \
@@ -179,6 +190,7 @@ EXTRA_DIST = \
 check_SCRIPTS = \
 	amptest.sh \
 	rigstreamtest-dummy.sh \
+	testannounce.sh \
 	testcaps.sh \
 	testctlbounds.sh \
 	testctlptt.sh \

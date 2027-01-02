@@ -298,6 +298,9 @@ are:
   --with-tcl=PATH         directory containing tcl configuration (tclConfig.sh)
   --with-lua-binding      build lua binding and demo [default=no]
   --without-indi          disable INDI rotator support [default=no]
+  --without-dnssd         disable the DNS-SD (Bonjour, Avahi, Windows)
+                          announcement of rigctld, rotctld and ampctld
+                          [default=check]
 
     Optional features that may require specialized hardware are:
 

@@ -9,6 +9,18 @@ Please send Hamlib bug reports to hamlib-developer@lists.sourceforge.net
 
 
 Version 5.x -- future
+        * rigctld, rotctld, ampctld: New option --announce[=NAME] announces
+          the daemon on the local network by DNS-SD (Bonjour on macOS, Avahi
+          on Linux; on Windows 10 or later Windows' own DNS-SD functions,
+          without extra software) as _rigctld._tcp, _rotctld._tcp or
+          _ampctld._tcp with the TXT keys txtvers, protocol, model and
+          rig/rot/amp.  Off by default; needs dns_sd.h, Avahi's client
+          library or windns.h at build time.  rigctld also names its stream
+          types in the TXT key streams and, when a password is set,
+          auth=password.  On Windows a dot in the name is announced as an
+          underscore, and Windows itself puts a name with a non-ASCII letter
+          in lower case and renames a second daemon of the same name to
+          NAME(1).  GitHub issue #2474.
         * FTX-1: RF power 1.0 is the head's maximum in every band and mode,
           and the Field head now uses 10 W on battery as well (it was 6 W
           on battery), so a stored RFPOWER level asks for more power on

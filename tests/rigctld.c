@@ -74,9 +74,11 @@
 #include "network.h"
 
 #include "rigctl_parse.h"
+#include "stream_proto.h"
 #include "rigctld_stream.h"
 #include "rigctld_client.h"
 #include "daemon_client.h"
+#include "dnssd_announce.h"
 #include "rig_tests.h"
 #include "riglist.h"
 #include "token.h"
@@ -125,6 +127,7 @@ static struct option long_options[] =
     {"stream-time-stale-invalidate", 1, 0, 1002},
     {"stream-source-id",             1, 0, 1006},
     {"stream-keepalive-timeout",     1, 0, 1007},
+    {"announce",                     2, 0, 1008},
     {0, 0, 0, 0}
 };
 
@@ -261,6 +264,34 @@ static void handle_error(enum rig_debug_level_e lvl, const char *msg)
 #endif
 }
 
+/* The "streams" value of the announcement: each type the rig serves. */
+static int announce_streams(RIG *rig, char *value, size_t size)
+{
+    const char *names[RIG_STREAM_TYPE_COUNT];
+    int caps_count = rig_stream_caps_count(rig);
+    int count = 0;
+    int type;
+
+    for (type = 0; type < RIG_STREAM_TYPE_COUNT; type++)
+    {
+        int i;
+
+        for (i = 0; i < caps_count; i++)
+        {
+            const struct rig_stream_caps *caps = rig_stream_caps_at(rig, i);
+
+            if (caps && caps->type == (rig_stream_type_t) type)
+            {
+                names[count++] = stream_type_name(caps->type);
+                break;
+            }
+        }
+    }
+
+    return dnssd_announce_streams(value, size, names, count);
+}
+
+
 int main(int argc, char *argv[])
 {
     rig_model_t my_model = RIG_MODEL_DUMMY;
@@ -279,6 +310,9 @@ int main(int argc, char *argv[])
 
     struct addrinfo hints, *result, *saved_result;
     int sock_listen;
+    int announce_requested = 0;
+    const char *announce_name = NULL;
+    struct dnssd_announce *announce = NULL;
 //    int reuseaddr = 1;
     int twiddle_timeout = 0;
     int twiddle_rit = 0;
@@ -682,11 +716,24 @@ int main(int argc, char *argv[])
             rig_set_debug_time_stamp(1);
             break;
 
+        case 1008:
+            announce_requested = 1;
+            announce_name = optarg;     /* NULL without =NAME */
+            break;
+
         default:
             /* unknown getopt option */
             short_usage(stderr);
             exit(1);
         }
+    }
+
+    /* getopt takes an optional argument only when it is attached with = */
+    if (announce_requested && !announce_name && optind < argc)
+    {
+        fprintf(stderr, "rigctld: --announce: \"%s\" is not taken as the name, "
+                "write --announce=%s\n", argv[optind], argv[optind]);
+        fflush(stderr);     /* rigctld buffers it */
     }
 
 #if 0
@@ -1099,6 +1146,42 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
+    if (announce_requested)
+    {
+        char streams[64];
+        struct dnssd_announce_request request =
+        {
+            .type = DNSSD_ANNOUNCE_TYPE_RIGCTLD,
+            .name = announce_name,
+            .device_key = "rig",
+            .mfg_name = my_rig->caps->mfg_name,
+            .model_name = my_rig->caps->model_name,
+            .model = my_rig->caps->rig_model,
+            .host = NULL,
+            .sock_listen = sock_listen,
+            .password = rigctld_password_is_enabled()
+        };
+        char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+        /* a radio that is not open yet has not said what it serves */
+        if (STATE(my_rig)->comm_state != 0
+                && announce_streams(my_rig, streams, sizeof(streams)) == 0)
+        {
+            request.streams = streams;
+        }
+
+        if (dnssd_announce_start(&request, &announce, message,
+                                 sizeof(message)) == DNSSD_ANNOUNCE_STARTED)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "rigctld: --announce: %s\n", message);
+        }
+        else
+        {
+            fprintf(stderr, "rigctld: --announce: %s\n", message);
+            fflush(stderr);     /* rigctld buffers it */
+        }
+    }
+
 #if HAVE_SIGACTION
 
 #ifdef SIGPIPE
@@ -1346,6 +1429,7 @@ int main(int argc, char *argv[])
         rig_debug(RIG_DEBUG_WARN, "%u outstanding client(s)\n", clients);
     }
 
+    dnssd_announce_stop(announce);
     rigctld_socket_close(sock_listen);
     rigctld_client_pool_stop(&client_pool);
 
@@ -1781,6 +1865,9 @@ static void usage(FILE *fout)
             "      --stream-source-id=N      stream source ID stamped on every stream\n"
             "                                packet (0-65535; -1 = derive from static\n"
             "                                configuration, the default; 0 = unset)\n"
+            "      --announce[=NAME]         announce the daemon on the local network by\n"
+            "                                DNS-SD (Bonjour, Avahi, Windows); NAME\n"
+            "                                replaces the default name \"<model> (<host>)\"\n"
             "  -h, --help                    display this help and exit\n"
             "  -V, --version                 output version information and exit\n\n",
             portno,

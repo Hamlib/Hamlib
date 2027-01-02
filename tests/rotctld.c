@@ -58,6 +58,7 @@
 #include "hamlib/rot_state.h"
 
 #include "daemon_client.h"
+#include "dnssd_announce.h"
 #include "rig.h"
 #include "rotctl_parse.h"
 #include "rotlist.h"
@@ -105,6 +106,7 @@ static struct option long_options[] =
     {"verbose",         0, 0, 'v'},
     {"help",            0, 0, 'h'},
     {"version",         0, 0, 'V'},
+    {"announce",        2, 0, 1001},
     {0, 0, 0, 0}
 };
 
@@ -171,6 +173,9 @@ int main(int argc, char *argv[])
 
     struct addrinfo hints, *result, *saved_result;
     int sock_listen;
+    int announce_requested = 0;
+    const char *announce_name = NULL;
+    struct dnssd_announce *announce = NULL;
     int reuseaddr = 1;
     char host[NI_MAXHOST];
     char serv[NI_MAXSERV];
@@ -286,11 +291,23 @@ int main(int argc, char *argv[])
             rig_set_debug_time_stamp(1);
             break;
 
+        case 1001:
+            announce_requested = 1;
+            announce_name = optarg;     /* NULL without =NAME */
+            break;
+
         default:
             /* unknown getopt option */
             short_usage(stderr);
             exit(1);
         }
+    }
+
+    /* getopt takes an optional argument only when it is attached with = */
+    if (announce_requested && !announce_name && optind < argc)
+    {
+        fprintf(stderr, "rotctld: --announce: \"%s\" is not taken as the name, "
+                "write --announce=%s\n", argv[optind], argv[optind]);
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "rotctld, %s\n", hamlib_version2);
@@ -520,6 +537,32 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
+    if (announce_requested)
+    {
+        struct dnssd_announce_request request =
+        {
+            .type = DNSSD_ANNOUNCE_TYPE_ROTCTLD,
+            .name = announce_name,
+            .device_key = "rot",
+            .mfg_name = my_rot->caps->mfg_name,
+            .model_name = my_rot->caps->model_name,
+            .model = my_rot->caps->rot_model,
+            .host = NULL,
+            .sock_listen = sock_listen
+        };
+        char message[DNSSD_ANNOUNCE_MSG_MAX];
+
+        if (dnssd_announce_start(&request, &announce, message,
+                                 sizeof(message)) == DNSSD_ANNOUNCE_STARTED)
+        {
+            rig_debug(RIG_DEBUG_VERBOSE, "rotctld: --announce: %s\n", message);
+        }
+        else
+        {
+            fprintf(stderr, "rotctld: --announce: %s\n", message);
+        }
+    }
+
 #ifdef SIGPIPE
     /* Ignore SIGPIPE as we will handle it at the write()/send() calls
        that will consequently fail with EPIPE. All child threads will
@@ -654,6 +697,7 @@ int main(int argc, char *argv[])
 
     pthread_attr_destroy(&attr);
 
+    dnssd_announce_stop(announce);
     rot_close(my_rot); /* close port */
     rot_cleanup(my_rot); /* if you care about memory */
 
@@ -786,6 +830,9 @@ static void usage(FILE *fout)
         "  -u, --dump-caps               dump capabilities and exit\n"
         "  -v, --verbose                 set verbose mode, cumulative (-v to -vvvvv)\n"
         "  -Z, --debug-time-stamps       enable time stamps for debug messages\n"
+        "      --announce[=NAME]         announce the daemon on the local network by\n"
+        "                                DNS-SD (Bonjour, Avahi, Windows); NAME\n"
+        "                                replaces the default name \"<model> (<host>)\"\n"
         "  -h, --help                    display this help and exit\n"
         "  -V, --version                 output version information and exit\n\n",
         portno,
