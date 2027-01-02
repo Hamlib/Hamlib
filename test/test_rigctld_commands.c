@@ -8800,6 +8800,7 @@ static void test_cmd_get_time_host(void)
 
     TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
     TEST_CHECK(strstr(output, expected) != NULL);
+    TEST_MSG("output: '%s'", output);
     /* header, eight values, RPRT */
     TEST_CHECK(count_substr(output, "\n") == 10);
     TEST_MSG("output: '%s'", output);
@@ -8818,6 +8819,7 @@ static void test_cmd_get_time_gps(void)
 
     TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
     TEST_CHECK(strstr(output, expected) != NULL);
+    TEST_MSG("output: '%s'", output);
     TEST_CHECK(count_substr(output, "\n") == 10);
     TEST_MSG("output: '%s'", output);
     test_rig_teardown(rig);
@@ -8832,6 +8834,7 @@ static void test_cmd_get_time_holdover(void)
     time_test_mono_ms = 6000;
     TEST_CHECK(run_cmd(rig, "+\\get_time", output, sizeof(output)) == RIG_OK);
     TEST_CHECK(has_line(output, "Locked: 0"));
+    TEST_MSG("output: '%s'", output);
     TEST_CHECK(has_line(output, "Holdover: 1"));
     TEST_CHECK(has_line(output, "Source: GPS"));
     TEST_MSG("output: '%s'", output);
@@ -8849,6 +8852,7 @@ static void test_cmd_get_time_gps_only(void)
     TEST_CHECK(run_cmd(rig, "+\\get_time", output,
                        sizeof(output)) == -RIG_ENAVAIL);
     TEST_CHECK(has_line(output, "RPRT -11"));
+    TEST_MSG("output: '%s'", output);
     TEST_CHECK(strstr(output, "UTC") == NULL);
     TEST_MSG("output: '%s'", output);
     test_rig_teardown(rig);

@@ -367,6 +367,31 @@ void test_time_no_mark_without_fix(void)
 }
 
 
+/* What a feed publishes is a time mark only if the options pick the feed. */
+void test_time_mark_needs_feed_source(void)
+{
+    static const struct
+    {
+        const char *gps_source;
+        int has_time;
+    } rows[] = { { "feed", 1 }, { "rig", 0 } };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+    {
+        RIG *rig = new_rig_with_clocks();
+        struct gps_clock_reading r;
+
+        TEST_CASE(rows[i].gps_source);
+        TEST_ASSERT(set_conf(rig, "gps_pathname", NO_SUCH_GPS) == RIG_OK);
+        TEST_ASSERT(set_conf(rig, "gps_source", rows[i].gps_source) == RIG_OK);
+        publish_fix(rig);
+        TEST_CHECK(gps_service_read_clock(rig_gps_service(rig), &r, NULL)
+                   == rows[i].has_time);
+        TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+    }
+}
+
+
 /* A fix of a year before 1970 or after 9999 gives no time. */
 void test_time_limits(void)
 {
@@ -644,6 +669,7 @@ TEST_LIST =
     { "time_gps_only", test_time_gps_only },
     { "time_host_only", test_time_host_only },
     { "time_no_mark_without_fix", test_time_no_mark_without_fix },
+    { "time_mark_needs_feed_source", test_time_mark_needs_feed_source },
     { "time_limits", test_time_limits },
     { "time_holdover_withdraw", test_time_holdover_withdraw },
     { "time_offset_option", test_time_offset_option },
