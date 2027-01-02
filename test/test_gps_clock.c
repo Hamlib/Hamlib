@@ -226,12 +226,15 @@ static void test_aside_then_step(void)
     gps_clock_init(&c);
     mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
     mark(&c, U + 1000, 2000, GPS_CLOCK_MARK_TAKEN);
-    mark(&c, U + 1000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 3000, GPS_CLOCK_MARK_IGNORED);   /* only late so far */
     r = read_utc(&c, 3000, U + 2000);
-    check_flags(&r, HOLDOVER);
+    check_flags(&r, LOCKED);
     mark(&c, U + 2000, 4000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 3000, 5000, GPS_CLOCK_MARK_STEP);
-    r = read_utc(&c, 5000, U + 3000);
+    r = read_utc(&c, 4000, U + 3000);
+    check_flags(&r, HOLDOVER);
+    mark(&c, U + 3000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 4000, 6000, GPS_CLOCK_MARK_STEP);
+    r = read_utc(&c, 6000, U + 4000);
     check_flags(&r, LOCKED);
     TEST_CHECK(r.age_ms == 0);
 }
@@ -260,7 +263,7 @@ static void test_outliers_disagree(void)
     mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
     mark(&c, U + 5000, 2000, GPS_CLOCK_MARK_ASIDE);
     mark(&c, U + 9000, 3000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 6000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 6000, 4000, GPS_CLOCK_MARK_IGNORED);   /* later than that */
     mark(&c, U + 4000, 5000, GPS_CLOCK_MARK_TAKEN);
     r = read_utc(&c, 5000, U + 4000);
     check_flags(&r, LOCKED);
@@ -268,10 +271,20 @@ static void test_outliers_disagree(void)
     /* the last three agree, the one before them does not */
     gps_clock_init(&c);
     mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    mark(&c, U + 5000, 2000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 9000, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 10000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 11000, 5000, GPS_CLOCK_MARK_STEP);
+
+    /* the same with an early one before them, which is given 3000 ms */
+    gps_clock_init(&c);
+    mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
     mark(&c, U + 9000, 2000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 5000, 3000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 6000, 4000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 7000, 5000, GPS_CLOCK_MARK_STEP);
+    mark(&c, U + 5000, 3000, GPS_CLOCK_MARK_IGNORED);
+    mark(&c, U + 6999, 4999, GPS_CLOCK_MARK_IGNORED);
+    mark(&c, U + 7000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 8000, 6000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 9000, 7000, GPS_CLOCK_MARK_STEP);
 }
 
 
@@ -291,6 +304,123 @@ static void test_sleep_step(void)
     mark(&c, U + 3604000, 5000, GPS_CLOCK_MARK_STEP);
     r = read_utc(&c, 5000, U + 3604000);
     check_flags(&r, LOCKED);
+}
+
+
+/* A clock with marks that agree at steady times 1000, 2000 and 3000. */
+static void pair(struct gps_clock *c)
+{
+    gps_clock_init(c);
+
+    for (int i = 0; i < 3; i++)
+    {
+        mark(c, U + 1000 * i, 1000 + 1000 * i, GPS_CLOCK_MARK_TAKEN);
+    }
+}
+
+
+/* Hands over the time U + since_ms and checks what became of it, the time then
+ * told, which is ahead_ms of what pair() gave, and its flags. */
+static void mark_and_read(struct gps_clock *c, int64_t since_ms,
+                          int64_t mono_ms, int expected, int ahead_ms,
+                          int flags)
+{
+    struct gps_clock_reading r;
+
+    mark(c, U + since_ms, mono_ms, expected);
+    r = read_utc(c, mono_ms, U + mono_ms - 1000 + ahead_ms);
+    check_flags(&r, flags);
+}
+
+
+/* The second sentence of each second comes 660 ms after the first. */
+static void test_late_sentences(void)
+{
+    struct gps_clock c;
+
+    pair(&c);
+
+    for (int i = 3; i < 8; i++)
+    {
+        int64_t ms = 1000 * i;
+
+        mark_and_read(&c, ms, 1000 + ms, GPS_CLOCK_MARK_TAKEN, 0, LOCKED);
+        mark_and_read(&c, ms, 1660 + ms, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+    }
+}
+
+
+/* A late mark is passed over for 1500 ms after the last one taken. */
+static void test_late_limit(void)
+{
+    struct gps_clock c;
+
+    pair(&c);
+    mark_and_read(&c, 2799, 4499, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+
+    pair(&c);
+    mark_and_read(&c, 2800, 4500, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+}
+
+
+static void test_less_late_is_set_aside(void)
+{
+    struct gps_clock c;
+
+    pair(&c);
+    mark_and_read(&c, 3700, 4000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+}
+
+
+static void test_step_back(void)
+{
+    struct gps_clock c;
+
+    pair(&c);
+    mark_and_read(&c, 1000, 4000, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+    mark_and_read(&c, 2000, 5000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+    mark_and_read(&c, 3000, 6000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+    mark_and_read(&c, 4000, 7000, GPS_CLOCK_MARK_STEP, -2000, LOCKED);
+}
+
+
+static void test_step_ahead_two_a_second(void)
+{
+    struct gps_clock c;
+
+    pair(&c);
+    mark_and_read(&c, 2000, 3660, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+    mark_and_read(&c, 5000, 4000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+    mark_and_read(&c, 5000, 4660, GPS_CLOCK_MARK_IGNORED, 0, HOLDOVER);
+    mark_and_read(&c, 6000, 5000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+    mark_and_read(&c, 6000, 5660, GPS_CLOCK_MARK_IGNORED, 0, HOLDOVER);
+    mark_and_read(&c, 7000, 6000, GPS_CLOCK_MARK_STEP, 2000, LOCKED);
+    mark_and_read(&c, 7000, 6660, GPS_CLOCK_MARK_IGNORED, 2000, LOCKED);
+}
+
+
+/* The first mark set aside is a late one. It leaves the row with the first
+ * early one, so that those need not come at the same millisecond. */
+static void test_step_back_two_a_second(void)
+{
+    static const int jitter_ms[] = { 0, 10 };
+
+    for (int i = 0; i < 2; i++)
+    {
+        struct gps_clock c;
+        int j = jitter_ms[i];
+
+        TEST_CASE_("%d ms of jitter", j);
+        pair(&c);
+        mark_and_read(&c, 2000, 3660, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+        mark_and_read(&c, 1000, 4000, GPS_CLOCK_MARK_IGNORED, 0, LOCKED);
+        mark_and_read(&c, 1000, 4660, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+        mark_and_read(&c, 2000, 5000, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+        mark_and_read(&c, 2000, 5660, GPS_CLOCK_MARK_IGNORED, 0, HOLDOVER);
+        mark_and_read(&c, 3000, 6000 + j, GPS_CLOCK_MARK_ASIDE, 0, HOLDOVER);
+        mark_and_read(&c, 3000, 6660, GPS_CLOCK_MARK_IGNORED, 0, HOLDOVER);
+        mark_and_read(&c, 4000, 7000 + j, GPS_CLOCK_MARK_STEP, -2000, LOCKED);
+    }
 }
 
 
@@ -425,7 +555,8 @@ static void check_two_a_second(int apart_ms, int late_first, int proving_s)
                  : GPS_CLOCK_MARK_TAKEN);
         }
 
-        mark(&c, U + ms, 3000 + ms + apart_ms, GPS_CLOCK_MARK_ASIDE);
+        mark(&c, U + ms, 3000 + ms + apart_ms, i + 1 < proving_s
+             ? GPS_CLOCK_MARK_ASIDE : GPS_CLOCK_MARK_IGNORED);
 
         if (i + 1 < proving_s)
         {
@@ -633,7 +764,7 @@ static void test_step_spread(void)
     gps_clock_init(&c);
     mark(&c, U, 1000, GPS_CLOCK_MARK_TAKEN);
     mark(&c, U + 5500, 2000, GPS_CLOCK_MARK_ASIDE);
-    mark(&c, U + 5999, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 5999, 3000, GPS_CLOCK_MARK_IGNORED);   /* 501 ms later */
     mark(&c, U + 7200, 4000, GPS_CLOCK_MARK_ASIDE);
     read_utc(&c, 4000, U + 3000);
 }
@@ -854,6 +985,12 @@ TEST_LIST =
     { "single_outlier", test_single_outlier },
     { "outliers_disagree", test_outliers_disagree },
     { "sleep_step", test_sleep_step },
+    { "late_sentences", test_late_sentences },
+    { "late_limit", test_late_limit },
+    { "less_late_is_set_aside", test_less_late_is_set_aside },
+    { "step_back", test_step_back },
+    { "step_ahead_two_a_second", test_step_ahead_two_a_second },
+    { "step_back_two_a_second", test_step_back_two_a_second },
     { "restart_after_silence", test_restart_after_silence },
     { "out_of_order", test_out_of_order },
     { "taken_ends_row", test_taken_ends_row },

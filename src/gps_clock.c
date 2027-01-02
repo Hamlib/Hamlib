@@ -101,13 +101,28 @@ static int is_row(const struct gps_clock *c, const struct gps_clock_mark *m)
 }
 
 
+/* 1 if this mark is later than the marks set aside, as the second sentence of
+ * one second can be, and the last of them is recent: it says nothing against
+ * them. There has to be one. */
+static int is_later_than_row(const struct gps_clock *c,
+                             const struct gps_clock_mark *m)
+{
+    const struct gps_clock_mark *last = &c->aside[c->aside_count - 1];
+
+    return !is_row(c, m) && m->diff_ms < last->diff_ms
+           && m->mono_ms - last->mono_ms < GPS_CLOCK_ROW_MS;
+}
+
+
+/* Adds the mark to the row, which first loses its oldest marks until the rest
+ * agree with this one. A third that agrees is a step and does not come here. */
 static void set_aside(struct gps_clock *c, const struct gps_clock_mark *m)
 {
-    if (c->aside_count == GPS_CLOCK_STEP_COUNT - 1)
+    while (c->aside_count > 0 && !is_row(c, m))
     {
-        memmove(&c->aside[0], &c->aside[1],
-                sizeof(c->aside) - sizeof(c->aside[0]));
         c->aside_count--;
+        memmove(&c->aside[0], &c->aside[1],
+                (size_t) c->aside_count * sizeof(c->aside[0]));
     }
 
     c->aside[c->aside_count++] = *m;
@@ -147,15 +162,12 @@ static int prove(struct gps_clock *c, const struct gps_clock_mark *m)
         {
             c->aside_count = 0;
         }
+        else if (is_later_than_row(c, m))
+        {
+            return GPS_CLOCK_MARK_ASIDE;
+        }
         else if (!is_row(c, m))
         {
-            /* the second sentence of one second can come this late */
-            if (m->diff_ms < last->diff_ms
-                    && m->mono_ms - last->mono_ms < GPS_CLOCK_ROW_MS)
-            {
-                return GPS_CLOCK_MARK_ASIDE;
-            }
-
             c->aside_count = 0;
         }
         else if (m->mono_ms - last->mono_ms < GPS_CLOCK_APART_MS)
@@ -167,6 +179,34 @@ static int prove(struct gps_clock *c, const struct gps_clock_mark *m)
             step(c, m);
             return GPS_CLOCK_MARK_STEP;
         }
+    }
+
+    set_aside(c, m);
+    return GPS_CLOCK_MARK_ASIDE;
+}
+
+
+/* A mark that disagrees with the pairing by off_ms, which is negative for one
+ * that is later. */
+static int disagree(struct gps_clock *c, const struct gps_clock_mark *m,
+                    int64_t off_ms)
+{
+    /* a sentence can be late: that speaks against the pairing only when no mark
+     * has agreed with it for a while */
+    if (off_ms < 0 && m->mono_ms - c->newest_mono_ms < GPS_CLOCK_PASS_MS)
+    {
+        return GPS_CLOCK_MARK_IGNORED;
+    }
+
+    if (c->aside_count > 0 && is_later_than_row(c, m))
+    {
+        return GPS_CLOCK_MARK_IGNORED;
+    }
+
+    if (c->aside_count == GPS_CLOCK_STEP_COUNT - 1 && is_row(c, m))
+    {
+        step(c, m);
+        return GPS_CLOCK_MARK_STEP;
     }
 
     set_aside(c, m);
@@ -246,14 +286,7 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
 
         if (off_ms > GPS_CLOCK_STEP_MS || off_ms < -GPS_CLOCK_STEP_MS)
         {
-            if (c->aside_count == GPS_CLOCK_STEP_COUNT - 1 && is_row(c, &m))
-            {
-                step(c, &m);
-                return GPS_CLOCK_MARK_STEP;
-            }
-
-            set_aside(c, &m);
-            return GPS_CLOCK_MARK_ASIDE;
+            return disagree(c, &m, off_ms);
         }
     }
 

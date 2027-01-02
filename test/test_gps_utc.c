@@ -494,6 +494,26 @@ static void check_third_proves(RIG *rig, int64_t first_ms, int64_t ahead_ms,
 }
 
 
+/* A slow receiver's second sentence of each second comes 660 ms after the
+ * first: that one is late and nothing else. */
+void test_time_two_a_second(void)
+{
+    RIG *rig = new_twice_marked_rig();
+
+    for (int i = 0; i < 10; i++)
+    {
+        int64_t first_ms = 3000 + 1000 * (i / 2);
+
+        fake_mono_ms = first_ms + 660 * (i % 2);
+        publish_since(rig, fake_mono_ms, first_ms - 1000);
+        check_gps_time(rig, FIX_SECONDS * 1000LL + fake_mono_ms - 1000,
+                       -2310400);
+    }
+
+    TEST_CHECK(rig_cleanup(rig) == RIG_OK);
+}
+
+
 /* The computer slept for an hour, which a read finds at steady time 2050. */
 static RIG *new_slept_rig(void)
 {
@@ -564,13 +584,8 @@ void test_time_sleep_two_a_second(void)
         }
         else
         {
-            struct rig_time t = get_time(rig);
-
-            TEST_CHECK_(t.source == RIG_STREAM_TIME_SRC_GPS, "source %d",
-                        (int) t.source);
-            TEST_CHECK(t.seconds * 1000
-                       + (int64_t)(t.picoseconds / RIG_STREAM_PS_PER_MS)
-                       == FIX_SECONDS * 1000LL + fake_mono_ms - 1000 + HOUR_MS);
+            check_gps_time(rig, FIX_SECONDS * 1000LL + fake_mono_ms - 1000
+                           + HOUR_MS, -2310400);
         }
     }
 
@@ -870,6 +885,7 @@ TEST_LIST =
     { "time_limits", test_time_limits },
     { "time_holdover_withdraw", test_time_holdover_withdraw },
     { "time_offset_option", test_time_offset_option },
+    { "time_two_a_second", test_time_two_a_second },
     { "time_sleep", test_time_sleep },
     { "time_sleep_old_sentence", test_time_sleep_old_sentence },
     { "time_sleep_burst", test_time_sleep_burst },

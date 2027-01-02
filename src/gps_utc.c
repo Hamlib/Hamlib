@@ -301,8 +301,11 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *  #RIG_STREAM_TIME_SRC_HOST for the computer's clock, of which Hamlib does not
  *  know whether it is right.  GPS time has #RIG_STREAM_TIME_FLAG_LOCKED set in
  *  \c flags while the GPS sends it, and #RIG_STREAM_TIME_FLAG_HOLDOVER instead
- *  when the last time mark is older than the \c gps_holdover_ms option or new
- *  ones disagree.  After the \c gps_withdraw_ms option it is no longer given.
+ *  when the last time mark is older than the \c gps_holdover_ms option, when a
+ *  new one is ahead of the time told so far by more than half a second, or when
+ *  new ones come and none has agreed with it for a second and a half.  A
+ *  sentence that is only late is passed over.  After the \c gps_withdraw_ms
+ *  option GPS time is no longer given.
  *
  *  \c uncertainty_ms is an estimate, not a bound.  GPS time taken from
  *  sentences is late by the time the sentence took to arrive; the

@@ -33,6 +33,7 @@
 #define GPS_CLOCK_STEP_MS    500                /* a mark further off than this disagrees */
 #define GPS_CLOCK_STEP_COUNT 3                  /* so many in a row that agree with each other: a step */
 #define GPS_CLOCK_APART_MS   500                /* marks that come faster than this prove nothing more */
+#define GPS_CLOCK_PASS_MS    1500               /* so long after the last mark taken later ones are passed over */
 #define GPS_CLOCK_ROW_MS     3000               /* so long a row passes later marks over */
 #define GPS_CLOCK_FLOOR_MS   1798761600000LL    /* 2027-01-01T00:00:00Z: no true mark is older */
 #define GPS_CLOCK_ERA_MS     619315200000LL     /* 1024 weeks */
@@ -59,9 +60,8 @@ struct gps_clock
 {
     struct gps_clock_mark slots[GPS_CLOCK_SLOTS];
     struct gps_clock_mark aside[GPS_CLOCK_STEP_COUNT - 1];  /* oldest first */
-    int aside_count;            /* marks set aside since the last one taken, or
-                                 * since gps_clock_distrust() the row of those
-                                 * that agree */
+    int aside_count;            /* the row of marks set aside that agree, since
+                                 * the last one taken or gps_clock_distrust() */
     int is_unproven;            /* there is no time until that row is full */
     int64_t distrust_mono_ms;   /* a mark no later than this is not in the row */
     int has_mark;
@@ -89,7 +89,11 @@ enum
 {
     GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark, or below 0,
                                  * or not a time of the years 1970 to 9999, or
-                                 * not later than gps_clock_distrust() */
+                                 * not later than gps_clock_distrust(), or
+                                 * passed over: later than the pairing within
+                                 * GPS_CLOCK_PASS_MS of the newest taken mark,
+                                 * or than the marks set aside within
+                                 * GPS_CLOCK_ROW_MS of the last of them */
     GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first of
                                  * its label */
     GPS_CLOCK_MARK_ASIDE,       /* disagrees, or is not proven: changes nothing
