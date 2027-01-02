@@ -6892,8 +6892,8 @@ declare_proto_rig(get_clock)
     return retval;
 }
 
-/* One line of \get_position: the key when the output is labelled, then the
- * value, which is empty when it is not known. */
+/* One line of \get_position or \get_time: the key when the output is labelled,
+ * then the value, which is empty when it is not known. */
 static void print_position_line(FILE *fout, int labelled, const char *key,
                                 const char *value, char resp_sep)
 {

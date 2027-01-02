@@ -2412,7 +2412,7 @@ struct rig_time {
     uint8_t  flags;            /*!< RIG_STREAM_TIME_FLAG_LOCKED, RIG_STREAM_TIME_FLAG_HOLDOVER */
     int64_t  seconds;          /*!< UTC now, Unix epoch */
     uint64_t picoseconds;      /*!< 0..999,999,999,999 */
-    uint32_t uncertainty_ms;   /*!< Hamlib's own estimate; 0: not known */
+    uint32_t uncertainty_ms;   /*!< Hamlib's own estimate, not a bound; 0: not known */
     uint32_t age_ms;           /*!< since the last GPS time mark */
     int64_t  host_offset_us;   /*!< GPS time minus the clock of the computer that has the GPS */
     uint64_t _reserved[4];     /*!< ABI headroom; filler zeroes it */
@@ -2832,8 +2832,8 @@ struct rig_caps {
      * inside rig_get_position(). */
     int (*get_position)(RIG *rig, struct rig_position *pos);
 
-    /* Optional: ask a server for UTC now. Called only from inside
-     * rig_get_time(). */
+    /* Optional: ask a server for UTC now. Called with the rig's lock held, only
+     * from inside rig_get_time(). */
     int (*get_time)(RIG *rig, struct rig_time *t);
 
 //    int (*bandwidth2rig)(RIG  *rig, enum bandwidth_t bandwidth);

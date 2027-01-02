@@ -1808,9 +1808,16 @@ estimate), HostOffset (milliseconds, GPS time minus the clock of the computer
 that has the GPS) and Age (milliseconds since the last GPS time mark).
 An empty value means that it is not known.
 .IP
+Uncertainty is an estimate, not a bound.
+GPS time taken from sentences is late by the time the sentence took to arrive;
+.B gps_time_offset_ms
+corrects it.
+.IP
 Locked 1 means a GPS time mark came within the last
 .BR gps_holdover_ms ;
 Holdover 1 means the time runs on from an older mark.
+Holdover is also 1, with a small Age, while new marks disagree with the time told so
+far, as after a step of GPS time; Locked is then 0.
 When the computer's clock jumps against its steady clock, because the computer
 slept or its clock was set, GPS time is withdrawn until the receiver's next
 sentence.
@@ -1822,16 +1829,32 @@ With auto, the default, the command gives GPS time if there is any and
 otherwise the computer's clock.
 With gps it gives GPS time only, and without any it fails with the error
 \(lqFeature not available\(rq.
-With host it gives the computer's clock.
+With host it gives the computer's clock; HostOffset and Age are still given
+while there is GPS time.
 .IP
 For a program that speaks to
 .B rigctld
 itself: note your own steady clock when you send the command (t0) and when the
 answer has arrived (t1): the time at t1 is UTC plus (t1 \- t0)/2, and
 (t1 \- t0)/2 is added to Uncertainty.
+The key has_get_time is in the answer of
+.B \(rsdump_state
+(once
+.B \(rschk_vfo
+was sent) from this version on: its presence says that the command exists, its
+value whether the server has a source for the time.
+An older
+.B rigctld
+gives no answer to the command.
 .IP
 Through NET rigctl (model 2) every call is one exchange with the server;
 HostOffset is that of the server's clock.
+Locked is passed on as the server said it, however long the exchange took;
+Uncertainty carries the exchange.
+A server whose
+.B time_source
+is host gives such a client no GPS time, and the client answers from its own
+clock: use auto on a server whose clients come through NET rigctl.
 .IP
 The date is corrected for a receiver that reports it 1024 weeks back, while
 FixTime of

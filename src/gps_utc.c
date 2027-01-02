@@ -292,6 +292,10 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *  when the last time mark is older than the \c gps_holdover_ms option or new
  *  ones disagree.  After the \c gps_withdraw_ms option it is no longer given.
  *
+ *  \c uncertainty_ms is an estimate, not a bound.  GPS time taken from
+ *  sentences is late by the time the sentence took to arrive; the
+ *  \c gps_time_offset_ms option corrects it.
+ *
  *  GPS time is also withdrawn, until the receiver's next sentence, when the
  *  computer's clock jumps against the steady clock: the computer slept, or its
  *  clock was set.
@@ -309,7 +313,10 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *  each wait for data, of which the answer can need several.  The time is
  *  corrected for the time the exchange took, and \c uncertainty_ms grows by as
  *  much.  \c host_offset_us is that of the server's clock.  With \c auto the
- *  server's answer counts only if it is GPS time.
+ *  server's answer counts only if it is GPS time, which a server whose
+ *  \c time_source is \c host does not give: use \c auto there.
+ *  #RIG_STREAM_TIME_FLAG_LOCKED is passed on as the server said it, however
+ *  long the exchange took.
  *
  *  rig_get_clock() reads the clock the radio shows: local time or UTC as the
  *  radio is set, on some radios to the minute only, and nothing says whether

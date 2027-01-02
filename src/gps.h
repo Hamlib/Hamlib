@@ -90,8 +90,9 @@ HL_PRIVATE extern HAMLIB_EXPORT(void)
 gps_service_publish(struct gps_service *svc, const struct rig_position *pos,
                     int64_t rx_mono_ms);
 
-/* A source hands over a time mark: utc_ms was true no later than steady time
- * mono_ms. Thread-safe. */
+/* For tests: hands over a time mark without a check of its source, which the
+ * library's own way in, gps_service_publish(), makes first. utc_ms was true no
+ * later than steady time mono_ms. Thread-safe. */
 HL_PRIVATE extern HAMLIB_EXPORT(void)
 gps_service_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
                  uint8_t label, uint32_t uncertainty_ms);
