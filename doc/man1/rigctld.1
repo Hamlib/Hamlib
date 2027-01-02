@@ -1816,11 +1816,12 @@ corrects it.
 Locked 1 means a GPS time mark came within the last
 .BR gps_holdover_ms ;
 Holdover 1 means the time runs on from an older mark.
-Holdover is also 1, with a small Age, while new marks disagree with the time told so
-far, as after a step of GPS time; Locked is then 0.
+Holdover is also 1, with a small Age, while new marks disagree with the time
+told so far, as after a step of GPS time; Locked is then 0.
 When the computer's clock jumps against its steady clock, because the computer
-slept or its clock was set, GPS time is withdrawn until the receiver's next
-sentence.
+slept or its clock was set, GPS time is withdrawn.
+It comes back after three sentences in a row, each about a second after the one
+before, agree.
 .IP
 There are three answers, chosen with the
 .B time_source

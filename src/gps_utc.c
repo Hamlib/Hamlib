@@ -154,22 +154,27 @@ static int64_t read_mono(const struct gps_service *svc)
 }
 
 
-/* When the computer's clock has moved against the steady clock since the last
- * time mark, the computer slept, which stops the steady clock on some systems,
+/* When the computer's clock has moved against the steady clock since that was
+ * last noted, the computer slept, which stops the steady clock on some systems,
  * or its clock was set. Which of them cannot be told, so that the pairing may
- * be wrong by as much: it is emptied, and 1 is returned. Otherwise 0. Called
- * with the mutex held. */
-static int drop_after_jump(struct gps_service *svc, int64_t wall_ahead_ms)
+ * be wrong by as much, and so may a sentence from before the sleep that is read
+ * only now: the pairing is emptied until new marks prove the time, and 1 is
+ * returned. Otherwise 0. A pause that stops both clocks together, as of a
+ * virtual machine, cannot be seen here. Called with the mutex held. */
+static int drop_after_jump(struct gps_service *svc, int64_t wall_us,
+                           int64_t mono_ms)
 {
+    int64_t wall_ahead_ms = wall_us / 1000 - mono_ms;
     int64_t moved_ms = wall_ahead_ms - svc->wall_ahead_ms;
 
-    if (!svc->clock.has_mark
+    if ((!svc->clock.has_mark && !svc->clock.is_unproven)
             || (moved_ms <= GPS_CLOCK_STEP_MS && moved_ms >= -GPS_CLOCK_STEP_MS))
     {
         return 0;
     }
 
-    gps_clock_init(&svc->clock);
+    svc->wall_ahead_ms = wall_ahead_ms;
+    gps_clock_distrust(&svc->clock, mono_ms);
     return 1;
 }
 
@@ -186,7 +191,7 @@ static int read_clock(struct gps_service *svc, int64_t wall_us,
     };
     int64_t now = read_mono(svc);
 
-    *has_jumped = drop_after_jump(svc, wall_us / 1000 - now);
+    *has_jumped = drop_after_jump(svc, wall_us, now);
     return gps_clock_read(&svc->clock, now, &params, out);
 }
 
@@ -200,14 +205,15 @@ static int64_t to_us(int64_t seconds, uint64_t picoseconds)
 int gps_take_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
                   uint8_t label, uint32_t uncertainty_ms)
 {
-    int64_t seconds, wall_ahead_ms;
+    int64_t seconds, wall_us, now;
     uint64_t picoseconds;
     int has_jumped;
 
     read_wall(svc, &seconds, &picoseconds);
-    wall_ahead_ms = to_us(seconds, picoseconds) / 1000 - read_mono(svc);
-    has_jumped = drop_after_jump(svc, wall_ahead_ms);
-    svc->wall_ahead_ms = wall_ahead_ms;
+    wall_us = to_us(seconds, picoseconds);
+    now = read_mono(svc);
+    has_jumped = drop_after_jump(svc, wall_us, now);
+    svc->wall_ahead_ms = wall_us / 1000 - now;
     gps_clock_mark(&svc->clock, utc_ms, mono_ms, label, uncertainty_ms);
     return has_jumped;
 }
@@ -218,7 +224,7 @@ void gps_log_jump(int has_jumped)
     if (has_jumped)
     {
         rig_debug(RIG_DEBUG_VERBOSE, "%s: the computer slept or its clock was "
-                  "set: GPS time starts again with the next time mark\n",
+                  "set: no GPS time until three time marks agree\n",
                   __func__);
     }
 }
@@ -296,9 +302,9 @@ static int ask_server(RIG *rig, struct rig_time *t)
  *  sentences is late by the time the sentence took to arrive; the
  *  \c gps_time_offset_ms option corrects it.
  *
- *  GPS time is also withdrawn, until the receiver's next sentence, when the
- *  computer's clock jumps against the steady clock: the computer slept, or its
- *  clock was set.
+ *  GPS time is also withdrawn when the computer's clock jumps against the
+ *  steady clock: the computer slept, or its clock was set.  It comes back after
+ *  three sentences in a row, each about a second after the one before, agree.
  *
  *  Check \c valid before using \c host_offset_us and \c age_ms.  Both are also
  *  given with the computer's clock as long as there is GPS time to compare.

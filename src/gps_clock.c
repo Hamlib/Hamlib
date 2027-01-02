@@ -84,15 +84,10 @@ static void take(struct gps_clock *c, const struct gps_clock_mark *m)
 }
 
 
-/* 1 if the marks set aside and this one make a full row that agrees. */
-static int is_step(const struct gps_clock *c, const struct gps_clock_mark *m)
+/* 1 if the marks set aside and this one agree with each other. */
+static int is_row(const struct gps_clock *c, const struct gps_clock_mark *m)
 {
     int64_t lowest = m->diff_ms, highest = m->diff_ms;
-
-    if (c->aside_count < GPS_CLOCK_STEP_COUNT - 1)
-    {
-        return 0;
-    }
 
     for (int i = 0; i < c->aside_count; i++)
     {
@@ -136,9 +131,49 @@ static void step(struct gps_clock *c, const struct gps_clock_mark *m)
 }
 
 
+/* A mark while there is no trust in a single one. */
+static int prove(struct gps_clock *c, const struct gps_clock_mark *m)
+{
+    if (m->mono_ms <= c->distrust_mono_ms)
+    {
+        return GPS_CLOCK_MARK_IGNORED;
+    }
+
+    if (c->aside_count > 0)
+    {
+        const struct gps_clock_mark *last = &c->aside[c->aside_count - 1];
+
+        if (m->label != last->label || !is_row(c, m))
+        {
+            c->aside_count = 0;
+        }
+        else if (m->mono_ms - last->mono_ms < GPS_CLOCK_APART_MS)
+        {
+            return GPS_CLOCK_MARK_ASIDE;
+        }
+        else if (c->aside_count == GPS_CLOCK_STEP_COUNT - 1)
+        {
+            step(c, m);
+            return GPS_CLOCK_MARK_STEP;
+        }
+    }
+
+    set_aside(c, m);
+    return GPS_CLOCK_MARK_ASIDE;
+}
+
+
 void gps_clock_init(struct gps_clock *c)
 {
     memset(c, 0, sizeof(*c));
+}
+
+
+void gps_clock_distrust(struct gps_clock *c, int64_t mono_ms)
+{
+    gps_clock_init(c);
+    c->is_unproven = 1;
+    c->distrust_mono_ms = mono_ms;
 }
 
 
@@ -169,6 +204,11 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
         return GPS_CLOCK_MARK_IGNORED;
     }
 
+    if (c->is_unproven)
+    {
+        return prove(c, &m);
+    }
+
     /* a radio's own time and GPS time are never mixed */
     if (c->has_mark && label != c->newest_label)
     {
@@ -182,7 +222,7 @@ int gps_clock_mark(struct gps_clock *c, int64_t utc_ms, int64_t mono_ms,
 
         if (off_ms > GPS_CLOCK_STEP_MS || off_ms < -GPS_CLOCK_STEP_MS)
         {
-            if (is_step(c, &m))
+            if (c->aside_count == GPS_CLOCK_STEP_COUNT - 1 && is_row(c, &m))
             {
                 step(c, &m);
                 return GPS_CLOCK_MARK_STEP;

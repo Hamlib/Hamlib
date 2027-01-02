@@ -47,7 +47,7 @@ struct gps_service
     int64_t rig_answered_ms;        /* when it came: age and cache count from it */
     struct gps_clock clock;         /* the GPS time marks, kept over rig_close() */
     int64_t wall_ahead_ms;          /* the computer's clock minus the steady
-                                     * clock when the last mark was taken */
+                                     * clock at the last mark or jump */
     struct gps_clocks clocks;       /* a NULL member: the real clock */
 };
 
@@ -76,9 +76,10 @@ gps_wants_rig(RIG *rig, struct gps_service *svc);
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_ask_rig(RIG *rig, struct gps_service *svc, struct rig_position *pos);
 
-/* Hands a time mark over to the pairing, after emptying that if one of the
- * computer's clocks has jumped: then 1, else 0. The caller passes this to
- * gps_log_jump() once it has released the mutex. Called with the mutex held. */
+/* Hands a time mark over to the pairing, after emptying that and ending its
+ * trust in a single mark if one of the computer's clocks has jumped: then 1,
+ * else 0. The caller passes this to gps_log_jump() once it has released the
+ * mutex. Called with the mutex held. */
 HL_PRIVATE extern HAMLIB_EXPORT(int)
 gps_take_mark(struct gps_service *svc, int64_t utc_ms, int64_t mono_ms,
               uint8_t label, uint32_t uncertainty_ms);

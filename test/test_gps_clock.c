@@ -346,6 +346,94 @@ static void test_rollover(void)
 }
 
 
+/* A clock that had a mark and was told at steady time 2000 to trust none. */
+static void distrust(struct gps_clock *c)
+{
+    gps_clock_init(c);
+    mark(c, U, 1000, GPS_CLOCK_MARK_TAKEN);
+    gps_clock_distrust(c, 2000);
+}
+
+
+static void check_no_time(const struct gps_clock *c, int64_t now_ms)
+{
+    struct gps_clock_reading r;
+
+    TEST_CHECK_(gps_clock_read(c, now_ms, &P, &r) == 0, "a time at %lld",
+                (long long) now_ms);
+}
+
+
+/* Three candidates at least 500 ms apart that agree prove the time. */
+static void test_distrust(void)
+{
+    struct gps_clock c;
+    struct gps_clock_reading r;
+
+    distrust(&c);
+    check_no_time(&c, 2000);
+    mark(&c, U + 1000, 2000, GPS_CLOCK_MARK_IGNORED);   /* not later */
+    mark(&c, U + 1001, 2001, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1500, 2500, GPS_CLOCK_MARK_ASIDE);     /* 499 ms: no count */
+    mark(&c, U + 1501, 2501, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 2000, 3000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 3000);
+    mark(&c, U + 2001, 3001, GPS_CLOCK_MARK_STEP);
+    r = read_utc(&c, 3001, U + 2001);
+    check_flags(&r, LOCKED);
+
+    /* and from there on it is as ever */
+    mark(&c, U + 3000, 4000, GPS_CLOCK_MARK_TAKEN);
+}
+
+
+/* The candidates of a row are at most 500 ms apart in what they tell. */
+static void test_distrust_disagree(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1250, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1749, 5000, GPS_CLOCK_MARK_ASIDE);     /* 501: a new row */
+    mark(&c, U + 2749, 6000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 6000);
+    mark(&c, U + 4249, 7000, GPS_CLOCK_MARK_STEP);      /* 500 */
+    read_utc(&c, 7000, U + 4249);
+}
+
+
+static void test_distrust_again(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 4000, GPS_CLOCK_MARK_ASIDE);
+    gps_clock_distrust(&c, 4500);
+    mark(&c, U + 1400, 4400, GPS_CLOCK_MARK_IGNORED);
+    mark(&c, U + 2000, 5000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 3000, 6000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 6000);
+    mark(&c, U + 4000, 7000, GPS_CLOCK_MARK_STEP);
+}
+
+
+/* A row has one label, as everything else here. */
+static void test_distrust_label(void)
+{
+    struct gps_clock c;
+
+    distrust(&c);
+    mark(&c, U, 3000, GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 1000, 4000, GPS_CLOCK_MARK_ASIDE);
+    mark_as(&c, U + 2000, 5000, RIG_STREAM_TIME_SRC_RADIO, 500,
+            GPS_CLOCK_MARK_ASIDE);
+    mark(&c, U + 3000, 6000, GPS_CLOCK_MARK_ASIDE);
+    check_no_time(&c, 6000);
+}
+
+
 /* Only times of the years 1970 to 9999 are marks. */
 static void test_time_limits(void)
 {
@@ -650,6 +738,10 @@ TEST_LIST =
     { "out_of_order", test_out_of_order },
     { "taken_ends_row", test_taken_ends_row },
     { "rollover", test_rollover },
+    { "distrust", test_distrust },
+    { "distrust_disagree", test_distrust_disagree },
+    { "distrust_again", test_distrust_again },
+    { "distrust_label", test_distrust_label },
     { "time_limits", test_time_limits },
     { "radio_label", test_radio_label },
     { "early_boundary", test_early_boundary },

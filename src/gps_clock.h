@@ -32,6 +32,7 @@
 #define GPS_CLOCK_WINDOW_MS  60000              /* the least-late mark of this long counts */
 #define GPS_CLOCK_STEP_MS    500                /* a mark further off than this disagrees */
 #define GPS_CLOCK_STEP_COUNT 3                  /* so many in a row that agree with each other: a step */
+#define GPS_CLOCK_APART_MS   500                /* marks that come faster than this prove nothing more */
 #define GPS_CLOCK_FLOOR_MS   1798761600000LL    /* 2027-01-01T00:00:00Z: no true mark is older */
 #define GPS_CLOCK_ERA_MS     619315200000LL     /* 1024 weeks */
 #define GPS_CLOCK_MAX_MS     253402300799999LL  /* 9999-12-31T23:59:59.999Z: no receiver sends a later one */
@@ -57,7 +58,11 @@ struct gps_clock
 {
     struct gps_clock_mark slots[GPS_CLOCK_SLOTS];
     struct gps_clock_mark aside[GPS_CLOCK_STEP_COUNT - 1];  /* oldest first */
-    int aside_count;            /* marks set aside since the last one taken */
+    int aside_count;            /* marks set aside since the last one taken, or
+                                 * since gps_clock_distrust() the row of those
+                                 * that agree */
+    int is_unproven;            /* there is no time until that row is full */
+    int64_t distrust_mono_ms;   /* a mark no later than this is not in the row */
     int has_mark;
     int64_t newest_mono_ms;     /* of the newest taken mark */
     uint8_t newest_label;       /* of every mark kept here */
@@ -82,14 +87,24 @@ struct gps_clock_reading
 enum
 {
     GPS_CLOCK_MARK_IGNORED = 0, /* older than the newest taken mark, or below 0,
-                                 * or not a time of the years 1970 to 9999 */
+                                 * or not a time of the years 1970 to 9999, or
+                                 * not later than gps_clock_distrust() */
     GPS_CLOCK_MARK_TAKEN,       /* agrees with the pairing, or is the first of
                                  * its label */
-    GPS_CLOCK_MARK_ASIDE,       /* disagrees: changes nothing yet */
-    GPS_CLOCK_MARK_STEP         /* the third that disagrees alike: a new pairing */
+    GPS_CLOCK_MARK_ASIDE,       /* disagrees, or is not proven: changes nothing
+                                 * yet */
+    GPS_CLOCK_MARK_STEP         /* the third that disagrees alike, or that proves
+                                 * the time: a new pairing */
 };
 
 HL_PRIVATE extern HAMLIB_EXPORT(void) gps_clock_init(struct gps_clock *c);
+
+/* Empties the clock and trusts no single mark after that: there is a time again
+ * once GPS_CLOCK_STEP_COUNT marks agree, each later than steady time mono_ms
+ * and GPS_CLOCK_APART_MS after the one before it. gps_clock_init() ends that
+ * too. */
+HL_PRIVATE extern HAMLIB_EXPORT(void)
+gps_clock_distrust(struct gps_clock *c, int64_t mono_ms);
 
 /* utc_ms was true no later than steady time mono_ms, which is not negative.
  * Returns one of GPS_CLOCK_MARK_*. Marks count in the order of the calls. A
