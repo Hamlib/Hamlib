@@ -36,6 +36,7 @@
 #include "cache.h"
 #include "kenwood.h"
 #include "misc.h"
+#include "iofunc.h"
 #include "bandplan.h"
 #include "elecraft.h"
 #include "cal.h"
@@ -3118,6 +3119,13 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         }
         else
         {
+            /* SW came with K3/K3S 5.66, KX2 2.92 and KX3 2.93 (K3 Programmer's
+             * Reference G4).  A K3 on 5.62 left it unanswered. */
+            if (priv->fw_rev_uint < (RIG_IS_KX2 ? 292 : RIG_IS_KX3 ? 293 : 566))
+            {
+                return -RIG_ENAVAIL;
+            }
+
             retval = kenwood_safe_transaction(rig, "SW", levelbuf, sizeof(levelbuf), 5);
 
             if (retval != RIG_OK)
@@ -3599,6 +3607,69 @@ static int k4_get_vox(RIG *rig, vfo_t vfo, int *status)
 }
 
 /*
+ * The K3/K3S/KX3 answer AP; only in CW and only with CONFIG:DUAL PB set
+ * to APF (K3 Programmer's Reference); otherwise the radio may not answer.
+ * Through the normal retries a silent AP; cost six timeouts, and rigctld
+ * then closed and reopened the rig.  Send ID; right behind it, which is
+ * always answered: an ID reply first means there is no APF reading now.
+ */
+static int k3_get_apf(RIG *rig, int *status)
+{
+    static const char query[] = "AP;ID;";
+    struct rig_state *rs = STATE(rig);
+    hamlib_port_t *rp = RIGPORT(rig);
+    char buf[KENWOOD_MAX_BUF_LEN];
+    int retval;
+
+    rig_set_transaction_flag(rs, 1);
+    rig_flush(rp);
+    retval = write_block(rp, (const unsigned char *) query, strlen(query));
+
+    if (retval == RIG_OK)
+    {
+        retval = read_string(rp, (unsigned char *) buf, sizeof(buf), ";", 1, 0,
+                             1);
+    }
+
+    if (retval < 0) { goto done; }
+
+    if (strncmp(buf, "ID", 2) == 0)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE,
+                  "%s: no answer to AP; (APF needs CW and DUAL PB = APF)\n", __func__);
+        retval = -RIG_ENAVAIL;
+        goto done;
+    }
+
+    if (retval == 4 && buf[0] == 'A' && buf[1] == 'P'
+            && (buf[2] == '0' || buf[2] == '1'))
+    {
+        *status = buf[2] - '0';
+        retval = RIG_OK;
+    }
+    else if (strncmp(buf, "?;", 2) == 0)
+    {
+        retval = -RIG_ERJCTED;
+    }
+    else
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: unexpected reply '%s'\n", __func__, buf);
+        retval = -RIG_EPROTO;
+    }
+
+    /* the reply to ID; is still on its way */
+    if (read_string(rp, (unsigned char *) buf, sizeof(buf), ";", 1, 0, 1) < 0
+            && retval == RIG_OK)
+    {
+        retval = -RIG_EPROTO;
+    }
+
+done:
+    rig_set_transaction_flag(rs, 0);
+    return retval;
+}
+
+/*
  * Some functions, notably RIT and XIT On/Off status, can be queried
  * on the K3.  Those functions are handled here and others are passed
  * through to kenwood_get_func().
@@ -3652,6 +3723,8 @@ static int k3_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
         return get_kenwood_func(rig, "XT", status);
 
     case RIG_FUNC_APF:
+        if (!RIG_IS_K4_FAMILY) { return k3_get_apf(rig, status); }
+
         return get_kenwood_func(rig, "AP", status);
 
     case RIG_FUNC_DUAL_WATCH:
