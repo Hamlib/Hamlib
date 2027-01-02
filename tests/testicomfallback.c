@@ -182,7 +182,7 @@ static const unsigned char response_x26[] =
 };
 static const unsigned char response_mode[] =
 {
-    0xfe, 0xfe, 0xe0, 0x88, 0x04, 0x01, 0x01, 0xfd
+    0xfe, 0xfe, 0xe0, 0x88, 0x04, 0x01, 0x02, 0xfd
 };
 static const unsigned char response_filter[] =
 {
@@ -418,7 +418,7 @@ static void release_rig(RIG *rig, int fd)
 static int run_mode_case(const char *name, rig_model_t model,
                          const struct exchange *exchanges,
                          size_t exchange_count, int expected_retval,
-                         rmode_t expected_mode)
+                         rmode_t expected_mode, int expected_filter)
 {
     int sockets[2];
     pthread_t thread;
@@ -433,6 +433,7 @@ static int run_mode_case(const char *name, rig_model_t model,
     RIG *rig;
     rmode_t mode = RIG_MODE_NONE;
     pbwidth_t width = 0;
+    int filter;
     int retval;
 
     if (open_test_connection(sockets) != 0)
@@ -461,16 +462,18 @@ static int run_mode_case(const char *name, rig_model_t model,
     }
 
     retval = rig_get_mode(rig, RIG_VFO_CURR, &mode, &width);
+    filter = ((struct icom_priv_data *) STATE(rig)->priv)->filter;
     release_rig(rig, sockets[0]);
     pthread_join(thread, NULL);
     close_test_socket(sockets[1]);
 
     if (test.status != 0 || retval != expected_retval
-            || (retval == RIG_OK && mode != expected_mode))
+            || (retval == RIG_OK
+                && (mode != expected_mode || filter != expected_filter)))
     {
-        fprintf(stderr, "%s: expected %d/%s, got %d/%s\n", name,
-                expected_retval, rig_strrmode(expected_mode), retval,
-                rig_strrmode(mode));
+        fprintf(stderr, "%s: expected %d/%s/filter %d, got %d/%s/filter %d\n",
+                name, expected_retval, rig_strrmode(expected_mode),
+                expected_filter, retval, rig_strrmode(mode), filter);
         return 1;
     }
 
@@ -617,19 +620,19 @@ int main(void)
 
     if (run_mode_case("optional 0x26 NAK", RIG_MODEL_IC7100,
                       old_mode_exchanges, ARRAY_SIZE(old_mode_exchanges),
-                      RIG_OK, RIG_MODE_PKTUSB) != 0
+                      RIG_OK, RIG_MODE_PKTUSB, 2) != 0
             || run_mode_case("supported 0x26", RIG_MODEL_IC7100,
                              new_mode_exchanges,
                              ARRAY_SIZE(new_mode_exchanges), RIG_OK,
-                             RIG_MODE_USB) != 0
+                             RIG_MODE_USB, 1) != 0
             || run_mode_case("malformed 0x26 reply", RIG_MODEL_IC7100,
                              malformed_mode_exchanges,
                              ARRAY_SIZE(malformed_mode_exchanges),
-                             -RIG_EPROTO, RIG_MODE_NONE) != 0
+                             -RIG_EPROTO, RIG_MODE_NONE, 0) != 0
             || run_mode_case("required 0x26 NAK", RIG_MODEL_IC7300,
                              required_mode_exchanges,
                              ARRAY_SIZE(required_mode_exchanges),
-                             -RIG_ERJCTED, RIG_MODE_NONE) != 0)
+                             -RIG_ERJCTED, RIG_MODE_NONE, 0) != 0)
     {
         status = 1;
     }
