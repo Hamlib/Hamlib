@@ -416,6 +416,24 @@ ASCII CR is appended automatically at the end of the command for text
 protocols.  For binary protocols, enter hexadecimal values as
 \(lq\\0xAA\\0xBB\(rq.
 .
+.TP
+.BR send_cmd_framed " \(aq" \fICmd\fP \(aq
+Like
+.BR send_cmd ,
+for clients such as
+.BR rotctl (1)
+with model 2 (NET rotctl), and with a reply that keeps the rotator output
+apart from the final status.
+.IP
+The reply starts with a
+.RI \(lqwait= ms \(rq
+line, how long
+.B rotctld
+waits for more rotator output.  Each piece of rotator output follows as its
+length in bytes on a line of its own and then the bytes themselves.  The
+.RI \(lqRPRT " status" \(rq
+line comes last.
+.
 .
 .SS Locator Commands
 .

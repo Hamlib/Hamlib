@@ -520,6 +520,9 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
+    rig_debug(RIG_DEBUG_TRACE, "%s: rotctld listening on port %s\n", __func__,
+              portno);
+
 #ifdef SIGPIPE
     /* Ignore SIGPIPE as we will handle it at the write()/send() calls
        that will consequently fail with EPIPE. All child threads will
