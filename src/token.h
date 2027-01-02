@@ -165,6 +165,19 @@
 #define TOK_STREAM_KEEPALIVE_INTERVAL  TOKEN_FRONTEND(146)
 /** \brief rig: Stream resampler quality: best, medium (default) or fast */
 #define TOK_STREAM_RESAMPLE_QUALITY  TOKEN_FRONTEND(147)
+/* 148 and 149 are left free for the sound card stream options */
+/** \brief rig: GPS feed: serial device or network address, empty (default) for none */
+#define TOK_GPS_PATHNAME  TOKEN_FRONTEND(150)
+/** \brief rig: Serial speed of the GPS port, default 9600 */
+#define TOK_GPS_SERIAL_SPEED  TOKEN_FRONTEND(151)
+/** \brief rig: RTS state of the GPS port: Unset, ON or OFF (default) */
+#define TOK_GPS_RTS_STATE  TOKEN_FRONTEND(152)
+/** \brief rig: DTR state of the GPS port: Unset, ON or OFF (default) */
+#define TOK_GPS_DTR_STATE  TOKEN_FRONTEND(153)
+/** \brief rig: Where the position comes from: auto (default), feed, rig or none */
+#define TOK_GPS_SOURCE  TOKEN_FRONTEND(154)
+/** \brief rig: Age in ms after which a position is marked stale, default 10000 */
+#define TOK_GPS_STALE_MS  TOKEN_FRONTEND(155)
 
 /*
  * rotator specific tokens

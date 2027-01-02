@@ -323,6 +323,12 @@ Set configuration parameter(s). Some common ones are:
 .BR   disable_yaesu_bandselect: "True disables the automatic band select on band change for Yaesu rigs"
 .BR   dtr_state:  "ON turns on DTR, OFF turns it off, Unset disables it"
 .BR   freq_skip: "!=0 skips setting freq on TX_VFO when in RX and on RX_VFO when in TX -- for use with gpredict and rigs that do not have TARGETABLE_VFO
+.BR   gps_dtr_state: "Set the state of DTR on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from. A device without these lines (a pseudo-terminal, some Bluetooth and virtual ports) is refused unless gps_rts_state and gps_dtr_state are both Unset."
+.BR   gps_pathname: "Where a GPS feed is read from: a serial device that sends NMEA sentences, host:port for NMEA sentences over TCP, or gpsd://host:port for a gpsd daemon (default localhost:2947). An IPv6 address with a port is written [::1]:2947. The GPS port must not be the port the radio is controlled or keyed through; Hamlib refuses it. A connection over TCP that sends nothing for 5 s is opened again, one to gpsd after 60 s. On Windows only the host:port and gpsd:// forms are read for now. Empty (default) for none"
+.BR   gps_rts_state: "Set the state of RTS on the GPS serial port: ON, OFF or Unset. Default OFF. Both lines are high for a moment each time the port is opened, before Hamlib lowers them; do not use a port the radio keys from. A device without these lines (a pseudo-terminal, some Bluetooth and virtual ports) is refused unless gps_rts_state and gps_dtr_state are both Unset."
+.BR   gps_serial_speed: "Serial speed of the GPS port, default 9600"
+.BR   gps_source: "Where the position comes from: feed (the GPS at gps_pathname), rig (the radio itself), auto (the feed when gps_pathname is set, otherwise the radio's own command if the model has one; default) or none"
+.BR   gps_stale_ms: "Age in ms after which a position is marked as stale, default 10000"
 .BR   lo_freq: "Frequency to add to the VFO frequency for use with a transverter"
 .BR   post_write_delay: "Delay in ms between each command sent out"
 .BR   ptt_share: "True enables ptt port to be shared with other apps"
@@ -1750,6 +1756,35 @@ Gets rig clock -- note that some rigs do not handle seconds or milliseconds.
 Format is ISO8601 YYYY-MM-DDTHH:MM:SS.sss+ZZ where +ZZ is either -/+ UTC offset
 .
 .TP
+.BR get_position
+Get
+.RI \(aq Latitude \(aq,
+.RI \(aq Longitude \(aq,
+.RI \(aq Altitude \(aq
+and ten more values.
+.IP
+Gets the position from the GPS that belongs to the rig, as thirteen lines in
+this order: Latitude and Longitude (degrees, north and east positive),
+Altitude (metres above mean sea level), Locator (six characters), Fix
+(NONE, 2D, 3D or UNKNOWN), Origin (UNKNOWN, RIG, EXTERNAL or MANUAL),
+Satellites, HDOP, Speed (metres per second), Course (degrees true), FixTime
+(UTC, ISO8601 YYYY-MM-DDTHH:MM:SS.sssZ), Age (milliseconds since Hamlib
+received the position) and Stale (1 if it is older than the
+.B gps_stale_ms
+option, else 0).
+An empty value means that it is not known.
+While nothing has been received Fix is NONE, and Age, Stale and Origin carry
+no meaning.
+When the radio itself is the source the command can take as long as a CAT
+command.
+.IP
+There are three answers.
+Without a source for a position the command fails with the error
+\(lqFeature not available\(rq.
+A source without a fix answers with Fix NONE and no coordinates.
+A source with a fix answers with the coordinates.
+.
+.TP
 .BR chk_vfo
 Get
 .RI \(aq Status \(aq
@@ -2450,6 +2485,33 @@ on the local host:
 .EE
 .in
 .
+.PP
+Start
+.B rigctld
+with a GPS beside the radio: a
+.B gpsd
+daemon, NMEA sentences over TCP, or a GPS receiver on a serial port:
+.
+.PP
+.in +4n
+.EX
+.RB $ " rigctld -m 1 -C gps_pathname=gpsd://localhost"
+.RB $ " rigctld -m 1 -C gps_pathname=192.168.1.50:10110"
+.RB $ " rigctld -m 1 -C gps_pathname=/dev/ttyACM0,gps_serial_speed=9600"
+.EE
+.in
+.
+.PP
+Get the position from the running
+.BR rigctld :
+.
+.PP
+.in +4n
+.EX
+.RB $ " rigctl -m 2 get_position"
+.EE
+.in
+.
 .
 .SH SECURITY
 .
@@ -2459,6 +2521,13 @@ It uses a reusable bearer secret over plaintext TCP and does not provide
 encryption.  Do not expose this port to the Internet; use a trusted network or
 a secure tunnel such as Secure Shell
 .RB ( ssh (1)).
+.
+.PP
+Every client that can connect can read the position of the station with
+.B \(rsget_position
+when there is a GPS; with
+.B -A
+it has to give the password first, as for the frequency.
 .
 .PP
 As

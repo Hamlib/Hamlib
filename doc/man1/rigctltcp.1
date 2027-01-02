@@ -276,6 +276,57 @@ turns it off, disabled when not set.
 skips setting freq on TX_VFO when in RX and on RX_VFO when in TX\[em]for use
 with gpredict and rigs that do not have TARGETABLE_VFO.
 .br
+.BR gps_dtr_state :
+Set the state of DTR on the GPS serial port:
+.IR ON ", " OFF " or " Unset .
+Default OFF.
+Both lines are high for a moment each time the port is opened, before Hamlib
+lowers them; do not use a port the radio keys from.
+A device without these lines (a pseudo-terminal, some Bluetooth and virtual
+ports) is refused unless gps_rts_state and gps_dtr_state are both
+.IR Unset .
+.br
+.BR gps_pathname :
+Where a GPS feed is read from: a serial device that sends NMEA sentences,
+.I host:port
+for NMEA sentences over TCP, or
+.I gpsd://host:port
+for a gpsd daemon (default localhost:2947).
+An IPv6 address with a port is written [::1]:2947.
+The GPS port must not be the port the radio is controlled or keyed through;
+Hamlib refuses it.
+A connection over TCP that sends nothing for 5 s is opened again, one to gpsd
+after 60 s.
+On Windows only the host:port and gpsd:// forms are read for now.
+Empty (default) for none.
+.br
+.BR gps_rts_state :
+Set the state of RTS on the GPS serial port:
+.IR ON ", " OFF " or " Unset .
+Default OFF.
+Both lines are high for a moment each time the port is opened, before Hamlib
+lowers them; do not use a port the radio keys from.
+A device without these lines (a pseudo-terminal, some Bluetooth and virtual
+ports) is refused unless gps_rts_state and gps_dtr_state are both
+.IR Unset .
+.br
+.BR gps_serial_speed :
+Serial speed of the GPS port, default 9600.
+.br
+.BR gps_source :
+Where the position comes from:
+.I feed
+(the GPS at gps_pathname),
+.I rig
+(the radio itself),
+.I auto
+(the feed when gps_pathname is set, otherwise the radio's own command if the
+model has one; default) or
+.IR none .
+.br
+.BR gps_stale_ms :
+Age in ms after which a position is marked as stale, default 10000.
+.br
 .BR lo_freq :
 Frequency to add to the VFO frequency for use with a transverter.
 .br

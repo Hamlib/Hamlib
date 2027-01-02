@@ -42,6 +42,7 @@
 #include "hamlib/rig_state.h"
 #include "event.h"
 #include "token.h"
+#include "gps.h"
 #include "stream_convert.h"     /* RIG_RESAMPLE_* quality constants */
 
 
@@ -299,6 +300,38 @@ static const struct confparams frontend_cfg_params[] =
         TOK_CLIENT, "client", "Set client name for special handling",
         "Knows about WSJTX and GPREDICT as of 20240702",
         "0", RIG_CONF_CHECKBUTTON, { }
+    },
+    {
+        TOK_GPS_PATHNAME, "gps_pathname", "GPS path name",
+        "Serial device or network address of a GPS; empty for none",
+        "", RIG_CONF_STRING,
+    },
+    {
+        TOK_GPS_SERIAL_SPEED, "gps_serial_speed", "GPS serial speed",
+        "Serial port baud rate of the GPS",
+        "9600", RIG_CONF_NUMERIC, { .n = { 300, 115200, 1 } }
+    },
+    {
+        TOK_GPS_RTS_STATE, "gps_rts_state", "GPS RTS state",
+        "Set the state of RTS on the GPS serial port",
+        "OFF", RIG_CONF_COMBO, { .c = {{ "Unset", "ON", "OFF", NULL }} }
+    },
+    {
+        TOK_GPS_DTR_STATE, "gps_dtr_state", "GPS DTR state",
+        "Set the state of DTR on the GPS serial port",
+        "OFF", RIG_CONF_COMBO, { .c = {{ "Unset", "ON", "OFF", NULL }} }
+    },
+    {
+        TOK_GPS_SOURCE, "gps_source", "GPS source",
+        "Where the position comes from: feed (the GPS at gps_pathname), rig "
+        "(the radio itself), auto (the feed when gps_pathname is set, "
+        "otherwise the radio's own command) or none",
+        "auto", RIG_CONF_COMBO, { .c = {{ "auto", "feed", "rig", "none", NULL }} }
+    },
+    {
+        TOK_GPS_STALE_MS, "gps_stale_ms", "GPS stale time in ms",
+        "Age after which a position is marked as stale",
+        "10000", RIG_CONF_NUMERIC, { .n = { 100, 3600000, 1 } }
     },
 
     { RIG_CONF_END, NULL, }
@@ -1022,6 +1055,14 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 
         break;
 
+    case TOK_GPS_PATHNAME:
+    case TOK_GPS_SERIAL_SPEED:
+    case TOK_GPS_RTS_STATE:
+    case TOK_GPS_DTR_STATE:
+    case TOK_GPS_SOURCE:
+    case TOK_GPS_STALE_MS:
+        return gps_service_set_conf(rig, token, val);
+
     default:
         return -RIG_EINVAL;
     }
@@ -1496,6 +1537,14 @@ static int frontend_get_conf2(RIG *rig, hamlib_token_t token, char *val,
     case TOK_FREQ_SKIP:
         SNPRINTF(val, val_len, "%d", rs->freq_skip);
         break;
+
+    case TOK_GPS_PATHNAME:
+    case TOK_GPS_SERIAL_SPEED:
+    case TOK_GPS_RTS_STATE:
+    case TOK_GPS_DTR_STATE:
+    case TOK_GPS_SOURCE:
+    case TOK_GPS_STALE_MS:
+        return gps_service_get_conf(rig, token, val, val_len);
 
     default:
         return -RIG_EINVAL;
