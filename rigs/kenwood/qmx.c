@@ -681,5 +681,8 @@ struct rig_caps qrplabs_qmx_caps =
     .get_info = qrplabs_qmx_get_info,
     .get_clock = qrplabs_get_clock,
     .set_clock = qrplabs_set_clock,
+    .send_morse = kenwood_send_morse,
+    /* No wait_morse: the QMX reports PTT off between Morse elements, so the
+     * generic PTT polling in rig_wait_morse() would return too early. */
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
