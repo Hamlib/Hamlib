@@ -3805,7 +3805,8 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         pbwidth_t twidth;
         retcode = rig_get_mode(rig, vfo, &mode, &twidth);
 
-        if (independent && retcode != RIG_OK)
+        if (retcode != RIG_OK && (independent
+                                  || rig_get_current_vfo_state(rig) != routing.current_vfo))
         {
             ELAPSED2;
             LOCK(0);
@@ -3825,6 +3826,14 @@ int HAMLIB_API rig_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         rmode_t mode_curr;
         pbwidth_t width_curr;
         retcode = caps->get_mode(rig, vfo, &mode_curr, &width_curr);
+
+        // A failed read may have left a different VFO selected.
+        if (retcode != RIG_OK && rig_get_current_vfo_state(rig) != routing.current_vfo)
+        {
+            ELAPSED2;
+            LOCK(0);
+            RETURNFUNC(retcode);
+        }
 
         if (retcode == RIG_OK && mode_satisfies_request(mode, mode_curr))
         {

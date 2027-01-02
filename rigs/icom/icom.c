@@ -2164,7 +2164,7 @@ int icom_set_dsp_flt(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
  * Assumes rig!=NULL, STATE(rig)->priv!=NULL
  */
 static int icom_set_mode_without_data(RIG *rig, vfo_t vfo, rmode_t mode,
-                                      pbwidth_t width)
+                                      pbwidth_t width, int base_only)
 {
     struct rig_state *rs = STATE(rig);
     struct icom_priv_data *priv =
@@ -2202,7 +2202,12 @@ static int icom_set_mode_without_data(RIG *rig, vfo_t vfo, rmode_t mode,
         RETURNFUNC2(retval);
     }
 
-    if (width == RIG_PASSBAND_NOCHANGE)
+    if (base_only && width <= 3)
+    {
+        // Omit the filter unless a preset was requested.
+        icmode_ext = width > 0 ? width : -1;
+    }
+    else if (width == RIG_PASSBAND_NOCHANGE)
     {
         icmode_ext = priv_data->filter;
     }
@@ -2245,7 +2250,10 @@ static int icom_set_mode_without_data(RIG *rig, vfo_t vfo, rmode_t mode,
         RETURNFUNC2(retval);
     }
 
-    icom_set_dsp_flt(rig, vfo, mode, width);
+    if (!base_only)
+    {
+        icom_set_dsp_flt(rig, vfo, mode, width);
+    }
 
     RETURNFUNC2(RIG_OK);
 }
@@ -2409,12 +2417,13 @@ static int icom_set_mode_x26(RIG *rig, vfo_t vfo, rmode_t mode,
         priv->x26cmdfails = (retval == RIG_OK) ? 0 : 1;
     }
 
-    if ((retval = icom_check_ack(ack_len, ackbuf)) != RIG_OK)
+    if (retval == -RIG_ERJCTED && !priv_caps->x25x26_always
+            && priv->x26cmdfails > 0)
     {
-        return retval;
+        return -RIG_ENAVAIL;
     }
 
-    return RIG_OK;
+    return retval == RIG_OK ? icom_check_ack(ack_len, ackbuf) : retval;
 }
 
 /*
@@ -2462,7 +2471,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     if (!priv_caps->data_mode_supported)
     {
         // Use legacy command to set mode if data mode is not supported
-        retval = icom_set_mode_without_data(rig, vfo, mode, width);
+        retval = icom_set_mode_without_data(rig, vfo, mode, width, 0);
 
         if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
         {
@@ -2520,10 +2529,11 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
               (int) base_mode, (int) width,
               rig_strvfo(rig_get_current_vfo_state(rig)));
 
-    // It is only necessary to change base mode if command 0x26 is not supported
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
+    int use_x26 = (rs->targetable_vfo & RIG_TARGETABLE_MODE) && !force_vfo_swap;
+
+    if (!use_x26)
     {
-        retval = icom_set_mode_without_data(rig, vfo, base_mode, width);
+        retval = icom_set_mode_without_data(rig, vfo, base_mode, width, 0);
     }
     else
     {
@@ -2534,7 +2544,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                              || width != RIG_PASSBAND_NOCHANGE))
     {
         unsigned char datamode[2];
-        unsigned char mode_icom; // Not used, we only need the width
+        unsigned char mode_icom;
         signed char width_icom;
 
         HAMLIB_TRACE;
@@ -2590,7 +2600,7 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
             rig_debug(RIG_DEBUG_TRACE, "%s(%d) mode_icom=%d, datamode=%d, filter=%d\n",
                       __func__, __LINE__, mode_icom, datamode[0], datamode[1]);
 
-            if (force_vfo_swap)
+            if (!use_x26)
             {
                 retval = -RIG_ENAVAIL;
             }
@@ -2609,11 +2619,24 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                                            width);
             }
 
-            if (retval != RIG_OK)
+            if (retval == -RIG_ENAVAIL)
             {
-                HAMLIB_TRACE;
-                retval =
-                    icom_transaction(rig, C_CTL_MEM, dm_sub_cmd, datamode, 2, ackbuf, &ack_len);
+                // 0x06 and the DATA command both apply to the selected VFO.
+                if (use_x26)
+                {
+                    retval = set_vfo_curr(rig, vfo, rig_get_current_vfo_state(rig));
+
+                    if (retval != RIG_OK) { goto restore_vfo; }
+
+                    retval = icom_set_mode_without_data(rig, vfo, base_mode, width, 1);
+
+                    if (retval != RIG_OK) { goto restore_vfo; }
+                }
+
+                retval = icom_transaction(rig, C_CTL_MEM, dm_sub_cmd, datamode, 2,
+                                          ackbuf, &ack_len);
+
+                if (retval == RIG_OK) { retval = icom_check_ack(ack_len, ackbuf); }
             }
         }
         else
@@ -2639,11 +2662,9 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         }
     }
 
-    // no change and not setting filter number either
-    if (width <= 3)
+    if (retval != RIG_OK || width <= 3)
     {
-        rig_debug(RIG_DEBUG_TRACE, "%s: setting filter=%d\n", __func__, (int)width);
-        RETURNFUNC(RIG_OK);
+        goto restore_vfo;
     }
 
     if (((width != RIG_PASSBAND_NOCHANGE) && (width != current_width))
@@ -2658,12 +2679,17 @@ int icom_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
                   __func__);
     }
 
-    int retval2 = set_vfo_curr(
-                      rig, vfo_save, rig_get_current_vfo_state(rig));
+restore_vfo:
 
-    if (retval == RIG_OK)
+    if (vfo_save != rig_get_current_vfo_state(rig))
     {
-        retval = retval2;
+        int retval2 = set_vfo_curr(
+                          rig, vfo_save, rig_get_current_vfo_state(rig));
+
+        if (retval == RIG_OK)
+        {
+            retval = retval2;
+        }
     }
 
     RETURNFUNC(retval);
@@ -2716,6 +2742,11 @@ static int icom_get_mode_without_data(RIG *rig, vfo_t vfo, rmode_t *mode,
         else if (retval == -RIG_ENAVAIL
                  || (probing_x26 && retval == -RIG_ERJCTED))
         {
+            // The caller may skip a mode change based on this read.
+            retval = set_vfo_curr(rig, vfo, rig_get_current_vfo_state(rig));
+
+            if (retval != RIG_OK) { RETURNFUNC2(retval); }
+
             retval = icom_transaction(rig, C_RD_MODE, -1, NULL, 0, modebuf, &mode_len);
         }
     }
@@ -2886,7 +2917,7 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 
     if (retval != RIG_OK)
     {
-        RETURNFUNC2(retval);
+        goto restore_vfo;
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s mode=%d\n", __func__, (int) *mode);
@@ -2894,18 +2925,7 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
     // Do not query data mode state for rigs that do not support them
     if (!priv_caps->data_mode_supported)
     {
-        if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
-        {
-            int retval2 = set_vfo_curr(
-                              rig, vfo_save, rig_get_current_vfo_state(rig));
-
-            if (retval == RIG_OK)
-            {
-                retval = retval2;
-            }
-        }
-
-        RETURNFUNC2(retval);
+        goto restore_vfo;
     }
 
     switch (*mode)
@@ -2933,7 +2953,8 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
             {
                 rig_debug(RIG_DEBUG_ERR, "%s: protocol error (%#.2x), len=%d\n",
                           __func__, databuf[0], data_len);
-                RETURNFUNC2(-RIG_ERJCTED);
+                retval = -RIG_ERJCTED;
+                goto restore_vfo;
             }
         }
 
@@ -2954,7 +2975,8 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
                ignore it */
             rig_debug(RIG_DEBUG_ERR, "%s: wrong frame len=%d\n", __func__,
                       data_len);
-            RETURNFUNC2(-RIG_ERJCTED);
+            retval = -RIG_ERJCTED;
+            goto restore_vfo;
         }
 
         rig_debug(RIG_DEBUG_VERBOSE, "%s databuf[2]=%d, mode=%d\n", __func__,
@@ -2990,7 +3012,9 @@ int icom_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
         break;
     }
 
-    if (!(rs->targetable_vfo & RIG_TARGETABLE_MODE) || force_vfo_swap)
+restore_vfo:
+
+    if (vfo_save != rig_get_current_vfo_state(rig))
     {
         int retval2 = set_vfo_curr(
                           rig, vfo_save, rig_get_current_vfo_state(rig));
@@ -10190,6 +10214,13 @@ static int set_vfo_curr(RIG *rig, vfo_t vfo, vfo_t curr_vfo)
             if (retval != RIG_OK)
             {
                 RETURNFUNC2(retval);
+            }
+
+            // Manual tuning protection can skip the switch and still return success.
+            if (STATE(rig)->twiddle_state == TWIDDLE_ON
+                    && rig_get_current_vfo_state(rig) == routing.current_vfo)
+            {
+                RETURNFUNC2(-RIG_ENTARGET);
             }
         }
     }
