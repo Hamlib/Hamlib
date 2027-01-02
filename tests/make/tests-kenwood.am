@@ -27,3 +27,10 @@ TESTS += testts990s
 testts990s_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 testts990s_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
 	$(top_builddir)/rigs/kenwood/libhamlib-kenwood.la $(LDADD)
+
+check_PROGRAMS += testflex6k
+TESTS += testflex6k
+testflex6k_SOURCES = testflex6k.c testicomsock.c testicomsock.h
+testflex6k_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+testflex6k_LDADD = $(NET_LIBS) $(PTHREAD_LIBS) \
+	$(top_builddir)/rigs/kenwood/libhamlib-kenwood.la $(LDADD)
